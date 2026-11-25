@@ -201,6 +201,9 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     loadPending();
   };
 
+  // 报销明细查看（财务审批前可核对费用明细）
+  const [rbDetail, setRbDetail] = useState<any>(null);
+
   return (
     <Spin spinning={loading}>
       {priceChanges.length > 0 && (
@@ -304,6 +307,9 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                         {it.amount != null ? ` · ¥${it.amount}` : ""}
                       </Text>
                       <Space size={4}>
+                        {g.key === "rb" && Array.isArray(it.details) && it.details.length > 0 && (
+                          <Button size="small" onClick={() => setRbDetail(it)}>明细</Button>
+                        )}
                         <Button size="small" type="primary" onClick={() => approveGeneric(g.key, it.id, "已通过")}>通过</Button>
                         <Button size="small" danger onClick={() => approveGeneric(g.key, it.id, "已驳回")}>驳回</Button>
                       </Space>
@@ -320,6 +326,30 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           </div>
         </Card>
       )}
+
+      {/* 报销费用明细弹窗 */}
+      <Modal
+        title={rbDetail ? `费用明细（${rbDetail.username || "—"}｜${rbDetail.type}｜合计 ¥${Number(rbDetail.total || 0).toFixed(2)}）` : "费用明细"}
+        open={!!rbDetail}
+        onCancel={() => setRbDetail(null)}
+        footer={[<Button key="ok" type="primary" onClick={() => setRbDetail(null)}>知道了</Button>]}
+        width={620}
+      >
+        {rbDetail && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ fontSize: 13 }}>
+              <Text type="secondary">事由：</Text>{rbDetail.reason || "—"}
+            </div>
+            <ReimbDetails details={rbDetail.details} />
+            {rbDetail.attachment_name && (
+              <div style={{ fontSize: 13 }}>
+                <Text type="secondary">附件：</Text>
+                <a href={rbDetail.attachment_url} target="_blank" rel="noreferrer">{rbDetail.attachment_name}</a>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
 
       {/* 招新通知（管理层/人事可见） */}
       {hiringNotices.length > 0 && (
@@ -2880,12 +2910,9 @@ function TeaModule() {
   const groupedByDay = useMemo(() => {
     const orderMap = new Map<string, any>();
     (orders || []).forEach((o: any) => {
-      const g = orderMap.get(o.order_no);
-      if (g) {
-        g.items.push(o);
-        g.total += Number(o.total || 0);
-      } else {
-        orderMap.set(o.order_no, {
+      let g = orderMap.get(o.order_no);
+      if (!g) {
+        g = {
           id: o.id,
           order_no: o.order_no,
           username: o.username,
@@ -2893,10 +2920,14 @@ function TeaModule() {
           status: o.status,
           created_at: o.created_at,
           note: o.note,
-          items: [o],
-          total: Number(o.total || 0),
-        });
+          items: [],
+          total: 0,
+        };
+        orderMap.set(o.order_no, g);
       }
+      g.items.push(o);
+      // 已取消的商品不计入合计
+      g.total = g.items.filter((it: any) => it.status !== "已取消").reduce((s: number, it: any) => s + Number(it.total || 0), 0);
     });
     const dayMap = new Map<string, any[]>();
     Array.from(orderMap.values())
@@ -2915,12 +2946,14 @@ function TeaModule() {
     loadOrders();
   };
 
-  // 推送账目明细：只推送今天的点单，汇总生成报销申请，交财务管理员审批
+  // 推送账目明细：只推送今天的、非已取消的点单，汇总生成报销申请，交财务管理员审批
   const pushToFinance = () => {
     const today = dayjs().format("YYYY-MM-DD");
     const todayOrders = groupedByDay
       .filter(([day]: any) => day === today)
-      .flatMap(([, ds]: any) => ds);
+      .flatMap(([, ds]: any) => ds)
+      .map((o: any) => ({ ...o, items: o.items.filter((it: any) => it.status !== "已取消") }))
+      .filter((o: any) => o.items.length > 0);
     if (todayOrders.length === 0) {
       message.warning("今天暂无点单记录，无法推送账目明细");
       return;
@@ -3236,8 +3269,10 @@ function TeaModule() {
                             const itemManageable = canManage && (it.status === "已下单" || it.status === "待下单");
                             return (
                               <div key={i} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <span style={{ flex: 1 }}>
+                                <span style={{ flex: 1, textDecoration: it.status === "已取消" ? "line-through" : "none", color: it.status === "已取消" ? "#bfbfbf" : undefined }}>
                                   {it.qty} × {it.item}（{it.spec}） <Text type="secondary">¥{(it.qty * it.unit_price).toFixed(1)}</Text>
+                                  {it.status === "已取消" && <Tag color="red" style={{ fontSize: 11, marginLeft: 6 }}>已取消</Tag>}
+                                  {it.status === "已完成" && <Tag color="green" style={{ fontSize: 11, marginLeft: 6 }}>已完成</Tag>}
                                 </span>
                                 {itemManageable && (
                                   <>
