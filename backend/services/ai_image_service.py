@@ -344,6 +344,48 @@ def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
         )
     return f"【最终版式约束 —— 优先级最高，逐条执行】\n{body}\n{rule}"
 
+
+def _product_hard_constraints(product_name: str,
+                              fact_card: Optional[Dict[str, Any]]) -> str:
+    """P1：append 模式 572 的商品硬约束（PE 输出之后拼接，PE 改写不到）。
+
+    只写真实存在的信息（任务书 §2.3 原则，不编造）：
+    - 用户确认的商品名（有则写；画面不得改名、不得替换为其他商品）；
+    - 事实卡组件清单（有则逐项 ×数量，作为唯一件数依据）；
+    - 无事实卡时的通用保护条款：以参考图实际组成为准，未知属性不得编造。
+    banner/direct/default 分支不调用本函数。
+    """
+    lines: List[str] = ["【商品硬约束（PE 输出之后追加，优先级高于上方任何描述）】"]
+    name = (product_name or "").strip()
+    if name:
+        lines.append(
+            f"商品名称（用户确认，不得改写）：{name}。"
+            "画面必须呈现参考图中该商品本身，不得替换为其他商品，不得虚构品类或适用对象。"
+        )
+    comps = []
+    if fact_card:
+        comps = [c for c in (fact_card.get("components") or [])
+                 if isinstance(c, dict) and c.get("is_sold_item")]
+    if comps:
+        parts = []
+        for c in comps:
+            qty = c.get("quantity", "待确认")
+            parts.append(f"{c.get('name', '')}×{qty}")
+        lines.append(
+            "组件与件数（唯一数量依据，不得增减，不得为填充版式而重复整套商品）："
+            + "、".join(parts)
+        )
+        excluded = fact_card.get("excluded_objects") or []
+        if excluded:
+            lines.append("禁止出现的对象（不得作为道具重新引入）：" + "、".join(map(str, excluded)))
+    else:
+        lines.append(
+            "商品组成以参考图实际商品为准：不得增加、删除或替换任何组件；"
+            "无法从参考图确认的材质、数量与适用对象一律不得编造；"
+            "商品名称缺失时不得自行命名商品。"
+        )
+    return "\n".join(lines)
+
 # 参考图上限：受 PE 节点可选输入约束（图片/图片2..图片8 共 8 个通道）。
 # 编码器 images 通道虽支持 image_1..image_16，但第 9 张进不了 PE，故上限取 8。
 MAX_REF_IMAGES = 8
@@ -1253,7 +1295,12 @@ def _build_prompt(gen_type: str, product_info: str, extra_prompt: str,
     if no_text and genes:
         genes = "；".join(p for p in genes.split("；") if "画面文字语言" not in p)
 
-    info = (product_info or "").strip() or "（未提供，请以参考图可见特征为准）"
+    info = (product_info or "").strip()
+    # P1 §2.5：纯数字/空白 = 占位输入（如任务 #122 的「1」），不能当商品描述注入提示词；
+    # 含文字的数量/规格描述（「2件装」「数量2」）不受影响。
+    if re.fullmatch(r"[\d\s．.]+", info or ""):
+        info = ""
+    info = info or "（未提供，请以参考图可见特征为准）"
     structured_intro = "商品信息（运营提供，优先采用；与参考图核对后写入事实卡）："
     if fact_card:
         from services.aplus_fact_card import render_fact_card
@@ -2383,6 +2430,10 @@ def submit_image_task(
         contract = ""
         if mode in ("zones", "text"):
             contract = _layout_contract(lay, aplus_type, aplus_no_text) or ""
+            # P1：append 契约并入商品硬约束（随模板快照固化，重试/生成一致）
+            hard = _product_hard_constraints(product_name, fact_card)
+            if hard:
+                contract = f"{contract}\n\n{hard}".strip()
         snap = {
             "layout_id": lay.get("id") or lay.get("key"),
             "key": lay.get("key"),
