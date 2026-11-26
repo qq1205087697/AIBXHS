@@ -3,6 +3,7 @@ import os
 import io
 import time
 import logging
+import logging.handlers
 import platform
 
 # ========== Windows 控制台 UTF-8 编码修复 ==========
@@ -38,11 +39,23 @@ console_handler = logging.StreamHandler(sys.stdout)
 console_handler.setFormatter(log_formatter)
 console_handler.setLevel(logging.INFO)
 
+# 文件 handler（P0 §10.3 运行可追溯）：控制台管道不可达时（Hidden 窗口/沙箱 shell 启动），
+# 日志仍可从 backend/logs/backend.log 追溯。5MB 轮转 × 3 份，防长期运行撑爆磁盘。
+_log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+os.makedirs(_log_dir, exist_ok=True)
+file_handler = logging.handlers.RotatingFileHandler(
+    os.path.join(_log_dir, "backend.log"),
+    maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
+)
+file_handler.setFormatter(log_formatter)
+file_handler.setLevel(logging.INFO)
+
 # 根日志配置
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
 root_logger.handlers.clear()
 root_logger.addHandler(console_handler)
+root_logger.addHandler(file_handler)
 
 logger = logging.getLogger(__name__)
 

@@ -1318,6 +1318,59 @@ def _warn_if_speed_chain_broken(wf: Dict[str, Any]) -> None:
         )
 
 
+def _submission_diagnostics(task_id: int, seq: Any, gen_type: str,
+                            wf: Dict[str, Any], workflow_path: Optional[str],
+                            layout_contract: Optional[str],
+                            prompt_id: str = "") -> None:
+    """POST /prompt 提交期结构化诊断（P0 §1.2）。
+
+    目的：把「常驻进程实际执行的东西」打出来，用于排查 append 工作流未生效问题：
+    - 模块真实加载路径 + mtime + SHA256（识别旧代码副本/沙箱快照）；
+    - 进程内 module 级 settings 的 IMAGE_APLUS_PROMPT_MODE 与 get_settings() 现读值
+      并排输出（识别配置缓存失效）；
+    - 最终解析出的工作流路径、SHA256、节点数、572/573/565/569 存在性与 497.prompt 接线。
+    单行 JSON，grep「[AI生图][SUBMIT]」即可追踪。
+    """
+    import hashlib
+    import inspect
+    import sys as _sys
+
+    try:
+        module_file = inspect.getfile(_sys.modules[__name__])
+        module_mtime = os.path.getmtime(module_file)
+        with open(module_file, "rb") as f:
+            module_sha = hashlib.sha256(f.read()).hexdigest()[:12]
+    except Exception as e:  # noqa: BLE001 诊断本身不允许影响提交
+        module_file, module_mtime, module_sha = f"introspect-failed: {e}", 0.0, "-"
+    sandbox_markers = sorted(
+        k for k in os.environ if ("CODEBUDDY" in k or "WORKBUDDY" in k)
+    )
+    enc = (wf.get(NODE_ENCODE) or {}).get("inputs") or {}
+    try:
+        wf_sha = hashlib.sha256(
+            json.dumps(wf, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+    except Exception:
+        wf_sha = "-"
+    fresh = get_settings()
+    diag = {
+        "task": task_id, "seq": seq, "type": gen_type,
+        "pid": os.getpid(), "exe": _sys.executable, "cwd": os.getcwd(),
+        "module": module_file, "module_mtime": module_mtime, "module_sha": module_sha,
+        "sandbox_env_markers": sandbox_markers,
+        "mode_module_settings": getattr(settings, "IMAGE_APLUS_PROMPT_MODE", ""),
+        "mode_fresh": getattr(fresh, "IMAGE_APLUS_PROMPT_MODE", ""),
+        "wf_path": workflow_path or settings.IMAGE_WORKFLOW_PATH,
+        "wf_sha": wf_sha, "nodes": len(wf),
+        "has_572": "572" in wf, "has_573": "573" in wf,
+        "has_565": "565" in wf, "has_569": "569" in wf,
+        "n497_prompt": enc.get("prompt"),
+        "contract_len": len(layout_contract or ""),
+        "prompt_id": prompt_id,
+    }
+    logger.info("[AI生图][SUBMIT] %s", json.dumps(diag, ensure_ascii=False))
+
+
 def _build_workflow(
     *,
     prompt: str,
@@ -3204,6 +3257,7 @@ def _prepare_and_run(
             _wait_comfy_queue_slot(task_id)
             resp = _api("POST", "/prompt", json={"prompt": workflow})
             pid = resp.json()["prompt_id"]
+            _submission_diagnostics(task_id, seq, t, workflow, wf_path, contract, pid)
             prompt_ids.append(pid)
             item = {
                 "type": t, "label": label, "seq": seq,
@@ -4327,7 +4381,11 @@ def retry_image_items(tenant_id: int, task_id: int,
                 )
                 _wait_comfy_queue_slot(task_id)
                 resp = _api("POST", "/prompt", json={"prompt": wf})
-                prompt_map[resp.json()["prompt_id"]] = idx
+                retry_pid = resp.json()["prompt_id"]
+                _submission_diagnostics(
+                    task_id, it.get("seq", idx), t, wf, wf_path, contract, retry_pid,
+                )
+                prompt_map[retry_pid] = idx
                 prompt_text_map[idx] = prompt_text
             except AIImageError:
                 raise
