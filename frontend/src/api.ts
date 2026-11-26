@@ -2976,6 +2976,12 @@ export const aiImageApi = {
   /** 取消排队中/生成中的任务 */
   cancelTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message?: string }>(`/ai-image/tasks/${taskId}/cancel`),
+  /** 排队任务插队：interrupt=取消当前执行中的任务立即执行 / wait=当前任务完成后立即执行 */
+  prioritizeTask: (taskId: number, mode: "interrupt" | "wait") =>
+    apiClient.post<{ action: string; message: string }>(
+      `/ai-image/tasks/${taskId}/prioritize`,
+      { mode },
+    ),
   /** 重试失败子项（indices 缺省=全部失败项） */
   retryTask: (taskId: number, indices?: number[], mode = "") =>
     apiClient.post<{ retried: number; failed: string[] }>(

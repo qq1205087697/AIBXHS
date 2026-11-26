@@ -438,6 +438,21 @@ def _release_task_slot(task_id: int) -> None:
         _advance_user_queue(advance_user)
 
 
+def _task_running(task_id: int) -> bool:
+    """该任务当前是否已有后台轮询线程在跑。"""
+    with _lock:
+        return task_id in _running
+
+
+_RETRY_LOCKS: Dict[int, threading.Lock] = {}
+
+
+def _retry_lock(task_id: int) -> threading.Lock:
+    """重试提交段的 per-task 互斥锁（非阻塞抢占，防双击双提交）。"""
+    with _lock:
+        return _RETRY_LOCKS.setdefault(task_id, threading.Lock())
+
+
 def _register_task_run(task_id: int, user_id: int, prep_kwargs: Dict[str, Any]) -> bool:
     """登记任务归属：返回 True=当前空闲可立即启动；False=已进入该用户队列。
 
@@ -535,15 +550,18 @@ _queue_snapshot_lock = threading.Lock()
 
 
 def _comfy_queue_state() -> Dict[str, Any]:
-    """ComfyUI 队列快照：{ok, running, pending, positions{pid: 1 基排位}}"""
+    """ComfyUI 队列快照：{ok, running, pending, running_ids, positions{pid: 1 基排位}}"""
     with _queue_snapshot_lock:
         cached = _queue_snapshot.get("data")
         if cached is not None and time.time() - float(_queue_snapshot.get("at") or 0) < _QUEUE_SNAPSHOT_TTL:
             return cached
-    data: Dict[str, Any] = {"ok": False, "running": 0, "pending": 0, "positions": {}}
+    data: Dict[str, Any] = {"ok": False, "running": 0, "pending": 0,
+                            "running_ids": [], "positions": {}}
     try:
         q = _api("GET", "/queue", timeout=4).json()
         pending = q.get("queue_pending") or []
+        running_ids = [e[1] for e in (q.get("queue_running") or [])
+                       if isinstance(e, (list, tuple)) and len(e) > 1]
         positions: Dict[str, int] = {}
         for i, entry in enumerate(pending):
             pid = entry[1] if isinstance(entry, (list, tuple)) and len(entry) > 1 else None
@@ -551,8 +569,9 @@ def _comfy_queue_state() -> Dict[str, Any]:
                 positions[str(pid)] = i + 1
         data = {
             "ok": True,
-            "running": len(q.get("queue_running") or []),
+            "running": len(running_ids),
             "pending": len(pending),
+            "running_ids": running_ids,
             "positions": positions,
         }
     except Exception:
@@ -1599,6 +1618,139 @@ def _pick_retry_targets(
     return [i for i, it in enumerate(items) if it.get("status") in retryable]
 
 
+def _sync_pending_from_db(task_id: int, pending: Dict[str, int]) -> None:
+    """每轮轮询前从 DB 同步 pending 映射（DB 是唯一真源）。
+
+    插队重排会删除旧条目并以新 pid 重新提交（front:true），DB 中
+    comfy_prompt_ids / result_images 子项 prompt_id 已同步替换；本线程手里的
+    pending 是启动时快照，若不同步则旧 pid 在 /history 永远查不到，子项会一直
+    挂到整单超时。与超分轮询「每轮跟随 DB 最新 ComfyUI ID」同语义。
+    """
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
+        if task is None:
+            return
+        items = _read_json_list(task.result_images)
+        fresh: Dict[str, int] = {}
+        for i, it in enumerate(items):
+            if (it.get("status") or "") in ("已完成", "失败", "已取消"):
+                continue
+            pid = (it.get("prompt_id") or "").strip()
+            if pid:
+                fresh[pid] = i
+        if fresh != pending:
+            logger.info(
+                f"[AI生图] 任务 {task_id} 轮询映射同步：{len(pending)} → {len(fresh)}"
+                f"（插队重排或子项状态变化）"
+            )
+            pending.clear()
+            pending.update(fresh)
+    except Exception as e:  # noqa: BLE001 同步失败不影响本轮轮询
+        logger.warning(f"[AI生图] 任务 {task_id} 轮询映射同步失败（沿用旧映射）: {e}")
+    finally:
+        db.close()
+
+
+def _mark_interrupted_items(task_id: int, pending: Dict[str, int]) -> int:
+    """把「已被移出队列且不在执行中」的子项标记失败（被插队中断，可重试）。
+
+    ComfyUI 的 /history 只含已执行完的任务，pending/running 阶段查不到——与
+    「被中断」不可区分。判定：pid 不在当前队列（running_ids + positions）且已
+    连续观测多轮 → 该条目已被删除（插队重排的旧 pid 已由 DB 同步处理，能走到
+    这里的只剩被 interrupt 打断的子项），标记失败让用户可一键重试。
+    返回本轮标记的子项数。
+    """
+    state = _comfy_queue_state()
+    if not state.get("ok"):
+        return 0
+    positions = state.get("positions") or {}
+    running_ids = set(state.get("running_ids") or [])
+    gone = [pid for pid in pending if pid not in positions and pid not in running_ids]
+    if not gone:
+        return 0
+    # 连续观测窗口：_MISS_STREAK_REQUIRED 轮都消失才判定（避免提交瞬间竞态）
+    missed = _pid_miss_streak.setdefault(task_id, {})
+    for pid in gone:
+        missed[pid] = missed.get(pid, 0) + 1
+    for pid in list(pending):
+        if pid not in gone:
+            missed.pop(pid, None)
+    confirmed = [pid for pid, n in missed.items() if n >= _MISS_STREAK_REQUIRED]
+    if not confirmed:
+        return 0
+
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    marked = 0
+    try:
+        task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
+        if task is None:
+            return 0
+        items = _read_json_list(task.result_images)
+        for pid in confirmed:
+            idx = pending.get(pid)
+            if idx is None or idx >= len(items):
+                continue
+            sub = dict(items[idx])
+            if (sub.get("status") or "") in ("已完成", "失败", "已取消"):
+                continue
+            sub["status"] = "失败"
+            sub["error"] = "执行被中断（可能被其他任务插队），可重试"
+            items[idx] = sub
+            pending.pop(pid, None)
+            missed.pop(pid, None)
+            marked += 1
+            logger.warning(
+                f"[AI生图] 任务 {task_id} 子项 #{idx} 已连续 {_MISS_STREAK_REQUIRED} 轮"
+                f"不在 ComfyUI 队列，标记失败（被中断）"
+            )
+        if marked:
+            agg = _aggregate_status(items)
+            fields: Dict[str, Any] = {"result_images": _dump_items(items), "status": agg}
+            if agg in ("已完成", "部分完成", "失败", "已取消") and all(
+                s in ("已完成", "失败", "已取消")
+                for s in [it.get("status") for it in items]
+            ):
+                fields["finished_at"] = datetime.now()
+            for k, v in fields.items():
+                setattr(task, k, v)
+            db.commit()
+    finally:
+        db.close()
+    return marked
+
+
+_PID_MISS_STREAK: Dict[int, Dict[str, int]] = {}
+_pid_miss_streak = _PID_MISS_STREAK
+_MISS_STREAK_REQUIRED = 3  # 轮询间隔 2s → 连续 3 轮 ≈ 6s 消失才判定
+
+
+def _mark_generation_started(task_id: int, pending: Dict[str, int]) -> bool:
+    """首次检测到本任务子项进入 ComfyUI 执行 → 写 started_at（实际开始生成时刻）。
+
+    口径背景：started_at 只在轮询里被动写入，单张任务从排队一次性跑完时聚合态
+    直接跳「已完成」，started_at 永远不写 → 耗时回退 created_at 把排队也算进去
+    （任务 122：排队 1h47m 被计成「耗时 115分37秒」）。此处主动探测：任一待跑
+    子项出现在 ComfyUI running 集合即为开始生成，与队列快照共用 3s TTL 缓存。
+    返回是否已写入。
+    """
+    if not pending:
+        return False
+    state = _comfy_queue_state()
+    running = set(state.get("running_ids") or [])
+    if not (state.get("ok") and running & set(pending.keys())):
+        return False
+    _update_task(task_id, started_at=datetime.now())
+    logger.info(f"[AI生图] 任务 {task_id} 子项进入 ComfyUI 执行，记录实际开始时间")
+    return True
+
+
 def _run_task(task_id: int, comfy_prompt_ids: List[str],
               index_map: Optional[Dict[str, int]] = None) -> None:
     """后台线程：轮询本任务全部子项的 ComfyUI 状态，逐张完成后下载并上传 TOS
@@ -1640,6 +1792,15 @@ def _run_task(task_id: int, comfy_prompt_ids: List[str],
                 if not _is_current_token(task_id, token):
                     abandoned = True
                     logger.info(f"[AI生图] 任务 {task_id} 已被新的执行接管，旧轮询退出")
+                    break
+                # 每轮从 DB 同步 pid 映射：插队重排会替换子项 prompt_id（DB 唯一真源）
+                _sync_pending_from_db(task_id, pending)
+                # 首次发现子项进入 ComfyUI 执行 → 记录实际开始生成时间（耗时不含排队）
+                if not started_written:
+                    started_written = _mark_generation_started(task_id, pending)
+                # 子项被移出队列（被其他任务插队中断）→ 标记失败，不让整单干等到超时
+                _mark_interrupted_items(task_id, pending)
+                if not pending:
                     break
                 # 首轮立即查询，不白等一个 interval（单张任务可省 2s 感知延迟）
                 if poll_count:
@@ -3149,8 +3310,17 @@ def _serialize(task) -> Dict[str, Any]:
         return {}
     result_images = _read_json_list(task.result_images)
     images = _read_json_list(task.images)
+    # 耗时口径：优先 Σ 子项 ComfyUI 真实执行时长（gen_seconds，不含排队/TOS 上传）。
+    # 端到端时长在队列被视频/超分占用时会失真（任务 122：实际生成 56s 显示成 115 分）。
+    # 旧数据无 gen_seconds 时回退 finished - started_at（NULL 再回退 created_at）。
+    gen_vals = [
+        float(i["gen_seconds"]) for i in result_images
+        if isinstance(i.get("gen_seconds"), (int, float)) and float(i["gen_seconds"]) > 0
+    ]
     cost_seconds = None
-    if task.finished_at:
+    if gen_vals:
+        cost_seconds = int(sum(gen_vals))
+    elif task.finished_at:
         start = task.started_at or task.created_at
         if start:
             try:
@@ -3487,6 +3657,184 @@ def delete_image_task(tenant_id: int, task_id: int) -> None:
         ).start()
 
 
+def _apply_image_pid_remap(task_id: int, new_pid_by_old: Dict[str, str]) -> None:
+    """插队重排后同步 DB：comfy_prompt_ids 按值替换 + 子项 prompt_id 替换。
+
+    轮询线程每轮经 _sync_pending_from_db 跟随 DB 最新映射，不需要通知。
+    """
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
+        if task is None:
+            return
+        pids = _read_json_list(task.comfy_prompt_ids)
+        pids = [new_pid_by_old.get(p, p) for p in pids]
+        items = _read_json_list(task.result_images)
+        for it in items:
+            old = (it.get("prompt_id") or "").strip()
+            if old in new_pid_by_old:
+                it["prompt_id"] = new_pid_by_old[old]
+        task.comfy_prompt_ids = json.dumps(pids, ensure_ascii=False)
+        task.result_images = _dump_items(items)
+        db.commit()
+        logger.info(
+            f"[AI生图] 任务 {task_id} 插队重排映射已写入 DB：{len(new_pid_by_old)} 个子项"
+        )
+    finally:
+        db.close()
+
+
+def prioritize_image_task(tenant_id: int, task_id: int, mode: str) -> Dict[str, str]:
+    """生图排队任务插队（语义对齐超分/H3 视频的 interrupt / wait 两模式）。
+
+    与超分的关键差异：一个生图任务有 N 个子项 workflow，插队是把**所有仍在
+    ComfyUI pending 的子项**整体顶到队首（逆序 front:true 重放，保持原相对顺序）；
+    interrupt 只中断「非本任务」的执行中条目——中断自己正在跑的子项会让其轮询
+    永远查不到 history（已由 _mark_interrupted_items 兜底标记失败，可重试）。
+    workflow 来源：排队中的子项从 /queue 的 queue_pending 条目直接取回提交时的
+    完整工作流（未执行过的子项不会进 /history）；已执行过的回退 /history/{pid}。
+    返回 {action, message}。
+    """
+    if mode not in ("interrupt", "wait"):
+        raise AIImageError("无效的插队方式")
+    _ensure_models_loaded()
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIImageTask).filter(
+            AIImageTask.id == task_id,
+            AIImageTask.tenant_id == tenant_id,
+            AIImageTask.deleted_at.is_(None),
+        ).first()
+        if not task:
+            raise AIImageError("任务不存在或已删除")
+        if task.status not in ("排队中", "生成中"):
+            raise AIImageError("任务已结束，无需插队")
+        items = _read_json_list(task.result_images)
+        own_pids: Dict[str, int] = {}
+        for i, it in enumerate(items):
+            p = (it.get("prompt_id") or "").strip()
+            if p:
+                own_pids[p] = i
+    finally:
+        db.close()
+
+    if not own_pids:
+        raise AIImageError("任务尚未提交到 ComfyUI（准备中），请稍后再试")
+
+    try:
+        queue = _api("GET", "/queue", timeout=15).json()
+        running_ids = [e[1] for e in (queue.get("queue_running") or [])
+                       if isinstance(e, (list, tuple)) and len(e) > 1]
+        pending_ids = [e[1] for e in (queue.get("queue_pending") or [])
+                       if isinstance(e, (list, tuple)) and len(e) > 1]
+    except Exception as e:
+        raise AIImageError(f"查询 ComfyUI 队列失败，请稍后重试: {str(e)[:200]}")
+
+    own_running = [p for p in running_ids if p in own_pids]
+    # pending 内按队列原顺序排列
+    own_pending = sorted((p for p in pending_ids if p in own_pids), key=pending_ids.index)
+
+    if not own_pending:
+        if own_running:
+            raise AIImageError("任务已在处理中，无需插队")
+        raise AIImageError("任务子项均已完成，无需插队")
+
+    # 本任务 pending 子项已占据队首连续段 = 已是队首
+    is_front = pending_ids[: len(own_pending)] == own_pending
+
+    def _fetch_workflow(pid: str) -> Optional[Dict]:
+        """取回子项提交时的完整 workflow。
+
+        关键：/history 只收录**执行过**（完成/中断）的条目；纯排队中的子项
+        从未执行，唯一副本在 /queue 的 queue_pending 条目里
+        （[number, prompt_id, workflow, extra_data, outputs]，第 3 元素）。
+        """
+        for e in (queue.get("queue_pending") or []):
+            if (isinstance(e, (list, tuple)) and len(e) > 2 and e[1] == pid
+                    and isinstance(e[2], dict) and e[2]):
+                return e[2]
+        # 已执行过的子项回退 /history/{pid}
+        try:
+            hist = _api("GET", f"/history/{pid}", timeout=20).json()
+            entry = hist.get(pid) or {}
+            prompt_field = entry.get("prompt") or []
+            wf = prompt_field[2] if len(prompt_field) > 2 else None
+            if isinstance(wf, dict) and wf:
+                return wf
+        except Exception as e:
+            logger.warning(
+                f"[AI生图] 插队任务 {task_id} 读取 {pid[:8]} 工作流失败: {e}"
+            )
+        return None
+
+    def _jump_to_front() -> None:
+        new_pid_by_old: Dict[str, str] = {}
+        # 逆序 front 重放：每次都插到最前，最终保持原相对顺序
+        for old_pid in reversed(own_pending):
+            # 先取 workflow 再 delete：delete 后 queue 条目即消失，顺序不可颠倒
+            workflow = _fetch_workflow(old_pid)
+            if not workflow:
+                raise AIImageError(
+                    "无法从 ComfyUI 读取该任务的工作流（可能服务已重启），请稍后重试"
+                )
+            try:
+                _api("POST", "/queue", timeout=15, json={"delete": [old_pid]})
+            except Exception as e:
+                logger.warning(
+                    f"[AI生图] 插队任务 {task_id} 移出旧条目 {old_pid[:8]} 失败: {e}"
+                )
+            try:
+                resp = _api("POST", "/prompt", timeout=60,
+                            json={"prompt": workflow, "front": True})
+                new_pid = resp.json()["prompt_id"]
+            except Exception as e:
+                raise AIImageError(f"插队重新提交工作流失败: {str(e)[:200]}")
+            new_pid_by_old[old_pid] = new_pid
+        _apply_image_pid_remap(task_id, new_pid_by_old)
+        logger.info(
+            f"[AI生图] 任务 {task_id} 插队重排 {len(new_pid_by_old)} 个子项 → 队首"
+        )
+
+    def _interrupt_foreign() -> bool:
+        foreign = [p for p in running_ids if p not in own_pids]
+        if not foreign:
+            return False
+        try:
+            _api("POST", "/interrupt", timeout=15)
+            logger.info(
+                f"[AI生图] 插队任务 {task_id} 已中断其他任务 {foreign[0][:8]}"
+                f"（其自身轮询会标记失败）"
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"[AI生图] 插队任务 {task_id} 中断当前任务失败: {e}")
+            return False
+
+    if mode == "interrupt" and running_ids:
+        if _interrupt_foreign():
+            if not is_front:
+                _jump_to_front()
+            return {"action": "interrupted",
+                    "message": "已取消当前执行中的任务，本任务开始处理"}
+        # running 是本任务自己的子项：不中断，退化为把剩余排队子项顶到队首
+
+    if is_front:
+        return {"action": "already_front",
+                "message": "本任务已在队首，将紧随当前任务执行" if running_ids
+                else "本任务已是队首，即将开始处理"}
+
+    _jump_to_front()
+    return {"action": "jumped",
+            "message": "本任务已排到队首，当前任务完成后立即执行" if running_ids
+            else "本任务已排到队首，即将开始处理"}
+
+
 def cancel_image_task(tenant_id: int, task_id: int) -> Dict[str, Any]:
     """取消排队中/生成中的任务：标记取消 + 清 ComfyUI 待执行队列。
 
@@ -3810,11 +4158,10 @@ def retry_image_items(tenant_id: int, task_id: int,
         task = query.first()
         if not task:
             raise AIImageError("任务不存在或已删除")
-        if task.status in ("排队中", "生成中"):
-            raise AIImageError("任务仍在生成中，请等它结束或先取消")
 
         items = _read_json_list(task.result_images)
-        # 可重试范围：失败 + 已取消（取消后想补齐是常见诉求，前端按钮口径与此一致）
+        # 可重试范围：失败 + 已取消（取消后想补齐是常见诉求，前端按钮口径与此一致）。
+        # 按实时状态过滤天然防「重试排队中子项」；并发双击由 _retry_lock 互斥防护。
         targets = _pick_retry_targets(items, indices, ("失败", "已取消"))
         if not targets:
             raise AIImageError("没有可重试的失败或已取消图片")
@@ -3837,10 +4184,28 @@ def retry_image_items(tenant_id: int, task_id: int,
     finally:
         db.close()
 
-    # 抢占执行槽必须在任何子项状态变更之前：否则与上一轮线程的收尾阶段交错时，
-    # 新提交的 pid 会无人轮询，任务永远停在「生成中」。
-    if not _claim_task_slot(task_id):
-        raise AIImageError("任务正在执行中，请稍后再试")
+    # 任务已有轮询线程在跑 → 委托它收集新子项（pending 每轮从 DB 重建，
+    # 新 pid 落库即被接管），不抢槽、不起新线程，避免双线程写竞争。
+    delegated = _task_running(task_id)
+
+    if not delegated:
+        # 抢占执行槽必须在任何子项状态变更之前：否则与上一轮线程的收尾阶段交错时，
+        # 新提交的 pid 会无人轮询，任务永远停在「生成中」。
+        # 探测-抢槽间存在极小竞态窗口（线程恰在探测后退出），重试几次兜底。
+        for _ in range(3):
+            if _claim_task_slot(task_id):
+                break
+            time.sleep(0.5)
+        else:
+            raise AIImageError("任务正在执行中，请稍后再试")
+
+    # 提交段互斥：委托路径不占执行槽，快速双击同一张图会双重提交（白花一次
+    # 生成费）。非阻塞抢占——第二击直接拒绝，不排队叠加。
+    lk = _retry_lock(task_id)
+    if not lk.acquire(blocking=False):
+        if not delegated:
+            _release_task_slot(task_id)
+        raise AIImageError("上一次重试仍在处理中，请稍候")
 
     started = False
     try:
@@ -3975,6 +4340,8 @@ def retry_image_items(tenant_id: int, task_id: int,
         # 落库：目标子项回到排队中，任务回到生成中。
         # comfy_prompt_ids 必须按子项下标同步更新：重启恢复只认这份任务级列表，
         # 不同步会导致重试中的子项在重启后无人轮询；详情页的历史提示词归属校验也依赖它。
+        # 委托路径下轮询线程在并发推进子项状态，必须**重新读取最新 result_images**
+        # 只改目标下标，否则提交期间旧线程的更新会被本快照整行覆盖。
         db = SessionLocal()
         try:
             task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
@@ -4007,11 +4374,55 @@ def retry_image_items(tenant_id: int, task_id: int,
             db.close()
 
         _clear_cancel(task_id)
-        _start_task_thread(task_id, list(prompt_map.keys()), index_map=prompt_map)
+
+        def _take_over_polling(latest_items: List[Dict[str, Any]],
+                               need_claim: bool) -> None:
+            """兜底起轮询线程，index_map 覆盖全部非终态子项。
+
+            供「无线程」与「线程恰在提交期间退出」两条路径复用；全量而非仅
+            重试子项，防竞态下其他排队中子项漏轮询。
+            need_claim：无线程路径主体已抢好槽传 False；委托路径线程中途退出、
+            槽已释放，需重新抢占传 True。
+            """
+            if need_claim:
+                for _ in range(3):
+                    if _claim_task_slot(task_id):
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise AIImageError("任务正在执行中，请稍后再试")
+            try:
+                fresh_map: Dict[str, int] = {}
+                for i, it in enumerate(latest_items):
+                    fp = (it.get("prompt_id") or "").strip()
+                    if ((it.get("status") or "") not in ("已完成", "失败", "已取消")
+                            and fp):
+                        fresh_map[fp] = i
+                _start_task_thread(task_id, list(fresh_map.keys()),
+                                   index_map=fresh_map)
+            except Exception:
+                _release_task_slot(task_id)
+                raise
+
+        if delegated and _task_running(task_id):
+            logger.info(
+                f"[AI生图] 任务 {task_id} 重试 {len(prompt_map)} 个子项已提交，"
+                f"由现有轮询线程接管收集"
+            )
+        else:
+            if delegated:
+                # 线程恰在提交期间退出（其他子项刚好完成/超时）→ 兜底接管
+                logger.info(f"[AI生图] 任务 {task_id} 委托时轮询线程已退出，兜底接管")
+            # 无线程路径主体已持槽（need_claim=False）；委托但线程退出时槽已
+            # 释放，需重新抢占（need_claim=True）
+            _take_over_polling(
+                items, need_claim=delegated and not _task_running(task_id)
+            )
         started = True
         return {"retried": len(prompt_map), "failed": failed}
     finally:
-        if not started:
+        lk.release()
+        if not started and not delegated:
             _release_task_slot(task_id)
 
 

@@ -17,6 +17,7 @@ from services.ai_image_service import (
     list_image_tasks,
     delete_image_task,
     cancel_image_task,
+    prioritize_image_task,
     retry_image_items,
     build_task_zip,
     get_image_task,
@@ -471,6 +472,21 @@ async def cancel_task(task_id: int, current_user: User = Depends(PermissionCheck
     """取消排队中/生成中的任务（已执行的那一张会自然结束，不再回收）"""
     try:
         return cancel_image_task(current_user.tenant_id, task_id)
+    except AIImageError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/tasks/{task_id}/prioritize")
+async def prioritize_task(
+    task_id: int,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    """排队任务插队：mode=interrupt（取消当前执行中的任务立即执行）/
+    wait（当前任务完成后立即执行）。把本任务全部待执行子项顶到 ComfyUI 队首。"""
+    mode = (payload or {}).get("mode") or "wait"
+    try:
+        return prioritize_image_task(current_user.tenant_id, task_id, mode)
     except AIImageError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

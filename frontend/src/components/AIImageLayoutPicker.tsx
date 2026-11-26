@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  Button, Empty, Input, Modal, Select, Space, Spin, Tabs, Tag, Tooltip, Typography, Upload, message, theme,
+  Button, Empty, Input, Modal, Space, Spin, Tabs, Tag, Tooltip, Typography, Upload, message, theme,
 } from 'antd'
 import {
   BulbOutlined, CheckCircleFilled, DeleteOutlined, LeftOutlined, PlusOutlined,
@@ -88,7 +88,6 @@ const AIImageLayoutPicker: React.FC<Props> = ({ open, value, limit, onClose, onC
   const { token } = theme.useToken()
   const [loading, setLoading] = useState(false)
   const [tab, setTab] = useState('preset')
-  const [ratioFilter, setRatioFilter] = useState('all')
   const [presets, setPresets] = useState<AIImageLayout[]>([])
   const [mine, setMine] = useState<AIImageLayout[]>([])
   const [favorites, setFavorites] = useState<AIImageLayout[]>([])
@@ -168,7 +167,6 @@ const AIImageLayoutPicker: React.FC<Props> = ({ open, value, limit, onClose, onC
     if (open) {
       setSelected(value)
       setTab('preset')
-      setRatioFilter('all')
       load()
     }
   }, [open])   // eslint-disable-line react-hooks/exhaustive-deps
@@ -229,18 +227,13 @@ const AIImageLayoutPicker: React.FC<Props> = ({ open, value, limit, onClose, onC
     return false
   }
 
-  const filter = (list: AIImageLayout[]) =>
-    ratioFilter === 'all' ? list : list.filter((x) => x.ratio_tag === ratioFilter)
+  // 业务只用横版：固定只显示横版版式（ratio_tag 缺省即 horizontal），竖版/方版不再出现
+  const activeList = (tab === 'preset' ? presets : tab === 'mine' ? mine : favorites)
+    .filter((x) => (x.ratio_tag || 'horizontal') === 'horizontal')
 
-  const activeList = tab === 'preset' ? filter(presets) : tab === 'mine' ? filter(mine) : filter(favorites)
-
-  // 卡片框形状（官方模板实测宽高比：横 2.27~2.46 / 竖 0.75~0.81 / 方 1.00）
-  // 「全部」也用竖版框：统一竖向单元格，竖版图整格填满，横版图在框内居中适应（不裁切结构）
-  const boxAspect = ratioFilter === 'square' ? 1
-    : ratioFilter === 'horizontal' ? 2.36
-      : 0.75
-  // 横版单图最矮（2.36 比例下 4 列只有 86px 高），筛选横版时降为 3 列把框放大
-  const COLS = ratioFilter === 'horizontal' ? 3 : 4
+  // 卡片框固定横版比例（官方模板实测 2.27~2.46），横版单图矮 → 3 列放大框
+  const boxAspect = 2.36
+  const COLS = 3
 
   const card = (item: AIImageLayout) => {
     const on = selected.includes(item.key)
@@ -369,24 +362,10 @@ const AIImageLayoutPicker: React.FC<Props> = ({ open, value, limit, onClose, onC
             activeKey={tab}
             onChange={setTab}
             items={[
-              { key: 'preset', label: `官方推荐${presets.length ? `(${presets.length})` : ''}` },
-              { key: 'mine', label: `我的${mine.length ? `(${mine.length})` : ''}` },
-              { key: 'favorite', label: `收藏${favorites.length ? `(${favorites.length})` : ''}` },
+              { key: 'preset', label: `官方推荐(${presets.filter((x) => (x.ratio_tag || 'horizontal') === 'horizontal').length})` },
+              { key: 'mine', label: `我的(${mine.filter((x) => (x.ratio_tag || 'horizontal') === 'horizontal').length})` },
+              { key: 'favorite', label: `收藏(${favorites.filter((x) => (x.ratio_tag || 'horizontal') === 'horizontal').length})` },
             ]}
-            tabBarExtraContent={
-              <Select
-                size="small"
-                value={ratioFilter}
-                onChange={setRatioFilter}
-                style={{ width: 96 }}
-                options={[
-                  { value: 'all', label: '全部画幅' },
-                  { value: 'horizontal', label: '横版' },
-                  { value: 'vertical', label: '竖版' },
-                  { value: 'square', label: '方版' },
-                ]}
-              />
-            }
           />
           <div
             style={{
@@ -395,10 +374,7 @@ const AIImageLayoutPicker: React.FC<Props> = ({ open, value, limit, onClose, onC
               color: token.colorWarningText,
             }}
           >
-            Tips：最多可选 {apiLimit} 个排版
-            {counts.official ? `（官方模板 ${counts.official} 个` : '（'}
-            {counts.structural ? ` · 结构版式 ${counts.structural} 个）` : '）'}
-            ，最终横/竖方向以「A+ 类型」的画幅为准
+            Tips：最多可选 {apiLimit} 个排版，仅显示横版版式，最终横/竖方向以「A+ 类型」的画幅为准
           </div>
           <Spin spinning={loading}>
             <div style={{ display: 'grid', gridTemplateColumns: `repeat(${COLS}, 1fr)`, gap: 10, maxHeight: 520, overflowY: 'auto', paddingRight: 4 }}>

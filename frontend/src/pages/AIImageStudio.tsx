@@ -41,6 +41,7 @@ import {
   RightOutlined,
   RedoOutlined,
   StopOutlined,
+  RocketOutlined,
   LinkOutlined,
   QuestionCircleOutlined,
   ClockCircleOutlined,
@@ -95,7 +96,7 @@ interface SceneGroup {
 const LEGACY_TYPE_LABELS: Record<string, string> = { aplus: 'A+图' }
 
 const STATUS_COLORS: Record<string, string> = {
-  排队中: 'default',
+  排队中: 'cyan', // 等待执行：与「已取消」的灰色区分（2026-11-26 用户要求状态区分）
   生成中: 'processing',
   已完成: 'success',
   部分完成: 'warning',
@@ -241,6 +242,12 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
   const [extraPrompt, setExtraPrompt] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [resultDetail, setResultDetail] = useState<{ task: AIImageTask; index: number } | null>(null)
+  // 插队弹窗：排队任务选择「取消当前执行中任务」或「等待当前任务完成后执行」
+  const [prioritizeTask, setPrioritizeTask] = useState<AIImageTask | null>(null)
+  const [prioritizeMode, setPrioritizeMode] = useState<'interrupt' | 'wait'>('wait')
+  const [prioritizingId, setPrioritizingId] = useState<number | null>(null)
+  // 重试提交中的子项锁（提交同步耗时数十秒，loading 绑定到具体按钮）
+  const [retryingKey, setRetryingKey] = useState<string | null>(null)
   /** 待绑定至产品的图片（打开 BindProductModal） */
   const [bindTarget, setBindTarget] = useState<{ url: string; title?: string } | null>(null)
   const [h3BaseUrl, setH3BaseUrl] = useState('')
@@ -925,8 +932,37 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
     })
   }
 
-  /** 重试失败子项（复用已上传参考图，不要求重新上传） */
-  const handleRetry = async (taskId: number, indices?: number[]) => {
+  // ===== 排队任务插队：把本任务待执行子项整体顶到 ComfyUI 队首 =====
+  // 点确定立即关弹窗后台处理（后端逆序重放可能耗时数秒），完成后通知结果
+  const handlePrioritizeSubmit = () => {
+    if (!prioritizeTask || prioritizingId != null) return
+    const taskId = prioritizeTask.id
+    const reqMode = prioritizeMode
+    setPrioritizeTask(null)
+    setPrioritizingId(taskId)
+    const hide = message.loading('插队处理中，正在调整生成队列…', 0)
+    aiImageApi.prioritizeTask(taskId, reqMode)
+      .then(({ data }) => {
+        message.success(data?.message || '已插队')
+        fetchTasks(true, { page, keyword, status: statusFilter })
+      })
+      .catch((e: any) => {
+        message.error(e?.response?.data?.detail || '插队失败，请稍后重试')
+      })
+      .finally(() => {
+        hide()
+        setPrioritizingId(null)
+      })
+  }
+
+  /** 重试失败子项（复用已上传参考图，不要求重新上传）。
+   *  提交是同步的（下载参考图→上传→重建工作流→提交 ComfyUI，可达数十秒），
+   *  必须给常驻 loading 反馈，否则用户以为点击无效而反复点。 */
+  const handleRetry = async (taskId: number, indices?: number[], key?: string) => {
+    const lockKey = key || `t${taskId}`
+    if (retryingKey != null) return
+    setRetryingKey(lockKey)
+    const hide = message.loading('正在重新提交生成任务，请稍候…', 0)
     try {
       const { data } = await aiImageApi.retryTask(taskId, indices, mode)
       message.success(
@@ -935,6 +971,9 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
       fetchTasks(true, { page, keyword, status: statusFilter })
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '重试失败')
+    } finally {
+      hide()
+      setRetryingKey(null)
     }
   }
 
@@ -1130,7 +1169,12 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
           <Text type="secondary" style={{ fontSize: 12 }}>
             {item.error || '生成失败'}
           </Text>
-          <Button size="small" icon={<RedoOutlined />} onClick={() => handleRetry(task.id, [index])}>
+          <Button
+            size="small"
+            icon={<RedoOutlined />}
+            loading={retryingKey === `${task.id}:${index}`}
+            onClick={() => handleRetry(task.id, [index], `${task.id}:${index}`)}
+          >
             重试此张
           </Button>
         </div>
@@ -1163,7 +1207,8 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
           <Button
             size="small"
             icon={<RedoOutlined />}
-            onClick={() => handleRetry(task.id, [index])}
+            loading={retryingKey === `${task.id}:${index}`}
+            onClick={() => handleRetry(task.id, [index], `${task.id}:${index}`)}
           >
             重试此张
           </Button>
@@ -2053,6 +2098,21 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                       }
                       extra={
                         <Space size={4}>
+                          {(task.status === '排队中' || task.status === '生成中')
+                            && task.provider !== 'relay' && (
+                            <Tooltip title="插队：把本任务待生成的图片顶到生成队列最前">
+                              <Button
+                                size="small"
+                                icon={<RocketOutlined />}
+                                onClick={() => {
+                                  setPrioritizeMode('wait')
+                                  setPrioritizeTask(task)
+                                }}
+                              >
+                                插队
+                              </Button>
+                            </Tooltip>
+                          )}
                           {(task.status === '排队中' || task.status === '生成中') && (
                             <Tooltip title="取消任务（已完成的图保留）">
                               <Button
@@ -2070,7 +2130,8 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               <Button
                                 size="small"
                                 icon={<RedoOutlined />}
-                                onClick={() => handleRetry(task.id)}
+                                loading={retryingKey === `t${task.id}`}
+                                onClick={() => handleRetry(task.id, undefined, `t${task.id}`)}
                               >
                                 重试未完成
                               </Button>
@@ -2686,6 +2747,43 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
         onClose={() => setLayoutOpen(false)}
         onConfirm={(_keys, items) => setLayouts(items)}
       />
+
+      {/* 排队任务插队：取消当前执行中任务立即执行，或等当前任务完成后立即执行 */}
+      <Modal
+        title={`插队：${prioritizeTask?.title || '排队任务'}`}
+        open={!!prioritizeTask}
+        okText="确定插队"
+        cancelText="再想想"
+        confirmLoading={prioritizingId != null}
+        onOk={handlePrioritizeSubmit}
+        onCancel={() => setPrioritizeTask(null)}
+        width={460}
+      >
+        <div style={{ fontSize: 13, lineHeight: 1.9 }}>
+          <div>本任务当前为「{prioritizeTask?.status || '排队中'}」状态，选择插队方式：</div>
+          <Radio.Group
+            value={prioritizeMode}
+            onChange={(e) => setPrioritizeMode(e.target.value as 'interrupt' | 'wait')}
+            style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <Radio value="wait">
+              <b>等当前任务完成后立即执行</b>
+              <div style={{ fontSize: 12, color: '#888', marginLeft: 22 }}>
+                不打断正在生成的任务，把本任务排到生成队列最前
+              </div>
+            </Radio>
+            <Radio value="interrupt">
+              <b>取消当前执行中的任务，立即执行本任务</b>
+              <div style={{ fontSize: 12, color: '#888', marginLeft: 22 }}>
+                正在生成的其他任务会被取消（其记录可重试），本任务立即开始
+              </div>
+            </Radio>
+          </Radio.Group>
+          <div style={{ marginTop: 12, fontSize: 12, color: '#888' }}>
+            说明：本任务待生成的全部图片会整体移到生成队列最前，已完成的不受影响。
+          </div>
+        </div>
+      </Modal>
     </div>
     </>
   )
