@@ -125,6 +125,11 @@ class Settings(BaseSettings):
     IMAGE_LAYOUT_PRESETS_PATH: str = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "prompts", "aplus_layouts.json"
     )
+    # P2 规则版商业视觉方向（Art Direction）配置：关键词命中类目 → 场景/光线/构图候选。
+    # 未命中 = unknown，不注入任何场景断言。运营可直接改 JSON，无需改代码。
+    IMAGE_ART_DIRECTION_PATH: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "prompts", "visual_art_direction.json"
+    )
     IMAGE_MAX_LAYOUTS_PER_TASK: int = 8  # 单任务最多选几个版式（每个版式生成一张，对齐官方交互）
     IMAGE_POLL_INTERVAL: int = 2        # 轮询生成进度间隔（秒）：首轮立即查，之后按此间隔
     IMAGE_MAX_WAIT_MINUTES: int = 30    # 单任务最长等待时间（分钟），PE 首载 GGUF 可能 1~3 分钟

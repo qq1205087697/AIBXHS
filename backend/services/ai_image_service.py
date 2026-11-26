@@ -275,6 +275,47 @@ def _zones_to_clause(zones: List[Dict[str, Any]], canvas: Tuple[int, int],
     return "\n".join(lines)
 
 
+def _sanitize_zones(zones: Any) -> List[Dict[str, Any]]:
+    """P3 §4.4：zones 合法性校验（0–1 坐标、宽高>0、越界裁剪、类型白名单）。
+
+    只校验不扩 schema（§4.3）：非法项丢弃并告警，绝不静默使用坏数据；
+    越界项裁剪回画布内而不是整条丢弃（保住大部分有效面积）。
+    """
+    out: List[Dict[str, Any]] = []
+    if not isinstance(zones, list):
+        return out
+    allowed_t = {"img", "txt", "band", "gap"}
+    for i, z in enumerate(zones):
+        if not isinstance(z, dict):
+            logger.warning(f"[AI生图] zones[{i}] 非对象，已忽略")
+            continue
+        try:
+            x, y = float(z.get("x", 0)), float(z.get("y", 0))
+            w, h = float(z.get("w", 0)), float(z.get("h", 0))
+        except (TypeError, ValueError):
+            logger.warning(f"[AI生图] zones[{i}] 坐标非法，已忽略: {z}")
+            continue
+        if w <= 0 or h <= 0:
+            logger.warning(f"[AI生图] zones[{i}] 宽高<=0，已忽略: {z}")
+            continue
+        x2, y2 = min(x + w, 1.0), min(y + h, 1.0)
+        x, y = max(x, 0.0), max(y, 0.0)
+        w, h = x2 - x, y2 - y
+        if w <= 0 or h <= 0:
+            logger.warning(f"[AI生图] zones[{i}] 完全越界，已忽略")
+            continue
+        t = z.get("t") if z.get("t") in allowed_t else "img"
+        zz = dict(z)
+        zz.update({"x": round(x, 4), "y": round(y, 4),
+                   "w": round(w, 4), "h": round(h, 4), "t": t})
+        out.append(zz)
+    if len(out) != len(zones):
+        logger.warning(
+            f"[AI生图] zones 校验：{len(zones)} 项中 {len(zones) - len(out)} 项非法被忽略"
+        )
+    return out
+
+
 def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
                      no_text: bool) -> Optional[str]:
     """A+ 子项的最终版式契约（append 模式写入 572，PE 之后拼接，PE 改写不到）。
@@ -296,7 +337,7 @@ def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
         return None
     spec = APLUS_SPECS.get(aplus_type) or {}
     canvas = tuple(spec.get("target_size") or (1464, 600))
-    zones = lay.get("zones") or []
+    zones = _sanitize_zones(lay.get("zones") or [])
     if zones:
         body = _zones_to_clause(zones, canvas, no_text)
     else:
@@ -343,6 +384,121 @@ def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
             "不得新增、删除、移动或合并分区。"
         )
     return f"【最终版式约束 —— 优先级最高，逐条执行】\n{body}\n{rule}"
+
+
+# ============================================================
+# P2 规则版商业视觉方向（Art Direction）
+# 规则配置：prompts/visual_art_direction.json（运营可改，无需改代码）。
+# 职责：在进 PE 前给出确定性的场景/光线/构图方向候选（按 seq 轮换避免同任务同场景）；
+# 未知类目不注入任何断言（保守，禁止编造场景）。摄影语言进 571 供 PE 润色；
+# props_denylist（非空时）随契约进 572（PE 不可改写）。
+# ============================================================
+
+_ART_CACHE: Dict[str, Any] = {"mtime": 0.0, "data": None}
+_art_lock = threading.Lock()
+
+
+def _load_art_directions() -> Dict[str, Any]:
+    path = settings.IMAGE_ART_DIRECTION_PATH
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError as e:
+        logger.warning(f"[AI生图] 视觉方向配置不可读（跳过注入）: {e}")
+        return {}
+    with _art_lock:
+        if _ART_CACHE["data"] is not None and _ART_CACHE["mtime"] == mtime:
+            return _ART_CACHE["data"]
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:  # noqa: BLE001 配置坏了不阻断生成
+            logger.warning(f"[AI生图] 视觉方向配置解析失败（跳过注入）: {e}")
+            return {}
+        _ART_CACHE["data"] = data if isinstance(data, dict) else {}
+        _ART_CACHE["mtime"] = mtime
+        return _ART_CACHE["data"]
+
+
+def resolve_art_direction(product_name: str, product_info: str,
+                          fact_card: Optional[Dict[str, Any]] = None,
+                          seq: int = 0) -> Optional[Dict[str, Any]]:
+    """规则命中类目 → 结构化视觉方向；未命中返回 None（unknown 保守不注入）。
+
+    计分文本 = 商品名 + 商品信息 + 事实卡（name/category/theme，如有）。
+    命中最多者胜；exclude_keywords 命中则整类剔除（防「宠物横幅」误入派对类）。
+    """
+    cfg = _load_art_directions()
+    cats = cfg.get("categories") or []
+    if not cats:
+        return None
+    card = fact_card if isinstance(fact_card, dict) else {}
+    ident = card.get("product_identity") or {}
+    visual = card.get("visual_identity") or {}
+    text = "；".join(filter(None, [
+        str(product_name or ""), str(product_info or ""),
+        str(ident.get("name") or ""), str(ident.get("category") or ""),
+        str(ident.get("theme") or ""), str(visual.get("theme") or ""),
+    ]))
+    if not text.strip():
+        return None
+
+    best: Optional[Tuple[int, Dict[str, Any]]] = None
+    for cat in cats:
+        if not isinstance(cat, dict):
+            continue
+        kws = [str(k).lower() for k in (cat.get("keywords") or [])]
+        if not kws:
+            continue
+        low = text.lower()
+        if any(str(x).lower() in low for x in (cat.get("exclude_keywords") or [])):
+            continue
+        hits = sum(1 for k in kws if k in low)
+        if hits <= 0:
+            continue
+        if best is None or hits > best[0]:
+            best = (hits, cat)
+    if best is None:
+        return None
+
+    cat = best[1]
+
+    def _pick(key: str) -> str:
+        arr = cat.get(key) or []
+        return str(arr[seq % len(arr)]) if arr else ""
+
+    return {
+        "category_id": cat.get("id") or "",
+        "category_label": cat.get("label") or "",
+        "scene": _pick("scene_candidates"),
+        "lighting": _pick("lighting_candidates"),
+        "color_mood": str(cat.get("color_mood") or ""),
+        "composition": str(cat.get("composition") or ""),
+        "style": str(cat.get("style") or ""),
+        "props_allowlist": [str(x) for x in (cat.get("props_allowlist") or [])],
+        "props_denylist": [str(x) for x in (cat.get("props_denylist") or [])],
+    }
+
+
+def _render_art_direction(d: Optional[Dict[str, Any]]) -> str:
+    """视觉方向 → 571 追加文本（§3.6：摄影/场景语言，允许 PE 润色）。"""
+    if not d:
+        return ""
+    lines = ["【商业视觉方向（按此执行；若与参考图商品的实际用途冲突，以参考图为准，不得虚构场景）】"]
+    lines.append(f"类目判断：{d.get('category_label')}（关键词推断，仅供参考）")
+    if d.get("scene"):
+        lines.append(f"场景方向：{d['scene']}")
+    if d.get("lighting"):
+        lines.append(f"光线：{d['lighting']}")
+    if d.get("color_mood"):
+        lines.append(f"色彩氛围：{d['color_mood']}")
+    if d.get("composition"):
+        lines.append(f"构图：{d['composition']}")
+    if d.get("style"):
+        lines.append(f"摄影风格：{d['style']}")
+    if d.get("props_allowlist"):
+        lines.append("允许的辅助道具：" + "、".join(d["props_allowlist"]))
+    lines.append("商品始终是画面最清晰的主体；不得为丰富场景引入与商品无关的物件。")
+    return "\n".join(lines)
 
 
 def _product_hard_constraints(product_name: str,
@@ -944,14 +1100,16 @@ def _image_area(content: bytes) -> int:
 
 
 def _order_images_by_clarity(images: List[Tuple[str, bytes]]) -> List[Tuple[str, bytes]]:
-    """把像素最大的参考图排到第一位（同尺寸保持原顺序）。
+    """主参考图选择（P4 §5.1）：优先尊重用户上传顺序，小图兜底才重排。
 
-    主参考图决定 local 的 LoadImage(475)/PE「图片」与 relay 的看图设计。
-    产品库首图常是亚马逊 `_SL75_` 缩略图（175x175 / 2KB），实测会让模型把
-    「金色月桂皇冠 4 件套」认成「海滩度假套装」——商品信息、件数清单、提示词全错。
-    排序后主图自动取 1080x1080 那张。
+    接口约定「第 1 张为主参考」（routers/ai_image.py files 字段说明），
+    用户上传顺序即明确的意图。只有当用户首图过小（< 512px，产品库 _SL75
+    缩略图事故：175px 缩略图把皇冠认成海滩套装）时，才按像素清晰度重排接管。
+    首图足够清晰时不再重排——避免把大场景图误顶到主图位。
     """
     if len(images) < 2:
+        return list(images)
+    if _image_area(images[0][1]) >= _MIN_MAIN_IMAGE_SIDE ** 2:
         return list(images)
     indexed = list(enumerate(images))
     indexed.sort(key=lambda x: (-_image_area(x[1][1]), x[0]))
@@ -2434,6 +2592,11 @@ def submit_image_task(
             hard = _product_hard_constraints(product_name, fact_card)
             if hard:
                 contract = f"{contract}\n\n{hard}".strip()
+            # P2 §3.6：props_denylist 非空时随契约进 572（PE 不可改写）
+            art0 = resolve_art_direction(product_name, product_info, fact_card, 0)
+            if art0 and art0.get("props_denylist"):
+                contract = (contract + "\n画面不得出现的无关元素："
+                            + "、".join(art0["props_denylist"])).strip()
         snap = {
             "layout_id": lay.get("id") or lay.get("key"),
             "key": lay.get("key"),
@@ -3268,6 +3431,14 @@ def _prepare_and_run(
                     )
                 if ref_name:
                     item_images.append(ref_name)
+            # P2：A+（非品牌横幅）注入规则版商业视觉方向（场景候选按 seq 轮换，
+            # 避免同一任务多张 A+ 全部同场景）；摄影语言进 571，允许 PE 润色。
+            if t.startswith("aplus") and not is_banner:
+                art_text = _render_art_direction(
+                    resolve_art_direction(product_name, product_info, fact_card, seq)
+                )
+                if art_text:
+                    prompt_text += f"\n\n{art_text}"
             wf_path = None
             contract = None
             encode_images = True
@@ -4399,6 +4570,14 @@ def retry_image_items(tenant_id: int, task_id: int,
                     )
                 if ref_name:
                     use_names = image_names + [ref_name]
+            # P2：重试与首次同口径注入商业视觉方向（A+ 非品牌横幅）
+            if t.startswith("aplus") and not is_banner:
+                art_text = _render_art_direction(
+                    resolve_art_direction(product_name, product_info, None,
+                                          int(it.get("seq") or 0))
+                )
+                if art_text:
+                    prompt_text += f"\n\n{art_text}"
             wf_path = None
             contract = None
             encode_images = True
