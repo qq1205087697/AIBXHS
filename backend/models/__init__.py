@@ -11,6 +11,7 @@ from models.inventory_management import InventoryBatch, OperationLog
 from models.conversation import ConversationHistory
 
 from models.product_sales import ProductSales
+from models.product_grade import ProductSalesGrade
 from models.product_aging_inventory import ProductAgingInventory
 from models.product_buybox import ProductBuybox
 from models.product_shipment_notice import ProductShipmentNotice
@@ -19,6 +20,7 @@ from models.restock import InventorySnapshot, InboundShipmentDetail, Replenishme
 from models.local_inventory import LocalInventory
 from models.ad_product_info import AdProductInfo
 from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
+from models.currency_rate import CurrencyRate
 
 __all__ = [
     "User",
@@ -39,6 +41,7 @@ __all__ = [
     "OperationLog",
     "ConversationHistory",
     "ProductSales",
+    "ProductSalesGrade",
     "ProductAgingInventory",
     "ProductBuybox",
     "ProductShipmentNotice",
@@ -51,4 +54,5 @@ __all__ = [
     "GroupMessage",
     "GroupsFs",
     "GroupUserPermission",
+    "CurrencyRate",
 ]

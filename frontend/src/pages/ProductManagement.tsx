@@ -1,17 +1,20 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { Alert, Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Switch, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Badge, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Switch, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Badge, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, CheckCircleOutlined, WarningOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, CheckCircleOutlined, WarningOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { Resizable, ResizeCallbackData } from 'react-resizable'
-import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, inventoryCountApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi } from '../api'
+import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, inventoryCountApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
+import PlatformSkuSelector, { skuKey } from '../components/PlatformSkuSelector'
 import apiClient from '../api'
 import { loadCustomPlatforms, saveCustomPlatform } from '../utils/customPlatforms'
+import { confirmLanguageMismatch, confirmLanguageUnknown, getLanguageMismatch, getLanguageUnknown } from '../utils/languageMismatch'
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { VideosUpload } from '../components/TosUpload'
 import ImagesUpload from '../components/ImagesUpload'
 import ImageGallery from '../components/ImageGallery'
+import VideoGallery from '../components/VideoGallery'
 import { useResponsive } from '../hooks/useResponsive'
 
 interface Product {
@@ -137,6 +140,7 @@ const defaultColumns: ColumnState[] = [
 
 const platformOptions = [
   { label: 'Amazon', value: 'amazon' },
+  { label: 'Ozon', value: 'ozon' },
   { label: 'eBay', value: 'ebay' },
   { label: 'Walmart', value: 'walmart' },
   { label: 'Shopify', value: 'shopify' },
@@ -154,6 +158,7 @@ const platformOptions = [
 
 const platformColorMap: Record<string, string> = {
   amazon: 'orange',
+  ozon: 'blue',
   ebay: 'blue',
   walmart: 'yellow',
   shopify: 'green',
@@ -172,6 +177,7 @@ const platformColorMap: Record<string, string> = {
 // 平台显示名称映射
 const platformLabelMap: Record<string, string> = {
   amazon: 'Amazon',
+  ozon: 'Ozon',
   ebay: 'eBay',
   walmart: 'Walmart',
   shopify: 'Shopify',
@@ -410,6 +416,17 @@ const ProductManagement: React.FC = () => {
   const [detailModalProduct, setDetailModalProduct] = useState<Product | null>(null)
   const [detailActiveTab, setDetailActiveTab] = useState<'basic' | 'platform' | 'accessory' | 'logs'>('basic')
   const [detailEditMode, setDetailEditMode] = useState(false)
+  // 视频上传弹窗（两步向导：勾选产品已有视频 → 分平台勾选 SKU → Amazon 写飞书RPA / Ozon API直传+留痕）
+  const [videoUploadOpen, setVideoUploadOpen] = useState(false)
+  const [videoUploadStep, setVideoUploadStep] = useState<1 | 2>(1)
+  const [vuSelectedVideos, setVuSelectedVideos] = useState<string[]>([])
+  const [vuSkuLoading, setVuSkuLoading] = useState(false)
+  const [vuSkuItems, setVuSkuItems] = useState<PlatformSkuEntry[]>([])
+  const [vuSkuSelected, setVuSkuSelected] = useState<string[]>([])
+  const [vuOzonItems, setVuOzonItems] = useState<PlatformSkuEntry[]>([])
+  const [vuOzonSelected, setVuOzonSelected] = useState<string[]>([])
+  const [vuAmazonConfigured, setVuAmazonConfigured] = useState(true)
+  const [vuSubmitting, setVuSubmitting] = useState(false)
   const [detailLogs, setDetailLogs] = useState<any[]>([])
   const [detailLogsLoading, setDetailLogsLoading] = useState(false)
   const [detailLogsTotal, setDetailLogsTotal] = useState(0)
@@ -721,6 +738,101 @@ const productAttributeLabelMap: Record<string, string> = {
     setDetailActiveTab('basic')
     setDetailEditMode(true)
     setDetailModalOpen(true)
+  }
+
+  // ===== 视频上传向导（勾选产品已有视频 → 勾选 AMAZON SKU → 写入飞书多维表） =====
+  const openVideoUploadModal = () => {
+    if (!detailModalProduct) return
+    const videos = detailModalProduct.videos || []
+    if (videos.length === 0) {
+      message.warning('该产品暂无视频，请先在编辑中上传或通过AI视频绑定')
+      return
+    }
+    setVuSelectedVideos([])
+    setVuSkuItems([])
+    setVuSkuSelected([])
+    setVuOzonItems([])
+    setVuOzonSelected([])
+    setVideoUploadStep(1)
+    setVideoUploadOpen(true)
+  }
+
+  const handleVuNext = async () => {
+    if (!detailModalProduct) return
+    if (vuSelectedVideos.length === 0) {
+      message.warning('请至少勾选一个视频')
+      return
+    }
+    setVideoUploadStep(2)
+    setVuSkuLoading(true)
+    try {
+      const res = await videoBindingApi.getPlatformSkus(detailModalProduct.id)
+      const d = res.data.data
+      const amazonList = d?.amazon || []
+      setVuSkuItems(amazonList)
+      setVuOzonItems(d?.ozon || [])
+      setVuAmazonConfigured(d?.feishu_video_configured !== false)
+      // Amazon 默认预选已绑定 ASIN 的条目
+      setVuSkuSelected(amazonList.filter(e => e.has_asin).map(e => skuKey(e)))
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '获取产品 SKU 列表失败')
+      setVideoUploadStep(1)
+    } finally {
+      setVuSkuLoading(false)
+    }
+  }
+
+  const handleVuSubmit = async (languageConfirmed = false, unknownConfirmed = false) => {
+    if (!detailModalProduct) return
+    const allKeys = [...vuSkuSelected, ...vuOzonSelected]
+    if (allKeys.length === 0) {
+      message.warning('请至少勾选一个 SKU')
+      return
+    }
+    if (vuSelectedVideos.length > 5 && vuOzonSelected.length > 0) {
+      Modal.warning({
+        title: 'Ozon 视频数量超限',
+        content: `已选 ${vuSelectedVideos.length} 个视频，Ozon 每个商品最多 5 个，请减少视频或取消 Ozon SKU 勾选`,
+      })
+      return
+    }
+    setVuSubmitting(true)
+    try {
+      const res = await videoBindingApi.uploadSkuVideos({
+        product_id: detailModalProduct.id,
+        video_urls: vuSelectedVideos,
+        items: allKeys.map(k => {
+          const [pp, store] = k.split('_')
+          return { pp_id: Number(pp), store_id: Number(store) }
+        }),
+        confirm_language_mismatch: languageConfirmed,
+        confirm_language_unknown: unknownConfirmed,
+      })
+      const body = res.data
+      // 不再弹「上传结果」弹窗，顶部临时提示统一为「已添加上传任务」
+      if (body?.success) {
+        message.success('已添加上传任务', 3)
+      } else {
+        message.warning(body?.message || '上传失败', 8)
+      }
+      setVideoUploadOpen(false)
+    } catch (e: any) {
+      // 视频语言与目标站点语言不一致：弹警告，确认后带 confirm 标记重试
+      const mismatch = getLanguageMismatch(e)
+      if (mismatch) {
+        confirmLanguageMismatch(mismatch, () => handleVuSubmit(true, unknownConfirmed), '上传')
+        return
+      }
+      // 无法识别视频语言：提醒人工核对视频与目标站点语言是否匹配
+      const unknown = getLanguageUnknown(e)
+      if (unknown) {
+        confirmLanguageUnknown(unknown, () => handleVuSubmit(languageConfirmed, true), '上传')
+        return
+      }
+      message.error(e?.response?.data?.detail || '上传失败')
+    } finally {
+      setVuSubmitting(false)
+    }
   }
 
   const handleSubmit = async () => {
@@ -2920,8 +3032,8 @@ const productAttributeLabelMap: Record<string, string> = {
           </Form.Item>
           <Divider orientation="left" plain>尺寸/重量</Divider>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 12 }}>
-            <Form.Item name="weight" label="重量(kg)">
-              <InputNumber style={{ width: '100%' }} min={0} precision={3} />
+            <Form.Item name="weight" label="重量(g)">
+              <InputNumber style={{ width: '100%' }} min={0} precision={2} />
             </Form.Item>
             <Form.Item name="length" label="长(cm)">
               <InputNumber style={{ width: '100%' }} min={0} precision={1} />
@@ -3508,7 +3620,11 @@ const productAttributeLabelMap: Record<string, string> = {
               </>
             ) : (
               <>
-                <Button onClick={() => setDetailModalOpen(false)}>关闭</Button>
+                {hasPermission('product:edit') && detailModalProduct && (
+                  <Button icon={<VideoCameraOutlined />} onClick={openVideoUploadModal}>
+                    视频上传
+                  </Button>
+                )}
                 {hasPermission('product:edit') && detailModalProduct && (
                   <Button
                     type="primary"
@@ -3533,6 +3649,7 @@ const productAttributeLabelMap: Record<string, string> = {
                     编辑
                   </Button>
                 )}
+                <Button onClick={() => setDetailModalOpen(false)}>关闭</Button>
               </>
             )}
           </div>
@@ -3540,6 +3657,7 @@ const productAttributeLabelMap: Record<string, string> = {
         width={1280}
         styles={{ body: { padding: 0, overflow: 'hidden', height: 'calc(100vh - 200px)' } }}
         style={{ top: 24 }}
+        zIndex={1000}
         centered
       >
         {detailModalProduct && (
@@ -3662,8 +3780,8 @@ const productAttributeLabelMap: Record<string, string> = {
                     </Form.Item>
                     <Divider orientation="left" plain>尺寸/重量</Divider>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 12 }}>
-                      <Form.Item name="weight" label="重量(kg)">
-                        <InputNumber style={{ width: '100%' }} min={0} precision={3} />
+                      <Form.Item name="weight" label="重量(g)">
+                        <InputNumber style={{ width: '100%' }} min={0} precision={2} />
                       </Form.Item>
                       <Form.Item name="length" label="长(cm)">
                         <InputNumber style={{ width: '100%' }} min={0} precision={1} />
@@ -3708,7 +3826,7 @@ const productAttributeLabelMap: Record<string, string> = {
                         <div><strong>采购价:</strong> {detailModalProduct.purchase_price != null ? `¥${detailModalProduct.purchase_price.toFixed(2)}` : '-'}</div>
                         <div><strong>建议售价:</strong> {detailModalProduct.sale_price != null ? `¥${detailModalProduct.sale_price.toFixed(2)}` : '-'}</div>
                         <div><strong>货值:</strong> {detailModalProduct.local_value != null ? `¥${detailModalProduct.local_value.toFixed(2)}` : '-'}</div>
-                        <div><strong>重量:</strong> {detailModalProduct.weight != null ? `${detailModalProduct.weight} kg` : '-'}</div>
+                        <div><strong>重量:</strong> {detailModalProduct.weight != null ? `${detailModalProduct.weight} g` : '-'}</div>
                         <div><strong>长:</strong> {detailModalProduct.length != null ? `${detailModalProduct.length} cm` : '-'}</div>
                         <div><strong>宽:</strong> {detailModalProduct.width != null ? `${detailModalProduct.width} cm` : '-'}</div>
                         <div><strong>高:</strong> {detailModalProduct.height != null ? `${detailModalProduct.height} cm` : '-'}</div>
@@ -3739,19 +3857,7 @@ const productAttributeLabelMap: Record<string, string> = {
                           : []
                       return (
                         <Card size="small" title={`产品视频（${galleryVideos.length}）`}>
-                          {galleryVideos.length > 0 ? (
-                            galleryVideos.map((v, i) => (
-                              <video
-                                key={i}
-                                src={v}
-                                controls
-                                preload="metadata"
-                                style={{ maxWidth: '100%', maxHeight: 300, borderRadius: 0, background: '#000', display: 'block', margin: '0 auto 8px' }}
-                              />
-                            ))
-                          ) : (
-                            <div style={{ color: '#999', fontSize: 13, textAlign: 'center', padding: '16px 0' }}>暂无视频</div>
-                          )}
+                          <VideoGallery videos={galleryVideos} />
                         </Card>
                       )
                     })()}
@@ -3962,6 +4068,79 @@ const productAttributeLabelMap: Record<string, string> = {
               )}
             </div>
           </div>
+        )}
+      </Modal>
+
+      {/* 视频上传向导：第一步勾选产品已有视频，第二步分平台勾选 SKU（确定后按平台自动路由上传通道） */}
+      <Modal
+        open={videoUploadOpen}
+        title={`视频上传 - ${detailModalProduct?.name || ''}`}
+        width={760}
+        zIndex={1010}
+        okText={videoUploadStep === 1 ? '下一步' : '确定上传'}
+        cancelText={videoUploadStep === 1 ? '取消' : '上一步'}
+        confirmLoading={vuSubmitting}
+        onOk={videoUploadStep === 1 ? handleVuNext : () => handleVuSubmit()}
+        onCancel={() => {
+          if (videoUploadStep === 2) {
+            setVideoUploadStep(1)
+            return
+          }
+          setVideoUploadOpen(false)
+        }}
+      >
+        {videoUploadStep === 1 ? (
+          <>
+            <div style={{ marginBottom: 12 }}>勾选要上传至飞书SKU的视频（可多选）：</div>
+            {(detailModalProduct?.videos?.length || 0) === 0 ? (
+              <Empty description="该产品暂无视频" />
+            ) : (
+              <div style={{ maxHeight: 380, overflowY: 'auto' }}>
+                <Checkbox.Group
+                  value={vuSelectedVideos}
+                  onChange={(vals) => setVuSelectedVideos(vals as string[])}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 12, width: '100%' }}
+                >
+                  {(detailModalProduct?.videos || []).map((v, i) => (
+                    <Checkbox key={v} value={v}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                        <video
+                          src={v}
+                          controls
+                          preload="metadata"
+                          style={{ width: 200, maxHeight: 120, borderRadius: 4, background: '#000' }}
+                        />
+                        <span>视频 {i + 1}</span>
+                      </div>
+                    </Checkbox>
+                  ))}
+                </Checkbox.Group>
+              </div>
+            )}
+            <div style={{ marginTop: 8, fontSize: 12, color: '#999' }}>
+              共 {(detailModalProduct?.videos || []).length} 个视频，已选 {vuSelectedVideos.length} 个
+            </div>
+          </>
+        ) : vuSkuLoading ? (
+          <div style={{ textAlign: 'center', padding: '24px 0' }}>
+            <Spin />
+          </div>
+        ) : (
+          <>
+            <PlatformSkuSelector
+              amazonItems={vuSkuItems}
+              ozonItems={vuOzonItems}
+              amazonSelected={vuSkuSelected}
+              ozonSelected={vuOzonSelected}
+              onAmazonChange={setVuSkuSelected}
+              onOzonChange={setVuOzonSelected}
+              amazonConfigured={vuAmazonConfigured}
+            />
+            <div style={{ marginTop: 8, fontSize: 12, color: '#999' }}>
+              已选 {vuSelectedVideos.length} 个视频 × {vuSkuSelected.length + vuOzonSelected.length} 个 SKU；
+              Amazon 写入飞书记录由 RPA 上传，Ozon 通过 Seller API 直传（异步审核）
+            </div>
+          </>
         )}
       </Modal>
 
