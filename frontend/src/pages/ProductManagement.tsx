@@ -34,6 +34,8 @@ interface Product {
   video_url: string
   /** 产品视频列表（最多 6 个，AI视频「绑定至产品」写入） */
   videos?: string[]
+  /** A+ 图片列表（产品详情页展示/编辑） */
+  aplus_images?: string[]
   weight: number | null
   length: number | null
   width: number | null
@@ -716,6 +718,7 @@ const productAttributeLabelMap: Record<string, string> = {
       main_image: product.main_image,
       images: product.images?.length ? product.images : (product.main_image ? [product.main_image] : []),
       videos: product.videos?.length ? product.videos : (product.video_url ? [product.video_url] : []),
+      aplus_images: product.aplus_images || [],
       weight: product.weight,
       length: product.length,
       width: product.width,
@@ -730,6 +733,18 @@ const productAttributeLabelMap: Record<string, string> = {
     })
   }
 
+  // 打开详情弹窗：先用列表行数据渲染，再拉取完整详情
+  // （aplus_images 等全量字段仅在详情接口返回，列表接口不含）
+  const openDetailModal = async (product: Product) => {
+    setDetailModalProduct(product)
+    try {
+      const res = await productsApi.getById(product.id)
+      if (res.data?.success && res.data.data) setDetailModalProduct(res.data.data)
+    } catch {
+      // 拉取失败时保持列表行数据兜底
+    }
+  }
+
   const handleEdit = (product: Product) => {
     setEditingProduct(product)
     setDetailModalProduct(product)
@@ -738,6 +753,13 @@ const productAttributeLabelMap: Record<string, string> = {
     setDetailActiveTab('basic')
     setDetailEditMode(true)
     setDetailModalOpen(true)
+    // 补拉完整详情，回填 aplus_images 等列表接口没有的字段
+    productsApi.getById(product.id).then((res) => {
+      if (res.data?.success && res.data.data) {
+        setEditingProduct(res.data.data)
+        fillProductForm(res.data.data)
+      }
+    }).catch(() => { /* 保持列表行数据 */ })
   }
 
   // ===== 视频上传向导（勾选产品已有视频 → 勾选 AMAZON SKU → 写入飞书多维表） =====
@@ -1618,7 +1640,7 @@ const productAttributeLabelMap: Record<string, string> = {
 
   const handleDataFixEdit = (product: any) => {
     // 打开产品信息查看弹窗（弹窗内可再切换编辑）
-    setDetailModalProduct(product)
+    openDetailModal(product)
     setDetailModalOpen(true)
   }
 
@@ -2069,7 +2091,7 @@ const productAttributeLabelMap: Record<string, string> = {
             <a
               style={{ color: '#1890ff', cursor: 'pointer' }}
               onClick={() => {
-                setDetailModalProduct(record)
+                openDetailModal(record)
                 setDetailActiveTab('basic')
                 setDetailEditMode(false)
                 setDetailModalOpen(true)
@@ -2183,7 +2205,7 @@ const productAttributeLabelMap: Record<string, string> = {
               label: '详情',
               icon: <EyeOutlined />,
               onClick: () => {
-                setDetailModalProduct(record)
+                openDetailModal(record)
                 setDetailModalOpen(true)
               },
             },
@@ -2236,7 +2258,7 @@ const productAttributeLabelMap: Record<string, string> = {
           <Space>
             <Tooltip title="平台商品">
               <Button size="small" icon={<ShopOutlined />} onClick={() => {
-                setDetailModalProduct(record)
+                openDetailModal(record)
                 setPpCurrentProductId(record.id)
                 setPpCurrentProductName(record.name)
                 setDetailActiveTab('platform')
@@ -3778,6 +3800,9 @@ const productAttributeLabelMap: Record<string, string> = {
                     <Form.Item name="videos" label="产品视频">
                       <VideosUpload placeholder="上传产品视频" />
                     </Form.Item>
+                    <Form.Item name="aplus_images" label="A+ 图片">
+                      <ImagesUpload placeholder="上传 A+ 图片" maxCount={9} customName={form.getFieldValue('product_code') || undefined} />
+                    </Form.Item>
                     <Divider orientation="left" plain>尺寸/重量</Divider>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 12 }}>
                       <Form.Item name="weight" label="重量(g)">
@@ -3849,6 +3874,9 @@ const productAttributeLabelMap: Record<string, string> = {
                         </Card>
                       ) : null
                     })()}
+                    <Card size="small" title={`A+ 图片（${(detailModalProduct.aplus_images || []).length}）`}>
+                      <ImageGallery images={detailModalProduct.aplus_images || []} />
+                    </Card>
                     {(() => {
                       const galleryVideos = detailModalProduct.videos?.length
                         ? detailModalProduct.videos

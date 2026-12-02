@@ -67,6 +67,7 @@ class ProductCreate(BaseModel):
     local_warehouse: Optional[str] = None
     local_inbound_date: Optional[str] = None
     local_stock_age: Optional[int] = None
+    aplus_images: Optional[List[str]] = None
 
 
 class ProductUpdate(BaseModel):
@@ -95,6 +96,7 @@ class ProductUpdate(BaseModel):
     local_warehouse: Optional[str] = None
     local_inbound_date: Optional[str] = None
     local_stock_age: Optional[int] = None
+    aplus_images: Optional[List[str]] = None
 
 
 class PlatformProductBatchCreate(BaseModel):
@@ -2265,7 +2267,8 @@ async def get_product(
                    p.main_image, p.images, p.video_url, p.weight, p.length, p.width, p.height,
                    p.status, p.is_robot_monitored, p.created_at, p.config,
                    COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0) as local_quantity,
-                   p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos
+                   p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos,
+                   p.aplus_images
             FROM products p
             WHERE p.id = :product_id AND p.tenant_id = :tenant_id AND p.deleted_at IS NULL
         """)
@@ -2395,6 +2398,7 @@ async def get_product(
             "local_value": float(local_value) if local_value is not None else None,
             "no_accessory": bool(row[26]) if row[26] is not None else False,
             "videos": _parse_json_images(row[27]),
+            "aplus_images": _parse_json_images(row[28]),
             "platform_products": platform_products,
         }
         return {"success": True, "data": product}
@@ -2413,6 +2417,8 @@ async def create_product(
     try:
         if product_data.images and len(product_data.images) > 9:
             raise HTTPException(status_code=400, detail="产品图片最多上传 9 张")
+        if product_data.aplus_images and len(product_data.aplus_images) > 9:
+            raise HTTPException(status_code=400, detail="A+ 图片最多上传 9 张")
 
         if product_data.product_code:
             exists = db.execute(
@@ -2432,10 +2438,12 @@ async def create_product(
         insert_sql = text("""
             INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, brand, supplier,
                                   purchase_price, sale_price, main_image, images, video_url, weight, length, width, height,
-                                  status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age)
+                                  status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
+                                  aplus_images)
             VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :brand, :supplier,
                     :purchase_price, :sale_price, :main_image, :images, :video_url, :weight, :length, :width, :height,
-                    :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age)
+                    :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age,
+                    :aplus_images)
         """)
         result = db.execute(insert_sql, {
             "tenant_id": current_user.tenant_id,
@@ -2463,6 +2471,7 @@ async def create_product(
             "local_warehouse": product_data.local_warehouse,
             "local_inbound_date": product_data.local_inbound_date,
             "local_stock_age": product_data.local_stock_age,
+            "aplus_images": _serialize_images(product_data.aplus_images),
         })
         product_id = result.lastrowid
         
@@ -2565,6 +2574,8 @@ async def update_product(
     try:
         if product_data.images is not None and len(product_data.images) > 9:
             raise HTTPException(status_code=400, detail="产品图片最多上传 9 张")
+        if product_data.aplus_images is not None and len(product_data.aplus_images) > 9:
+            raise HTTPException(status_code=400, detail="A+ 图片最多上传 9 张")
 
         # 先获取产品完整信息用于日志（包含所有可更新字段）
         product_row = db.execute(
@@ -2573,7 +2584,7 @@ async def update_product(
                        category, brand, supplier, purchase_price, sale_price, main_image,
                        images, video_url, weight, length, width, height, status, is_robot_monitored,
                        no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
-                       videos
+                       videos, aplus_images
                 FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
             """),
             {"id": product_id, "tid": current_user.tenant_id}
@@ -2631,6 +2642,11 @@ async def update_product(
         if product_data.images is not None:
             updates.append("images = :images")
             params["images"] = _serialize_images(product_data.images)
+
+        # aplus_images 单独处理：空数组也需要支持清空
+        if product_data.aplus_images is not None:
+            updates.append("aplus_images = :aplus_images")
+            params["aplus_images"] = _serialize_images(product_data.aplus_images)
 
         # videos 单独处理：空数组也需要支持清空；同步 video_url = 第一个视频，
         # 保证新旧两个字段一致（兼容只读 video_url 的旧逻辑）
@@ -2701,19 +2717,22 @@ async def update_product(
                 old_vids = set(_parse_json_images(product_row[25]))
                 if product_row[13]:
                     old_vids.add(product_row[13])
+                old_aplus = set(_parse_json_images(product_row[26]))
                 new_media = set(product_data.images) if product_data.images is not None \
                     else set(_parse_json_images(product_row[12]))
                 if product_data.main_image:
                     new_media.add(product_data.main_image)
                 new_vids = set(product_data.videos) if product_data.videos is not None \
                     else set(_parse_json_images(product_row[25]))
-                for url in (old_media - new_media) | (old_vids - new_vids):
+                new_aplus = set(product_data.aplus_images) if product_data.aplus_images is not None \
+                    else set(_parse_json_images(product_row[26]))
+                for url in (old_media - new_media) | (old_vids - new_vids) | (old_aplus - new_aplus):
                     if not url:
                         continue
                     still = db.execute(text("""
                         SELECT COUNT(*) FROM products
                         WHERE deleted_at IS NULL AND id != :id
-                          AND (main_image = :u OR images LIKE :pat OR videos LIKE :pat)
+                          AND (main_image = :u OR images LIKE :pat OR videos LIKE :pat OR aplus_images LIKE :pat)
                     """), {"id": product_id, "u": url, "pat": f"%{url}%"}).scalar()
                     if not still:
                         delete_file(url)

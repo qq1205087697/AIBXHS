@@ -205,7 +205,9 @@ class Settings(BaseSettings):
             pwd = self.DB_PASSWORD
             db = self.DB_NAME
         encoded_password = urllib.parse.quote_plus(pwd)
-        return f"mysql+pymysql://{user}:{encoded_password}@{host}:{port}/{db}?charset=utf8mb4"
+        # connect_timeout：pymysql 默认 10s，远程库链路抖动时建连可能需要
+        # 15s+（实测），超时会抛 2003 Can't connect (timed out)
+        return f"mysql+pymysql://{user}:{encoded_password}@{host}:{port}/{db}?charset=utf8mb4&connect_timeout=30"
     
     # extra="ignore"：.env 中存在一些由其他模块直接 os.getenv 读取的键
     # （image_relay_* / feishu_sync_* / ziniao_account_map 等），

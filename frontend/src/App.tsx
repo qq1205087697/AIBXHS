@@ -401,7 +401,8 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <MainLayout>
-              <VideoUploadCenter initialTab="binding" />
+              {/* 旧路径兼容：待绑定页签已取消，与 /video-upload 渲染同一页面 */}
+              <VideoUploadCenter />
             </MainLayout>
           </ProtectedRoute>
         }

@@ -198,6 +198,10 @@ def init_db():
                 ("ai_image_layouts", "thumb_url",
                  "ALTER TABLE ai_image_layouts ADD COLUMN thumb_url VARCHAR(1000) NULL "
                  "COMMENT '列表缩略图地址（TOS，<=480px，仅展示）'"),
+                # 绑定申请：一次提交多张图片（媒体任务中心 A+ 多版式生成）
+                ("video_binding_requests", "media_urls",
+                 "ALTER TABLE video_binding_requests ADD COLUMN media_urls TEXT NULL "
+                 "COMMENT '附加媒体地址（JSON 数组，图片多版式批量绑定）'"),
                 # 库存快照海外仓字段（飞书多维表同步写入主行）
                 ("inventory_snapshots", "overseas_inventory",
                  "ALTER TABLE inventory_snapshots ADD COLUMN overseas_inventory FLOAT NULL DEFAULT 0 "
@@ -320,6 +324,12 @@ def init_db():
                 conn.commit()
             except Exception:
                 pass  # 列已存在则忽略
+            # 产品表新增 A+ 图片字段（JSON 数组，产品详情页展示/编辑）
+            try:
+                conn.execute(text("ALTER TABLE products ADD COLUMN aplus_images TEXT NULL COMMENT 'A+ 图片列表（JSON 数组）' AFTER videos"))
+                conn.commit()
+            except Exception:
+                pass  # 列已存在则忽略
             # 视频超分任务表（Topaz 星光 2.6）
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS video_upscale_tasks (
@@ -378,6 +388,7 @@ def init_db():
                     gen_user_id INT NULL COMMENT '触发生成的用户ID（生图排队时用于并发判断）',
                     gen_time DATETIME NULL COMMENT '生成时间',
                     media_url VARCHAR(1000) NULL COMMENT '生成成片地址',
+                    media_urls TEXT NULL COMMENT '生成成片地址列表（JSON，图片多版式/多张）',
                     hd_status VARCHAR(20) NULL COMMENT '高清状态：高清中/失败',
                     hd_task_id INT NULL COMMENT '超分任务ID',
                     hd_url VARCHAR(1000) NULL COMMENT '高清成片地址',
@@ -422,6 +433,7 @@ def init_db():
                 ("gen_kind", "ALTER TABLE media_requests ADD COLUMN gen_kind VARCHAR(10) NULL COMMENT '生成任务类型：video=AI视频/image=AI生图' AFTER gen_task_id"),
                 ("gen_options", "ALTER TABLE media_requests ADD COLUMN gen_options TEXT NULL COMMENT '生图参数（JSON：A+版式/张数/无文字模式）' AFTER gen_kind"),
                 ("gen_user_id", "ALTER TABLE media_requests ADD COLUMN gen_user_id INT NULL COMMENT '触发生成的用户ID（生图排队时用于并发判断）' AFTER gen_kind"),
+                ("media_urls", "ALTER TABLE media_requests ADD COLUMN media_urls TEXT NULL COMMENT '生成成片地址列表（JSON，图片多版式/多张）' AFTER media_url"),
                 ("hd_status", "ALTER TABLE media_requests ADD COLUMN hd_status VARCHAR(20) NULL COMMENT '高清状态：高清中/失败' AFTER media_url"),
                 ("hd_task_id", "ALTER TABLE media_requests ADD COLUMN hd_task_id INT NULL COMMENT '超分任务ID' AFTER hd_status"),
                 ("hd_url", "ALTER TABLE media_requests ADD COLUMN hd_url VARCHAR(1000) NULL COMMENT '高清成片地址' AFTER hd_task_id"),

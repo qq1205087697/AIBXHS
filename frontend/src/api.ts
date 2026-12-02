@@ -709,6 +709,8 @@ export const productsApi = {
     main_image?: string;
     images?: string[];
     video_url?: string;
+    /** A+ 图片列表（产品详情页展示/编辑） */
+    aplus_images?: string[];
     weight?: number;
     length?: number;
     width?: number;
@@ -738,6 +740,8 @@ export const productsApi = {
       main_image?: string;
       images?: string[];
       video_url?: string;
+      /** A+ 图片列表（产品详情页展示/编辑） */
+      aplus_images?: string[];
       weight?: number;
       length?: number;
       width?: number;
@@ -2147,6 +2151,8 @@ export interface VideoBindingRequest {
   video_url: string;
   /** 与 video_url 同值，语义化别名（兼容图片） */
   media_url?: string;
+  /** 附加图片地址（图片多版式批量绑定） */
+  media_urls?: string[];
   /** video=视频（写 products.videos）/ image=图片（写 products.images） */
   media_type?: "video" | "image";
   media_type_label?: string;
@@ -2218,8 +2224,8 @@ export interface OzonTaskStatusResult {
 
 /** ==================== 媒体创作中心 · 视频需求流转 ==================== */
 export type MediaStage =
-  | "待提交" | "待审核" | "待生成" | "已生成" | "待确认"
-  | "待高清" | "待绑定" | "待上传" | "已上传";
+  | "待提交" | "待生成" | "已生成" | "待确认"
+  | "待高清" | "待上传" | "已上传";
 
 /** 提报时选中的目标平台 SKU（后端落库的展示字段） */
 export interface MediaPlatformItem {
@@ -2289,6 +2295,8 @@ export interface MediaRequestItem {
   gen_task_id?: number | null;
   gen_time?: string | null;
   media_url?: string | null;
+  /** 成片地址列表（图片类多版式/多张生成时含全部图片） */
+  media_urls?: string[];
   /** 成片类型：video=视频 / image=图片（已有素材提报时标记） */
   media_type?: string | null;
   /** 图片素材用途：主图 / 附图 / A+ */
@@ -2359,7 +2367,7 @@ export const mediaRequestApi = {
   /** 单据详情（含操作日志时间线） */
   get: (id: number) =>
     apiClient.get<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`),
-  /** 各阶段数量（「待绑定」数量由绑定审核接口单独提供） */
+  /** 各阶段数量 */
   counts: () =>
     apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
   /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
@@ -2379,7 +2387,7 @@ export const mediaRequestApi = {
         limit?: number;
       };
     }>("/media-requests/aplus-layouts"),
-  /** 运营提报（待提交页签）；待绑定/待上传页签可传 media_url+media_kind 直接上传已有素材（落待绑定） */
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传） */
   create: (data: {
     product_id: number;
     demand_types: string[];
@@ -2411,15 +2419,12 @@ export const mediaRequestApi = {
       };
     },
   ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
-  /** 待提交 → 待审核 */
+  /** 待提交提交生成：直接进入待生成，多需求类型自动拆单（主管审核已取消） */
   submit: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/submit`),
   /** 删除单据（软删，不可恢复）：待提交页签=「取消」，其余页签=「删除」，任意阶段可用 */
   remove: (id: number) =>
     apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}`),
-  /** 运营主管审核（通过时按需求类型拆单） */
-  review: (id: number, data: { passed: boolean; reason?: string }) =>
-    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/review`, data),
   /** 美工点击生成：提交真实 AI 视频任务 */
   generate: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
@@ -2439,15 +2444,12 @@ export const mediaRequestApi = {
   /** 运营二次审核 → 待高清 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
-  /** 待高清 → 提交超分任务（强制高清门禁，scale 1.0~4.0x），完成后自动进入待绑定 */
+  /** 待高清 → 提交超分任务（强制高清门禁，scale 1.0~4.0x），完成后自动绑定产品进入待上传 */
   upscale: (id: number, scale?: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
       `/media-requests/${id}/upscale`,
       scale ? { scale } : undefined,
     ),
-  /** 待绑定 → 提交绑定至产品申请（上传前门禁），审核通过后进入待上传 */
-  bind: (id: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/bind`),
   /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
    * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
    * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
@@ -2726,9 +2728,23 @@ export const aiCreationApi = {
       "/ai-creation/video-tasks",
       { params: { page, page_size: pageSize, keyword, bind_status: bindStatus } },
     ),
+  /** 单个视频任务详情（含列表接口不返回的 H3 提示词长文本） */
+  getVideoTask: (taskId: number) =>
+    apiClient.get<{ success: boolean; data: AIVideoTask }>(
+      `/ai-creation/video-tasks/${taskId}`,
+    ),
   /** 删除视频生成任务记录 */
   deleteVideoTask: (taskId: number) =>
     apiClient.delete<{ success: boolean }>(`/ai-creation/video-tasks/${taskId}`),
+  /** 更新生成历史的品名（任务标题），product_name 有值时同步更新 */
+  updateVideoTask: (
+    taskId: number,
+    data: { title: string; product_name?: string },
+  ) =>
+    apiClient.put<{ success: boolean; data: AIVideoTask }>(
+      `/ai-creation/video-tasks/${taskId}`,
+      data,
+    ),
   /** 取消排队中/生成中的视频生成任务（同步移除/中断 ComfyUI 任务） */
   cancelVideoTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message: string }>(
