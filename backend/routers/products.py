@@ -7,11 +7,13 @@ from sqlalchemy import text
 from datetime import datetime
 from urllib.parse import quote
 import json
+import threading
 from database.database import get_db
 from dependencies import get_current_user, PermissionChecker
 from models.user import User
 from services.excel_helper import create_product_excel_template, parse_product_excel, get_custom_platforms
 from services import excel_helper
+from services import lingxing_service
 from services.operation_log import (
     log_product_create, log_product_update, log_product_delete,
     log_platform_product_create, log_platform_product_update, log_platform_product_delete
@@ -2415,8 +2417,7 @@ async def create_product(
     current_user: User = Depends(PermissionChecker("product:create"))
 ):
     try:
-        if product_data.images and len(product_data.images) > 9:
-            raise HTTPException(status_code=400, detail="产品图片最多上传 9 张")
+        # 产品图库不限数量；A+ 图片保持 9 张上限
         if product_data.aplus_images and len(product_data.aplus_images) > 9:
             raise HTTPException(status_code=400, detail="A+ 图片最多上传 9 张")
 
@@ -2572,8 +2573,7 @@ async def update_product(
     current_user: User = Depends(PermissionChecker("product:edit"))
 ):
     try:
-        if product_data.images is not None and len(product_data.images) > 9:
-            raise HTTPException(status_code=400, detail="产品图片最多上传 9 张")
+        # 产品图库不限数量；A+ 图片保持 9 张上限
         if product_data.aplus_images is not None and len(product_data.aplus_images) > 9:
             raise HTTPException(status_code=400, detail="A+ 图片最多上传 9 张")
 
@@ -2745,6 +2745,97 @@ async def update_product(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"更新商品失败: {str(e)}")
+
+
+# ============ 领星图片同步后台任务（不同产品可并行，同一产品防重复触发） ============
+_sync_jobs: dict = {}          # key: (tenant_id, product_id) -> job dict
+_sync_jobs_lock = threading.Lock()
+
+
+def _run_lingxing_sync_job(job_key: tuple, tenant_id: int, product_id: int,
+                           user_id: int, user_name: str):
+    """后台线程执行同步：使用独立 DB 会话（请求会话在线程中不可复用）"""
+    from database.database import SessionLocal
+
+    def _set(stage=None, **fields):
+        with _sync_jobs_lock:
+            job = _sync_jobs.setdefault(job_key, {})
+            if stage is not None:
+                job["stage"] = stage
+            job.update(fields)
+
+    _set(stage="启动中", running=True)
+    db = SessionLocal()
+    try:
+        result = lingxing_service.sync_product_images_from_lingxing(
+            db, tenant_id, product_id,
+            progress=lambda stage: _set(stage=stage),
+        )
+        product_row = db.execute(
+            text("SELECT product_code, name FROM products WHERE id = :id AND tenant_id = :tid"),
+            {"id": product_id, "tid": tenant_id}
+        ).fetchone()
+        log_product_update(
+            db, tenant_id, user_id, user_name,
+            product_id, (product_row[0] if product_row else "") or "",
+            (product_row[1] if product_row else "") or "",
+            {"images": "领星图片同步前"}, {"images": f"领星同步新增 {result['added']} 张"}
+        )
+        db.commit()
+        _set(running=False, result=result, stage="完成")
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _set(running=False, error=str(e), stage="失败")
+    finally:
+        db.close()
+
+
+@router.post("/{product_id}/sync-lingxing-images")
+async def sync_lingxing_images(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("product:edit"))
+):
+    """启动领星在线商品图片同步后台任务，立即返回；进度通过 status 接口轮询。
+
+    同一产品同时只允许一个同步任务；不同产品可并行。
+    """
+    job_key = (current_user.tenant_id, product_id)
+    with _sync_jobs_lock:
+        job = _sync_jobs.get(job_key)
+        if job and job.get("running"):
+            return {"success": True, "data": {"started": False, "running": True,
+                                              "stage": job.get("stage") or "同步中"}}
+        _sync_jobs[job_key] = {"running": True, "stage": "启动中", "result": None, "error": None}
+
+    thread = threading.Thread(
+        target=_run_lingxing_sync_job,
+        args=(job_key, current_user.tenant_id, product_id,
+              current_user.id, current_user.nickname or current_user.username),
+        daemon=True,
+    )
+    thread.start()
+    return {"success": True, "data": {"started": True, "running": True, "stage": "启动中"}}
+
+
+@router.get("/{product_id}/sync-lingxing-images/status")
+async def sync_lingxing_images_status(
+    product_id: int,
+    current_user: User = Depends(get_current_user)
+):
+    """查询领星图片同步任务进度/结果"""
+    job_key = (current_user.tenant_id, product_id)
+    with _sync_jobs_lock:
+        job = dict(_sync_jobs.get(job_key) or {})
+    return {"success": True, "data": {
+        "running": bool(job.get("running")),
+        "stage": job.get("stage"),
+        "result": job.get("result"),
+        "error": job.get("error"),
+    }}
 
 
 @router.delete("/{product_id}")

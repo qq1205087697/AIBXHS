@@ -40,7 +40,7 @@ const STAGES: MediaStage[] = ['待提交', '待生成', '已生成', '待确认'
 
 const STAGE_HINT: Record<MediaStage, string> = {
   待提交: '运营提报视频需求：选择产品与目标平台 SKU，填写需求类型与需求描述后提交；提交后直接进入「待生成」（多需求类型自动拆单）。可在此阶段修改需求描述/需求类型。',
-  待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例/分辨率，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后自动进入已生成。',
+  待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后自动进入已生成。',
   已生成: '美工审核成片内容：通过后进入待确认；不通过退回待生成，需重新生成。',
   待确认: '运营二次审核内容：通过后视频进入待高清、图片类免高清直接绑定产品进入待上传；驳回退回待生成重新生成。',
   待高清: '强制高清门禁：成片必须先完成高清处理（Topaz 超分，档位可选）；高清完成后自动绑定产品并进入待上传，失败可重新提交。',
@@ -69,11 +69,6 @@ const isImageDemand = (t?: string | null) => !!t && IMAGE_TYPES.includes(t)
 const APLUS_DEMAND_TYPES = ['高级A+图', '普通A+图', '手机A+图']
 const isAplusDemand = (t?: string | null) => !!t && APLUS_DEMAND_TYPES.includes(t)
 const RATIOS = ['9:16', '16:9', '1:1', '3:4']
-const RESOLUTIONS: { value: string; label: string }[] = [
-  { value: '0.3', label: '0.3K 快速' },
-  { value: '0.5', label: '0.5K 标清' },
-  { value: '0.9', label: '0.9K 高清' },
-]
 const DURATIONS = [5, 10, 15]
 const PAGE_SIZE = 20
 
@@ -1146,18 +1141,14 @@ const VideoUploadCenter: React.FC = () => {
           }
           return editable
             ? (
-              <Space size={4} direction="vertical" align="center" style={{ width: 190 }}>
-                <Space size={4}>
-                  <Select size="small" value={r.ratio} style={{ width: 78 }} options={RATIOS.map((v) => ({ value: v, label: v }))}
-                    onChange={(v) => patch(r.id, { ratio: v }, '比例已保存')} />
-                  <Select size="small" value={String(r.duration)} style={{ width: 76 }} options={DURATIONS.map((v) => ({ value: String(v), label: `${v}s` }))}
-                    onChange={(v) => patch(r.id, { duration: Number(v) }, '时长已保存')} />
-                </Space>
-                <Select size="small" value={r.resolution} style={{ width: 160 }} options={RESOLUTIONS.map((o) => ({ value: o.value, label: o.label }))}
-                  onChange={(v) => patch(r.id, { resolution: v }, '分辨率已保存')} />
+              <Space size={4} align="center" style={{ width: 170 }}>
+                <Select size="small" value={r.ratio} style={{ width: 78 }} options={RATIOS.map((v) => ({ value: v, label: v }))}
+                  onChange={(v) => patch(r.id, { ratio: v }, '比例已保存')} />
+                <Select size="small" value={String(r.duration)} style={{ width: 76 }} options={DURATIONS.map((v) => ({ value: String(v), label: `${v}s` }))}
+                  onChange={(v) => patch(r.id, { duration: Number(v) }, '时长已保存')} />
               </Space>
             )
-            : <span style={{ fontSize: 12 }}>{r.ratio} · {r.duration}s · {RESOLUTIONS.find((o) => o.value === r.resolution)?.label || r.resolution}</span>
+            : <span style={{ fontSize: 12 }}>{r.ratio} · {r.duration}s</span>
         },
       })
     }
@@ -1772,7 +1763,7 @@ const VideoUploadCenter: React.FC = () => {
                     : detailItem.media_type === 'video'
                       ? '已有视频素材'
                       : detailItem.demand_type && !isImageDemand(detailItem.demand_type)
-                        ? `${detailItem.ratio} · ${detailItem.duration}s · ${RESOLUTIONS.find((o) => o.value === detailItem.resolution)?.label || detailItem.resolution}`
+                        ? `${detailItem.ratio} · ${detailItem.duration}s`
                         : '—'}
                 </Descriptions.Item>
                 <Descriptions.Item label="生成时间" contentStyle={NW}>{detailItem.gen_time || '-'}</Descriptions.Item>

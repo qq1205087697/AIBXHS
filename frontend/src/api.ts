@@ -831,6 +831,10 @@ export const productsApi = {
     });
   },
   batchImport: (data: any) => apiClient.post("/products/batch-import", data),
+  syncLingxingImages: (productId: number) =>
+    apiClient.post(`/products/${productId}/sync-lingxing-images`),
+  syncLingxingImagesStatus: (productId: number) =>
+    apiClient.get(`/products/${productId}/sync-lingxing-images/status`),
   getImportRecordStatus: (recordId: number) =>
     apiClient.get(`/products/import-records/${recordId}/status`),
   getIncompleteList: (params: {
@@ -2461,6 +2465,122 @@ export const mediaRequestApi = {
         confirm_language_unknown: confirmLanguageUnknown,
       },
     ),
+};
+
+/** 媒体检测中心：检测结果 / 手动与文件检测 / 一键申请建单 */
+export interface MediaCheckResultItem {
+  id: number
+  product_code: string
+  asin: string
+  site: string
+  status: string
+  has_video: boolean
+  image_count: number
+  has_aplus: boolean
+  aplus_modules: number
+  video_state: string
+  image_state: string
+  aplus_state: string
+  /** 店铺名（多个用、连接，按 ASIN 反查） */
+  stores?: string
+  detail: string
+  checked_at: string
+}
+
+export interface MediaCheckRun {
+  id: number
+  status: string
+  scanned: number
+  total_targets: number
+  trigger_type: string
+  finished_at?: string
+  summary?: string | null
+}
+
+export const mediaCheckApi = {
+  /** 最近一次检测结果（分页） */
+  results: (params: { keyword?: string; site?: string; state?: string; page?: number; page_size?: number }) =>
+    apiClient.get<{ success: boolean; data: { items: MediaCheckResultItem[]; total: number; run: MediaCheckRun | null } }>(
+      "/media-check/results",
+      { params },
+    ),
+  /** 检测批次进度 */
+  run: (id: number) =>
+    apiClient.get<{ success: boolean; data: MediaCheckRun & { started_at?: string } }>(`/media-check/runs/${id}`),
+  /** 手动检测：all / selected / single（all 时可带店铺/状态筛选） */
+  scan: (data: {
+    mode: "all" | "selected" | "single";
+    targets?: { asin: string; site: string }[];
+    stores?: number[];
+    sites?: string[];
+    statuses?: string[];
+    /** 检测完成后自动按缺失项生成「待提交」任务 */
+    auto_create?: boolean;
+  }) =>
+    apiClient.post<{ success: boolean; data: { run_id: number; count: number } }>("/media-check/scan", data),
+  /** 上传 Excel（ASIN + 站点）检测 */
+  scanUpload: (file: File) => {
+    const fd = new FormData()
+    fd.append("file", file)
+    return apiClient.post<{ success: boolean; data: { run_id: number; count: number; invalid: { row: number; asin: string; reason: string }[] } }>(
+      "/media-check/scan-upload",
+      fd,
+      { headers: { "Content-Type": "multipart/form-data" } },
+    )
+  },
+  /** 下载「上传文件检测」Excel 模板（ASIN + 站点） */
+  downloadTemplate: () =>
+    apiClient.get("/media-check/template", { responseType: "blob" }),
+  /** 一键申请：按缺失项生成「待提交」任务（批量时每行可带各自 types） */
+  apply: (data: { rows: { asin: string; site: string; types?: string[] }[]; types?: string[] }) =>
+    apiClient.post<{ success: boolean; data: { created: any[]; skipped: any[]; messages: string[] } }>(
+      "/media-check/apply",
+      data,
+    ),
+}
+
+/** 系统设置-定时任务设置 */
+export interface SchedulerJobParamDef {
+  key: string
+  label: string
+  type: "select" | "number" | "boolean" | "text"
+  default?: any
+  options?: { value: any; label: string }[]
+  min?: number
+  max?: number
+}
+
+export interface SchedulerJobConfig {
+  id: string
+  name: string
+  group: string
+  /** 任务详细描述 */
+  desc?: string
+  enabled: boolean
+  trigger: {
+    type: "cron" | "interval"
+    hour?: number
+    minute?: number
+    day?: number | string
+    day_of_week?: string
+    month?: number | string
+    hours?: number
+    minutes?: number
+    seconds?: number
+  }
+  params: Record<string, any>
+  param_defs: SchedulerJobParamDef[]
+  next_run_time?: string | null
+  /** 自定义任务（用户自建实例，可删除） */
+  custom?: boolean
+  /** 自定义任务执行的基础任务类型 */
+  base?: string
+}
+
+export const schedulerSettingsApi = {
+  jobs: () => apiClient.get<{ success: boolean; data: SchedulerJobConfig[] }>("/scheduler/jobs"),
+  update: (jobId: string, data: { enabled?: boolean; trigger?: SchedulerJobConfig["trigger"]; params?: Record<string, any> }) =>
+    apiClient.put<{ success: boolean; data: SchedulerJobConfig }>(`/scheduler/jobs/${jobId}`, data),
 };
 
 export const videoBindingApi = {

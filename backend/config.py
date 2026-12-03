@@ -178,6 +178,10 @@ class Settings(BaseSettings):
     # 桶访问域名（用于拼接公网访问URL，若为空则使用 https://{bucket}.{endpoint} 形式）
     TOS_CUSTOM_DOMAIN: str = ""
 
+    # 领星开放平台凭证（在线商品图片同步等）
+    LINGXING_APP_ID: str = ""
+    LINGXING_APP_SECRET: str = ""
+
     # JWT配置
     SECRET_KEY: str = "your-secret-key-change-this-in-production"
     ALGORITHM: str = "HS256"

@@ -29,7 +29,8 @@ MEDIA_LABELS = {"video": "视频", "image": "图片"}
 
 # 与产品详情页的限制保持一致
 MAX_PRODUCT_VIDEOS = 6
-MAX_PRODUCT_IMAGES = 9
+# 产品图库不限数量（领星同步/绑定追加均不再设 9 张上限）；0 表示不限制
+MAX_PRODUCT_IMAGES = 0
 
 
 def _parse_store_ids(raw) -> List[int]:
@@ -159,7 +160,7 @@ class VideoBindingSubmit(BaseModel):
     media_urls: List[str] = []
     product_id: int
     source: str = "ai_video"
-    # video=视频（写 products.videos，上限 6）/ image=图片（写 products.images，上限 9）
+    # video=视频（写 products.videos，上限 6）/ image=图片（写 products.images，不限数量）
     media_type: str = "video"
     task_title: Optional[str] = None
 
@@ -209,7 +210,7 @@ async def submit_video_binding(
     new_urls = [u for u in bind_urls if u not in existing]
     if not new_urls:
         raise HTTPException(status_code=400, detail=f"该{kind}已绑定至该产品")
-    if len(existing) + len(new_urls) > limit:
+    if limit and len(existing) + len(new_urls) > limit:
         raise HTTPException(
             status_code=400,
             detail=f"产品{kind}数量不足（已绑定 {len(existing)} 个，本次 {len(new_urls)} 个，上限 {limit} 个）",
@@ -347,7 +348,7 @@ async def list_video_bindings(
 
 def _do_bind_media(db: Session, tenant_id: int, product_id: int, media_url: str,
                    media_type: str = "video", extra_urls: Optional[List[str]] = None):
-    """审核通过后执行真实绑定：视频写 products.videos（上限 6），图片写 products.images（上限 9）"""
+    """审核通过后执行真实绑定：视频写 products.videos（上限 6），图片写 products.images（不限数量）"""
     row = db.execute(text("""
         SELECT video_url, videos, images, main_image, product_code FROM products
         WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
@@ -378,7 +379,7 @@ def _do_bind_media(db: Session, tenant_id: int, product_id: int, media_url: str,
             target_urls.append(url)
     if not target_urls:
         raise HTTPException(status_code=400, detail=f"该{kind}已绑定至该产品")
-    if len(items) + len(target_urls) > limit:
+    if limit and len(items) + len(target_urls) > limit:
         raise HTTPException(
             status_code=400,
             detail=f"产品{kind}数量不足（已绑定 {len(items)} 个，本次 {len(target_urls)} 个，上限 {limit} 个）",

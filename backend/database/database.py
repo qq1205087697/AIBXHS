@@ -427,6 +427,47 @@ def init_db():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体创作中心操作日志'
             """))
             conn.commit()
+            # 媒体检测中心：检测批次表
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_check_runs (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    trigger_type VARCHAR(20) DEFAULT 'schedule' COMMENT '触发方式：schedule/manual_all/manual_selected/manual_file',
+                    status VARCHAR(20) DEFAULT 'running' COMMENT '状态：running/finished/failed',
+                    total_targets INT DEFAULT 0 COMMENT '目标总数',
+                    scanned INT DEFAULT 0 COMMENT '已检测数',
+                    created_tasks INT DEFAULT 0 COMMENT '本次建单数',
+                    summary TEXT NULL COMMENT '汇总统计（JSON）',
+                    started_at DATETIME NULL COMMENT '开始时间',
+                    finished_at DATETIME NULL COMMENT '结束时间',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mcr_tenant (tenant_id, id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体缺失检测批次'
+            """))
+            # 媒体检测中心：检测结果表（每行 = 一个 ASIN+站点）
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_check_results (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    run_id INT NOT NULL COMMENT '检测批次ID',
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    product_id INT NULL COMMENT '产品ID（未匹配为空）',
+                    product_code VARCHAR(100) NULL COMMENT '产品编码快照',
+                    check_site VARCHAR(20) NOT NULL COMMENT '实际检测站点（欧洲小站映射德国）',
+                    site VARCHAR(20) NULL COMMENT '原始站点（展示用）',
+                    asin VARCHAR(20) NOT NULL COMMENT 'ASIN',
+                    status VARCHAR(20) NOT NULL COMMENT '检测状态：ok/blocked/error/not_found',
+                    has_video TINYINT DEFAULT 0 COMMENT '是否有视频',
+                    image_count INT DEFAULT 0 COMMENT '去重后图片数（0=无主图）',
+                    has_aplus TINYINT DEFAULT 0 COMMENT '是否有A+',
+                    aplus_modules INT DEFAULT 0 COMMENT 'A+模块数',
+                    detail VARCHAR(500) NULL COMMENT '备注',
+                    checked_at DATETIME NULL COMMENT '检测时间',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mcr_run (run_id, status),
+                    INDEX idx_mcr_tenant_asin (tenant_id, asin, check_site)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体缺失检测结果'
+            """))
+            conn.commit()
             # 已存在的 media_requests 表补 plan / 高清 / 绑定门禁字段
             _media_extra_columns = [
                 ("plan", "ALTER TABLE media_requests ADD COLUMN plan TEXT NULL COMMENT 'AI生成的视频方案（JSON）' AFTER prompt"),

@@ -61,3 +61,6 @@ delivery/
 
 # 领星开放平台运行时令牌缓存（敏感，不入库；凭证统一放 backend/.env）
 .lingxing_token.json
+
+# 媒体检测扫描缓存/浏览器配置（运行时生成，不入库）
+media_gap_cache/
