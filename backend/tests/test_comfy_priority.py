@@ -637,3 +637,24 @@ def test_retry_relays_task_still_route_relay(monkeypatch, _clean_retry_state):
     assert out["retried"] == 1
     assert len(relay_calls) == 1, "relay 必须走 _retry_relay_items"
     assert threads == [], "relay 路径不起本地轮询线程"
+
+
+def test_retry_aplus_item_no_nameerror(monkeypatch, _clean_retry_state):
+    """P2 Art Direction 曾在 retry 路径引用未定义的 product_name（NameError→500）。
+
+    修复后：A+ 子项重试必须正常提交；product_name 缺失（DB 无名）时按
+    unknown 保守处理，不得抛异常。"""
+    import json as _j
+    from services import ai_image_service as S
+
+    items = [{"status": "失败", "error": "超时", "type": "aplus_advanced", "seq": 0}]
+    task = _RetryDbTask(status="失败", pids=["old-0"], items=items)
+    task.product_name = None
+    updates, threads = _make_retry_env(monkeypatch, task)
+
+    monkeypatch.setattr(S, "_task_running", lambda tid: False)
+
+    out = S.retry_image_items(1, 66, indices=[0], mode="aplus")
+    assert out["retried"] == 1, "A+ 子项重试不得因 product_name 缺失失败"
+    new_items = _j.loads(updates["result_images"])
+    assert new_items[0]["status"] == "排队中"

@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Body, Response, Query
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 import io
 import json
 import logging
+import os
 import threading
 import time
 
@@ -335,6 +336,9 @@ async def create_image_task(
     provider: str = Form("local", description="生成通道：local=本地 Qwen Image 2.1 / relay=中转站 Nano Banana 2"),
     layout_ids: str = Form("[]", description='A+ 版式标识 JSON 数组，如 ["preset:left_text_right_image","db:12"]；空=随机官方版式（品牌A+横幅忽略）'),
     brand_name: str = Form("", description="品牌A+横幅必填的英文品牌名（保留大小写，2–20 字符）"),
+    prompt_variant: str = Form("", description="提示词变体：aplus_structured=A+ 板块化构造器 / gpt_direct=GPT final_prompt 原文直传（PE 零调用）"),
+    concept_id: str = Form("", description="gpt_direct 专用：引用的 A+ 设计方案 concept_id"),
+    final_prompt_text: str = Form("", description="gpt_direct 专用：文本框当前提示词（方案回填后可编辑；非空时优先于方案原文，无方案时可手写直连）"),
     idempotency_key: str = Header("", alias="Idempotency-Key"),
     current_user: User = Depends(PermissionChecker("ai_image:use")),
 ):
@@ -408,6 +412,9 @@ async def create_image_task(
             layout_keys=layout_keys,
             product_fact_card=fact_card or None,
             brand_name=brand_name,
+            prompt_variant=prompt_variant,
+            concept_id=concept_id,
+            final_prompt_text=final_prompt_text,
         )
     except HTTPException:
         _idem_settle(idem_key)
@@ -543,3 +550,211 @@ async def get_comfy_history(prompt_id: str, current_user: User = Depends(Permiss
         return get_comfy_prompt_history(prompt_id)
     except AIImageError as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+# ===== A+ 智能设计 API（V2.0：GPT-5.6-terra 单方案设计 → 用户确认 → gpt_direct 生图）=====
+
+
+@router.post("/aplus/design")
+async def design_aplus_endpoint(
+    files: List[UploadFile] = File(..., description="商品参考图，1~9 张（第 1 张为主图）"),
+    product_info: str = Form("", description="商品信息（AI 分析产出或手填，可空=GPT 看图识别）"),
+    product_name: str = Form("", description="商品名"),
+    brand_settings: str = Form("{}", description='品牌设置 JSON（country/language/platform）'),
+    aplus_type: str = Form("aplus_advanced", description="A+ 类型（画布规格来源 APLUS_SPECS；advanced=banner 单对象 / normal=内容组模块）"),
+    sheet_count: int = Form(1, description="普通A+ 内容组的模块张数（高级A+ 恒为 1）"),
+    extra: str = Form("", description="用户附加要求"),
+    no_text: bool = Form(True, description="文字模式：True=无文字（预留文案负空间）"),
+    preferred_strategy: str = Form("", description="用户指定主策略 key（可选）"),
+    exclude_strategies: str = Form("[]", description="用户排除策略 JSON 数组（可选）"),
+    layout_preference: str = Form("", description="布局偏好描述（可选）"),
+    previous_concept_id: str = Form("", description="换一换：上一版 concept_id（可选）"),
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    """A+ 智能设计（后台任务化，对标 AI 生视频）：
+
+    立即返回 design_request_id，GPT-5.6-terra 设计在服务端后台线程执行并落库；
+    用户可切页/刷新，凭 design_request_id 轮询 /aplus/design/status 恢复进度与结果。
+    设计完成后通过 createTask（prompt_variant=gpt_direct + concept_id）提交生图。
+    """
+    from services.aplus_gpt_design import AplusDesignError, get_design, start_design
+    from services.ai_image_service import _order_images_by_clarity
+
+    try:
+        exclude = json.loads(exclude_strategies) if exclude_strategies else []
+        if not isinstance(exclude, list):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="exclude_strategies 必须是 JSON 数组")
+    try:
+        brand = json.loads(brand_settings) if brand_settings else {}
+        if not isinstance(brand, dict):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="brand_settings 必须是 JSON 对象")
+
+    items: List[Tuple[str, bytes]] = []
+    for f in files[:9]:
+        data = await f.read()
+        if data:
+            items.append((f.filename or "ref.jpg", data))
+    if not items:
+        raise HTTPException(status_code=400, detail="至少上传一张商品参考图")
+    items = _order_images_by_clarity(items)
+
+    if previous_concept_id:
+        prev = get_design(previous_concept_id, current_user.tenant_id)
+        if not prev:
+            raise HTTPException(status_code=404, detail="换一换的上一版方案不存在")
+
+    try:
+        started = start_design(
+            items,
+            tenant_id=current_user.tenant_id, user_id=current_user.id,
+            product_info=product_info,
+            product_name=product_name,
+            brand_settings=brand,
+            aplus_type=aplus_type,
+            sheet_count=max(1, min(int(sheet_count or 1), 4)),
+            extra=extra,
+            no_text=no_text,
+            preferred_strategy=preferred_strategy,
+            exclude_strategies=exclude,
+            layout_preference=layout_preference,
+            previous_concept_id=previous_concept_id,
+        )
+    except AplusDesignError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except Exception:
+        logger.exception("[A+设计] 设计任务启动失败")
+        raise HTTPException(status_code=500, detail="设计任务启动失败，请重试")
+
+    return {"success": True, **started}
+
+
+@router.get("/aplus/design/status/{design_request_id}")
+async def design_status_endpoint(
+    design_request_id: str,
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    """A+ 设计后台任务状态轮询（切页/刷新后凭 design_request_id 恢复）。"""
+    from services.aplus_gpt_design import get_design_status
+    row = get_design_status(design_request_id, current_user.tenant_id,
+                            current_user.id)
+    if not row:
+        raise HTTPException(status_code=404, detail="设计任务不存在")
+    return {"success": True, **row}
+
+
+@router.get("/aplus/design/{concept_id}")
+async def get_aplus_design_endpoint(
+    concept_id: str,
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    """读取已保存的 A+ 设计方案（前端确认/重新展示用）。"""
+    from services.aplus_gpt_design import get_design
+    row = get_design(concept_id, current_user.tenant_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="设计方案不存在")
+    return {"success": True, **row}
+
+
+# ===== 第四阶段实验端点（2026-11-30 已退役）=====
+# 抠图+程序合成链路全面推翻（pymatting 不收敛卡死/融合贴纸感），入口改走
+# 主链路 A+ 板块化生图（createTask + prompt_variant=aplus_structured）。
+# 保留 GET 端点与 media：历史记录（#133-#141）可回看。生成类端点一律 410。
+
+
+def _retired(name: str) -> HTTPException:
+    return HTTPException(
+        status_code=410,
+        detail=f"「{name}」链路已升级：真实素材合成入口改走 AI 分析生图"
+               "（结构化板块提示词 + ComfyUI），此端点不再受理新任务",
+    )
+
+
+@router.post("/asset-compose/tasks")
+async def create_asset_compose_task():
+    """已退役：请使用 AI 分析生图入口（结构化板块提示词 → ComfyUI 主链路）。"""
+    raise _retired("真实素材合成提交")
+
+
+@router.get("/asset-compose/tasks")
+async def list_asset_compose_tasks(
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    """历史实验任务列表（只读，供旧记录回看）。"""
+    from services import asset_compose_service as ACS
+    return ACS.list_tasks()
+
+
+@router.get("/asset-compose/tasks/{task_id}")
+async def get_asset_compose_task(
+    task_id: str,
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    """历史实验任务详情（只读）。"""
+    from services import asset_compose_service as ACS
+    t = ACS.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return t
+
+
+@router.post("/asset-compose/tasks/recover-all")
+async def recover_all_asset_compose_tasks():
+    raise _retired("批量找回")
+
+
+@router.post("/asset-compose/tasks/{task_id}/recover")
+async def recover_asset_compose_task(task_id: str):
+    raise _retired("任务找回")
+
+
+@router.post("/asset-compose/tasks/{task_id}/prioritize")
+async def prioritize_asset_compose_task(task_id: str):
+    raise _retired("任务插队")
+
+
+@router.post("/asset-compose/tasks/{task_id}/cancel")
+async def cancel_asset_compose_task(task_id: str):
+    raise _retired("任务取消")
+
+
+@router.get("/asset-compose/tasks/{task_id}/image")
+async def get_asset_compose_image(
+    task_id: str,
+    current_user: User = Depends(PermissionChecker("ai_image:use")),
+):
+    from services import asset_compose_service as ACS
+    t = ACS.get_task(task_id)
+    if not t or t.get("status") != "已完成":
+        raise HTTPException(status_code=404, detail="图片尚未生成")
+    path = os.path.join(ACS.OUT_DIR, f"{task_id}_result.png")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="图片文件不存在")
+    return Response(content=open(path, "rb").read(), media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/asset-compose/media/{filename}")
+async def get_asset_compose_media(filename: str):
+    """素材合成产物/参考图静态文件。
+
+    走 /api 前缀：vite dev / 隧道只代理 /api，此前 /asset-compose 直出
+    在代理环境下 404（右侧任务卡参考图与成品图全部裂图）。无鉴权，与
+    产物 URL 直接可访问的语义一致。
+    """
+    from fastapi.responses import FileResponse
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not (filename.endswith(".png") or filename.endswith(".jpg")):
+        raise HTTPException(status_code=404, detail="Not Found")
+    static_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "static", "asset-compose")
+    path = os.path.join(static_dir, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return FileResponse(path, media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})

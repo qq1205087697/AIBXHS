@@ -241,6 +241,54 @@ def _resolve_aplus_workflow() -> Optional[str]:
     return path
 
 
+def _gpt_direct_workflow_path() -> str:
+    """gpt_direct 分支专用：无 PE 的 direct 工作流（571→497 直连，复用不重建）。
+
+    PE 零调用的结构性证据：该工作流文件不含 565/569/572/573 节点。
+    """
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(settings.IMAGE_WORKFLOW_PATH)),
+        "qwen_image_workflow_aplus_direct.json",
+    )
+    if not os.path.isfile(path):
+        raise AIImageError(f"A+ direct 工作流文件缺失: {path}")
+    return path
+
+
+def _gpt_direct_evidence(task_id: int, seq: int, workflow: Dict[str, Any],
+                         wf_path: str, final_prompt: str,
+                         expected_hash: str, concept_id: str) -> None:
+    """gpt_direct 提交期证据（任务书 §34/§35）：PE 零调用 + Prompt 一致性。
+
+    Hash 不一致或工作流含 PE 节点 → 抛错禁止提交生图。
+    """
+    import hashlib
+    import json as _json
+
+    submitted = str((workflow.get("571") or {}).get("inputs", {}).get("value") or "")
+    submitted_hash = hashlib.sha256(submitted.encode("utf-8")).hexdigest()
+    pe_nodes = [n for n in ("565", "569", "572", "573") if n in workflow]
+    ok = (submitted == final_prompt and not pe_nodes
+          and (not expected_hash or submitted_hash == expected_hash))
+    evidence = {
+        "task": task_id, "seq": seq, "concept_id": concept_id,
+        "workflow": os.path.basename(wf_path),
+        "workflow_sha": hashlib.sha256(
+            json.dumps(workflow, sort_keys=True).encode("utf-8")).hexdigest()[:16],
+        "pe_nodes": pe_nodes,
+        "pe_used": bool(pe_nodes),
+        "final_prompt_sha256": hashlib.sha256(final_prompt.encode("utf-8")).hexdigest(),
+        "submitted_sha256": submitted_hash,
+        "hash_match": submitted == final_prompt,
+        "consistency_ok": ok,
+    }
+    logger.info("[AI生图][GPT_DIRECT] %s", _json.dumps(evidence, ensure_ascii=False))
+    if pe_nodes:
+        raise AIImageError(f"gpt_direct 工作流包含 PE 相关节点 {pe_nodes}，禁止提交生图")
+    if submitted != final_prompt:
+        raise AIImageError("GPT final_prompt 与实际提交 Prompt 不一致（Hash 校验失败），禁止提交生图")
+
+
 def _pct(v: float) -> str:
     return f"{round(float(v) * 100):g}%"
 
@@ -2425,6 +2473,9 @@ def submit_image_task(
     layout_keys: Optional[List[str]] = None,
     product_fact_card: Optional[Dict[str, Any]] = None,
     brand_name: str = "",
+    prompt_variant: str = "",
+    concept_id: str = "",
+    final_prompt_text: str = "",
 ) -> Dict[str, Any]:
     """提交套图生成任务：落库后立即返回，准备与轮询全部在后台线程
 
@@ -2432,6 +2483,12 @@ def submit_image_task(
     :param images: [(文件名, 图片字节)]，1~8 张参考图
     :param product_fact_card: P4 结构化商品事实卡；提供时覆盖 product_info 作为唯一事实来源
     :param brand_name: 品牌A+横幅必填的英文品牌名（保留大小写），其他类型忽略
+    :param prompt_variant: 提示词变体：aplus_structured（板块化构造器，走 PE）|
+        gpt_direct（GPT final_prompt 原文直传 direct workflow，PE 零调用）
+    :param concept_id: gpt_direct 专用——引用的 A+ 设计方案（aplus_designs.concept_id）；
+        提供时校验方案存在并强制 prompt_variant=gpt_direct
+    :param final_prompt_text: gpt_direct 专用——文本框当前提示词（对标 AI 生视频：
+        方案自动回填文本框、可编辑后提交；非空时优先于方案原文，无方案时可手写直连）
     """
     _ensure_models_loaded()
     from database.database import SessionLocal
@@ -2651,6 +2708,44 @@ def submit_image_task(
     display_types = [aplus_type] if aplus_type else []
     display_types += list(main_counts.keys())
 
+    # gpt_direct（对标 AI 生视频交互）：
+    # - concept_id 有 → 校验设计方案存在，final_prompt 默认取方案原文
+    # - final_prompt_text 非空 → 以文本框当前内容为准（用户可编辑/手写，与生视频
+    #   "方案回填提示词文本框、可编辑后提交"完全一致）；concept_id 仅作设计上下文
+    # - 都没有 → 快速失败（避免落库后才在线程里报模糊错误）
+    gpt_design: Optional[Dict[str, Any]] = None
+    variant_norm = (prompt_variant or "").strip().lower()
+    concept_norm = (concept_id or "").strip()
+    override_prompt = (final_prompt_text or "").strip()
+    if concept_norm:
+        from services.aplus_gpt_design import get_design as _get_design
+        design_row = _get_design(concept_norm, tenant_id)
+        if not design_row:
+            raise AIImageError(f"A+ 设计方案不存在或已失效: {concept_norm}")
+        # 普通A+ 内容组：逐张独立提示词（每张 970×600 一个营销任务）
+        sheet_prompts = list((design_row.get("design") or {}).get("sheet_prompts") or [])
+        if override_prompt and sheet_prompts:
+            # 文本框编辑覆盖第一张（其余张沿用设计），与"方案回填可编辑"语义一致
+            sheet_prompts = [override_prompt] + sheet_prompts[1:]
+        gpt_design = {
+            "concept_id": concept_norm,
+            "final_prompt": override_prompt or design_row["final_prompt"],
+            "sheet_prompts": sheet_prompts,
+            "prompt_hash": ("" if override_prompt else design_row.get("prompt_hash") or ""),
+            "strategy": design_row.get("strategy") or "",
+            "layout_type": str((design_row["design"].get("layout_plan") or {}).get("layout_type") or ""),
+        }
+        variant_norm = "gpt_direct"
+    elif variant_norm == "gpt_direct":
+        # 无方案直连（与生视频"手写提示词直接生成"一致）：文本框内容即执行提示词
+        if not override_prompt:
+            raise AIImageError(
+                "gpt_direct 需要 final_prompt_text（先智能设计生成方案，或直接填写生图提示词）")
+        gpt_design = {"concept_id": "", "final_prompt": override_prompt,
+                      "prompt_hash": "", "strategy": "", "layout_type": ""}
+    if variant_norm not in ("", "aplus_structured", "gpt_direct"):
+        raise AIImageError(f"不支持的提示词变体: {variant_norm}")
+
     prep_kwargs = {
         "images": images,
         "gen_plan": gen_plan,
@@ -2663,6 +2758,11 @@ def submit_image_task(
         "layouts": layouts,
         "fact_card": fact_card,
         "brand_name": brand_name,
+        # 板块化变体：原始提示词走构造器、排版不传入（无 572 契约）
+        "brand_settings": brand_settings,
+        "prompt_variant": variant_norm,
+        # gpt_direct：GPT 设计结果（final_prompt 原文直传 direct workflow）
+        "gpt_design": gpt_design,
     }
 
     db = SessionLocal()
@@ -2685,6 +2785,8 @@ def submit_image_task(
                 main_types=json.dumps(main_counts, ensure_ascii=False) if main_counts else None,
                 main_aspect_ratio=main_aspect_ratio if main_counts else None,
                 brand_settings=json.dumps(brand_settings, ensure_ascii=False) if brand_settings else None,
+                prompt_variant=_safe_text(prep_kwargs.get("prompt_variant"), 30),
+                concept_id=_safe_text(concept_norm, 32),
                 result_images=_dump_items(items),
             )
             db.add(task)
@@ -3292,6 +3394,9 @@ def _prepare_and_run(
     layouts: Optional[List[Dict[str, Any]]] = None,
     fact_card: Optional[Dict[str, Any]] = None,
     brand_name: str = "",
+    brand_settings: Optional[Dict[str, Any]] = None,
+    prompt_variant: str = "",
+    gpt_design: Optional[Dict[str, Any]] = None,
 ) -> None:
     """后台线程：参考图传 TOS → 传 ComfyUI → 逐项提交工作流（不同 seed）→ 轮询到完成"""
     from services import tos_service
@@ -3394,6 +3499,16 @@ def _prepare_and_run(
         aplus_wf_path = _resolve_aplus_workflow()
         for (t, gen_ratio, target_size, label, seq, no_text, mp) in gen_plan:
             is_banner = t == "aplus_banner"
+            # A+ 板块化变体（真实素材合成入口）：原始提示词走构造器，排版不传入
+            use_structured = (
+                prompt_variant == "aplus_structured"
+                and t.startswith("aplus") and not is_banner
+            )
+            # A+ GPT 直连变体（V2.0）：final_prompt 原文直传 direct workflow，PE 零调用
+            use_gpt_direct = (
+                prompt_variant == "gpt_direct"
+                and t.startswith("aplus") and not is_banner
+            )
             if is_banner:
                 # 品牌横幅：571 只设计「只有品牌名的底图」，品牌名同时进 571（让 PE 使用真名）
                 # 和 572 后置合约（逐字渲染）；参考图只进 PE 提取风格，497 不接图像条件。
@@ -3402,12 +3517,26 @@ def _prepare_and_run(
                     multi_shot=(t in multi_types), no_text=True, fact_card=fact_card,
                     brand_name=brand_name,
                 )
+            elif use_gpt_direct:
+                # 原文直传：不做任何语义加工（任务书 §23 Prompt 直连原则）
+                # 普通A+ 内容组：逐张取独立模块提示词（seq 对应设计对象序号）
+                _sheets = (gpt_design or {}).get("sheet_prompts") or []
+                if _sheets:
+                    prompt_text = str(_sheets[seq % len(_sheets)])
+                else:
+                    prompt_text = str((gpt_design or {}).get("final_prompt") or "")
+                if not prompt_text.strip():
+                    raise AIImageError("A+ 设计方案 final_prompt 为空，禁止提交生图")
+            elif use_structured:
+                from services.aplus_structured_prompt import build_structured_prompt
+                prompt_text = build_structured_prompt(
+                    product_info, brand_settings, extra_prompt, no_text=no_text)
             else:
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             multi_shot=(t in multi_types), no_text=no_text,
                                             fact_card=fact_card)
             item_images = list(image_names)
-            lay = (None if is_banner else (
+            lay = (None if (is_banner or use_structured or use_gpt_direct) else (
                 layouts[seq] if (layouts and t.startswith("aplus") and seq < len(layouts))
                 else None
             ))
@@ -3433,7 +3562,8 @@ def _prepare_and_run(
                     item_images.append(ref_name)
             # P2：A+（非品牌横幅）注入规则版商业视觉方向（场景候选按 seq 轮换，
             # 避免同一任务多张 A+ 全部同场景）；摄影语言进 571，允许 PE 润色。
-            if t.startswith("aplus") and not is_banner:
+            # gpt_direct 不追加：final_prompt 原文直传，禁止任何隐藏拼接（任务书 §23）
+            if t.startswith("aplus") and not is_banner and not use_gpt_direct:
                 art_text = _render_art_direction(
                     resolve_art_direction(product_name, product_info, fact_card, seq)
                 )
@@ -3449,7 +3579,13 @@ def _prepare_and_run(
                 wf_path = settings.IMAGE_BRAND_BANNER_WORKFLOW_PATH
                 encode_images = False
             elif t.startswith("aplus") and aplus_wf_path:
-                if aplus_mode == "append":
+                if use_gpt_direct:
+                    # GPT 直连：复用无 PE 的 direct 工作流（571→497，参考图条件编码保留）
+                    wf_path = _gpt_direct_workflow_path()
+                elif use_structured:
+                    # 板块化变体：排版不传入 → 无 572 契约，但必须走 A+ 工作流（含 PE 优化）
+                    wf_path = aplus_wf_path
+                elif aplus_mode == "append":
                     # P4.1：只读创建任务时的模板契约快照；模板后续被修改不影响本任务
                     contract = (lay.get("_snapshot") or {}).get("layout_contract") or None
                     if contract is None:
@@ -3476,6 +3612,13 @@ def _prepare_and_run(
                 layout_contract=contract,
                 encode_images=encode_images,
             )
+            if use_gpt_direct:
+                # PE 零调用 + Prompt 一致性证据；不一致直接禁止提交生图
+                _gpt_direct_evidence(
+                    task_id, seq, workflow, wf_path, prompt_text,
+                    str((gpt_design or {}).get("prompt_hash") or ""),
+                    str((gpt_design or {}).get("concept_id") or ""),
+                )
             _wait_comfy_queue_slot(task_id)
             resp = _api("POST", "/prompt", json={"prompt": workflow})
             pid = resp.json()["prompt_id"]
@@ -3603,7 +3746,7 @@ def _serialize(task) -> Dict[str, Any]:
                 cost_seconds = int((task.finished_at - start).total_seconds())
             except Exception:
                 cost_seconds = None
-    return {
+    out = {
         "id": task.id,
         "title": task.title or "商品套图任务",
         "status": task.status,
@@ -3611,7 +3754,8 @@ def _serialize(task) -> Dict[str, Any]:
         "provider_label": (
             (settings.IMAGE_RELAY_LABEL or "Nano Banana 2")
             if (getattr(task, "provider", None) or "local") == "relay"
-            else "Qwen Image 2.1"
+            else ("真实素材合成" if (getattr(task, "provider", None) or "") == "asset_compose"
+                  else "Qwen Image 2.1")
         ),
         "creator_name": task.creator_name or "",
         "generation_types": _read_json_list(task.generation_types) if task.generation_types else [],
@@ -3628,12 +3772,26 @@ def _serialize(task) -> Dict[str, Any]:
         "images": images,
         "result_images": result_images,
         "comfy_prompt_ids": _read_json_list(task.comfy_prompt_ids),
+        "prompt_variant": (getattr(task, "prompt_variant", None) or "") or None,
+        "concept_id": (getattr(task, "concept_id", None) or "") or None,
         "cost_seconds": cost_seconds,
         "error_message": task.error_message,
         "created_at": task.created_at.strftime("%Y-%m-%d %H:%M") if task.created_at else "",
         # 进行中任务的排队排位（已完成/失败为 None）：排队中到底在等什么、前面还有多少
         "queue": _queue_info(task),
     }
+    # 素材合成实验任务：附加进行中阶段/进度/中间产物预览（供任务卡替代"0/0 已完成"）
+    if (getattr(task, "provider", None) or "") == "asset_compose":
+        try:
+            from services.asset_compose_service import get_stage_by_db_id
+            stage_meta = get_stage_by_db_id(int(task.id))
+            if stage_meta:
+                out["stage"] = stage_meta.get("stage") or ""
+                out["progress"] = stage_meta.get("progress")
+                out["preview_image"] = stage_meta.get("preview_image") or ""
+        except Exception:  # noqa: BLE001 — 附加信息失败不影响列表
+            pass
+    return out
 
 
 def get_comfy_prompt_history(prompt_id: str) -> Dict[str, Any]:
@@ -4447,6 +4605,8 @@ def retry_image_items(tenant_id: int, task_id: int,
             raise AIImageError("参考图已丢失，请重新提交任务")
 
         product_info = task.product_info or ""
+        # P2 Art Direction 需要商品名（retry 与首次同口径；缺名时规则按 unknown 保守处理）
+        product_name = (getattr(task, "product_name", None) or "")
         extra_prompt = task.prompt or ""
         try:
             brand = json.loads(task.brand_settings) if task.brand_settings else None
@@ -4456,6 +4616,17 @@ def retry_image_items(tenant_id: int, task_id: int,
         stored_brand_name = str((brand or {}).get("brand_name") or "") if isinstance(brand, dict) else ""
         main_ratio = task.main_aspect_ratio or task.aspect_ratio or "1:1"
         provider = getattr(task, "provider", None) or "local"
+        # 重试与首次同口径：板块化变体任务必须仍走构造器（否则静默退回旧模板链路）
+        prompt_variant = (getattr(task, "prompt_variant", None) or "").strip()
+        # gpt_direct：重试从方案库取 final_prompt 原文（禁止切换 PE/append）
+        gpt_concept_id = (getattr(task, "concept_id", None) or "").strip()
+        gpt_design_retry: Optional[Dict[str, Any]] = None
+        if prompt_variant == "gpt_direct" and gpt_concept_id:
+            from services.aplus_gpt_design import get_design as _get_design
+            gpt_design_retry = _get_design(gpt_concept_id, tenant_id)
+            if not gpt_design_retry:
+                raise AIImageError(
+                    f"A+ 设计方案不存在或已失效（{gpt_concept_id}），无法重试")
         snapshot = [(i, dict(items[i])) for i in targets]
     finally:
         db.close()
@@ -4531,6 +4702,16 @@ def retry_image_items(tenant_id: int, task_id: int,
                 failed.append(f"{t} 类型已不支持")
                 continue
             is_banner = t == "aplus_banner"
+            # 板块化变体：重试与首次同口径（构造器重建，排版不传入）
+            use_structured = (
+                prompt_variant == "aplus_structured"
+                and t.startswith("aplus") and not is_banner
+            )
+            # GPT 直连变体：重试与首次同口径（final_prompt 原文直传 direct workflow）
+            use_gpt_direct = (
+                prompt_variant == "gpt_direct"
+                and t.startswith("aplus") and not is_banner
+            )
             banner_brand = ""
             if is_banner:
                 # 品牌名优先取子项快照（创建任务时固化），其次回退 brand_settings
@@ -4540,13 +4721,32 @@ def retry_image_items(tenant_id: int, task_id: int,
                     continue
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             no_text=True, brand_name=banner_brand)
+            elif use_gpt_direct:
+                # 普通A+ 内容组：重试同样按 seq 取独立模块提示词
+                _retry_sheets = (gpt_design_retry or {}).get("sheet_prompts") or []
+                _seq_r = int(it.get("seq") or 0)
+                if _retry_sheets:
+                    prompt_text = str(_retry_sheets[_seq_r % len(_retry_sheets)])
+                else:
+                    prompt_text = str(gpt_design_retry.get("final_prompt") or "")
+                if not prompt_text.strip():
+                    failed.append(f"{t}: 设计方案 final_prompt 为空")
+                    continue
+            elif use_structured:
+                from services.aplus_structured_prompt import build_structured_prompt
+                prompt_text = build_structured_prompt(
+                    product_info, brand, extra_prompt, no_text=bool(it.get("no_text")))
             else:
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             no_text=bool(it.get("no_text")))
             # 版式必须复现：重试单独一张时也要用当初那个版式，否则重试结果和其余张版式不一致
+            # （variant 任务无版式且提示词已定稿：板块化=构造器结果、gpt_direct=原文直传，
+            #   两者都不得被 _build_prompt 重建覆盖）
             use_names = image_names
-            lay = None if is_banner else _item_layout(it)
-            if lay and lay.get("structure"):
+            lay = None if (is_banner or use_structured or use_gpt_direct) else _item_layout(it)
+            if use_gpt_direct:
+                pass  # final_prompt 原文直传，禁止任何重建/追加
+            elif lay and lay.get("structure"):
                 # 版式版正文：重新构建，替换掉自由构图条款
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             no_text=bool(it.get("no_text")),
@@ -4570,8 +4770,8 @@ def retry_image_items(tenant_id: int, task_id: int,
                     )
                 if ref_name:
                     use_names = image_names + [ref_name]
-            # P2：重试与首次同口径注入商业视觉方向（A+ 非品牌横幅）
-            if t.startswith("aplus") and not is_banner:
+            # P2：重试与首次同口径注入商业视觉方向（A+ 非品牌横幅；gpt_direct 不追加）
+            if t.startswith("aplus") and not is_banner and not use_gpt_direct:
                 art_text = _render_art_direction(
                     resolve_art_direction(product_name, product_info, None,
                                           int(it.get("seq") or 0))
@@ -4585,7 +4785,13 @@ def retry_image_items(tenant_id: int, task_id: int,
                 wf_path = settings.IMAGE_BRAND_BANNER_WORKFLOW_PATH
                 encode_images = False
             elif t.startswith("aplus") and aplus_wf_path:
-                if aplus_mode == "append":
+                if use_gpt_direct:
+                    # GPT 直连重试：仍走 direct 工作流（禁止切换 PE/append）
+                    wf_path = _gpt_direct_workflow_path()
+                elif use_structured:
+                    # 板块化变体：无版式契约，重试仍走 A+ 工作流（与首次同口径）
+                    wf_path = aplus_wf_path
+                elif aplus_mode == "append":
                     # P4.1：重试必须复现创建任务时的契约，不得按当前模板重新生成
                     contract = lay.get("layout_contract") or _layout_contract(lay, t, bool(it.get("no_text")))
                     if contract is not None:
@@ -4609,6 +4815,13 @@ def retry_image_items(tenant_id: int, task_id: int,
                     layout_contract=contract,
                     encode_images=encode_images,
                 )
+                if use_gpt_direct:
+                    # 重试同样强制 PE 零调用 + Prompt 一致性证据
+                    _gpt_direct_evidence(
+                        task_id, int(it.get("seq") or 0), wf, wf_path, prompt_text,
+                        str((gpt_design_retry or {}).get("prompt_hash") or ""),
+                        gpt_concept_id,
+                    )
                 _wait_comfy_queue_slot(task_id)
                 resp = _api("POST", "/prompt", json={"prompt": wf})
                 retry_pid = resp.json()["prompt_id"]
@@ -4755,11 +4968,26 @@ def build_task_zip(tenant_id: int, task_id: int, mode: str = "") -> Tuple[bytes,
     # 直连取图：走系统代理时隧道抖动会把下载拖到超时（沙箱环境尤其明显）
     http = requests.Session()
     http.trust_env = False
+    _static_root = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for it in items:
             try:
-                resp = http.get(it["url"], timeout=120)
-                resp.raise_for_status()
+                url = it["url"]
+                if url.startswith("/"):
+                    # 本地静态产物，直接读盘（素材合成走
+                    # /api/ai-image/asset-compose/media/<file> → static/asset-compose）
+                    if "/asset-compose/media/" in url:
+                        local = os.path.join(_static_root, "asset-compose",
+                                             os.path.basename(url))
+                    else:
+                        local = os.path.join(_static_root, url.lstrip("/"))
+                    with open(local, "rb") as f:
+                        content = f.read()
+                else:
+                    resp = http.get(url, timeout=120)
+                    resp.raise_for_status()
+                    content = resp.content
             except Exception as e:
                 logger.warning(f"[AI生图] 任务 {task_id} 打包下载失败: {e}")
                 failed.append(it.get("label") or it.get("type") or "image")
@@ -4779,7 +5007,7 @@ def build_task_zip(tenant_id: int, task_id: int, mode: str = "") -> Tuple[bytes,
                 name = f"{base[:-len(ext)]}-{n}{ext}"
                 n += 1
             used.add(name)
-            zf.writestr(name, resp.content)
+            zf.writestr(name, content)
 
         # 部分失败时写入清单，避免用户以为图片全都在
         if failed and used:
@@ -4831,6 +5059,20 @@ def resume_pending_tasks() -> None:
         relay_ids = set(relay_owners)
         pending = [(tid, uid, pids) for tid, uid, pids in pending if tid not in relay_ids]
 
+        # 素材合成任务（provider=asset_compose）的场景在 ComfyUI 里仍然存活，
+        # 重启不判失败：由 asset_compose_service.resume 接续轮询/重新提交场景。
+        asset_rows = (
+            db.query(AIImageTask)
+            .filter(
+                AIImageTask.status.in_(["排队中", "生成中"]),
+                AIImageTask.provider == "asset_compose",
+                AIImageTask.deleted_at.is_(None),
+            )
+            .all()
+        )
+        asset_ids = {r.id for r in asset_rows}
+        pending = [(tid, uid, pids) for tid, uid, pids in pending if tid not in asset_ids]
+
         # 未拿到 ComfyUI 任务 ID 的记录已无法追踪，直接标记失败。
         # 必须连子项一起落终态：只改任务级会让子项永远停在「排队中」，
         # 前端就不再轮询、详情弹窗一直转圈，且「重试未完成」按钮也不会出现。
@@ -4843,7 +5085,8 @@ def resume_pending_tasks() -> None:
             )
             .all()
         )
-        orphan_rows = [r for r in orphan_rows if r.id not in relay_ids]
+        orphan_rows = [r for r in orphan_rows
+                       if r.id not in relay_ids and r.id not in asset_ids]
         for row in orphan_rows:
             items = _read_json_list(row.result_images)
             touched = False
@@ -4876,3 +5119,15 @@ def resume_pending_tasks() -> None:
         _mark_task_resumed(task_id, relay_owners[task_id])
         if not _ensure_relay_resume_worker(task_id):
             logger.info(f"[AI生图] 任务 {task_id} 已有执行在跑，跳过重启恢复")
+
+    # 素材合成任务（2026-11-30 链路已退役）：遗留非终态任务不再接续，
+    # 标记失败并提示使用新入口（AI 分析生图）；db 已在上面的 finally 中关闭，
+    # 这里只能用会话内取好的纯 id
+    from services import asset_compose_service as ACS
+    for aid in sorted(asset_ids):
+        try:
+            res = ACS.mark_legacy_failed(aid)
+            if res:
+                logger.info(f"[AI生图] 素材合成任务 {aid} 已标记链路升级（{res.get('action')}）")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[AI生图] 素材合成任务 {aid} 标记失败: {str(e)[:150]}")

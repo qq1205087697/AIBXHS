@@ -149,6 +149,9 @@ class Settings(BaseSettings):
     IMAGE_RELAY_LABEL: str = "Nano Banana 2"
     IMAGE_RELAY_CONCURRENCY: int = 4    # 并行生成数（中转站无排队）
     IMAGE_RELAY_TIMEOUT: int = 240
+    # 素材合成实验通道的生成式融合（2026-11-30）：草稿合成后交 Nano Banana 2 编辑
+    # 融合（商品像素钉死，仅修透视落地/接触阴影/光影统一）。False = 保持纯程序合成草稿。
+    IMAGE_ASSET_HARMONIZE: bool = True
     # 提示词设计单次调用的超时（输出较长，但 240s 会拖垮整单；失败会自动重试一次再降级模板）
     IMAGE_RELAY_DESIGN_TIMEOUT: int = 180
     # 设计输出的 token 上限。1600 在多组件商品（气球套装、餐具套装）上会截断：

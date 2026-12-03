@@ -161,6 +161,7 @@ def init_db():
         from models.ai_video_task import AIVideoTask
         from models.ai_image_task import AIImageTask
         from models.ai_image_layout import AIImageLayout
+        from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
 
         # 创建所有表
@@ -190,6 +191,24 @@ def init_db():
                 ("inventory_snapshots", "overseas_max_age",
                  "ALTER TABLE inventory_snapshots ADD COLUMN overseas_max_age FLOAT NULL "
                  "COMMENT '海外仓最大库龄（天）'"),
+                # 生图任务提示词变体（A+ 板块化构造器，真实素材合成入口专用）
+                ("ai_image_tasks", "prompt_variant",
+                 "ALTER TABLE ai_image_tasks ADD COLUMN prompt_variant VARCHAR(30) NULL "
+                 "COMMENT '提示词变体：aplus_structured=板块化构造器'"),
+                # gpt_direct 变体引用的 A+ 设计方案
+                ("ai_image_tasks", "concept_id",
+                 "ALTER TABLE ai_image_tasks ADD COLUMN concept_id VARCHAR(32) NULL "
+                 "COMMENT '引用的 A+ 设计方案 concept_id'"),
+                # A+ 设计方案后台任务化（切页恢复）
+                ("aplus_designs", "design_request_id",
+                 "ALTER TABLE aplus_designs ADD COLUMN design_request_id VARCHAR(32) NULL "
+                 "COMMENT '设计请求ID（后台任务轮询与切页恢复用）'"),
+                ("aplus_designs", "error_message",
+                 "ALTER TABLE aplus_designs ADD COLUMN error_message VARCHAR(500) NULL "
+                 "COMMENT '设计失败原因'"),
+                ("aplus_designs", "meta_json",
+                 "ALTER TABLE aplus_designs ADD COLUMN meta_json TEXT NULL "
+                 "COMMENT '设计元信息 JSON'"),
                 # 发货单表补齐 shipments 路由使用的确认流程/转出库关联列（存量库缺列导致 1054）
                 ("shipment_orders", "confirmed_by",
                  "ALTER TABLE shipment_orders ADD COLUMN confirmed_by INT NULL COMMENT '确认人'"),
@@ -218,7 +237,18 @@ def init_db():
                  "ALTER TABLE inbound_order_items ADD COLUMN purchase_order_item_id INT NULL COMMENT '关联采购明细ID'"),
             ])
             conn.commit()
-        
+            # 列属性修正（幂等 MODIFY）：早期建表遗留的 NOT NULL 约束与现模型不符
+            # aplus_designs.final_prompt：designing 阶段的预创建行允许为空（完成态回填）
+            for _modify_sql in (
+                "ALTER TABLE aplus_designs MODIFY COLUMN final_prompt TEXT NULL "
+                "COMMENT 'GPT 最终英文提示词（原文直传 Qwen；designing 阶段为空）'",
+            ):
+                try:
+                    conn.execute(text(_modify_sql))
+                except Exception:
+                    pass  # 已是可空时 MODIFY 亦无害；不支持 MODIFY 的库静默跳过
+            conn.commit()
+
         print("数据库表结构创建成功")
 
         # 权限种子自查：AI 生图接口全部依赖 ai_image:use（由 migrations/add_ai_image_permission.py 写入）。
