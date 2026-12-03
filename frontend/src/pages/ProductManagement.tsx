@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Switch, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Badge, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, CheckCircleOutlined, WarningOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, CheckCircleOutlined, WarningOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { Resizable, ResizeCallbackData } from 'react-resizable'
 import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, inventoryCountApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
@@ -34,6 +34,8 @@ interface Product {
   video_url: string
   /** 产品视频列表（最多 6 个，AI视频「绑定至产品」写入） */
   videos?: string[]
+  /** A+ 图片列表（产品详情页展示/编辑） */
+  aplus_images?: string[]
   weight: number | null
   length: number | null
   width: number | null
@@ -716,6 +718,7 @@ const productAttributeLabelMap: Record<string, string> = {
       main_image: product.main_image,
       images: product.images?.length ? product.images : (product.main_image ? [product.main_image] : []),
       videos: product.videos?.length ? product.videos : (product.video_url ? [product.video_url] : []),
+      aplus_images: product.aplus_images || [],
       weight: product.weight,
       length: product.length,
       width: product.width,
@@ -730,6 +733,18 @@ const productAttributeLabelMap: Record<string, string> = {
     })
   }
 
+  // 打开详情弹窗：先用列表行数据渲染，再拉取完整详情
+  // （aplus_images 等全量字段仅在详情接口返回，列表接口不含）
+  const openDetailModal = async (product: Product) => {
+    setDetailModalProduct(product)
+    try {
+      const res = await productsApi.getById(product.id)
+      if (res.data?.success && res.data.data) setDetailModalProduct(res.data.data)
+    } catch {
+      // 拉取失败时保持列表行数据兜底
+    }
+  }
+
   const handleEdit = (product: Product) => {
     setEditingProduct(product)
     setDetailModalProduct(product)
@@ -738,6 +753,83 @@ const productAttributeLabelMap: Record<string, string> = {
     setDetailActiveTab('basic')
     setDetailEditMode(true)
     setDetailModalOpen(true)
+    // 补拉完整详情，回填 aplus_images 等列表接口没有的字段
+    productsApi.getById(product.id).then((res) => {
+      if (res.data?.success && res.data.data) {
+        setEditingProduct(res.data.data)
+        fillProductForm(res.data.data)
+      }
+    }).catch(() => { /* 保持列表行数据 */ })
+  }
+
+  // ===== 领星在线商品图片同步（后台任务：立即返回 + 轮询进度，不同产品可并行） =====
+  const [syncingLingxingId, setSyncingLingxingId] = useState<number | null>(null)
+  const [syncLingxingStage, setSyncLingxingStage] = useState('')
+  const handleSyncLingxingImages = async () => {
+    if (!detailModalProduct) return
+    const productId = detailModalProduct.id
+    setSyncingLingxingId(productId)
+    setSyncLingxingStage('启动中')
+    let pollTimer: ReturnType<typeof setTimeout> | null = null
+    const finishSync = () => {
+      if (pollTimer) clearTimeout(pollTimer)
+      setSyncingLingxingId((cur) => (cur === productId ? null : cur))
+    }
+    try {
+      const startRes = await productsApi.syncLingxingImages(productId)
+      const startData = startRes.data?.data
+      if (!startRes.data?.success) {
+        message.error(startRes.data?.message || '启动同步失败')
+        finishSync()
+        return
+      }
+      if (startData?.started === false) {
+        // 同一产品已有任务在跑，直接接管轮询
+        message.info('该产品正在同步中，请等待当前任务完成')
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '启动领星图片同步失败')
+      finishSync()
+      return
+    }
+    // 轮询任务进度
+    const poll = async () => {
+      try {
+        const res = await productsApi.syncLingxingImagesStatus(productId)
+        const d = res.data?.data || {}
+        if (d.running) {
+          setSyncLingxingStage(d.stage || '同步中')
+          pollTimer = setTimeout(poll, 2000)
+          return
+        }
+        if (d.error) {
+          message.error(`同步领星图片失败：${d.error}`)
+        } else if (d.result) {
+          const r = d.result
+          if (r.added > 0) {
+            const skipInfo = `跳过已存在 ${r.skipped_existing ?? 0} 张、视觉重复 ${r.skipped_duplicate ?? 0} 张`
+            message.success(`同步成功：新增 ${r.added} 张图片（${skipInfo}）`)
+          } else if (r.fetched > 0) {
+            message.info('领星在线商品图片均已存在，无新增')
+          } else {
+            message.warning('领星未返回在线商品图片（可能该商品未通过领星刊登）')
+          }
+          if (r.unmatched_stores?.length > 0) {
+            message.warning(`${r.unmatched_stores.length} 个店铺未匹配到领星店铺，已跳过`)
+          }
+          // 仍停留在该产品详情时刷新回显
+          const detail = await productsApi.getById(productId)
+          if (detail.data?.success && detail.data.data) {
+            setDetailModalProduct((cur) => (cur && cur.id === productId ? detail.data.data : cur))
+          }
+        }
+      } catch {
+        message.error('查询同步进度失败')
+      } finally {
+        finishSync()
+      }
+    }
+    pollTimer = setTimeout(poll, 1500)
   }
 
   // ===== 视频上传向导（勾选产品已有视频 → 勾选 AMAZON SKU → 写入飞书多维表） =====
@@ -1618,7 +1710,7 @@ const productAttributeLabelMap: Record<string, string> = {
 
   const handleDataFixEdit = (product: any) => {
     // 打开产品信息查看弹窗（弹窗内可再切换编辑）
-    setDetailModalProduct(product)
+    openDetailModal(product)
     setDetailModalOpen(true)
   }
 
@@ -2069,7 +2161,7 @@ const productAttributeLabelMap: Record<string, string> = {
             <a
               style={{ color: '#1890ff', cursor: 'pointer' }}
               onClick={() => {
-                setDetailModalProduct(record)
+                openDetailModal(record)
                 setDetailActiveTab('basic')
                 setDetailEditMode(false)
                 setDetailModalOpen(true)
@@ -2183,7 +2275,7 @@ const productAttributeLabelMap: Record<string, string> = {
               label: '详情',
               icon: <EyeOutlined />,
               onClick: () => {
-                setDetailModalProduct(record)
+                openDetailModal(record)
                 setDetailModalOpen(true)
               },
             },
@@ -2236,7 +2328,7 @@ const productAttributeLabelMap: Record<string, string> = {
           <Space>
             <Tooltip title="平台商品">
               <Button size="small" icon={<ShopOutlined />} onClick={() => {
-                setDetailModalProduct(record)
+                openDetailModal(record)
                 setPpCurrentProductId(record.id)
                 setPpCurrentProductName(record.name)
                 setDetailActiveTab('platform')
@@ -3025,7 +3117,7 @@ const productAttributeLabelMap: Record<string, string> = {
             </Form.Item>
           </div>
           <Form.Item name="images" label="产品图片">
-            <ImagesUpload placeholder="上传产品图片" maxCount={9} customName={form.getFieldValue('product_code') || undefined} />
+            <ImagesUpload placeholder="上传产品图片" maxCount={0} customName={form.getFieldValue('product_code') || undefined} />
           </Form.Item>
           <Form.Item name="videos" label="产品视频">
             <VideosUpload placeholder="上传产品视频" />
@@ -3773,10 +3865,13 @@ const productAttributeLabelMap: Record<string, string> = {
                       </Form.Item>
                     </div>
                     <Form.Item name="images" label="产品图片">
-                      <ImagesUpload placeholder="上传产品图片" maxCount={9} customName={form.getFieldValue('product_code') || undefined} />
+                      <ImagesUpload placeholder="上传产品图片" maxCount={0} customName={form.getFieldValue('product_code') || undefined} />
                     </Form.Item>
                     <Form.Item name="videos" label="产品视频">
                       <VideosUpload placeholder="上传产品视频" />
+                    </Form.Item>
+                    <Form.Item name="aplus_images" label="A+ 图片">
+                      <ImagesUpload placeholder="上传 A+ 图片" maxCount={9} customName={form.getFieldValue('product_code') || undefined} />
                     </Form.Item>
                     <Divider orientation="left" plain>尺寸/重量</Divider>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 12 }}>
@@ -3844,11 +3939,54 @@ const productAttributeLabelMap: Record<string, string> = {
                         ? detailModalProduct.images
                         : (detailModalProduct.main_image ? [detailModalProduct.main_image] : [])
                       return galleryImages.length > 0 ? (
-                        <Card size="small" title="产品图片">
+                        <Card
+                          size="small"
+                          title={`产品图片（${galleryImages.length}）`}
+                          extra={
+                            <Button
+                              size="small"
+                              icon={<SyncOutlined />}
+                              loading={syncingLingxingId === detailModalProduct.id}
+                              onClick={handleSyncLingxingImages}
+                              title={syncingLingxingId === detailModalProduct.id
+                                ? `同步中：${syncLingxingStage || '处理中'}（可同时打开其他产品同步）`
+                                : '从领星同步在线商品主副图（自动跳过相同/相似图片）'}
+                            >
+                              {syncingLingxingId === detailModalProduct.id
+                                ? `同步中(${syncLingxingStage || '处理中'})`
+                                : '同步领星图片'}
+                            </Button>
+                          }
+                        >
                           <ImageGallery images={galleryImages} />
                         </Card>
-                      ) : null
+                      ) : (
+                        <Card
+                          size="small"
+                          title="产品图片"
+                          extra={
+                            <Button
+                              size="small"
+                              icon={<SyncOutlined />}
+                              loading={syncingLingxingId === detailModalProduct.id}
+                              onClick={handleSyncLingxingImages}
+                              title={syncingLingxingId === detailModalProduct.id
+                                ? `同步中：${syncLingxingStage || '处理中'}（可同时打开其他产品同步）`
+                                : '从领星同步在线商品主副图（自动跳过相同/相似图片）'}
+                            >
+                              {syncingLingxingId === detailModalProduct.id
+                                ? `同步中(${syncLingxingStage || '处理中'})`
+                                : '同步领星图片'}
+                            </Button>
+                          }
+                        >
+                          <Empty description="暂无图片，可点击右上角从领星同步" />
+                        </Card>
+                      )
                     })()}
+                    <Card size="small" title={`A+ 图片（${(detailModalProduct.aplus_images || []).length}）`}>
+                      <ImageGallery images={detailModalProduct.aplus_images || []} />
+                    </Card>
                     {(() => {
                       const galleryVideos = detailModalProduct.videos?.length
                         ? detailModalProduct.videos

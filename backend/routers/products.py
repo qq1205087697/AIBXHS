@@ -7,11 +7,13 @@ from sqlalchemy import text
 from datetime import datetime
 from urllib.parse import quote
 import json
+import threading
 from database.database import get_db
 from dependencies import get_current_user, PermissionChecker
 from models.user import User
 from services.excel_helper import create_product_excel_template, parse_product_excel, get_custom_platforms
 from services import excel_helper
+from services import lingxing_service
 from services.operation_log import (
     log_product_create, log_product_update, log_product_delete,
     log_platform_product_create, log_platform_product_update, log_platform_product_delete
@@ -67,6 +69,7 @@ class ProductCreate(BaseModel):
     local_warehouse: Optional[str] = None
     local_inbound_date: Optional[str] = None
     local_stock_age: Optional[int] = None
+    aplus_images: Optional[List[str]] = None
 
 
 class ProductUpdate(BaseModel):
@@ -95,6 +98,7 @@ class ProductUpdate(BaseModel):
     local_warehouse: Optional[str] = None
     local_inbound_date: Optional[str] = None
     local_stock_age: Optional[int] = None
+    aplus_images: Optional[List[str]] = None
 
 
 class PlatformProductBatchCreate(BaseModel):
@@ -2265,7 +2269,8 @@ async def get_product(
                    p.main_image, p.images, p.video_url, p.weight, p.length, p.width, p.height,
                    p.status, p.is_robot_monitored, p.created_at, p.config,
                    COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0) as local_quantity,
-                   p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos
+                   p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos,
+                   p.aplus_images
             FROM products p
             WHERE p.id = :product_id AND p.tenant_id = :tenant_id AND p.deleted_at IS NULL
         """)
@@ -2395,6 +2400,7 @@ async def get_product(
             "local_value": float(local_value) if local_value is not None else None,
             "no_accessory": bool(row[26]) if row[26] is not None else False,
             "videos": _parse_json_images(row[27]),
+            "aplus_images": _parse_json_images(row[28]),
             "platform_products": platform_products,
         }
         return {"success": True, "data": product}
@@ -2411,8 +2417,9 @@ async def create_product(
     current_user: User = Depends(PermissionChecker("product:create"))
 ):
     try:
-        if product_data.images and len(product_data.images) > 9:
-            raise HTTPException(status_code=400, detail="产品图片最多上传 9 张")
+        # 产品图库不限数量；A+ 图片保持 9 张上限
+        if product_data.aplus_images and len(product_data.aplus_images) > 9:
+            raise HTTPException(status_code=400, detail="A+ 图片最多上传 9 张")
 
         if product_data.product_code:
             exists = db.execute(
@@ -2432,10 +2439,12 @@ async def create_product(
         insert_sql = text("""
             INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, brand, supplier,
                                   purchase_price, sale_price, main_image, images, video_url, weight, length, width, height,
-                                  status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age)
+                                  status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
+                                  aplus_images)
             VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :brand, :supplier,
                     :purchase_price, :sale_price, :main_image, :images, :video_url, :weight, :length, :width, :height,
-                    :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age)
+                    :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age,
+                    :aplus_images)
         """)
         result = db.execute(insert_sql, {
             "tenant_id": current_user.tenant_id,
@@ -2463,6 +2472,7 @@ async def create_product(
             "local_warehouse": product_data.local_warehouse,
             "local_inbound_date": product_data.local_inbound_date,
             "local_stock_age": product_data.local_stock_age,
+            "aplus_images": _serialize_images(product_data.aplus_images),
         })
         product_id = result.lastrowid
         
@@ -2563,8 +2573,9 @@ async def update_product(
     current_user: User = Depends(PermissionChecker("product:edit"))
 ):
     try:
-        if product_data.images is not None and len(product_data.images) > 9:
-            raise HTTPException(status_code=400, detail="产品图片最多上传 9 张")
+        # 产品图库不限数量；A+ 图片保持 9 张上限
+        if product_data.aplus_images is not None and len(product_data.aplus_images) > 9:
+            raise HTTPException(status_code=400, detail="A+ 图片最多上传 9 张")
 
         # 先获取产品完整信息用于日志（包含所有可更新字段）
         product_row = db.execute(
@@ -2573,7 +2584,7 @@ async def update_product(
                        category, brand, supplier, purchase_price, sale_price, main_image,
                        images, video_url, weight, length, width, height, status, is_robot_monitored,
                        no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
-                       videos
+                       videos, aplus_images
                 FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
             """),
             {"id": product_id, "tid": current_user.tenant_id}
@@ -2631,6 +2642,11 @@ async def update_product(
         if product_data.images is not None:
             updates.append("images = :images")
             params["images"] = _serialize_images(product_data.images)
+
+        # aplus_images 单独处理：空数组也需要支持清空
+        if product_data.aplus_images is not None:
+            updates.append("aplus_images = :aplus_images")
+            params["aplus_images"] = _serialize_images(product_data.aplus_images)
 
         # videos 单独处理：空数组也需要支持清空；同步 video_url = 第一个视频，
         # 保证新旧两个字段一致（兼容只读 video_url 的旧逻辑）
@@ -2701,19 +2717,22 @@ async def update_product(
                 old_vids = set(_parse_json_images(product_row[25]))
                 if product_row[13]:
                     old_vids.add(product_row[13])
+                old_aplus = set(_parse_json_images(product_row[26]))
                 new_media = set(product_data.images) if product_data.images is not None \
                     else set(_parse_json_images(product_row[12]))
                 if product_data.main_image:
                     new_media.add(product_data.main_image)
                 new_vids = set(product_data.videos) if product_data.videos is not None \
                     else set(_parse_json_images(product_row[25]))
-                for url in (old_media - new_media) | (old_vids - new_vids):
+                new_aplus = set(product_data.aplus_images) if product_data.aplus_images is not None \
+                    else set(_parse_json_images(product_row[26]))
+                for url in (old_media - new_media) | (old_vids - new_vids) | (old_aplus - new_aplus):
                     if not url:
                         continue
                     still = db.execute(text("""
                         SELECT COUNT(*) FROM products
                         WHERE deleted_at IS NULL AND id != :id
-                          AND (main_image = :u OR images LIKE :pat OR videos LIKE :pat)
+                          AND (main_image = :u OR images LIKE :pat OR videos LIKE :pat OR aplus_images LIKE :pat)
                     """), {"id": product_id, "u": url, "pat": f"%{url}%"}).scalar()
                     if not still:
                         delete_file(url)
@@ -2726,6 +2745,97 @@ async def update_product(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"更新商品失败: {str(e)}")
+
+
+# ============ 领星图片同步后台任务（不同产品可并行，同一产品防重复触发） ============
+_sync_jobs: dict = {}          # key: (tenant_id, product_id) -> job dict
+_sync_jobs_lock = threading.Lock()
+
+
+def _run_lingxing_sync_job(job_key: tuple, tenant_id: int, product_id: int,
+                           user_id: int, user_name: str):
+    """后台线程执行同步：使用独立 DB 会话（请求会话在线程中不可复用）"""
+    from database.database import SessionLocal
+
+    def _set(stage=None, **fields):
+        with _sync_jobs_lock:
+            job = _sync_jobs.setdefault(job_key, {})
+            if stage is not None:
+                job["stage"] = stage
+            job.update(fields)
+
+    _set(stage="启动中", running=True)
+    db = SessionLocal()
+    try:
+        result = lingxing_service.sync_product_images_from_lingxing(
+            db, tenant_id, product_id,
+            progress=lambda stage: _set(stage=stage),
+        )
+        product_row = db.execute(
+            text("SELECT product_code, name FROM products WHERE id = :id AND tenant_id = :tid"),
+            {"id": product_id, "tid": tenant_id}
+        ).fetchone()
+        log_product_update(
+            db, tenant_id, user_id, user_name,
+            product_id, (product_row[0] if product_row else "") or "",
+            (product_row[1] if product_row else "") or "",
+            {"images": "领星图片同步前"}, {"images": f"领星同步新增 {result['added']} 张"}
+        )
+        db.commit()
+        _set(running=False, result=result, stage="完成")
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _set(running=False, error=str(e), stage="失败")
+    finally:
+        db.close()
+
+
+@router.post("/{product_id}/sync-lingxing-images")
+async def sync_lingxing_images(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("product:edit"))
+):
+    """启动领星在线商品图片同步后台任务，立即返回；进度通过 status 接口轮询。
+
+    同一产品同时只允许一个同步任务；不同产品可并行。
+    """
+    job_key = (current_user.tenant_id, product_id)
+    with _sync_jobs_lock:
+        job = _sync_jobs.get(job_key)
+        if job and job.get("running"):
+            return {"success": True, "data": {"started": False, "running": True,
+                                              "stage": job.get("stage") or "同步中"}}
+        _sync_jobs[job_key] = {"running": True, "stage": "启动中", "result": None, "error": None}
+
+    thread = threading.Thread(
+        target=_run_lingxing_sync_job,
+        args=(job_key, current_user.tenant_id, product_id,
+              current_user.id, current_user.nickname or current_user.username),
+        daemon=True,
+    )
+    thread.start()
+    return {"success": True, "data": {"started": True, "running": True, "stage": "启动中"}}
+
+
+@router.get("/{product_id}/sync-lingxing-images/status")
+async def sync_lingxing_images_status(
+    product_id: int,
+    current_user: User = Depends(get_current_user)
+):
+    """查询领星图片同步任务进度/结果"""
+    job_key = (current_user.tenant_id, product_id)
+    with _sync_jobs_lock:
+        job = dict(_sync_jobs.get(job_key) or {})
+    return {"success": True, "data": {
+        "running": bool(job.get("running")),
+        "stage": job.get("stage"),
+        "result": job.get("result"),
+        "error": job.get("error"),
+    }}
 
 
 @router.delete("/{product_id}")

@@ -36,6 +36,8 @@ import AICreationCenter from './pages/AICreationCenter';
 import UpscaleCenter from './pages/UpscaleCenter';
 import AIImageStudio from './pages/AIImageStudio';
 import VideoUploadCenter from './pages/VideoUploadCenter';
+import MediaCheckCenter from './pages/MediaCheckCenter';
+import ScheduledTasks from './pages/ScheduledTasks';
 import GradePool from './pages/GradePool';
 import VideoBindingReview from './pages/VideoBindingReview';
 import PublishTask from './pages/PublishTask';
@@ -401,7 +403,8 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <MainLayout>
-              <VideoUploadCenter initialTab="binding" />
+              {/* 旧路径兼容：待绑定页签已取消，与 /video-upload 渲染同一页面 */}
+              <VideoUploadCenter />
             </MainLayout>
           </ProtectedRoute>
         }
@@ -412,6 +415,26 @@ function AppRoutes() {
           <ProtectedRoute>
             <MainLayout>
               <VideoUploadCenter />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/media-check"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <MediaCheckCenter />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/scheduled-tasks"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <ScheduledTasks />
             </MainLayout>
           </ProtectedRoute>
         }

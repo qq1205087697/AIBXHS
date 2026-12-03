@@ -646,8 +646,12 @@ def _prepare_and_run(
             _running.discard(task_id)
 
 
-def _serialize(task) -> Dict[str, Any]:
-    """任务记录 → 前端结构"""
+def _serialize(task, include_h3_prompt: bool = False) -> Dict[str, Any]:
+    """任务记录 → 前端结构
+
+    h3_prompt 单条可达数 KB，列表接口不返回（20 条约 100KB，是历史加载慢的主因），
+    仅在详情接口按需携带。
+    """
     if not task:
         return {}
     try:
@@ -663,13 +667,12 @@ def _serialize(task) -> Dict[str, Any]:
                 cost_seconds = int((task.finished_at - start).total_seconds())
             except Exception:
                 cost_seconds = None
-    return {
+    item = {
         "id": task.id,
         "title": task.title or "视频生成任务",
         "status": task.status,
         "creator_name": task.creator_name or "",
         "prompt": task.prompt or "",
-        "h3_prompt": task.h3_prompt or "",
         "product_code": task.product_code or "",
         "product_name": task.product_name or "",
         "market": task.market,
@@ -686,6 +689,53 @@ def _serialize(task) -> Dict[str, Any]:
         "error_message": task.error_message,
         "created_at": task.created_at.strftime("%Y-%m-%d %H:%M") if task.created_at else "",
     }
+    if include_h3_prompt:
+        item["h3_prompt"] = task.h3_prompt or ""
+    return item
+
+
+# ComfyUI /queue 响应实测 5~6 秒，列表接口同步等待会让切页/轮询明显卡顿。
+# 这里改为「快照 + 后台刷新」：请求立即用现有快照计算，快照过期时异步刷新，
+# 下一次轮询即可拿到最新排队位置，接口本身不再被 /queue 阻塞。
+_QUEUE_SNAPSHOT_TTL = 10  # 秒：同一时刻最多每 10 秒刷新一次队列快照
+_queue_snapshot: Dict[str, Any] = {
+    "ts": 0.0,
+    "running": [],
+    "pending": [],
+    "refreshing": False,
+}
+_queue_snapshot_lock = threading.Lock()
+
+
+def _refresh_queue_snapshot() -> None:
+    """后台线程刷新 ComfyUI 队列快照（失败也更新时间戳，避免每个请求都立刻重试）"""
+    try:
+        queue = _api("GET", "/queue", timeout=15).json()
+        running = [e[1] for e in (queue.get("queue_running") or []) if len(e) > 1]
+        pending = [e[1] for e in (queue.get("queue_pending") or []) if len(e) > 1]
+        with _queue_snapshot_lock:
+            _queue_snapshot.update(ts=time.time(), running=running, pending=pending)
+    except Exception as e:
+        logger.warning(f"[H3视频] 刷新 ComfyUI 队列快照失败: {e}")
+        with _queue_snapshot_lock:
+            _queue_snapshot["ts"] = time.time()
+    finally:
+        with _queue_snapshot_lock:
+            _queue_snapshot["refreshing"] = False
+
+
+def _get_queue_snapshot() -> Tuple[List[Any], List[Any], bool]:
+    """读取队列快照（不阻塞）。返回 (running_ids, pending_ids, 是否已有快照)"""
+    with _queue_snapshot_lock:
+        expired = time.time() - _queue_snapshot["ts"] > _QUEUE_SNAPSHOT_TTL
+        if expired and not _queue_snapshot["refreshing"]:
+            _queue_snapshot["refreshing"] = True
+            threading.Thread(target=_refresh_queue_snapshot, daemon=True).start()
+        return (
+            list(_queue_snapshot["running"]),
+            list(_queue_snapshot["pending"]),
+            _queue_snapshot["ts"] > 0,
+        )
 
 
 def _compute_queue_ahead(db) -> Dict[int, int]:
@@ -694,7 +744,7 @@ def _compute_queue_ahead(db) -> Dict[int, int]:
     - 生成中任务：0（无任务在它前面）
     - 已提交 ComfyUI 的排队任务：pending 队列中位于其前的条目数 + 执行中任务数
     - 尚未提交（仍在上传参考图/优化提示词）的排队任务：排在当前队列末尾之后，按提交顺序递增
-    - ComfyUI 不可达时回退：按任务提交顺序（ID 升序）估算
+    - 快照尚未建立（首次请求/ComfyUI 不可达）时回退：按任务提交顺序（ID 升序）估算
     """
     from models.ai_video_task import AIVideoTask
 
@@ -705,12 +755,8 @@ def _compute_queue_ahead(db) -> Dict[int, int]:
     )
     if not rows:
         return {}
-    try:
-        queue = _api("GET", "/queue", timeout=15).json()
-        running_ids = [e[1] for e in (queue.get("queue_running") or []) if len(e) > 1]
-        pending_ids = [e[1] for e in (queue.get("queue_pending") or []) if len(e) > 1]
-    except Exception as e:
-        logger.warning(f"[H3视频] 查询 ComfyUI 队列失败，排队位置按提交顺序估算: {e}")
+    running_ids, pending_ids, has_snapshot = _get_queue_snapshot()
+    if not has_snapshot:
         return {
             r.id: (0 if r.status == "生成中" else i)
             for i, r in enumerate(sorted(rows, key=lambda x: x.id))
@@ -802,20 +848,26 @@ def list_video_tasks(
                     bound_urls.add(parsed)
             except Exception:
                 bound_urls.add(vids)
-        # 该租户全部任务的 (id, video_url)，在 Python 里算出已绑定任务 id 集合
-        task_url_pairs = (
-            db.query(AIVideoTask.id, AIVideoTask.video_url)
-            .filter(AIVideoTask.tenant_id == tenant_id, AIVideoTask.deleted_at.is_(None))
-            .all()
-        )
-        bound_task_ids = {tid for tid, u in task_url_pairs if u and u in bound_urls}
-        if bind_status == "bound":
-            query = query.filter(AIVideoTask.id.in_(bound_task_ids)) if bound_task_ids else query.filter(False)
-        elif bind_status == "unbound":
-            query = query.filter(~AIVideoTask.id.in_(bound_task_ids)) if bound_task_ids else query
+        if bind_status in ("bound", "unbound"):
+            # 仅筛选时才需要「该租户全部任务的 (id, video_url)」：
+            # 全部状态下只用 bound_urls 给当前页逐行判定，省掉一次全量扫描
+            task_url_pairs = (
+                db.query(AIVideoTask.id, AIVideoTask.video_url)
+                .filter(AIVideoTask.tenant_id == tenant_id, AIVideoTask.deleted_at.is_(None))
+                .all()
+            )
+            bound_task_ids = {task_id for task_id, u in task_url_pairs if u and u in bound_urls}
+            if bind_status == "bound":
+                query = query.filter(AIVideoTask.id.in_(bound_task_ids)) if bound_task_ids else query.filter(False)
+            else:
+                query = query.filter(~AIVideoTask.id.in_(bound_task_ids)) if bound_task_ids else query
         total = query.count()
+        # h3_prompt 为长文本，列表不读取该列（连同 _serialize 不输出），避免大字段拖慢加载
+        from sqlalchemy.orm import defer
+
         rows = (
-            query.order_by(AIVideoTask.id.desc())
+            query.options(defer(AIVideoTask.h3_prompt))
+            .order_by(AIVideoTask.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
             .all()
@@ -860,6 +912,68 @@ def list_video_tasks(
             except Exception as e:
                 logger.warning(f"生成历史附加排队位置失败: {e}")
         return {"items": items, "total": total}
+    finally:
+        db.close()
+
+
+def get_video_task_detail(tenant_id: int, task_id: int) -> Dict[str, Any]:
+    """单个任务详情（含 h3_prompt 长文本，供详情弹窗按需加载）"""
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        task = (
+            db.query(AIVideoTask)
+            .filter(
+                AIVideoTask.id == task_id,
+                AIVideoTask.tenant_id == tenant_id,
+                AIVideoTask.deleted_at.is_(None),
+            )
+            .first()
+        )
+        return _serialize(task, include_h3_prompt=True) if task else {}
+    finally:
+        db.close()
+
+
+def update_video_task(
+    tenant_id: int,
+    task_id: int,
+    *,
+    title: Optional[str] = None,
+    product_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """更新生成历史的品名（任务标题），product_name 有值时同步更新，供详情弹窗改品名。
+
+    仅更新显式传入的字段，返回序列化后的任务详情；任务不存在返回空字典。
+    """
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        task = (
+            db.query(AIVideoTask)
+            .filter(
+                AIVideoTask.id == task_id,
+                AIVideoTask.tenant_id == tenant_id,
+                AIVideoTask.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not task:
+            return {}
+        if title is not None:
+            cleaned = title.strip()
+            if not cleaned:
+                raise ValueError("品名不能为空")
+            task.title = cleaned[:200]
+        if product_name is not None:
+            task.product_name = product_name.strip()[:200] or None
+        db.commit()
+        db.refresh(task)
+        return _serialize(task)
     finally:
         db.close()
 
