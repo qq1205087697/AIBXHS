@@ -763,73 +763,124 @@ const productAttributeLabelMap: Record<string, string> = {
   }
 
   // ===== 领星在线商品图片同步（后台任务：立即返回 + 轮询进度，不同产品可并行） =====
-  const [syncingLingxingId, setSyncingLingxingId] = useState<number | null>(null)
-  const [syncLingxingStage, setSyncLingxingStage] = useState('')
-  const handleSyncLingxingImages = async () => {
-    if (!detailModalProduct) return
-    const productId = detailModalProduct.id
-    setSyncingLingxingId(productId)
-    setSyncLingxingStage('启动中')
-    let pollTimer: ReturnType<typeof setTimeout> | null = null
-    const finishSync = () => {
-      if (pollTimer) clearTimeout(pollTimer)
-      setSyncingLingxingId((cur) => (cur === productId ? null : cur))
-    }
-    try {
-      const startRes = await productsApi.syncLingxingImages(productId)
-      const startData = startRes.data?.data
-      if (!startRes.data?.success) {
-        message.error(startRes.data?.message || '启动同步失败')
-        finishSync()
-        return
+  // 按产品记录同步状态，支持多产品同时同步、关闭弹窗再打开仍保持转圈
+  const [syncStates, setSyncStates] = useState<Record<number, { running: boolean; stage: string }>>({})
+  const syncPollingRef = useRef<Set<number>>(new Set())
+  const syncTimersRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({})
+
+  const patchSyncState = useCallback((productId: number, patch: Partial<{ running: boolean; stage: string }>) => {
+    setSyncStates((prev) => ({
+      ...prev,
+      [productId]: { ...(prev[productId] || { running: false, stage: '' }), ...patch },
+    }))
+  }, [])
+
+  // 轮询后台任务直到结束（同一产品只保留一条轮询链）
+  const startSyncPolling = useCallback((productId: number) => {
+    if (syncPollingRef.current.has(productId)) return
+    syncPollingRef.current.add(productId)
+
+    const stop = () => {
+      syncPollingRef.current.delete(productId)
+      if (syncTimersRef.current[productId]) {
+        clearTimeout(syncTimersRef.current[productId])
+        delete syncTimersRef.current[productId]
       }
-      if (startData?.started === false) {
-        // 同一产品已有任务在跑，直接接管轮询
-        message.info('该产品正在同步中，请等待当前任务完成')
-      }
-    } catch (e: any) {
-      message.error(e?.response?.data?.detail || '启动领星图片同步失败')
-      finishSync()
-      return
     }
-    // 轮询任务进度
-    const poll = async () => {
+
+    const tick = async () => {
+      delete syncTimersRef.current[productId]
       try {
         const res = await productsApi.syncLingxingImagesStatus(productId)
         const d = res.data?.data || {}
         if (d.running) {
-          setSyncLingxingStage(d.stage || '同步中')
-          pollTimer = setTimeout(poll, 2000)
+          patchSyncState(productId, { running: true, stage: d.stage || '同步中' })
+          syncTimersRef.current[productId] = setTimeout(tick, 2000)
           return
         }
+        // 任务已结束
+        stop()
+        patchSyncState(productId, { running: false, stage: '' })
         if (d.error) {
           message.error(`同步领星图片失败：${d.error}`)
-        } else if (d.result) {
-          const r = d.result
-          if (r.added > 0) {
-            const skipInfo = `跳过已存在 ${r.skipped_existing ?? 0} 张、视觉重复 ${r.skipped_duplicate ?? 0} 张`
-            message.success(`同步成功：新增 ${r.added} 张图片（${skipInfo}）`)
-          } else if (r.fetched > 0) {
-            message.info('领星在线商品图片均已存在，无新增')
-          } else {
-            message.warning('领星未返回在线商品图片（可能该商品未通过领星刊登）')
-          }
-          if (r.unmatched_stores?.length > 0) {
-            message.warning(`${r.unmatched_stores.length} 个店铺未匹配到领星店铺，已跳过`)
-          }
-          // 仍停留在该产品详情时刷新回显
-          const detail = await productsApi.getById(productId)
-          if (detail.data?.success && detail.data.data) {
-            setDetailModalProduct((cur) => (cur && cur.id === productId ? detail.data.data : cur))
-          }
+          return
+        }
+        const r = d.result
+        if (!r) return
+        if (r.added > 0) {
+          message.success(
+            `同步成功：新增 ${r.added} 张图片（跳过已存在 ${r.skipped_existing ?? 0} 张、视觉重复 ${r.skipped_duplicate ?? 0} 张）`
+          )
+        } else if (r.fetched > 0) {
+          message.info('领星在线商品图片均已存在，无新增')
+        } else {
+          message.warning('领星未返回在线商品图片（可能该商品未通过领星刊登）')
+        }
+        if (r.unmatched_stores?.length > 0) {
+          message.warning(`${r.unmatched_stores.length} 个店铺未匹配到领星店铺，已跳过`)
+        }
+        // 若仍停留在该产品详情，刷新回显
+        const detail = await productsApi.getById(productId)
+        if (detail.data?.success && detail.data.data) {
+          setDetailModalProduct((cur) => (cur && cur.id === productId ? detail.data.data : cur))
         }
       } catch {
-        message.error('查询同步进度失败')
-      } finally {
-        finishSync()
+        stop()
+        patchSyncState(productId, { running: false, stage: '' })
+        message.error('查询同步进度失败，请刷新页面确认结果')
       }
     }
-    pollTimer = setTimeout(poll, 1500)
+    syncTimersRef.current[productId] = setTimeout(tick, 1200)
+  }, [patchSyncState])
+
+  // 组件卸载时清理所有轮询定时器
+  useEffect(() => {
+    return () => {
+      Object.values(syncTimersRef.current).forEach((t) => clearTimeout(t))
+      syncTimersRef.current = {}
+      syncPollingRef.current.clear()
+    }
+  }, [])
+
+  // 打开详情时若后台仍有该产品的同步任务，自动恢复转圈状态
+  useEffect(() => {
+    const pid = detailModalProduct?.id
+    if (!pid || syncPollingRef.current.has(pid) || syncStates[pid]?.running) return
+    let cancelled = false
+    productsApi.syncLingxingImagesStatus(pid).then((res) => {
+      if (cancelled) return
+      const d = res.data?.data
+      if (d?.running) {
+        patchSyncState(pid, { running: true, stage: d.stage || '同步中' })
+        startSyncPolling(pid)
+      }
+    }).catch(() => { /* 后端未提供状态接口时静默忽略 */ })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailModalProduct?.id])
+
+  const handleSyncLingxingImages = async () => {
+    if (!detailModalProduct) return
+    const productId = detailModalProduct.id
+    if (syncStates[productId]?.running) return   // 防重复点击
+    // 立即置为同步中，给用户明确反馈（不必等接口返回）
+    patchSyncState(productId, { running: true, stage: '启动中' })
+    try {
+      const startRes = await productsApi.syncLingxingImages(productId)
+      const startData = startRes.data?.data
+      if (!startRes.data?.success) {
+        patchSyncState(productId, { running: false, stage: '' })
+        message.error(startRes.data?.message || '启动同步失败')
+        return
+      }
+      if (startData?.started === false) {
+        message.info('该产品正在同步中，请等待当前任务完成')
+      }
+      startSyncPolling(productId)
+    } catch (e: any) {
+      patchSyncState(productId, { running: false, stage: '' })
+      message.error(e?.response?.data?.detail || '启动领星图片同步失败（请确认后端服务已重启）')
+    }
   }
 
   // ===== 视频上传向导（勾选产品已有视频 → 勾选 AMAZON SKU → 写入飞书多维表） =====
@@ -3938,6 +3989,8 @@ const productAttributeLabelMap: Record<string, string> = {
                       const galleryImages = detailModalProduct.images?.length
                         ? detailModalProduct.images
                         : (detailModalProduct.main_image ? [detailModalProduct.main_image] : [])
+                      const syncState = syncStates[detailModalProduct.id]
+                      const isSyncing = !!syncState?.running
                       return galleryImages.length > 0 ? (
                         <Card
                           size="small"
@@ -3945,15 +3998,16 @@ const productAttributeLabelMap: Record<string, string> = {
                           extra={
                             <Button
                               size="small"
-                              icon={<SyncOutlined />}
-                              loading={syncingLingxingId === detailModalProduct.id}
+                              icon={<SyncOutlined spin={isSyncing} />}
+                              loading={isSyncing}
+                              disabled={isSyncing}
                               onClick={handleSyncLingxingImages}
-                              title={syncingLingxingId === detailModalProduct.id
-                                ? `同步中：${syncLingxingStage || '处理中'}（可同时打开其他产品同步）`
+                              title={isSyncing
+                                ? `同步中：${syncState?.stage || '处理中'}（可同时打开其他产品同步）`
                                 : '从领星同步在线商品主副图（自动跳过相同/相似图片）'}
                             >
-                              {syncingLingxingId === detailModalProduct.id
-                                ? `同步中(${syncLingxingStage || '处理中'})`
+                              {isSyncing
+                                ? `同步中${syncState?.stage ? `（${syncState.stage}）` : '…'}`
                                 : '同步领星图片'}
                             </Button>
                           }
@@ -3967,15 +4021,16 @@ const productAttributeLabelMap: Record<string, string> = {
                           extra={
                             <Button
                               size="small"
-                              icon={<SyncOutlined />}
-                              loading={syncingLingxingId === detailModalProduct.id}
+                              icon={<SyncOutlined spin={isSyncing} />}
+                              loading={isSyncing}
+                              disabled={isSyncing}
                               onClick={handleSyncLingxingImages}
-                              title={syncingLingxingId === detailModalProduct.id
-                                ? `同步中：${syncLingxingStage || '处理中'}（可同时打开其他产品同步）`
+                              title={isSyncing
+                                ? `同步中：${syncState?.stage || '处理中'}（可同时打开其他产品同步）`
                                 : '从领星同步在线商品主副图（自动跳过相同/相似图片）'}
                             >
-                              {syncingLingxingId === detailModalProduct.id
-                                ? `同步中(${syncLingxingStage || '处理中'})`
+                              {isSyncing
+                                ? `同步中${syncState?.stage ? `（${syncState.stage}）` : '…'}`
                                 : '同步领星图片'}
                             </Button>
                           }
