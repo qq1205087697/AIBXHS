@@ -165,6 +165,8 @@ def init_db():
         from models.ai_image_layout import AIImageLayout
         from models.video_binding_request import VideoBindingRequest
         from models.admin_robot_item import AdminRobotItem
+        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
+        from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
         from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
         from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
@@ -267,6 +269,46 @@ def init_db():
             conn.commit()
         
         print("数据库表结构创建成功")
+
+        # 通知机器人表新增 QQ 官方机器人字段
+        with engine.connect() as conn:
+            try:
+                conn.execute(text("ALTER TABLE notify_bots ADD COLUMN app_id VARCHAR(64) NULL COMMENT 'QQ官方机器人AppID'"))
+            except Exception:
+                pass  # 列已存在则忽略
+            try:
+                conn.execute(text("ALTER TABLE notify_bots ADD COLUMN extra JSON NULL COMMENT '扩展信息(QQ官方机器人msg缓存等)'"))
+            except Exception:
+                pass
+            conn.commit()
+
+        # 通知模板新增各群独立内容字段
+        with engine.connect() as conn:
+            try:
+                conn.execute(text("ALTER TABLE notify_templates ADD COLUMN overrides JSON NULL COMMENT '各群独立内容 {bot_id:{enabled,content}}'"))
+                conn.commit()
+            except Exception:
+                pass
+
+        # 汇报表新增飞书汇报风格字段
+        with engine.connect() as conn:
+            for ddl in [
+                "ALTER TABLE perf_month_reports ADD COLUMN rtype VARCHAR(10) NULL DEFAULT '月报' COMMENT '类型：日报/周报/月报'",
+                "ALTER TABLE perf_month_reports ADD COLUMN title VARCHAR(200) NULL COMMENT '汇报标题'",
+                "ALTER TABLE perf_month_reports ADD COLUMN sections JSON NULL COMMENT '结构化章节'",
+                "ALTER TABLE perf_month_reports ADD COLUMN status VARCHAR(10) NULL DEFAULT '已提交' COMMENT '状态：草稿/已提交'",
+                "ALTER TABLE perf_report_types ADD COLUMN sections JSON NULL COMMENT '填写章节模板'",
+                "ALTER TABLE perf_report_types ADD COLUMN allow_attachment TINYINT NULL DEFAULT 0 COMMENT '是否启用附件栏'",
+                "ALTER TABLE perf_report_types ADD COLUMN rich_text TINYINT NULL DEFAULT 0 COMMENT '章节使用富文本编辑'",
+                "ALTER TABLE perf_report_types ADD COLUMN due_day INT NULL COMMENT '每月提交截止日'",
+                "ALTER TABLE perf_month_reports ADD COLUMN attachments JSON NULL COMMENT '附件列表'",
+                "ALTER TABLE perf_month_reports ADD COLUMN comments JSON NULL COMMENT '评论列表'",
+            ]:
+                try:
+                    conn.execute(text(ddl))
+                except Exception:
+                    pass
+            conn.commit()
 
         # 权限种子自查：AI 生图接口全部依赖 ai_image:use（由 migrations/add_ai_image_permission.py 写入）。
         # 这里只做只读检查 + 告警，不自动授权，避免动到既有权限矩阵。

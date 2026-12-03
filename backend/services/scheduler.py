@@ -300,6 +300,18 @@ def init_scheduler():
         replace_existing=True
     )
 
+    # 通知中心：休假日期节点前一天 09:00 自动发送群机器人
+    from routers.notify_bot import notify_holiday_auto_send_job
+    scheduler.add_job(
+        notify_holiday_auto_send_job,
+        trigger="cron",
+        hour=9,
+        minute=0,
+        id="notify_holiday_auto_send",
+        name="休假通知前一天自动发送",
+        replace_existing=True
+    )
+
     scheduler.start()
     logger.info("定时任务调度器已启动")
 

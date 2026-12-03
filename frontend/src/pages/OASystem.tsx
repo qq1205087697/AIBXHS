@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Alert,
@@ -24,29 +24,35 @@ import {
   Tabs,
   Tag,
   Typography,
+  Tooltip,
   Upload,
   ConfigProvider,
   message,
 } from "antd";
+import zhCN from "antd/locale/zh_CN";
 import {
   BarChart3,
+  Bell,
   Building2,
   ClipboardList,
   Download,
   Eye,
+  ChevronDown,
   FileText,
   Home,
   LayoutGrid,
   LogOut,
   PartyPopper,
   Plus,
+  Search,
   Trash2,
   Upload as UploadIcon,
   Users,
 } from "lucide-react";
 import dayjs, { Dayjs } from "dayjs";
+import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
-import { adminRobotApi, candidateApi, departmentsApi, oaApi, socialPriceApi, socialSecurityApi } from "../api";
+import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notifyApi, oaApi, perfApi, socialPriceApi, socialSecurityApi } from "../api";
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -165,29 +171,89 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   const [otPending, setOtPending] = useState<any[]>([]);
   const [pendingReimb, setPendingReimb] = useState<any[]>([]);
   const [pendingHiring, setPendingHiring] = useState<any[]>([]);
+  const [pendingOuting, setPendingOuting] = useState<any[]>([]);
   const [hiringNotices, setHiringNotices] = useState<any[]>([]);
 
   const loadPending = useCallback(async () => {
     if (!isAdmin) return;
     const safe = <T,>(p: Promise<any>, pick: (r: any) => T[], fallback: T[]) =>
       p.then((r: any) => pick(r)).catch(() => fallback);
-    const [leaves, ots, reimbs, hiring, notices] = await Promise.all([
+    const [leaves, ots, reimbs, hiring, notices, outings] = await Promise.all([
       safe(oaApi.listLeaves("all"), (r) => (r?.data?.data || r?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listOvertimes("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listReimbursements("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listHiringRequests("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.hiringNotices(), (r) => r?.data?.data || [], []),
+      safe(adminRobotApi.getTree(), (r) => {
+        const cat = (r?.data?.data?.categories || []).find((c: any) => c.category === "外出");
+        return Object.values(cat?.groups || {}).flatMap((g: any) => (g.items || []).map((x: any) => ({ ...x, group: g.group }))).filter((x: any) => outingStatusOf(x) === "待审批");
+      }, []),
     ]);
     setPendingLeaves(leaves);
     setOtPending(ots);
     setPendingReimb(reimbs);
     setPendingHiring(hiring);
+    setPendingOuting(outings);
     setHiringNotices(notices);
   }, [isAdmin]);
   useEffect(() => { loadPending(); }, [loadPending]);
 
+  // 待处理事务：汇报提交提醒（管理员设置的截止日前 5 个工作日开始显示，按新到旧排序）
+  const [todoItems, setTodoItems] = useState<{ id: string; title: string; desc: string; overdue: boolean; done?: boolean; dueMs: number; onClick?: () => void }[]>([]);
+  useEffect(() => {
+    (async () => {
+      try {
+        const [tr, mr]: any[] = await Promise.all([
+          perfApi.reportTypes().catch(() => null),
+          perfApi.my(curMonth).catch(() => null),
+        ]);
+        const types: any[] = tr?.data?.data || [];
+        const myRaw = mr?.data?.data;
+        const myReports: any[] = Array.isArray(myRaw) ? myRaw : myRaw?.reports || [];
+        const submitted = new Set(myReports.filter((r: any) => r.status !== "草稿").map((r: any) => r.rtype));
+        const items = types
+          .filter((t: any) => t.enabled && t.due_day)
+          .map((t: any) => {
+            const dd = Math.min(t.due_day, today.daysInMonth());
+            const due = today.date(dd);
+            // 截止日往前推 5 个工作日（跳过周六日）作为提醒起点
+            let s = due.subtract(1, "day");
+            let c = 0;
+            while (c < 5) {
+              const dow = s.day();
+              if (dow !== 0 && dow !== 6) c++;
+              if (c < 5) s = s.subtract(1, "day");
+            }
+            if (today.isBefore(s, "day")) return null;
+            const overdue = today.isAfter(due, "day");
+            const done = !overdue && submitted.has(t.name);
+            const diffDays = Math.abs(today.diff(due, "day"));
+            return {
+              id: `report-${t.id}`,
+              title: done ? `${t.name}已提交` : overdue ? `${t.name}已逾期未提交` : `${t.name}待提交`,
+              desc: done
+                ? `截止 ${due.format("M月D日")}，本月汇报已完成`
+                : overdue
+                  ? `截止 ${due.format("M月D日")}，已逾期 ${diffDays} 天，请尽快提交`
+                  : `截止 ${due.format("M月D日")}，还剩 ${diffDays || "不足 1"} 天（${s.format("M月D日")}起提醒）`,
+              overdue,
+              done,
+              dueMs: due.valueOf(),
+              onClick: () => onNavigate("sub:perf-report"),
+            };
+          })
+          .filter(Boolean) as typeof todoItems;
+        // 排序：新到旧（截止日近的在前）
+        items.sort((a, b) => b.dueMs - a.dueMs);
+        setTodoItems(items);
+      } catch {
+        setTodoItems([]);
+      }
+    })();
+  }, [curMonth, onNavigate]);
+
   const approveGeneric = async (
-    kind: "leave" | "ot" | "rb" | "hr",
+    kind: "leave" | "ot" | "rb" | "hr" | "outing",
     id: number,
     status: "已通过" | "已驳回",
   ) => {
@@ -197,6 +263,13 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     if (kind === "ot") await oaApi.reviewOvertime(id, { status, approve_note: note });
     if (kind === "rb") await oaApi.reviewReimbursement(id, { status, approve_note: note });
     if (kind === "hr") await oaApi.reviewHiringRequest(id, { status, approve_note: note });
+    if (kind === "outing") {
+      const it = pendingOuting.find((x) => x.id === id);
+      const base = String(it?.note || "").replace(/【状态[：:][^】]*】/, "").replace(/；?审批意见：.*$/, "");
+      const approval = status === "已通过" && !note ? "" : `审批意见：${note || "不批准"}`;
+      const newNote = [base, approval].filter(Boolean).join("；") + `【状态:${status}】`;
+      await adminRobotApi.updateItem(id, { note: newNote });
+    }
     message.success(status === "已通过" ? "已通过该申请" : "已驳回该申请");
     loadPending();
   };
@@ -206,6 +279,38 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
   return (
     <Spin spinning={loading}>
+      {todoItems.length > 0 && (
+        <Card
+          size="small"
+          style={{ marginBottom: 12 }}
+          title={
+            <Space size={6}>
+              <Bell size={14} />
+              <span>待处理事务</span>
+            </Space>
+          }
+          extra={<Tag color={todoItems.some((it) => it.overdue) ? "red" : todoItems.every((it) => it.done) ? "green" : "orange"}>{todoItems.length} 项</Tag>}
+        >
+          <div style={{ display: "grid", gap: 8 }}>
+            {todoItems.map((it) => (
+              <div
+                key={it.id}
+                onClick={it.onClick}
+                style={{
+                  cursor: "pointer",
+                  background: it.overdue ? "#fff1f0" : it.done ? "#f6ffed" : "#fffbe6",
+                  border: `1px solid ${it.overdue ? "#ffa39e" : it.done ? "#b7eb8f" : "#ffd591"}`,
+                  borderRadius: 8,
+                  padding: "8px 12px",
+                }}
+              >
+                <Text strong style={{ fontSize: 13, color: it.overdue ? "#cf1322" : it.done ? "#389e0d" : "#d46b08" }}>{it.title}</Text>
+                <div><Text type="secondary" style={{ fontSize: 12 }}>{it.desc}</Text></div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
       {priceChanges.length > 0 && (
         <Card
           size="small"
@@ -280,7 +385,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           title={
             <Space wrap>
               <span style={{ fontWeight: 600 }}>集中审批中心</span>
-              <Badge count={pendingLeaves.length + otPending.length + pendingReimb.length + pendingHiring.length} color="#faad14" overflowCount={99} />
+              <Badge count={pendingLeaves.length + otPending.length + pendingReimb.length + pendingHiring.length + pendingOuting.length} color="#faad14" overflowCount={99} />
             </Space>
           }
         >
@@ -290,6 +395,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               { key: "ot" as const, title: "加班申请", list: otPending, nav: "sub:ap-overtime" },
               { key: "rb" as const, title: "报销申请", list: pendingReimb, nav: "sub:ap-expense" },
               { key: "hr" as const, title: "岗位招新申请", list: pendingHiring, nav: "sub:ap-hiring" },
+              { key: "outing" as const, title: "外出申请", list: pendingOuting, nav: "sub:ap-outing" },
             ].map((g) => (
               <div key={g.key} style={{ border: "1px solid #f0f0f0", borderRadius: 8, padding: "8px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
@@ -297,14 +403,18 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                   <a onClick={() => onNavigate(g.nav)}>去处理</a>
                 </div>
                 {g.list.length === 0 && <Text type="secondary" style={{ fontSize: 12 }}>暂无待审批</Text>}
-                {g.list.slice(0, 3).map((it: any) => (
+                {g.list.slice(0, 3).map((it: any) => {
+                  const on = g.key === "outing" ? parseOutingNote(it.note) : null;
+                  const st = g.key === "outing" ? outingStatusOf(it) : null;
+                  return (
                   <div key={it.id} style={{ padding: "6px 0", borderTop: "1px solid #f5f5f5" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
                       <Text style={{ fontSize: 13 }}>
-                        <b>{it.username || it.applicant || it.name || "—"}</b>
-                        {it.leave_type ? ` · ${it.leave_type}` : it.category ? ` · ${it.category}` : it.position_name ? ` · ${it.position_name}` : ""}
+                        <b>{it.username || it.applicant || it.name || it.assignee || "—"}</b>
+                        {g.key === "outing" && it.group ? ` · ${it.group}` : it.leave_type ? ` · ${it.leave_type}` : it.category ? ` · ${it.category}` : it.position_name ? ` · ${it.position_name}` : ""}
                         {it.duration != null ? ` · ${it.duration}${it.unit || ""}` : ""}
                         {it.amount != null ? ` · ¥${it.amount}` : ""}
+                        {g.key === "outing" && <Tag style={{ marginLeft: 6 }} color={st === "已通过" ? "green" : st === "已驳回" ? "red" : "orange"}>{st}</Tag>}
                       </Text>
                       <Space size={4}>
                         {g.key === "rb" && Array.isArray(it.details) && it.details.length > 0 && (
@@ -314,13 +424,22 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                         <Button size="small" danger onClick={() => approveGeneric(g.key, it.id, "已驳回")}>驳回</Button>
                       </Space>
                     </div>
-                    {(it.reason || it.note || it.requirement) && (
+                    {on && (
+                      <div style={{ fontSize: 12, color: "#8c8c8c", marginTop: 2, lineHeight: 1.9 }}>
+                        <div>事由：{it.title}</div>
+                        {on.time && <div>时间：{on.time[1]} ~ {on.time[2]}</div>}
+                        {on.addr && <div>地址：{on.addr[1]}</div>}
+                        {on.att && <div>附件：{on.att[1]}</div>}
+                      </div>
+                    )}
+                    {!on && (it.reason || it.note || it.requirement) && (
                       <div style={{ fontSize: 12, color: "#8c8c8c", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {it.reason || it.note || it.requirement}
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             ))}
           </div>
@@ -332,7 +451,12 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
         title={rbDetail ? `费用明细（${rbDetail.username || "—"}｜${rbDetail.type}｜合计 ¥${Number(rbDetail.total || 0).toFixed(2)}）` : "费用明细"}
         open={!!rbDetail}
         onCancel={() => setRbDetail(null)}
-        footer={[<Button key="ok" type="primary" onClick={() => setRbDetail(null)}>知道了</Button>]}
+        footer={[
+          Array.isArray(rbDetail?.details) && rbDetail.details.length > 0 && (
+            <Button key="dl" icon={<Download size={14} />} onClick={() => downloadReimbCsv(rbDetail)}>下载明细</Button>
+          ),
+          <Button key="ok" type="primary" onClick={() => setRbDetail(null)}>知道了</Button>,
+        ].filter(Boolean)}
         width={620}
       >
         {rbDetail && (
@@ -1614,10 +1738,13 @@ function LeaveModule() {
 
 function SocialSecurityModule() {
   const [month, setMonth] = useState<Dayjs>(dayjs());
+  const [ssPage, setSsPage] = useState(1);
+  const [ssPageSize, setSsPageSize] = useState(20);
   const [staff, setStaff] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingAll, setSavingAll] = useState(false);
+  const [inheritedFrom, setInheritedFrom] = useState<string>(""); // 当前月沿用数据来源月份
   const { user } = useAuth();
   const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
 
@@ -1640,6 +1767,7 @@ function SocialSecurityModule() {
 
   const load = useCallback(async (m: Dayjs) => {
     setLoading(true);
+    setSsPage(1);
     try {
       const key = m.format("YYYY-MM");
       const [usersRes, recRes] = await Promise.all([
@@ -1649,7 +1777,19 @@ function SocialSecurityModule() {
       const users = (usersRes?.data?.data || []).filter(
         (u: any) => u.status === undefined || u.status === null || u.status === "active",
       );
-      const recList = pickList(recRes);
+      const recList0 = pickList(recRes);
+      // 当前月无记录时自动沿用最近历史月份数据（向前找最多 12 个月），保存后写入本月
+      let recList = recList0;
+      let inheritedMonth = "";
+      if (!recList.length) {
+        for (let i = 1; i <= 12; i++) {
+          const ym = m.subtract(i, "month").format("YYYY-MM");
+          const r2: any = await socialSecurityApi.list(ym);
+          const list2 = pickList(r2);
+          if (list2.length) { recList = list2; inheritedMonth = ym; break; }
+        }
+      }
+      setInheritedFrom(inheritedMonth);
       const recMap: Record<string, any> = {};
       for (const r of recList) recMap[r.username] = r;
       // 名单 = 系统全员；已有当月记录的回填，新人生成空行
@@ -1696,8 +1836,8 @@ function SocialSecurityModule() {
   const stats = useMemo(() => {
     const ss = staff.filter((r) => isPaid(r.social_status));
     const hf = staff.filter((r) => isPaid(r.fund_status));
-    const ssSum = ss.reduce((s, r) => s + (Number(r.social_amount) || 0), 0);
-    const hfSum = hf.reduce((s, r) => s + (Number(r.fund_amount) || 0), 0);
+    const ssSum = ss.reduce((s, r) => s + (Number(r.social_unit_amount) || 0) + (Number(r.social_person_amount) || 0), 0);
+    const hfSum = hf.reduce((s, r) => s + (Number(r.fund_unit_amount) || 0) + (Number(r.fund_person_amount) || 0), 0);
     // 单位/个人按手动填写的金额合计
     const unitSum = staff.reduce(
       (s, r) => s + (isPaid(r.social_status) ? Number(r.social_unit_amount) || 0 : 0) + (isPaid(r.fund_status) ? Number(r.fund_unit_amount) || 0 : 0),
@@ -1733,11 +1873,11 @@ function SocialSecurityModule() {
         department: r.department,
         company: r.company || null,
         social_tier: r.social_tier || null,
-        social_amount: r.social_amount,
+        social_amount: (Number(r.social_unit_amount) || 0) + (Number(r.social_person_amount) || 0),
         social_unit_amount: r.social_unit_amount,
         social_person_amount: r.social_person_amount,
         social_status: r.social_status,
-        fund_amount: r.fund_amount,
+        fund_amount: (Number(r.fund_unit_amount) || 0) + (Number(r.fund_person_amount) || 0),
         fund_unit_amount: r.fund_unit_amount,
         fund_person_amount: r.fund_person_amount,
         fund_status: r.fund_status,
@@ -1775,11 +1915,14 @@ function SocialSecurityModule() {
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16, flexWrap: "wrap" }}>
         <DatePicker picker="month" value={month} onChange={(v) => v && setMonth(v)} allowClear={false} />
         <Text type="secondary" style={{ fontSize: 12 }}>
-          名单来自系统组织管理全员；社保/公积金金额（单位、个人、合计）全部手动填写，保存后形成记录，金额变动将生成明细通知到工作台。
+          名单来自系统组织管理全员；本月无记录时自动沿用最近有数据月份的明细，修改后点「保存数据」即写入本月，之后月份继续沿用。
         </Text>
+        {inheritedFrom && (
+          <Tag color="orange">当前月暂无记录，沿用 {inheritedFrom} 数据；保存后写入本月</Tag>
+        )}
         <div style={{ flex: 1 }} />
         <Button onClick={exportCsv} icon={<Download size={14} />}>导出明细</Button>
-        <Button onClick={() => save(false)} loading={saving} disabled={!isAdmin}>保存当月明细</Button>
+        <Button type="primary" onClick={() => save(false)} loading={saving} disabled={!isAdmin}>保存数据</Button>
         <Button type="primary" onClick={() => save(true)} loading={savingAll} disabled={!isAdmin}>生成全员明细并保存</Button>
       </div>
 
@@ -1802,7 +1945,17 @@ function SocialSecurityModule() {
           rowKey="username"
           size="small"
           dataSource={staff}
-          pagination={{ pageSize: 15 }}
+          pagination={{
+            current: ssPage,
+            pageSize: ssPageSize,
+            pageSizeOptions: [20, 50, 100],
+            showSizeChanger: true,
+            showTotal: (t) => `共 ${t} 人`,
+            onChange: (p, ps) => {
+              setSsPage(ps !== ssPageSize ? 1 : p);
+              setSsPageSize(ps);
+            },
+          }}
           columns={[
             { title: "姓名", dataIndex: "name", width: 100, render: (v) => <Text strong>{v}</Text> },
             { title: "部门", dataIndex: "department", width: 130, ellipsis: true, render: (v) => v || "未分配" },
@@ -1884,22 +2037,13 @@ function SocialSecurityModule() {
                     ),
                 },
                 {
-                  title: "合计",
-                  dataIndex: "social_amount",
+                  title: "合计（自动）",
+                  key: "social_sum",
                   width: 110,
-                  render: (v, r) =>
-                    isAdmin ? (
-                      <InputNumber
-                        size="small"
-                        style={{ width: 100 }}
-                        min={0}
-                        value={v ?? undefined}
-                        placeholder="0"
-                        onChange={(val) => updateRow(r.username, { social_amount: val })}
-                      />
-                    ) : (
-                      v ?? "—"
-                    ),
+                  render: (_, r) => {
+                    const sum = (Number(r.social_unit_amount) || 0) + (Number(r.social_person_amount) || 0);
+                    return sum > 0 ? <Text strong>{sum.toFixed(2)}</Text> : <Text type="secondary">—</Text>;
+                  },
                 },
               ],
             },
@@ -1969,22 +2113,13 @@ function SocialSecurityModule() {
                     ),
                 },
                 {
-                  title: "合计",
-                  dataIndex: "fund_amount",
+                  title: "合计（自动）",
+                  key: "fund_sum",
                   width: 110,
-                  render: (v, r) =>
-                    isAdmin ? (
-                      <InputNumber
-                        size="small"
-                        style={{ width: 100 }}
-                        min={0}
-                        value={v ?? undefined}
-                        placeholder="0"
-                        onChange={(val) => updateRow(r.username, { fund_amount: val })}
-                      />
-                    ) : (
-                      v ?? "—"
-                    ),
+                  render: (_, r) => {
+                    const sum = (Number(r.fund_unit_amount) || 0) + (Number(r.fund_person_amount) || 0);
+                    return sum > 0 ? <Text strong>{sum.toFixed(2)}</Text> : <Text type="secondary">—</Text>;
+                  },
                 },
               ],
             },
@@ -2081,7 +2216,8 @@ function StaffModule() {
       email: (user as any)?.email,
       role: (user as any)?.role,
       department_names: (user as any)?.department_names,
-      status: (user as any)?.status,
+      // /auth/me 不返回 status 字段，能登录即视为在职
+      status: (user as any)?.status || "active",
     }),
     [user],
   );
@@ -2458,6 +2594,30 @@ function OvertimeModule() {
 
 // ==================== 报销申请 ====================
 
+/** 下载报销费用明细为 CSV（含申请人/类型/合计头部 + 逐条明细） */
+function downloadReimbCsv(r: any) {
+  const rows: (string | number)[][] = [
+    ["申请人", r.username || "—"],
+    ["报销类型", r.type || "—"],
+    ["合计金额（元）", Number(r.total || 0).toFixed(2)],
+    ["报销事由", r.reason || "—"],
+    ["状态", r.status || "—"],
+    [],
+    ["日期", "内容", "金额（元）"],
+  ];
+  const details = Array.isArray(r.details) ? r.details : [];
+  details.forEach((d: any) => rows.push([d.date || "—", String(d.content || d.name || "—"), Number(d.amount || 0).toFixed(2)]));
+  const csv = "\uFEFF" + rows.map((line) => line.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `报销明细_${r.username || "未知"}_${r.id || dayjs().format("YYYYMMDD-HHmmss")}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+  message.success("明细已下载（CSV，可直接用 Excel 打开）");
+}
+
 /** 报销费用明细展开展示（含下午茶推送的账目明细） */
 function ReimbDetails({ details }: { details?: any }) {
   if (!Array.isArray(details) || details.length === 0) return null;
@@ -2479,6 +2639,7 @@ function ReimbursementModule() {
   const [mine, setMine] = useState<any[]>([]);
   const [all, setAll] = useState<any[]>([]);
   const [editItem, setEditItem] = useState<any>(null);
+  const [viewItem, setViewItem] = useState<any>(null);
   const { user } = useAuth();
   const isAdmin = user?.role === "admin" || user?.role === "administrator";
 
@@ -2562,10 +2723,16 @@ function ReimbursementModule() {
             { title: "状态", dataIndex: "status", width: 90, render: (s: string) => statusTag(s) },
             { title: "备注", dataIndex: "approve_note", ellipsis: true },
             {
-              title: "操作", width: 90,
-              render: (_: any, it: any) => it.status === "待审批" ? (
-                <a onClick={() => setEditItem(it)}>编辑</a>
-              ) : null,
+              title: "操作", width: 200,
+              render: (_: any, it: any) => (
+                <Space size={4}>
+                  <Button size="small" onClick={() => setViewItem(it)}>明细</Button>
+                  {Array.isArray(it.details) && it.details.length > 0 && (
+                    <Button size="small" icon={<Download size={13} />} onClick={() => downloadReimbCsv(it)}>下载明细</Button>
+                  )}
+                  {it.status === "待审批" && <Button size="small" type="dashed" onClick={() => setEditItem(it)}>编辑</Button>}
+                </Space>
+              ),
             },
           ]}
         />
@@ -2588,13 +2755,21 @@ function ReimbursementModule() {
               { title: "事由", dataIndex: "reason", ellipsis: true },
               { title: "状态", dataIndex: "status", width: 90, render: (s: string) => statusTag(s) },
               {
-                title: "操作", width: 130,
-                render: (_: any, it: any) => it.status === "待审批" ? (
+                title: "操作", width: 230,
+                render: (_: any, it: any) => (
                   <Space size={4}>
-                    <Button size="small" type="primary" onClick={() => review(it.id, "已通过")}>通过</Button>
-                    <Button size="small" danger onClick={() => review(it.id, "已驳回")}>驳回</Button>
+                    <Button size="small" onClick={() => setViewItem(it)}>明细</Button>
+                    {Array.isArray(it.details) && it.details.length > 0 && (
+                      <Button size="small" icon={<Download size={13} />} onClick={() => downloadReimbCsv(it)}>下载明细</Button>
+                    )}
+                    {it.status === "待审批" && (
+                      <>
+                        <Button size="small" type="primary" onClick={() => review(it.id, "已通过")}>通过</Button>
+                        <Button size="small" danger onClick={() => review(it.id, "已驳回")}>驳回</Button>
+                      </>
+                    )}
                   </Space>
-                ) : <Text type="secondary" style={{ fontSize: 12 }}>{it.approve_note || "—"}</Text>,
+                ),
               },
             ]}
           />
@@ -2621,6 +2796,31 @@ function ReimbursementModule() {
               <Text type="secondary" style={{ fontSize: 12 }}>金额总额</Text>
               <InputNumber value={editItem.total} onChange={(v) => setEditItem({ ...editItem, total: v ?? 0 })} style={{ width: "100%", marginTop: 4 }} />
             </div>
+          </div>
+        )}
+      </Modal>
+      {/* 费用明细查看弹窗（我的/全部报销申请共用） */}
+      <Modal
+        title={viewItem ? `费用明细（${viewItem.username || "我"}｜${viewItem.type}｜合计 ¥${Number(viewItem.total || 0).toFixed(2)}）` : "费用明细"}
+        open={!!viewItem}
+        onCancel={() => setViewItem(null)}
+        footer={[
+          Array.isArray(viewItem?.details) && viewItem.details.length > 0 && (
+            <Button key="dl" icon={<Download size={14} />} onClick={() => downloadReimbCsv(viewItem)}>下载明细</Button>
+          ),
+          <Button key="ok" type="primary" onClick={() => setViewItem(null)}>知道了</Button>,
+        ].filter(Boolean)}
+      >
+        {viewItem && (
+          <div style={{ lineHeight: 2 }}>
+            <div><Text type="secondary">事由：</Text>{viewItem.reason || "—"}</div>
+            <ReimbDetails details={viewItem.details} />
+            {viewItem.attachment_name && (
+              <div style={{ marginTop: 8 }}>
+                <Text type="secondary">附件：</Text>
+                <a href={viewItem.attachment_url} target="_blank" rel="noreferrer">{viewItem.attachment_name}</a>
+              </div>
+            )}
           </div>
         )}
       </Modal>
@@ -2793,6 +2993,103 @@ const TEA_FALLBACK: Record<string, { name: string; price: number; description?: 
 // 通用规格选项（抓包数据未入库规格字段，先用通用选项兜底；菜单项若带 specs 字段则优先使用）
 const TEA_SWEETNESS = ["正常糖", "九分糖", "七分糖", "五分糖", "三分糖", "无糖"];
 const TEA_ICE = ["正常冰", "少冰", "去冰", "常温", "热饮"];
+const TEA_SIZES = ["标准", "中杯", "大杯", "超大杯", "特大杯"];
+/** 从商品名中解析杯型（如 流心芝士拿铁(超大杯) → 流心芝士拿铁 + 超大杯） */
+function parseSize(name: string): { base: string; size: string } {
+  const m = name.match(/^(.+?)[（(](特大杯|超大杯|大杯|中杯|小杯)[）)]$/);
+  return m ? { base: m[1].trim(), size: m[2] } : { base: name, size: "标准" };
+}
+
+/** 清洗 HTML 描述文本 */
+function cleanHtmlDesc(html: any): string {
+  if (typeof html !== "string") return "";
+  const txt = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return txt.split("*杯型")[0].split("*金奖茶")[0].replace(/[，。、\s]+$/, "").slice(0, 60);
+}
+
+/** 价格规范化：分单位自动转元（奶茶价格合理区间 3-60 元） */
+function normalizePrice(v: any): number | null {
+  const n = Number(v);
+  if (!n || isNaN(n) || n <= 0) return null;
+  const yuan = n > 200 ? n / 100 : n;
+  return yuan >= 3 && yuan <= 60 ? Math.round(yuan * 10) / 10 : null;
+}
+
+/** 智能 JSON 解析：兼容各品牌字段名（奈雪 itemName/discountPrice 等），返回 {items} 或 {error} */
+function parseItemsFromJsonSmart(raw: string): { items?: { name: string; price: number; description?: string }[]; error?: string } {
+  let text = raw.trim();
+  // 粘贴内容常带前后缀文本/日志，截取首个 { 到最后一个 } 之间的 JSON 主体
+  const s = text.indexOf("{");
+  const e = text.lastIndexOf("}");
+  if (s === -1 || e === -1 || e <= s) return { error: "未找到 JSON 内容（需包含 { } 结构），请粘贴接口的完整响应体" };
+  text = text.slice(s, e + 1);
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    // 兼容多个 JSON 对象拼接粘贴（如连续多款单品详情），逐对象拆分解析
+    const chunks: string[] = [];
+    let depth = 0, start = -1, inStr = false, esc = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; continue; }
+      if (c === '"') { inStr = true; continue; }
+      if (c === "{") { if (depth === 0) start = i; depth++; }
+      else if (c === "}") { depth--; if (depth === 0 && start >= 0) { chunks.push(text.slice(start, i + 1)); start = -1; } }
+    }
+    const parsed = chunks.map((c) => { try { return JSON.parse(c); } catch { return null; } }).filter(Boolean);
+    if (parsed.length === 0) return { error: "JSON 解析失败：内容可能被截断或为加密响应（密文无法解析），请换明文响应" };
+    data = parsed;
+  }
+  const items: { name: string; price: number; description?: string }[] = [];
+  const seen = new Set<string>();
+  let foundName = 0, foundPrice = 0;
+  const walk = (obj: any, parent?: any) => {
+    if (!obj || typeof obj !== "object") return;
+    if (Array.isArray(obj)) { obj.forEach((v) => walk(v, parent)); return; }
+    const name = obj.productName || obj.product_name_cn || obj.goods_name || obj.itemName || obj.name || obj.productName2 || obj.goodsName || obj.spuName || obj.title;
+    if (typeof name === "string" && name.trim()) foundName++;
+    let rawPrice = obj.money ?? obj.productPrice ?? obj.price ?? obj.discountPrice ?? obj.salePrice ?? obj.sellPrice ?? obj.originalPrice
+      ?? obj.membershipPrice ?? obj.activityPrice ?? obj.showPriceLow ?? obj.minPrice;
+    // 一点点结构：价格在 goods_sku 数组（当前对象或其父级）
+    const skuArr = Array.isArray(obj.goods_sku) ? obj.goods_sku : (name != null && Array.isArray(parent?.goods_sku) ? parent.goods_sku : null);
+    if (rawPrice == null && skuArr && skuArr.length > 0) {
+      const prices = skuArr.map((s: any) => normalizePrice(s?.price ?? s?.special_price)).filter(Boolean) as number[];
+      if (prices.length > 0) rawPrice = Math.min(...prices);
+    }
+    if (rawPrice != null) foundPrice++;
+    const price = normalizePrice(rawPrice);
+    if (typeof name === "string" && name.trim() && price && !seen.has(name.trim())) {
+      seen.add(name.trim());
+      const desc = cleanHtmlDesc(obj.itemDesc || obj.description || obj.desc || obj.describe || obj.productDesc) || (typeof obj.brief === "string" ? obj.brief : "");
+      items.push({ name: name.trim(), price, description: desc });
+    }
+    Object.values(obj).forEach((v) => { if (v && typeof v === "object") walk(v, obj); });
+  };
+  walk(data);
+  if (items.length === 0) {
+    return { error: `解析出 0 款商品（识别到 ${foundName} 个名称字段、${foundPrice} 个价格字段）。常见原因：\n1. 响应是加密密文（如古茗）——请换其他数据源\n2. 粘贴内容不含商品名+价格结构\n3. 页面登录态/门店信息缺失的空响应` };
+  }
+  return { items };
+}
+
+/** 从网页文本（阅读代理输出的 Markdown）解析菜单条目 */
+function parseMenuFromText(text: string): { name: string; price: number; description?: string }[] {
+  const items: { name: string; price: number }[] = [];
+  const seen = new Set<string>();
+  for (const line of text.split(/\n+/)) {
+    // 形如 "霸气橙子 ... ¥19" / "| 霸气橙子 | 19 |" / "霸气橙子 19元"
+    const m = line.match(/[|：:\s]*([\u4e00-\u9fa5A-Za-z0-9·（）()·\+]{2,20})[\s|：:]+(?:¥|￥|RMB|价格[:：]?)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*元?[\s|,，)]*(?:$)/);
+    if (!m) continue;
+    const name = m[1].trim();
+    const price = Number(m[2]);
+    if (price >= 3 && price <= 60 && !seen.has(name) && !/^(价格|菜单|商品|共|合计|元|¥|￥)$/.test(name)) {
+      seen.add(name);
+      items.push({ name, price });
+    }
+  }
+  return items.slice(0, 100);
+}
 
 function TeaModule() {
   const [menus, setMenus] = useState<{ menus: Record<string, any[]>; sources: Record<string, string> }>({ menus: {}, sources: {} });
@@ -2810,6 +3107,28 @@ function TeaModule() {
   const [importBrand, setImportBrand] = useState("");
   const [importLoading, setImportLoading] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
+  const [orderNote, setOrderNote] = useState("");
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customItem, setCustomItem] = useState({ name: "", price: "", desc: "" });
+
+  /** 调用系统 AI 从任意内容（响应 JSON/网页文本/菜单截图文字）提取商品清单 */
+  const aiExtractItems = async (raw: string): Promise<{ name: string; price: number; description?: string }[]> => {
+    const prompt = `你是奶茶菜单数据提取助手。从下面的内容（可能是接口响应JSON、网页文本或商品列表）中提取所有商品，只输出严格 JSON 数组，禁止输出任何其他文字或解释：
+[{"name":"商品名","price":单价数字（元，如 15.5）,"description":"一句话描述（可选）"}]
+要求：去重；价格合理区间 3-60 元；无法确定价格的商品跳过。若内容被截断，请提取截断前可见的完整商品。内容：
+${raw.slice(0, 30000)}`;
+    const r: any = await chatApi.sendMessage(prompt, undefined, "review");
+    const d = r?.data?.data ?? r?.data;
+    const reply = typeof d === "string" ? d : d?.reply || d?.message || d?.content || JSON.stringify(d);
+    const m = String(reply).match(/\[[\s\S]*\]/);
+    if (!m) throw new Error("AI 未返回有效商品数组");
+    const arr = JSON.parse(m[0]);
+    const items = (Array.isArray(arr) ? arr : [])
+      .filter((x: any) => x && typeof x.name === "string" && Number(x.price) > 0)
+      .map((x: any) => ({ name: x.name.trim(), price: Math.round(Number(x.price) * 10) / 10, description: String(x.description || "").slice(0, 60) }));
+    if (items.length === 0) throw new Error("AI 未能从内容中识别出商品");
+    return items;
+  };
   const { user } = useAuth();
   const isAdmin = user?.role === "admin" || user?.role === "administrator";
 
@@ -2854,13 +3173,31 @@ function TeaModule() {
     return Array.from(new Set([...dbBrands, ...TEA_BRANDS]));
   }, [menus]);
 
+  // 同款不同杯型的价差映射（来自菜单数据，如 瑞幸 流心芝士拿铁 超大杯+3元）
+  const sizePriceMap = useMemo(() => {
+    const map: Record<string, Record<string, number>> = {};
+    (menus.menus?.[selectedBrand] || []).forEach((m: any) => {
+      const { base, size } = parseSize(m.name || "");
+      if (size !== "标准") {
+        map[base] = map[base] || {};
+        map[base][size] = Number(m.price) || 0;
+      } else {
+        map[base] = map[base] || {};
+        map[base]["标准"] = Number(m.price) || 0;
+      }
+    });
+    return map;
+  }, [menus, selectedBrand]);
+
   const addToCart = (m: any) => {
+    const { base, size } = parseSize(m.name || "");
     setCart((prev) => {
-      const found = prev.find((c) => c.item === m.name && c.sweetness === (m.sweetnessOptions?.[0] || "七分糖") && c.ice === (m.iceOptions?.[0] || "正常冰"));
+      const found = prev.find((c) => c.item === base && c.size === size && c.sweetness === (m.sweetnessOptions?.[0] || "七分糖") && c.ice === (m.iceOptions?.[0] || "正常冰"));
       if (found) return prev.map((c) => (c === found ? { ...c, qty: c.qty + 1 } : c));
       return [...prev, {
-        item: m.name,
+        item: base,
         description: m.description || "",
+        size,
         sweetness: m.sweetnessOptions?.[0] || "七分糖",
         ice: m.iceOptions?.[0] || "正常冰",
         sweetnessOptions: m.sweetnessOptions || null,
@@ -2868,15 +3205,18 @@ function TeaModule() {
         spec: "标准",
         qty: 1,
         unit_price: Number(m.price) || 0,
+        custom: !!m.custom,
       }];
     });
-    message.success(`已加入购物车：${m.name}`);
+    message.success(`已加入购物车：${base}`);
+    setViewMode("order");
+    setShowMine(true);
   };
 
-  // 提交时把甜度/冰量组合进 spec（后端 TeaOrderItem.spec 为单字符串字段）
+  // 提交时把杯型/甜度/冰量组合进 spec（后端 TeaOrderItem.spec 为单字符串字段）
   const buildCartPayload = () =>
     cart.map((c) => {
-      const parts = [c.ice, c.sweetness].filter(Boolean);
+      const parts = [c.size && c.size !== "标准" ? c.size : "", c.ice, c.sweetness].filter(Boolean);
       return {
         item: c.item,
         spec: parts.length ? parts.join("·") : "标准",
@@ -2890,14 +3230,26 @@ function TeaModule() {
   const submitOrder = async () => {
     if (cart.length === 0) return;
     try {
-      await oaApi.submitTeaOrder({ brand: selectedBrand, items: buildCartPayload() });
+      await oaApi.submitTeaOrder({ brand: selectedBrand, note: orderNote || undefined, items: buildCartPayload() });
       message.success("点单提交成功，请等待统一下单");
       setCart([]);
+      setOrderNote("");
       setShowMine(true);
       setViewMode("mine");
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
     }
+  };
+
+  // 自定义添加商品：员工手填名称/价格，直接加入购物车
+  const addCustomItem = () => {
+    const name = customItem.name.trim();
+    const price = Number(customItem.price);
+    if (!name) { message.warning("请填写商品名称"); return; }
+    if (!price || price <= 0) { message.warning("请填写正确的单价"); return; }
+    addToCart({ name, price, description: customItem.desc.trim() || "自定义添加", custom: true });
+    setCustomItem({ name: "", price: "", desc: "" });
+    setCustomOpen(false);
   };
 
   const cancelOrder = async (id: number) => {
@@ -2999,12 +3351,15 @@ function TeaModule() {
 
   const showErrorDetail = (e: any) => {
     const detail = e?.response?.data?.detail || e?.message || "导入失败，请稍后重试";
+    const isNetwork = !e?.response && /network/i.test(String(e?.message || ""));
     Modal.error({
       title: "导入失败",
       width: 580,
       content: (
         <div style={{ whiteSpace: "pre-wrap", maxHeight: 320, overflow: "auto", fontSize: 13, lineHeight: 1.8 }}>
-          {typeof detail === "string" ? detail : JSON.stringify(detail)}
+          {isNetwork
+            ? "Network Error：无法连接后端服务。请确认后端（8002 端口）已启动后重试；若粘贴内容刚超过约 100KB，请稍候再试或分段粘贴。"
+            : typeof detail === "string" ? detail : JSON.stringify(detail)}
         </div>
       ),
     });
@@ -3015,29 +3370,60 @@ function TeaModule() {
     setImportLoading(true);
     try {
       if (importUrlList.trim()) {
-        const url_list = importUrlList.split(/\n+/).map((u) => u.trim()).filter((u) => u.startsWith("http"));
-        if (url_list.length === 0) { message.warning("未识别到有效 URL（需以 http 开头）"); return; }
-        await oaApi.importTeaMenuSmart({ brand: importBrand.trim(), url_list });
-        message.success(`AI 识别导入成功：${importBrand}`);
+        // AI 识别导入：后端 url_list 为字符串（多 URL 用换行分隔）
+        const urls = importUrlList.split(/\n+/).map((u) => u.trim()).filter((u) => u.startsWith("http"));
+        if (urls.length === 0) { message.warning("未识别到有效 URL（需以 http 开头）"); return; }
+        const r: any = await oaApi.importTeaMenuSmart({ brand: importBrand.trim(), url_list: urls.join("\n") });
+        message.success(r?.data?.message || `AI 识别导入成功：${importBrand}`);
       } else if (importUrl.trim()) {
-        await oaApi.importTeaMenu({ brand: importBrand.trim(), url: importUrl.trim() });
-        message.success(`URL 导入成功：${importBrand}`);
-      } else if (importJson.trim()) {
-        const items: any[] = [];
-        const walk = (obj: any) => {
-          if (!obj || typeof obj !== "object") return;
-          if (Array.isArray(obj)) { obj.forEach(walk); return; }
-          const name = obj.name || obj.productName || obj.itemName || obj.title;
-          const price = obj.price ?? obj.showPriceLow ?? obj.salePrice ?? obj.sellPrice ?? obj.minPrice;
-          if (typeof name === "string" && name && (price != null || obj.description)) {
-            items.push({ name: name.trim(), price: Number(price) || 0, description: obj.description || "" });
+        // URL 导入：先用 CORS 阅读代理取页面文本；若响应本身是 JSON 接口（如一点点/奈雪单品或列表接口）则走智能 JSON 解析，
+        // 否则按网页文本解析商品清单（绕过服务端 WAF 拦截）
+        let ok = false;
+        try {
+          const resp = await fetch(`https://r.jina.ai/${importUrl.trim()}`, { signal: AbortSignal.timeout(30000) });
+          if (resp.ok) {
+            const text = await resp.text();
+            const body = text.trim().startsWith("{") ? text : (text.match(/\{[\s\S]*\}/)?.[0] || "");
+            if (body && (body.includes("goods_name") || body.includes("itemName") || body.includes('"name"'))) {
+              const result = parseItemsFromJsonSmart(body);
+              if (result.items && result.items.length > 0) {
+                await oaApi.importTeaMenu({ brand: importBrand.trim(), items: result.items });
+                message.success(`URL 导入成功：${importBrand} 共 ${result.items.length} 款（JSON 接口解析）`);
+                ok = true;
+              }
+            }
+            if (!ok) {
+              const items = parseMenuFromText(text);
+              if (items.length >= 5) {
+                await oaApi.importTeaMenu({ brand: importBrand.trim(), items });
+                message.success(`URL 导入成功：${importBrand} 共 ${items.length} 款（经阅读代理解析）`);
+                ok = true;
+              } else {
+                message.warning(`从页面解析出 ${items.length} 款商品（需≥5），已回退到后端直接抓取`);
+              }
+            }
           }
-          Object.values(obj).forEach((v) => { if (v && typeof v === "object") walk(v); });
-        };
-        try { walk(JSON.parse(importJson)); } catch { message.error("响应 JSON 解析失败，请粘贴完整响应体"); return; }
-        if (items.length === 0) { message.error("未在 JSON 中找到含名称/价格的饮品条目"); return; }
-        await oaApi.importTeaMenu({ brand: importBrand.trim(), items });
-        message.success(`导入成功：${importBrand} 共 ${items.length} 款`);
+        } catch { /* 代理不可用，回退后端抓取 */ }
+        if (!ok) {
+          await oaApi.importTeaMenu({ brand: importBrand.trim(), url: importUrl.trim() });
+          message.success(`URL 导入成功：${importBrand}`);
+        }
+      } else if (importJson.trim()) {
+        // JSON 导入：先常规智能解析，失败自动调用系统 AI 识别
+        const result = parseItemsFromJsonSmart(importJson);
+        let items = result.items;
+        if (!items || items.length === 0) {
+          message.loading({ content: "常规解析未识别出商品，正在调用 AI 识别…", key: "aiExtract", duration: 0 });
+          try {
+            items = await aiExtractItems(importJson);
+            message.success({ content: `AI 识别出 ${items.length} 款商品`, key: "aiExtract" });
+          } catch (aiErr: any) {
+            message.error({ content: aiErr?.message || "AI 识别失败", key: "aiExtract" });
+            return;
+          }
+        }
+        await oaApi.importTeaMenu({ brand: importBrand.trim(), items: items! });
+        message.success(`导入成功：${importBrand} 共 ${items!.length} 款`);
       } else {
         message.warning("请填写任一导入方式的内容");
         return;
@@ -3068,8 +3454,8 @@ function TeaModule() {
 
   const teaStickyStyle: React.CSSProperties = {
     position: "sticky", top: 0, zIndex: 20,
-    margin: "-20px -20px 0",
-    padding: "12px 20px 0",
+    margin: "-20px 0 0",
+    padding: "10px 20px 0",
     background: "rgba(255,255,255,0.96)",
     backdropFilter: "blur(8px)",
     borderBottom: "1px solid #f0f0f0",
@@ -3105,7 +3491,7 @@ function TeaModule() {
               )}
             </Space>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "10px 0 12px" }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "8px 0 10px" }}>
             {brandList.map((b) => {
               const isReal = menus.sources?.[b] === "real";
               return (
@@ -3113,7 +3499,7 @@ function TeaModule() {
                   key={b}
                   onClick={() => setSelectedBrand(b)}
                   style={{
-                    padding: "7px 14px", borderRadius: 18, cursor: "pointer", fontSize: 13,
+                    padding: "5px 12px", borderRadius: 15, cursor: "pointer", fontSize: 12,
                     border: `1px solid ${selectedBrand === b ? "#3370ff" : "#e5e6eb"}`,
                     background: selectedBrand === b ? "#3370ff" : "#ffffff",
                     color: selectedBrand === b ? "#ffffff" : "#4e5969",
@@ -3130,45 +3516,86 @@ function TeaModule() {
 
         {/* 菜单网格 */}
         <Spin spinning={loading}>
-          {!selectedBrand && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请先在上方选择品牌" style={{ marginTop: 60 }} />}
+          {!selectedBrand && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请先在上方选择品牌" style={{ marginTop: 40 }} />}
           {selectedBrand && brandMenus.length === 0 && !loading && (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该品牌暂无菜单数据" style={{ marginTop: 60 }} />
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该品牌暂无菜单数据" style={{ marginTop: 40 }} />
           )}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: 12, marginTop: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(165px, 1fr))", gap: 8, marginTop: 8 }}>
             {brandMenus.map((m: any, idx: number) => (
               <Card
                 key={`${m.id}-${idx}`}
                 size="small"
                 hoverable
                 onClick={() => addToCart(m)}
-                styles={{ body: { padding: 12 } }}
+                styles={{ body: { padding: 10 } }}
               >
-                <div style={{ fontWeight: 600, fontSize: 14, lineHeight: 1.4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <div style={{ fontWeight: 600, fontSize: 13, lineHeight: 1.4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {m.name}
                 </div>
-                <div style={{ color: "#fa541c", fontSize: 15, fontWeight: 600, marginTop: 4 }}>¥{Number(m.price) || 0}</div>
+                <div style={{ color: "#fa541c", fontSize: 14, fontWeight: 600, marginTop: 2 }}>¥{Number(m.price) || 0}</div>
                 {m.description && (
-                  <div style={{ color: "#8c8c8c", fontSize: 12, marginTop: 4, height: 32, overflow: "hidden", textOverflow: "ellipsis", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>
+                  <div style={{ color: "#8c8c8c", fontSize: 12, marginTop: 2, height: 30, overflow: "hidden", textOverflow: "ellipsis", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>
                     {m.description}
                   </div>
                 )}
-                <div style={{ marginTop: 8, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ marginTop: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <Tag color={m.source === "real" ? "green" : "blue"} style={{ fontSize: 11, marginRight: 0 }}>
                     {m.source === "real" ? "已校准" : "AI 数据"}
                   </Tag>
-                  <Plus size={16} color="#3370ff" />
+                  <Plus size={15} color="#3370ff" />
                 </div>
               </Card>
             ))}
+            {/* 自定义添加商品入口 */}
+            {selectedBrand && (
+              <div
+                onClick={() => setCustomOpen(true)}
+                style={{
+                  border: "1px dashed #d9d9d9", borderRadius: 8, minHeight: 104,
+                  display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+                  gap: 4, cursor: "pointer", color: "#8c8c8c", background: "#fafafa",
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.borderColor = "#3370ff")}
+                onMouseLeave={(e) => (e.currentTarget.style.borderColor = "#d9d9d9")}
+              >
+                <Plus size={20} color="#8c8c8c" />
+                <div style={{ fontSize: 13 }}>自定义添加商品</div>
+                <div style={{ fontSize: 11, color: "#bfbfbf" }}>菜单里没有？自己填</div>
+              </div>
+            )}
           </div>
+          {/* 自定义商品填写弹窗 */}
+          <Modal
+            title={`自定义添加商品（${selectedBrand || "未选品牌"}）`}
+            open={customOpen}
+            onCancel={() => setCustomOpen(false)}
+            onOk={addCustomItem}
+            okText="加入购物车"
+            cancelText="取消"
+          >
+            <div style={{ display: "grid", gap: 12 }}>
+              <div>
+                <div style={{ marginBottom: 4, fontSize: 13 }}>商品名称 *</div>
+                <Input value={customItem.name} onChange={(e) => setCustomItem({ ...customItem, name: e.target.value })} placeholder="如：隐藏菜单·芒果糯米糍" />
+              </div>
+              <div>
+                <div style={{ marginBottom: 4, fontSize: 13 }}>单价（元）*</div>
+                <InputNumber min={0} style={{ width: "100%" }} value={customItem.price ? Number(customItem.price) : undefined} onChange={(v) => setCustomItem({ ...customItem, price: v != null ? String(v) : "" })} placeholder="按门店实际标价填写" />
+              </div>
+              <div>
+                <div style={{ marginBottom: 4, fontSize: 13 }}>说明（选填）</div>
+                <Input value={customItem.desc} onChange={(e) => setCustomItem({ ...customItem, desc: e.target.value })} placeholder="如：门店限定/同事推荐" />
+              </div>
+            </div>
+          </Modal>
         </Spin>
       </div>
 
-      {/* 右侧栏：购物车 / 点单记录（挤压布局，不遮盖菜单） */}
+      {/* 右侧栏：购物车 / 点单记录（独立卡片，吸顶与品牌选择行齐高） */}
       {showMine && (
-        <div style={{ width: 330, flexShrink: 0, borderLeft: "1px solid #f0f0f0", paddingLeft: 12 }}>
+        <div style={{ width: 300, flexShrink: 0, position: "sticky", top: 42, zIndex: 5, maxHeight: "calc(100vh - 60px)", overflowY: "auto" }}>
           {viewMode === "order" ? (
-            <Card size="small" title={<span>购物车（{selectedBrand || "未选品牌"}）</span>} extra={<a onClick={() => setShowMine(false)}>收起</a>}>
+            <Card size="small" title={<span>购物车（{selectedBrand || "未选品牌"}）</span>} extra={<a onClick={() => setShowMine(false)}>收起</a>} style={{ borderRadius: 10 }} styles={{ body: { padding: 12 } }}>
               {cart.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="点击左侧饮品加入购物车" />}
               {cart.map((c, i) => {
                 const sweetOpts = c.sweetnessOptions || TEA_SWEETNESS;
@@ -3177,12 +3604,31 @@ function TeaModule() {
                 <div key={i} style={{ padding: "8px 0", borderBottom: "1px solid #f5f5f5" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <Text strong style={{ fontSize: 13 }}>{c.item}</Text>
+                    {c.custom && <Tag color="purple" style={{ fontSize: 11 }}>自定义</Tag>}
                     <Text type="danger" strong style={{ fontSize: 13 }}>¥{(c.qty * c.unit_price).toFixed(2)}</Text>
                     <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={() => setCart(cart.filter((_, j) => j !== i))} />
                   </div>
                   {c.description && (
                     <div style={{ color: "#8c8c8c", fontSize: 12, marginTop: 2, lineHeight: 1.5 }}>{c.description}</div>
                   )}
+                  <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center" }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>杯型</Text>
+                    <Select
+                      size="small"
+                      value={c.size || "标准"}
+                      onChange={(v) => setCart(cart.map((x, j) => {
+                        if (j !== i) return x;
+                        const np = sizePriceMap[x.item]?.[v];
+                        return { ...x, size: v, unit_price: np != null ? np : x.unit_price };
+                      }))}
+                      options={Array.from(new Set(["标准", ...TEA_SIZES.filter((s) => s !== "标准" && sizePriceMap[c.item]?.[s] != null), c.size || "标准"]))
+                        .map((s: string) => ({ label: sizePriceMap[c.item]?.[s] != null && s !== "标准" ? `${s} ¥${sizePriceMap[c.item][s]}` : s, value: s }))}
+                      style={{ width: 110 }}
+                    />
+                    {c.size && c.size !== "标准" && sizePriceMap[c.item]?.[c.size] == null && (
+                      <Text type="secondary" style={{ fontSize: 11 }}>（价格以门店为准）</Text>
+                    )}
+                  </div>
                   <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
                     <Select
                       size="small"
@@ -3210,6 +3656,12 @@ function TeaModule() {
               })}
               {cart.length > 0 && (
                 <div style={{ marginTop: 12 }}>
+                  <Input
+                    value={orderNote}
+                    onChange={(e) => setOrderNote(e.target.value)}
+                    placeholder="备注（选填）：如不要吸管、多要杯盖、放前台等"
+                    style={{ marginBottom: 10 }}
+                  />
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 15, fontWeight: 600 }}>
                     <span>合计</span><span style={{ color: "#fa541c" }}>¥{cartTotal}</span>
                   </div>
@@ -3223,6 +3675,7 @@ function TeaModule() {
             <Card
               size="small"
               title={viewMode === "all" ? "全部点单（管理员）" : "我的点单"}
+              style={{ borderRadius: 10 }} styles={{ body: { padding: 12 } }}
               extra={
                 <Space size={8}>
                   {viewMode === "all" && (
@@ -3264,6 +3717,11 @@ function TeaModule() {
                             {statusTag(o.status)}
                           </Space>
                         </div>
+                        {o.note && (
+                          <div style={{ fontSize: 12, marginTop: 2, color: "#d46b08", background: "#fff7e6", borderRadius: 4, padding: "2px 8px", display: "inline-block" }}>
+                            备注：{o.note}
+                          </div>
+                        )}
                         <div style={{ fontSize: 13, marginTop: 4 }}>
                           {(o.items || []).map((it: any, i: number) => {
                             const itemManageable = canManage && (it.status === "已下单" || it.status === "待下单");
@@ -3363,12 +3821,12 @@ function TeaModule() {
             />
           </div>
           <div>
-            <Text strong style={{ fontSize: 13 }}>方式三：粘贴响应 JSON（企迈系/登录态品牌推荐）</Text>
+            <Text strong style={{ fontSize: 13 }}>方式三：粘贴响应 JSON / 任意菜单内容（识别失败自动调用 AI）</Text>
             <TextArea
               rows={6}
               value={importJson}
               onChange={(e) => setImportJson(e.target.value)}
-              placeholder="右键请求 → 复制响应体，完整粘贴；陌生格式将自动调用 AI 解析"
+              placeholder="右键请求 → 复制响应体，完整粘贴；常规解析识别不出商品时将自动调用 AI 兜底识别"
               style={{ marginTop: 6 }}
             />
           </div>
@@ -3378,6 +3836,251 @@ function TeaModule() {
         </div>
       </Modal>
     </div>
+  );
+}
+
+// ==================== 外出申请（仿飞书审批样式） ====================
+
+const OUTING_TYPES = ["客户拜访", "商务洽谈", "外勤办事", "上门服务", "市场调研", "参加培训", "团建活动", "其他事由"];
+
+/** 外出申请审批状态解析：后端事项接口不开放 status 写入，状态编码在 note 尾部标记【状态:xx】 */
+function outingStatusOf(it: any): string {
+  const m = String(it?.note || "").match(/【状态[：:](待审批|已通过|已驳回)】/);
+  return m ? m[1] : "待审批";
+}
+
+/** 外出申请 note 结构化解析：时间/地址/附件/审批意见 */
+function parseOutingNote(note?: string) {
+  const n = String(note || "").replace(/【状态[：:][^】]*】/, "");
+  return {
+    time: n.match(/时间：([^；]+?)\s*~\s*([^；]+)/),
+    addr: n.match(/地址：([^；]+)/),
+    att: n.match(/附件：([^；]+)/),
+    appr: n.match(/审批意见：([^；]+)/),
+    raw: n,
+  };
+}
+
+function OutingModule() {
+  const { user } = useAuth();
+  const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
+  const [form] = Form.useForm();
+  const [records, setRecords] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [fileList, setFileList] = useState<any[]>([]);
+  const [recFilter, setRecFilter] = useState("全部");
+  const [scopeFilter, setScopeFilter] = useState("我的");
+  const myName = user?.nickname || user?.username || "";
+  const visibleRecords = scopeFilter === "全部" ? records : records.filter((x) => x.assignee === myName);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await adminRobotApi.getTree();
+      const cats: any[] = res?.data?.data?.categories || [];
+      const cat = cats.find((c) => c.category === "外出");
+      const items = Object.values(cat?.groups || {}).flatMap((x: any) => (x.items || []).map((it: any) => ({ ...it, group: x.group })));
+      setRecords(items);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const submit = async () => {
+    const v = await form.validateFields();
+    setSubmitting(true);
+    try {
+      // 外出拍照上传（可选，最多 9 张）
+      const urls: string[] = [];
+      for (const f of fileList.slice(0, 9)) {
+        if (f.originFileObj) {
+          try {
+            const r: any = await oaApi.uploadResume(f.originFileObj);
+            const u = r?.data?.data?.url || r?.data?.url || "";
+            if (u) urls.push(`${f.name}: ${u}`);
+          } catch {
+            /* 单张失败忽略 */
+          }
+        }
+      }
+      const noteParts = [
+        v.time ? `时间：${v.time[0].format("YYYY-MM-DD HH:00")} ~ ${v.time[1].format("YYYY-MM-DD HH:00")}` : "",
+        v.address ? `地址：${v.address}` : "",
+        urls.length ? `附件：${urls.join("；")}` : "",
+        "【状态:待审批】",
+      ].filter(Boolean);
+      await adminRobotApi.createItem({
+        category: "外出",
+        item_group: v.type,
+        title: v.reason,
+        note: noteParts.join("；"),
+        assignee: user?.nickname || user?.username || "",
+      });
+      message.success("外出申请已提交，已进入管理员审批流程");
+      form.resetFields();
+      setFileList([]);
+      load();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // 审批：管理员通过/驳回（状态编码在 note 尾部，审批意见并入 note 展示）
+  const review = async (it: any, status: "已通过" | "已驳回") => {
+    let note = "";
+    if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
+    const base = String(it.note || "").replace(/【状态[：:][^】]*】/, "").replace(/；?审批意见：.*$/, "");
+    const approval = status === "已通过" && !note ? "" : `审批意见：${note || "不批准"}`;
+    const newNote = [base, approval].filter(Boolean).join("；") + `【状态:${status}】`;
+    await adminRobotApi.updateItem(it.id, { note: newNote });
+    message.success(status === "已通过" ? "已通过该外出申请" : "已驳回该外出申请");
+    load();
+  };
+
+  return (
+    <Spin spinning={loading}>
+      <div style={{ marginBottom: 4 }}>
+        <span style={{ fontSize: 16, fontWeight: 600 }}>外出</span>
+        <div style={{ fontSize: 12, color: "#8c8c8c" }}>发起外出申请</div>
+      </div>
+      <div style={{ border: "1px solid #e5e6eb", borderRadius: 8, padding: "16px 20px", maxWidth: 640, background: "#fff" }}>
+        <div style={{ fontWeight: 600, marginBottom: 14 }}>申请详情</div>
+        <Form form={form} layout="vertical" style={{ maxWidth: 560 }}>
+          <Form.Item
+            label={<span><span style={{ color: "#ff4d4f" }}>*</span> 外出类型</span>}
+            name="type"
+            rules={[{ required: true, message: "外出类型为必填项" }]}
+          >
+            <Select placeholder="请选择" options={OUTING_TYPES.map((t) => ({ value: t, label: t }))} />
+          </Form.Item>
+          <Form.Item
+            label={<span><span style={{ color: "#ff4d4f" }}>*</span> 外出事由</span>}
+            name="reason"
+            rules={[{ required: true, message: "外出事由为必填项" }]}
+          >
+            <TextArea rows={4} placeholder="请输入" />
+          </Form.Item>
+          <Form.Item label="外出时间" name="time">
+            <DatePicker.RangePicker
+              showTime={{ minuteStep: 60 as any }}
+              format="YYYY-MM-DD HH:00"
+              style={{ width: "100%" }}
+              placeholder={["开始时间", "结束时间"]}
+            />
+          </Form.Item>
+          <Form.Item label="外出地址" name="address">
+            <Input placeholder="如：深圳市南山区 xx 大厦 3F（选填）" allowClear />
+          </Form.Item>
+          <Form.Item label="外出拍照">
+            <Upload
+              listType="picture-card"
+              fileList={fileList}
+              multiple
+              beforeUpload={() => false}
+              onChange={({ fileList: fl }) => setFileList(fl.slice(0, 9))}
+              accept="image/*"
+            >
+              {fileList.length < 9 && <Plus size={20} color="#8c8c8c" />}
+            </Upload>
+            <div style={{ fontSize: 12, color: "#8c8c8c" }}>上传 9 个文件，最大 50 MB/个</div>
+          </Form.Item>
+          <div style={{ fontWeight: 600, marginTop: 4, marginBottom: 4 }}>
+            审批流程 <span style={{ fontSize: 11, color: "#8c8c8c", fontWeight: 400 }}>▲</span>
+          </div>
+          <div style={{ fontSize: 12, color: "#8c8c8c", marginBottom: 16 }}>必填信息填写完整后，将显示审批流程；提交后通知管理员审批</div>
+          <Space>
+            <Button type="primary" loading={submitting} onClick={submit}>提交</Button>
+            <Button onClick={() => { form.resetFields(); setFileList([]); }}>取消</Button>
+          </Space>
+        </Form>
+      </div>
+
+      <Card
+        size="small"
+        title={
+          <Space wrap>
+            <span>申请记录</span>
+            <Segmented
+              size="small"
+              value={scopeFilter}
+              onChange={(v) => setScopeFilter(v as string)}
+              options={isAdmin ? [{ value: "我的", label: "我的" }, { value: "全部", label: `全部 ${records.length}` }] : [{ value: "我的", label: "我的申请" }]}
+            />
+            {scopeFilter === "全部" && (
+              <Segmented
+                size="small"
+                value={recFilter}
+                onChange={(v) => setRecFilter(v as string)}
+                options={[
+                  { value: "全部", label: "全部" },
+                  { value: "待审批", label: `待审批 ${records.filter((x) => outingStatusOf(x) === "待审批").length}` },
+                  { value: "已通过", label: "已通过" },
+                  { value: "已驳回", label: "已驳回" },
+                ]}
+              />
+            )}
+          </Space>
+        }
+        style={{ marginTop: 16, maxWidth: 640 }}
+        styles={{ body: { padding: "4px 16px" } }}
+      >
+        {visibleRecords.filter((x) => scopeFilter === "我的" || recFilter === "全部" || outingStatusOf(x) === recFilter).length === 0 && (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无申请记录" />
+        )}
+        {visibleRecords
+          .filter((x) => scopeFilter === "我的" || recFilter === "全部" || outingStatusOf(x) === recFilter)
+          .map((it) => {
+            const on = parseOutingNote(it.note);
+            const st = outingStatusOf(it);
+            return (
+          <div key={it.id} style={{ padding: "10px 0", borderBottom: "1px dashed #f0f0f0", display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+            <div style={{ flex: 1 }}>
+              <Space wrap size={6}>
+                {it.group && <Tag color="blue">{it.group}</Tag>}
+                <Text strong>{it.title}</Text>
+                {it.assignee && <Tag>{it.assignee}</Tag>}
+                <Tag color={st === "已通过" ? "green" : st === "已驳回" ? "red" : "orange"}>{st}</Tag>
+              </Space>
+              <div style={{ fontSize: 13, marginTop: 4, lineHeight: 1.9 }}>
+                <div><Text type="secondary" style={{ fontSize: 12 }}>外出事由：</Text>{it.title}</div>
+                {on.time && (
+                  <div><Text type="secondary" style={{ fontSize: 12 }}>外出时间：</Text>{on.time[1]} ~ {on.time[2]}</div>
+                )}
+                {on.addr && (
+                  <div><Text type="secondary" style={{ fontSize: 12 }}>外出地址：</Text>{on.addr[1]}</div>
+                )}
+                {on.att && (
+                  <div><Text type="secondary" style={{ fontSize: 12 }}>拍照附件：</Text>{on.att[1]}</div>
+                )}
+                {!on.time && !on.addr && !on.att && on.raw && <div style={{ color: "#8c8c8c" }}>{on.raw}</div>}
+              </div>
+              {on.appr && (
+                <div style={{ fontSize: 12, marginTop: 2 }}>
+                  <Text type="secondary">审批意见：</Text>
+                  <Text style={{ color: st === "已通过" ? "#52c41a" : st === "已驳回" ? "#ff4d4f" : undefined }}>{on.appr[1]}</Text>
+                </div>
+              )}
+              {isAdmin && st === "待审批" && (
+                <div style={{ marginTop: 6 }}>
+                  <Space size={4}>
+                    <Button size="small" type="primary" onClick={() => review(it, "已通过")}>通过</Button>
+                    <Button size="small" danger onClick={() => review(it, "已驳回")}>驳回</Button>
+                  </Space>
+                </div>
+              )}
+            </div>
+            {(isAdmin || it.assignee === (user?.nickname || user?.username)) && (
+              <Popconfirm title="确认删除该申请？" onConfirm={async () => { await adminRobotApi.deleteItem(it.id); message.success("已删除"); load(); }}>
+                <Button size="small" danger icon={<Trash2 size={13} />} />
+              </Popconfirm>
+            )}
+          </div>
+            );
+          })}
+      </Card>
+    </Spin>
   );
 }
 
@@ -3790,6 +4493,1792 @@ function LeaveRequestModule() {
   );
 }
 
+// ==================== 绩效板块 ====================
+
+/** 轻量富文本编辑器（汇报章节用）：加粗/斜体/下划线/标题/列表/引用/撤销重做/清除格式，输出 HTML */
+function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (v: string) => void }) {
+  const emit = (v: string) => onChange?.(v);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (ref.current && ref.current.innerHTML !== (value || "")) ref.current.innerHTML = value || "";
+  }, [value]);
+  const exec = (cmd: string, arg?: string) => {
+    if (cmd === "__img__") {
+      const url = window.prompt("输入图片链接（建议 http/https 公网可访问，QQ 官方机器人仅支持外链图片）");
+      if (!url) return;
+      ref.current?.focus();
+      document.execCommand("insertImage", false, url);
+      emit(ref.current?.innerHTML || "");
+      return;
+    }
+    ref.current?.focus();
+    document.execCommand(cmd, false, arg);
+    emit(ref.current?.innerHTML || "");
+  };
+  const btn = (label: React.ReactNode, cmd: string, arg?: string, title?: string) => (
+    <Button
+      size="small"
+      type="text"
+      title={title}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => exec(cmd, arg)}
+      style={{ minWidth: 26, padding: "0 6px" }}
+    >
+      {label}
+    </Button>
+  );
+  return (
+    <div style={{ border: "1px solid #d9d9d9", borderRadius: 8, overflow: "hidden" }}>
+      <div style={{ borderBottom: "1px solid #f0f0f0", padding: 2, background: "#fafafa", display: "flex", flexWrap: "wrap", gap: 2 }}>
+        {btn(<b>B</b>, "bold", undefined, "加粗")}
+        {btn(<i style={{ fontFamily: "Georgia, serif" }}>I</i>, "italic", undefined, "斜体")}
+        {btn(<u>U</u>, "underline", undefined, "下划线")}
+        {btn(<b style={{ color: "#3370ff" }}>H</b>, "formatBlock", "<h2>", "小标题")}
+        {btn("¶", "formatBlock", "<p>", "正文")}
+        {btn("•", "insertUnorderedList", undefined, "无序列表")}
+        {btn("1.", "insertOrderedList", undefined, "有序列表")}
+        {btn("❝", "formatBlock", "<blockquote>", "引用")}
+        {btn("🖼", "__img__", undefined, "插入图片（QQ 官方机器人要求公网可访问链接）")}
+        {btn("↺", "undo", undefined, "撤销")}
+        {btn("↻", "redo", undefined, "重做")}
+        {btn(<span style={{ color: "#d03a3f" }}>✕</span>, "removeFormat", undefined, "清除格式")}
+      </div>
+      <div
+        ref={ref}
+        contentEditable
+        suppressContentEditableWarning
+        style={{ minHeight: 96, padding: "8px 12px", fontSize: 13, outline: "none", lineHeight: 1.7 }}
+        onInput={() => emit(ref.current?.innerHTML || "")}
+        onBlur={() => emit(ref.current?.innerHTML || "")}
+      />
+    </div>
+  );
+}
+
+function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const category = panel === "att" ? "考勤绩效" : "业绩绩效";
+  const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
+  const [loading, setLoading] = useState(false);
+  const [grouped, setGrouped] = useState<any[]>([]);
+  const [mine, setMine] = useState<any>(null);
+  // 打分弹窗
+  const [scoreModal, setScoreModal] = useState<{ open: boolean; userId?: number; userName?: string }>({ open: false });
+  const [scoreForm] = Form.useForm();
+  // 汇报（飞书汇报风格）
+  const rtypeTag = (t?: string) => {
+    const key = t || "月报";
+    const color = key === "日报" ? "blue" : key === "周报" ? "cyan" : key === "自由汇报" ? "orange" : "purple";
+    return <Tag color={color}>{key}</Tag>;
+  };
+  const [reportEditor, setReportEditor] = useState<{
+    open: boolean; rid?: number; userId?: number; userName?: string;
+    rtype: string; title: string; sections: { name: string; text: string }[];
+    allowAtt: boolean; attachments: { name: string; url: string }[]; status: string; rich?: boolean;
+  }>({ open: false, rtype: "月报", title: "", sections: [{ name: "汇报内容", text: "" }], allowAtt: true, attachments: [], status: "已提交", rich: false });
+  // 汇报种类（可设置，含章节模板/附件栏）
+  const [reportTypes, setReportTypes] = useState<any[]>([]);
+  const [typeModal, setTypeModal] = useState(false);
+  const [newTypeName, setNewTypeName] = useState("");
+  // 种类章节编辑（设置弹窗内）
+  const [typeEdit, setTypeEdit] = useState<Record<number, { sections: { name: string; text?: string }[]; allow: boolean; rich: boolean; due?: number | null }>>({});
+  // 管理员视图：左侧员工列表（搜索/排序/部门分组）+ 右侧内容看板
+  const [selId, setSelId] = useState<number | null>(null);
+  const [keyword, setKeyword] = useState("");
+  const [sortMode, setSortMode] = useState<"alpha" | "dept">("alpha");
+
+  const loadTypes = useCallback(async () => {
+    try {
+      const r: any = await perfApi.reportTypes();
+      setReportTypes(r?.data?.data || []);
+    } catch {
+      setReportTypes([]);
+    }
+  }, []);
+  useEffect(() => { if (panel === "report") loadTypes(); }, [panel, loadTypes]);
+
+  const tplSectionsOf = (rtype: string) => {
+    const t = reportTypes.find((x) => x.name === rtype);
+    const names: string[] = t?.sections?.length ? t.sections.map((s: any) => s.name) : ["汇报内容", "其他"];
+    return { sections: names.map((n) => ({ name: n, text: "" })), allow: !!t?.allow_attachment, rich: !!t?.rich_text };
+  };
+
+  const openNewReport = (userId?: number, userName?: string) => {
+    const tpl = tplSectionsOf(reportTypes[0]?.name || "月报");
+    setReportEditor({ open: true, userId, userName, rtype: reportTypes[0]?.name || "月报", title: "", sections: tpl.sections, allowAtt: tpl.allow, attachments: [], status: "已提交", rich: tpl.rich });
+  };
+  const submitReport = async (status: string) => {
+    if (!reportEditor.title.trim()) { message.warning("请填写汇报标题"); return; }
+    await perfApi.saveReport({
+      month, rtype: reportEditor.rtype, title: reportEditor.title,
+      content: reportEditor.sections.map((s) => `【${s.name}】${s.text}`).join("\n"),
+      sections: reportEditor.sections, status,
+      attachments: reportEditor.attachments,
+      ...(reportEditor.userId ? { user_id: reportEditor.userId } : {}),
+      ...(reportEditor.rid ? {} : {}),
+    });
+    message.success(status === "已提交" ? "汇报已提交" : "草稿已保存");
+    setReportEditor({ ...reportEditor, open: false });
+    load();
+  };
+  const delReport = async (id: number) => {
+    await perfApi.deleteReport(id);
+    message.success("已删除");
+    load();
+  };
+
+  const reportDetailBody = (r: any) => (
+    <div style={{ display: "grid", gap: 12 }}>
+      {(r.sections || []).filter((s: any) => s.text).map((s: any) => (
+        <div key={s.name}>
+          <Text strong style={{ fontSize: 13, color: "#3370ff" }}>{s.name}</Text>
+          {String(s.text).trimStart().startsWith("<") ? (
+            <div
+              style={{ fontSize: 13, marginTop: 4, background: "#f7f8fa", borderRadius: 8, padding: "8px 12px", lineHeight: 1.7 }}
+              dangerouslySetInnerHTML={{ __html: s.text }}
+            />
+          ) : (
+            <div style={{ whiteSpace: "pre-wrap", fontSize: 13, marginTop: 4, background: "#f7f8fa", borderRadius: 8, padding: "8px 12px" }}>{s.text}</div>
+          )}
+        </div>
+      ))}
+      {(!r.sections || r.sections.filter((s: any) => s.text).length === 0) && (
+        <Text style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>{r.content}</Text>
+      )}
+      {(r.attachments || []).length > 0 && (
+        <div>
+          <Text strong style={{ fontSize: 13, color: "#3370ff" }}>附件</Text>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+            {r.attachments.map((a: any, i: number) => (
+              <a key={i} href={a.url} target="_blank" rel="noreferrer">
+                <Tag color="blue" style={{ cursor: "pointer" }}>{a.name} ↗</Tag>
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  // 汇报列表直接展开内容（默认展开，可点击头部收起）；管理员可在下方输入评论
+  const [openReports, setOpenReports] = useState<Record<number, boolean>>({});
+  const [commentDrafts, setCommentDrafts] = useState<Record<number, string>>({});
+  const [commentSending, setCommentSending] = useState<Record<number, boolean>>({});
+
+  const submitComment = async (rid: number) => {
+    const text = (commentDrafts[rid] || "").trim();
+    if (!text) { message.warning("请输入评论内容"); return; }
+    setCommentSending((p) => ({ ...p, [rid]: true }));
+    try {
+      await perfApi.addComment(rid, text);
+      message.success("评论已发送");
+      setCommentDrafts((p) => ({ ...p, [rid]: "" }));
+      load();
+    } finally {
+      setCommentSending((p) => ({ ...p, [rid]: false }));
+    }
+  };
+
+  const reportList = (reports: any[], showDel: boolean) => {
+    // 默认仅最新一条汇报展开显示详情，其余收起（可点击头部切换）
+    const ids = (reports || []).map((r) => r.id);
+    const latestId = ids.length ? Math.max(...ids) : null;
+    return (
+    <div style={{ display: "grid", gap: 10 }}>
+      {(reports || []).length === 0 && <Text type="secondary" style={{ fontSize: 13 }}>暂无汇报</Text>}
+      {(reports || []).map((r: any) => {
+        const expanded = openReports[r.id] !== undefined ? openReports[r.id] : r.id === latestId;
+        return (
+          <div key={r.id} style={{ background: "#f7f8fa", borderRadius: 10, overflow: "hidden" }}>
+            <div
+              style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 14px", cursor: "pointer" }}
+              onClick={() => setOpenReports((p) => ({ ...p, [r.id]: !expanded }))}
+            >
+              <div style={{ width: 36, height: 36, borderRadius: 8, background: "#3370ff", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, flexShrink: 0 }}>
+                {(r.rtype || "月报").slice(0, 1)}
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {rtypeTag(r.rtype)} {r.title || "未命名汇报"}
+                </div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {r.created_at || r.month} 提交{(r.comments || []).length ? `｜评论 ${(r.comments as any[]).length}` : ""}
+                </Text>
+              </div>
+              {r.status === "草稿" && <Tag>草稿</Tag>}
+              <ChevronDown size={15} style={{ color: "#8f959e", flexShrink: 0, transform: expanded ? "rotate(180deg)" : "none", transition: "transform .2s" }} />
+              {showDel && (
+                <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={(e) => { e.stopPropagation(); delReport(r.id); }} />
+              )}
+            </div>
+            {expanded && (
+              <div style={{ padding: "0 14px 12px" }}>
+                <div style={{ background: "#fff", borderRadius: 8, padding: "10px 12px" }}>
+                  {reportDetailBody(r)}
+                </div>
+                {(r.comments || []).length > 0 && (
+                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #e5e6eb", display: "grid", gap: 8 }}>
+                    <Text strong style={{ fontSize: 12, color: "#646a73" }}>评论（{(r.comments as any[]).length}）</Text>
+                    {(r.comments as any[]).map((c, ci) => (
+                      <div key={ci} style={{ fontSize: 12, background: "#fff", borderRadius: 8, padding: "8px 10px" }}>
+                        <Space size={8}>
+                          <Text strong style={{ fontSize: 12 }}>{c.nickname || c.username}</Text>
+                          <Text type="secondary" style={{ fontSize: 11 }}>{c.created_at}</Text>
+                        </Space>
+                        <div style={{ marginTop: 2, whiteSpace: "pre-wrap", fontSize: 12 }}>{c.text}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {isAdmin && (
+                  <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                    <Input
+                      size="small"
+                      placeholder="输入评论，回车发送…"
+                      value={commentDrafts[r.id] || ""}
+                      onChange={(e) => setCommentDrafts((p) => ({ ...p, [r.id]: e.target.value }))}
+                      onPressEnter={() => submitComment(r.id)}
+                    />
+                    <Button size="small" type="primary" loading={!!commentSending[r.id]} onClick={() => submitComment(r.id)}>评论</Button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+    );
+  };
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      if (isAdmin) {
+        const r: any = await perfApi.all(month);
+        setGrouped(r?.data?.data || []);
+      } else {
+        const r: any = await perfApi.my(month);
+        setMine(r?.data?.data ?? null);
+      }
+    } catch {
+      message.error("绩效数据加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [isAdmin, month]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // 管理员视图：默认选中第一个员工（数据加载后或所选人员不在列表时）
+  useEffect(() => {
+    if (grouped.length && (!selId || !grouped.some((g) => g.user_id === selId))) {
+      setSelId(grouped[0].user_id);
+    }
+  }, [grouped, selId]);
+
+  // 左侧员工列表：搜索过滤 + 排序/分组（首字符 / 部门）
+  const staffList = useMemo(() => {
+    const kw = keyword.trim().toLowerCase();
+    const list = grouped
+      .filter((g) => !kw || (g.nickname || "").toLowerCase().includes(kw) || (g.username || "").toLowerCase().includes(kw))
+      .sort((a, b) => (a.nickname || "").localeCompare(b.nickname || "", "zh"));
+    const groups: Record<string, any[]> = {};
+    if (sortMode === "dept") {
+      list.forEach((g) => {
+        const k = g.department || "未分配部门";
+        (groups[k] = groups[k] || []).push(g);
+      });
+    } else {
+      list.forEach((g) => {
+        const k = (g.nickname || g.username || "#").slice(0, 1).toUpperCase();
+        (groups[k] = groups[k] || []).push(g);
+      });
+    }
+    return groups;
+  }, [grouped, keyword, sortMode]);
+
+  const staffRow = (g: any) => (
+    <div
+      key={g.user_id}
+      onClick={() => setSelId(g.user_id)}
+      style={{
+        display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", borderRadius: 8,
+        cursor: "pointer", background: selId === g.user_id ? "#e8f1ff" : "transparent",
+      }}
+    >
+      <div style={{ width: 26, height: 26, borderRadius: "50%", background: selId === g.user_id ? "#3370ff" : "#dfe3eb", color: selId === g.user_id ? "#fff" : "#646a73", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, flexShrink: 0 }}>
+        {(g.nickname || g.username || "?").slice(0, 1)}
+      </div>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{g.nickname}</div>
+        {sortMode === "alpha" && g.department ? <Text type="secondary" style={{ fontSize: 11 }}>{g.department}</Text> : null}
+      </div>
+    </div>
+  );
+
+  const selUser = grouped.find((g) => g.user_id === selId) || null;
+
+  // 考勤记录（日历）：panel === "att" 时内容看板下半部分展示，可录入 正常/异常
+  const [attRecords, setAttRecords] = useState<Record<string, { status: string; remark?: string }>>({});
+  const [attHolidays, setAttHolidays] = useState<{ name: string; start_date: string; end_date: string }[]>([]);
+  const [attModal, setAttModal] = useState<{ open: boolean; date?: string; status?: string; remark?: string }>({ open: false });
+
+  const loadAttendance = useCallback(async () => {
+    if (!selUser) { setAttRecords({}); setAttHolidays([]); return; }
+    try {
+      const r: any = await perfApi.getAttendance(month, selUser.user_id);
+      const d = r?.data?.data || {};
+      const recs: Record<string, { status: string; remark?: string }> = {};
+      (d.records || []).forEach((x: any) => { recs[x.date] = { status: x.status, remark: x.remark }; });
+      setAttRecords(recs);
+      setAttHolidays(d.holidays || []);
+    } catch { /* ignore */ }
+  }, [month, selUser]);
+  useEffect(() => { if (panel === "att") loadAttendance(); }, [panel, loadAttendance]);
+
+  // 当月日历格子（周一开头）
+  const calCells = useMemo(() => {
+    const m = dayjs(month);
+    const cells: (string | null)[] = Array((m.date(1).day() + 6) % 7).fill(null);
+    for (let d = 1; d <= m.daysInMonth(); d++) cells.push(m.date(d).format("YYYY-MM-DD"));
+    return cells;
+  }, [month]);
+
+  const holidayOf = (dateStr: string) => attHolidays.find((h) => dateStr >= h.start_date && dateStr <= h.end_date);
+
+  const saveAtt = async (status: string) => {
+    if (!selUser || !attModal.date) return;
+    await perfApi.saveAttendance({ user_id: selUser.user_id, date: attModal.date, status, remark: attModal.remark || undefined });
+    message.success(status === "清除" ? "已清除该日考勤记录" : `已记录 ${attModal.date} 考勤：${status}`);
+    setAttModal({ open: false });
+    loadAttendance();
+  };
+
+  const attCalendar = (
+    <div style={{ marginTop: 20, paddingTop: 14, borderTop: "1px solid #f0f0f0" }}>
+      <Space size={10} wrap style={{ marginBottom: 10 }}>
+        <Text strong style={{ fontSize: 14 }}>考勤记录</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {isAdmin ? "点击日期录入考勤：" : ""}正常=绿色｜异常=红色｜未到日期/未记录=白色｜放假日期节点按正常显示绿色
+        </Text>
+      </Space>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 6 }}>
+        {["一", "二", "三", "四", "五", "六", "日"].map((w) => (
+          <div key={w} style={{ textAlign: "center", fontSize: 12, color: "#8f959e", padding: "4px 0" }}>{w}</div>
+        ))}
+        {calCells.map((d, i) => {
+          if (d === null) return <div key={`e${i}`} />;
+          const rec = attRecords[d];
+          const hol = holidayOf(d);
+          const future = dayjs(d).isAfter(dayjs(), "day");
+          let bg = "#ffffff", border = "#e5e6eb", label = "", labelColor = "#646a73";
+          if (rec?.status === "正常") { bg = "#e8f7ec"; border = "#6fbf85"; label = "正常"; labelColor = "#3a9a5c"; }
+          else if (rec?.status === "异常") { bg = "#fdeaea"; border = "#e5545b"; label = "异常"; labelColor = "#d03a3f"; }
+          else if (hol) { bg = "#e8f7ec"; border = "#b7dfc2"; label = `假·${hol.name}`; labelColor = "#3a9a5c"; }
+          if (future && !rec && !hol) { bg = "#ffffff"; border = "#f2f3f5"; label = ""; }
+          return (
+            <div
+              key={d}
+              onClick={() => isAdmin && setAttModal({ open: true, date: d, status: rec?.status || "正常", remark: rec?.remark || "" })}
+              style={{ border: `1px solid ${border}`, background: bg, borderRadius: 8, padding: "7px 8px", minHeight: 58, cursor: isAdmin ? "pointer" : "default" }}
+            >
+              <div style={{ fontSize: 13, color: future && !rec ? "#bbbfc4" : "#1f2329" }}>{dayjs(d).date()}</div>
+              {label && <div style={{ fontSize: 11, color: labelColor, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}{rec?.remark ? `·${rec.remark}` : ""}</div>}
+            </div>
+          );
+        })}
+      </div>
+      <div style={{ marginTop: 10 }}>
+        <Space size={8} wrap>
+          <Tag color="green">正常</Tag>
+          <Tag color="red">异常</Tag>
+          <Tag>未到日期/未记录</Tag>
+          <Tag color="green">放假节点（绿色）</Tag>
+        </Space>
+      </div>
+    </div>
+  );
+
+  const saveScore = async () => {
+    const v = await scoreForm.validateFields();
+    const items = (v.items || []).filter((x: any) => x && (x.name || x.value)).map((x: any) => ({ name: x.name, value: x.value }));
+    await perfApi.addScore({ user_id: scoreModal.userId!, month, category: panel === "report" ? "考勤绩效" : category, score: v.score, items, remark: v.remark });
+    message.success("已保存");
+    setScoreModal({ open: false });
+    scoreForm.resetFields();
+    load();
+  };
+
+  const delScore = async (id: number) => {
+    await perfApi.deleteScore(id);
+    message.success("已删除");
+    load();
+  };
+
+  // 导出当月该类绩效明细 Excel（考勤绩效附带考勤记录表）
+  const exportPerf = async () => {
+    const r: any = await perfApi.exportExcel(month, category);
+    const blob = r?.data instanceof Blob ? r.data : new Blob([r?.data ?? r]);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${month}_${category}_明细.xlsx`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success("已导出 Excel 明细");
+  };
+
+  const scoreCard = (rec: any) => (
+    <div key={rec.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", background: "#f7f8fa", borderRadius: 10 }}>
+      <Tag color={rec.score >= 90 ? "green" : rec.score >= 70 ? "orange" : "red"}>{rec.score ?? "—"} 分</Tag>
+      <Text style={{ fontSize: 13 }}>
+        {(rec.items || []).map((i: any) => `${i.name}:${i.value}`).join("　") || "无细项"}
+        {rec.remark ? `（${rec.remark}）` : ""}
+      </Text>
+      {isAdmin && (
+        <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={() => delScore(rec.id)} />
+      )}
+    </div>
+  );
+
+  // 汇报相关弹窗（个人/管理员视图共用）
+  const reportModals = (
+    <>
+      <Modal
+        title="汇报种类设置"
+        open={typeModal}
+        onCancel={() => setTypeModal(false)}
+        footer={null}
+        width={520}
+      >
+        <Space.Compact style={{ width: "100%", marginBottom: 12 }}>
+          <Input placeholder="新种类名称（如：周报）" value={newTypeName} onChange={(e) => setNewTypeName(e.target.value)} onPressEnter={async () => {
+            if (!newTypeName.trim()) return;
+            await perfApi.addReportType(newTypeName.trim(), reportTypes.length, [{ name: "汇报内容" }, { name: "其他" }], true);
+            setNewTypeName("");
+            loadTypes();
+          }} />
+          <Button type="primary" onClick={async () => {
+            if (!newTypeName.trim()) return;
+            await perfApi.addReportType(newTypeName.trim(), reportTypes.length, [{ name: "汇报内容" }, { name: "其他" }], true);
+            setNewTypeName("");
+            loadTypes();
+          }}>添加</Button>
+        </Space.Compact>
+        <div style={{ display: "grid", gap: 8 }}>
+          {reportTypes.map((t) => {
+            const edit = typeEdit[t.id] || { sections: (t.sections || []).map((s: any) => ({ name: s.name })), allow: !!t.allow_attachment, rich: !!t.rich_text, due: t.due_day ?? null };
+            const setEdit = (v: typeof edit) => setTypeEdit({ ...typeEdit, [t.id]: v });
+            return (
+              <div key={t.id} style={{ padding: "10px 12px", background: "#f7f8fa", borderRadius: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                  <Text strong>{t.name}</Text>
+                  <Space size={4}>
+                    <Button size="small" type="primary" onClick={async () => {
+                      await perfApi.updateReportType(t.id, { sections: edit.sections.map((s) => ({ name: s.name })), allow_attachment: edit.allow, rich_text: edit.rich, due_day: edit.due ?? null });
+                      message.success("已保存");
+                      loadTypes();
+                    }}>保存模板</Button>
+                    <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={async () => {
+                      if (!t.id) { message.warning("内置种类需连接后端后修改"); return; }
+                      await perfApi.deleteReportType(t.id);
+                      loadTypes();
+                    }} />
+                  </Space>
+                </div>
+                <div style={{ display: "grid", gap: 4 }}>
+                  {edit.sections.map((s, i) => (
+                    <Space key={i} style={{ display: "flex" }}>
+                      <Input size="small" value={s.name} style={{ width: 220 }} onChange={(e) => {
+                        const sections = [...edit.sections];
+                        sections[i] = { name: e.target.value };
+                        setEdit({ ...edit, sections });
+                      }} />
+                      <Button size="small" type="text" danger icon={<Trash2 size={12} />} onClick={() => setEdit({ ...edit, sections: edit.sections.filter((_, j) => j !== i) })} />
+                    </Space>
+                  ))}
+                </div>
+                <Space style={{ marginTop: 6 }} wrap>
+                  <Button size="small" type="dashed" icon={<Plus size={11} />} onClick={() => setEdit({ ...edit, sections: [...edit.sections, { name: "" }] })}>添加章节</Button>
+                  <Checkbox checked={edit.allow} onChange={(e) => setEdit({ ...edit, allow: e.target.checked })}>启用附件栏</Checkbox>
+                  <Checkbox checked={edit.rich} onChange={(e) => setEdit({ ...edit, rich: e.target.checked })}>富文本填写</Checkbox>
+                  <Space size={4}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>每月截止日</Text>
+                    <InputNumber
+                      size="small"
+                      min={1}
+                      max={31}
+                      value={edit.due ?? undefined}
+                      onChange={(v) => setEdit({ ...edit, due: (v as number) ?? null })}
+                      placeholder="不设置"
+                      style={{ width: 76 }}
+                    />
+                    <Text type="secondary" style={{ fontSize: 12 }}>号</Text>
+                  </Space>
+                </Space>
+              </div>
+            );
+          })}
+        </div>
+      </Modal>
+      <Modal
+        title={reportEditor.rid ? `编辑汇报 — ${reportEditor.userName || ""}` : `新建汇报${reportEditor.userName ? ` — ${reportEditor.userName}` : ""}（${month}）`}
+        open={reportEditor.open}
+        onCancel={() => setReportEditor({ ...reportEditor, open: false })}
+        width={640}
+        footer={[
+          <Button key="cancel" onClick={() => setReportEditor({ ...reportEditor, open: false })}>取消</Button>,
+          <Button key="draft" onClick={() => submitReport("草稿")}>存草稿</Button>,
+          <Button key="submit" type="primary" onClick={() => submitReport("已提交")}>提交</Button>,
+        ]}
+      >
+        <Space style={{ marginBottom: 12 }} wrap>
+          <Text type="secondary" style={{ fontSize: 13 }}>类型：</Text>
+          <Segmented
+            value={reportEditor.rtype}
+            onChange={(v) => {
+              const tpl = tplSectionsOf(v as string);
+              setReportEditor({ ...reportEditor, rtype: v as string, sections: tpl.sections, allowAtt: tpl.allow, attachments: [], rich: tpl.rich });
+            }}
+            options={(reportTypes.length ? reportTypes.map((t) => t.name) : ["月报", "年报", "自由汇报"])}
+          />
+        </Space>
+        <Input
+          style={{ marginBottom: 16 }}
+          placeholder="汇报标题（如：12月工作汇报）"
+          value={reportEditor.title}
+          onChange={(e) => setReportEditor({ ...reportEditor, title: e.target.value })}
+        />
+        {reportEditor.sections.map((s, i) => (
+          <div key={`${s.name}-${i}`} style={{ marginBottom: 16 }}>
+            <Text strong style={{ fontSize: 13, color: "#3370ff" }}>{s.name}</Text>
+            {reportEditor.rich ? (
+              <div style={{ marginTop: 6 }}>
+                <RichTextEditor
+                  value={s.text}
+                  onChange={(html) => {
+                    const sections = [...reportEditor.sections];
+                    sections[i] = { name: s.name, text: html };
+                    setReportEditor({ ...reportEditor, sections });
+                  }}
+                />
+              </div>
+            ) : (
+              <TextArea
+                rows={3}
+                style={{ marginTop: 6 }}
+                value={s.text}
+                onChange={(e) => {
+                  const sections = [...reportEditor.sections];
+                  sections[i] = { name: s.name, text: e.target.value };
+                  setReportEditor({ ...reportEditor, sections });
+                }}
+                placeholder={`填写${s.name}……`}
+              />
+            )}
+          </div>
+        ))}
+        {reportEditor.allowAtt && (
+          <div style={{ marginBottom: 12 }}>
+            <Text strong style={{ fontSize: 13, color: "#3370ff" }}>附件</Text>
+            <Upload
+              multiple
+              showUploadList={false}
+              customRequest={async (opt: any) => {
+                const fd = new FormData();
+                fd.append("file", opt.file);
+                try {
+                  const r: any = await apiClient.post("/upload/image", fd, { headers: { "Content-Type": "multipart/form-data" } });
+                  const url = pickUrl(r);
+                  if (url) {
+                    setReportEditor((pe) => ({ ...pe, attachments: [...pe.attachments, { name: opt.file.name, url }] }));
+                    opt.onSuccess?.({}, opt.file);
+                  } else { opt.onError?.(new Error("上传失败")); }
+                } catch (e: any) {
+                  message.error(e?.response?.data?.detail || "附件上传失败");
+                  opt.onError?.(e);
+                }
+              }}
+            >
+              <Button size="small" icon={<Plus size={12} />}>添加附件（图片，≤10MB）</Button>
+            </Upload>
+            {reportEditor.attachments.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                {reportEditor.attachments.map((a, i) => (
+                  <a key={i} href={a.url} target="_blank" rel="noreferrer" style={{ fontSize: 12 }}>
+                    <Tag color="blue" style={{ cursor: "pointer" }}>{a.name} ↗</Tag>
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+    </>
+  );
+
+  // ---- 个人视图 ----
+  if (!isAdmin) {
+    const attList = mine?.["考勤绩效"] || [];
+    const bizList = mine?.["业绩绩效"] || [];
+    const list = panel === "report" ? [] : panel === "att" ? attList : bizList;
+    return (
+      <Spin spinning={loading}>
+        <div style={{ marginBottom: 16 }}>
+          <Text strong style={{ fontSize: 16, display: "block", marginBottom: 10 }}>
+            {panel === "report" ? "汇报" : category}
+          </Text>
+          <Space size={10}>
+            <DatePicker picker="month" value={dayjs(month)} onChange={(d) => d && setMonth(d.format("YYYY-MM"))} allowClear={false} />
+            <Text type="secondary" style={{ fontSize: 13 }}>
+              {panel === "report" ? "我的汇报记录，点击可查看详情" : `我的${category}记录`}
+            </Text>
+          </Space>
+        </div>
+        {panel === "report" ? (
+          <Card
+            title={`${month} 我的汇报`}
+            extra={<Button type="primary" icon={<Plus size={13} />} onClick={() => openNewReport()}>新建汇报</Button>}
+            styles={{ body: { padding: "16px 20px" } }}
+          >
+            {reportList(mine?.reports || [], true)}
+          </Card>
+        ) : (
+          <Card title={`${month} ${category}`} styles={{ body: { padding: "16px 20px" } }}>
+            {list.length === 0 ? (
+              <Empty description="本月暂无该类绩效记录" style={{ padding: "24px 0" }} />
+            ) : (
+              <div style={{ display: "grid", gap: 10 }}>{list.map(scoreCard)}</div>
+            )}
+          </Card>
+        )}
+        {panel === "report" && reportModals}
+      </Spin>
+    );
+  }
+
+  // ---- 管理员视图：左侧员工列表（搜索/排序/部门分组） + 右侧内容看板 ----
+  return (
+    <Spin spinning={loading}>
+      <div style={{ marginBottom: 16 }}>
+        <Text strong style={{ fontSize: 16, display: "block", marginBottom: 10 }}>
+          {panel === "report" ? "汇报" : category}
+        </Text>
+        <Space size={10} wrap>
+          <DatePicker picker="month" value={dayjs(month)} onChange={(d) => d && setMonth(d.format("YYYY-MM"))} allowClear={false} />
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            {panel === "report" ? "左侧选择员工查看其汇报内容" : `左侧选择员工查看${category}明细`}
+          </Text>
+          {panel === "report" && (
+            <Button icon={<Plus size={13} />} onClick={() => setTypeModal(true)}>汇报种类设置</Button>
+          )}
+        </Space>
+      </div>
+      <div style={{ display: "flex", gap: 16, alignItems: "flex-start" }}>
+        {/* 左侧员工列表 */}
+        <Card
+          size="small"
+          styles={{ body: { padding: 12 } }}
+          style={{ width: 268, flexShrink: 0 }}
+          title={<span><Users size={14} style={{ marginRight: 6, verticalAlign: -2 }} />员工列表</span>}
+        >
+          <Input
+            size="small"
+            placeholder="搜索员工"
+            allowClear
+            prefix={<Search size={13} style={{ color: "#8f959e" }} />}
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            style={{ marginBottom: 8 }}
+          />
+          <Select
+            size="small"
+            style={{ width: "100%", marginBottom: 8 }}
+            value={sortMode}
+            onChange={(v) => setSortMode(v)}
+            options={[
+              { value: "alpha", label: "按首字符排序" },
+              { value: "dept", label: "按部门分组" },
+            ]}
+          />
+          <div style={{ maxHeight: 600, overflowY: "auto", minHeight: 120 }}>
+            {grouped.length === 0 && <Text type="secondary" style={{ fontSize: 13 }}>暂无人员数据</Text>}
+            {grouped.length > 0 && Object.keys(staffList).length === 0 && (
+              <Text type="secondary" style={{ fontSize: 13 }}>没有匹配「{keyword}」的员工</Text>
+            )}
+            {Object.entries(staffList).map(([grp, list]) => (
+              <div key={grp} style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 12, color: "#8f959e", padding: "4px 10px 2px" }}>
+                  {grp}（{(list as any[]).length}）
+                </div>
+                {(list as any[]).map(staffRow)}
+              </div>
+            ))}
+          </div>
+        </Card>
+
+        {/* 右侧内容看板 */}
+        <Card
+          style={{ flex: 1, minWidth: 0 }}
+          styles={{ body: { padding: "16px 20px" } }}
+          title={
+            selUser ? (
+              <Space size={8}>
+                <div style={{ width: 30, height: 30, borderRadius: "50%", background: "#3370ff", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13 }}>
+                  {(selUser.nickname || "?").slice(0, 1)}
+                </div>
+                <span style={{ fontSize: 15 }}>{selUser.nickname}</span>
+                <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                  {month}｜{selUser.department || "未分配部门"}
+                </Text>
+              </Space>
+            ) : (
+              "内容看板"
+            )
+          }
+          extra={
+            selUser && (panel === "report" ? (
+              <Button type="primary" icon={<Plus size={13} />} onClick={() => openNewReport(selUser.user_id, selUser.nickname)}>代填汇报</Button>
+            ) : (
+              <Space size={8}>
+                <Button icon={<Download size={13} />} onClick={exportPerf}>导出明细</Button>
+                <Button type="primary" icon={<Plus size={13} />} onClick={() => { scoreForm.resetFields(); setScoreModal({ open: true, userId: selUser.user_id, userName: selUser.nickname }); }}>
+                  记分
+                </Button>
+              </Space>
+            ))
+          }
+        >
+          {!selUser ? (
+            <Empty description={grouped.length ? "请在左侧选择员工" : "暂无人员数据"} style={{ padding: "40px 0" }} />
+          ) : panel === "report" ? (
+            reportList(selUser.reports || [], true)
+          ) : (
+            <>
+              {(selUser[category] || []).length === 0 ? (
+                <Empty description={`本月暂无${category}记录`} style={{ padding: "24px 0" }} />
+              ) : (
+                <div style={{ display: "grid", gap: 10 }}>{(selUser[category] || []).map(scoreCard)}</div>
+              )}
+              {category === "业绩绩效" && (selUser[category] || []).length > 0 && (
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid #f0f0f0" }}>
+                  <Space size={8} wrap>
+                    <Tag color="purple">考勤合计 {(selUser["考勤绩效"] || []).reduce((s: number, x: any) => s + (x.score || 0), 0)}</Tag>
+                    <Tag color="geekblue">业绩合计 {(selUser["业绩绩效"] || []).reduce((s: number, x: any) => s + (x.score || 0), 0)}</Tag>
+                    <Tag color="magenta">总计 {(selUser["考勤绩效"] || []).reduce((s: number, x: any) => s + (x.score || 0), 0) + (selUser["业绩绩效"] || []).reduce((s: number, x: any) => s + (x.score || 0), 0)}</Tag>
+                  </Space>
+                </div>
+              )}
+              {panel === "att" && attCalendar}
+            </>
+          )}
+        </Card>
+      </div>
+      <Modal
+        title={`记${category} — ${scoreModal.userName || ""}（${month}）`}
+        open={scoreModal.open}
+        onOk={saveScore}
+        onCancel={() => setScoreModal({ open: false })}
+        destroyOnClose
+        width={520}
+      >
+        <Form form={scoreForm} layout="vertical">
+          <Form.Item name="score" label="总分" rules={[{ required: true, message: "请输入总分" }]}>
+            <InputNumber min={0} max={1000} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item label="评分细项（可留空）" style={{ marginBottom: 0 }}>
+            <Form.List name="items" initialValue={[{}]}>
+              {(fields, { add, remove }) => (
+                <>
+                  {fields.map((f) => (
+                    <Space key={f.key} style={{ display: "flex", marginBottom: 4 }} align="baseline">
+                      <Form.Item name={[f.name, "name"]} noStyle>
+                        <Input placeholder="细项名（如出勤率）" style={{ width: 160 }} />
+                      </Form.Item>
+                      <Form.Item name={[f.name, "value"]} noStyle>
+                        <Input placeholder="内容（如 95%）" style={{ width: 160 }} />
+                      </Form.Item>
+                      <Button type="text" danger icon={<Trash2 size={13} />} onClick={() => remove(f.name)} />
+                    </Space>
+                  ))}
+                  <Button size="small" type="dashed" icon={<Plus size={12} />} onClick={() => add()}>添加细项</Button>
+                </>
+              )}
+            </Form.List>
+          </Form.Item>
+          <Form.Item name="remark" label="备注" style={{ marginTop: 12 }}>
+            <Input placeholder="备注（可选）" />
+          </Form.Item>
+        </Form>
+      </Modal>
+      <Modal
+        title={`考勤录入 — ${selUser?.nickname || ""}（${attModal.date || ""}）`}
+        open={attModal.open}
+        onCancel={() => setAttModal({ open: false })}
+        footer={[
+          <Button key="cancel" onClick={() => setAttModal({ open: false })}>取消</Button>,
+          <Button key="del" danger onClick={() => saveAtt("清除")}>清除记录</Button>,
+          <Button key="ok" type="primary" onClick={() => saveAtt(attModal.status || "正常")}>保存</Button>,
+        ]}
+        width={420}
+      >
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 6 }}>考勤状态</Text>
+          <Segmented
+            value={attModal.status || "正常"}
+            onChange={(v) => setAttModal((p) => ({ ...p, status: v as string }))}
+            options={[
+              { value: "正常", label: <span style={{ color: "#3a9a5c" }}>正常（绿）</span> },
+              { value: "异常", label: <span style={{ color: "#d03a3f" }}>异常（红）</span> },
+            ]}
+          />
+        </div>
+        <div>
+          <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 6 }}>备注（可选）</Text>
+          <Input
+            value={attModal.remark || ""}
+            placeholder="如：病假、迟到原因等"
+            onChange={(e) => setAttModal((p) => ({ ...p, remark: e.target.value }))}
+          />
+        </div>
+      </Modal>
+      {reportModals}
+    </Spin>
+  );
+}
+
+// ==================== 通知中心 ====================
+
+const NOTIF_KINDS: Record<string, { category: string; title: string; types: string[]; freeType?: boolean; desc: string }> = {
+  call: {
+    category: "来电通知",
+    title: "来电通知",
+    types: ["未接来电", "客户来电", "合作方来电", "面试邀约来电", "快递/外卖", "推销骚扰", "其他来电"],
+    desc: "记录公司固定电话/手机来电情况，未接来电及时回访。",
+  },
+  holiday: {
+    category: "放假通知",
+    title: "放假通知",
+    types: ["法定节假日", "公司放假", "调休安排", "临时放假"],
+    desc: "发布放假与调休安排，全员周知。",
+  },
+  custom: {
+    category: "自定义通知",
+    title: "自定义通知",
+    types: ["一般通知", "重要公告", "例行提醒"],
+    freeType: true,
+    desc: "自由发布各类通知、公告与提醒。",
+  },
+  ziniao: {
+    category: "紫鸟IP监控",
+    title: "紫鸟IP监控",
+    types: ["IP变更", "登录异常", "环境告警", "门店IP巡检"],
+    desc: "记录紫鸟浏览器店铺 IP 变动与登录异常监控情况。",
+  },
+};
+
+/** 放假通知：QQ/飞书群机器人 + 模板 + 日期节点前一天自动发送 + 各群独立内容 + 后三次预发送 */
+function HolidayNotifyModule() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const [tab, setTab] = useState("bots");
+  const [bots, setBots] = useState<any[]>([]);
+  const [templates, setTemplates] = useState<any[]>([]);
+  const [nodes, setNodes] = useState<any[]>([]);
+  const [preview, setPreview] = useState<any[]>([]);
+  const [logs, setLogs] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  // 机器人弹窗
+  const [botModal, setBotModal] = useState(false);
+  const [editingBot, setEditingBot] = useState<any>(null);
+  const [botForm] = Form.useForm();
+  // 模板弹窗
+  const [tplModal, setTplModal] = useState(false);
+  const [editingTpl, setEditingTpl] = useState<any>(null);
+  const [tplForm] = Form.useForm();
+  const [tplNodeSel, setTplNodeSel] = useState<string>("");
+  const tplContentRef = useRef<any>(null);
+  const WEEK_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const fmtRangeCn = (s: string, e: string) => {
+    const ds = dayjs(s), de = dayjs(e);
+    if (!ds.isValid() || !de.isValid()) return `${s} ~ ${e}`;
+    if (ds.isSame(de, "day")) return `${ds.month() + 1}月${ds.date()}日（${WEEK_CN[ds.day()]}）`;
+    return `${ds.month() + 1}月${ds.date()}日（${WEEK_CN[ds.day()]}）到 ${de.month() + 1}月${de.date()}日（${WEEK_CN[de.day()]}）`;
+  };
+  /** 日期节点下拉选项：每个节点一组，含「最近第 N 个时段」（带具体日期，发送时自动替补）和各具体时段 */
+  const nodeRangeOptions = useMemo(() => {
+    const groups: Record<string, any[]> = {};
+    nodes.forEach((n) => { (groups[n.name] = groups[n.name] || []).push(n); });
+    const today = dayjs().startOf("day");
+    return Object.entries(groups).map(([name, list]) => {
+      const sorted = [...list].sort((a: any, b: any) => (a.start_date < b.start_date ? -1 : 1));
+      const upcoming = sorted.filter((r: any) => !dayjs(r.end_date).isBefore(today));
+      return {
+        label: name,
+        title: name,
+        options: [
+          ...upcoming.map((r: any, i: number) => ({
+            label: `最近第${i + 1}个时段：${fmtRangeCn(r.start_date, r.end_date)}`,
+            value: `${name}#${i + 1}`,
+          })),
+          ...sorted.map((r: any) => ({
+            label: `指定时段 ${r.start_date} ~ ${r.end_date}${r.last_sent_cycle === r.start_date ? "（已发送）" : ""}`,
+            value: `${name}@${r.start_date}`,
+          })),
+        ],
+      };
+    });
+  }, [nodes]);
+  /** 把内容中的日期时段标记解析为自然中文日期文本（仅用于展示；存储仍保留标记以便发送时动态滚动替补）
+   *  refDate：参照日期（预览时传各节点自己的开始日期，使每条预览内容各自后移替补） */
+  const resolveWindowText = useCallback((content: string, refDate?: string) => {
+    if (!content || !content.includes("日期时段")) return content;
+    const ref = refDate && dayjs(refDate).isValid() ? dayjs(refDate).startOf("day") : dayjs().startOf("day");
+    return content.replace(/【日期时段[:：]([^】@#]+?)(?:@([\d-]+)|#(\d+))?】/g, (_m, name: string, from: string, nth: string) => {
+      const rows = nodes.filter((n: any) => n.name === name.trim())
+        .sort((a: any, b: any) => (a.start_date < b.start_date ? -1 : 1));
+      let up = rows.filter((r: any) => !dayjs(r.end_date).isBefore(ref));
+      if (nth) {
+        const idx = parseInt(nth, 10) - 1;
+        const one = up[idx] || rows[rows.length - 1];
+        return one ? fmtRangeCn(one.start_date, one.end_date) : "";
+      }
+      if (from) {
+        const f = up.filter((r: any) => r.start_date >= from);
+        if (f.length) up = f;
+        else {
+          const all = rows.filter((r: any) => r.start_date >= from);
+          up = all.length ? all : rows.slice(-1);
+        }
+      }
+      if (!up.length) up = rows.slice(-1);
+      // 手动选了具体时间段只取所选那一段；自动模式取最近 2 段（滚动替补）
+      const one = from ? up[0] : null;
+      if (one) return fmtRangeCn(one.start_date, one.end_date);
+      return up.slice(0, 2).map((r: any) => fmtRangeCn(r.start_date, r.end_date)).join("，");
+    });
+  }, [nodes]);
+  /** 显示文本光标位置 → 存储串（含标记）位置映射。
+   *  输入框展示的是解析后的中文日期文本，长度与存储的标记串不同，需按标记逐段换算。 */
+  const dispToStoredIdx = useCallback((stored: string, dispIdx: number, refDate?: string) => {
+    const re = /【日期时段[:：][^】]*】/g;
+    let sIdx = 0, dIdx = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(stored))) {
+      const before = m.index - sIdx; // 标记前的普通字符两边长度一致
+      if (dispIdx <= dIdx + before) return sIdx + (dispIdx - dIdx);
+      dIdx += before;
+      const resolvedLen = resolveWindowText(m[0], refDate).length;
+      dIdx += resolvedLen;
+      sIdx = m.index + m[0].length;
+      if (dispIdx <= dIdx) return m.index; // 光标落在标记对应区域 → 插到标记前
+    }
+    return sIdx + (dispIdx - dIdx);
+  }, [resolveWindowText]);
+  /** 向模板内容光标处插入任意文本（标记/(@所有人)等） */
+  const insertTplText = (txt: string) => {
+    const cur = tplForm.getFieldValue("content") || "";
+    const el: any = tplContentRef.current?.resizableTextArea?.textArea;
+    if (el && typeof el.selectionStart === "number") {
+      const s = dispToStoredIdx(cur, el.selectionStart);
+      const e2 = el.selectionEnd > el.selectionStart ? dispToStoredIdx(cur, el.selectionEnd) : s;
+      tplForm.setFieldsValue({ content: cur.slice(0, s) + txt + cur.slice(e2) });
+      setTimeout(() => { el.focus(); }, 0);
+    } else {
+      tplForm.setFieldsValue({ content: cur + txt });
+    }
+  };
+  /** 向模板内容光标处插入时间段标记（发送时自动替换为滚动时间窗口中文日期文本） */
+  const insertTplRange = () => {
+    if (!tplNodeSel) { message.warning("请先选择日期节点/时间段"); return; }
+    insertTplText(`【日期时段:${tplNodeSel}】`);
+  };
+  // 节点弹窗
+  const [nodeModal, setNodeModal] = useState(false);
+  const [editingNode, setEditingNode] = useState<any>(null);
+  const [nodeForm] = Form.useForm();
+  // 模板级各群独立内容编辑状态（各群内容在模板里维护，日期节点不再处理）
+  const [tplOvValues, setTplOvValues] = useState<Record<string, string>>({});
+  const [tplOvEnabled, setTplOvEnabled] = useState<Record<string, boolean>>({});
+  const [tplOvNodeSel, setTplOvNodeSel] = useState<string>("");
+  const tplOvFocusRef = useRef<string>(""); // 最近聚焦的群 textarea（bot_id）
+  const tplOvTaRefs = useRef<Record<string, any>>({});
+  /** 初始化模板各群独立内容编辑状态 */
+  const initTplOv = (ov: Record<string, any> | null | undefined) => {
+    const vals: Record<string, string> = {};
+    const enas: Record<string, boolean> = {};
+    bots.forEach((b: any) => {
+      const sv = (ov || {})[String(b.id)];
+      vals[String(b.id)] = typeof sv === "string" ? sv : (sv?.content ?? "");
+      enas[String(b.id)] = typeof sv === "object" && sv !== null ? sv.enabled !== false : true;
+    });
+    setTplOvValues(vals);
+    setTplOvEnabled(enas);
+    setTplOvNodeSel("");
+    tplOvFocusRef.current = "";
+  };
+  /** 向最近聚焦的群内容 textarea 光标处插入时间段标记（发送时自动替换为滚动时间窗口文本） */
+  const insertTplOvRange = () => {
+    const botId = tplOvFocusRef.current;
+    if (!botId) { message.warning("请先点击要编辑的群内容输入框"); return; }
+    if (!tplOvNodeSel) { message.warning("请先选择日期节点/时间段"); return; }
+    const mark = `【日期时段:${tplOvNodeSel}】`;
+    const cur = tplOvValues[botId] ?? "";
+    const el: any = tplOvTaRefs.current[botId]?.resizableTextArea?.textArea;
+    if (el && typeof el.selectionStart === "number") {
+      // 显示文本 → 存储串位置换算（展示为解析后的中文日期，长度与标记串不同）
+      const s = dispToStoredIdx(cur, el.selectionStart);
+      const e2 = el.selectionEnd > el.selectionStart ? dispToStoredIdx(cur, el.selectionEnd) : s;
+      setTplOvValues((prev) => ({ ...prev, [botId]: cur.slice(0, s) + mark + cur.slice(e2) }));
+      setTimeout(() => { el.focus(); }, 0);
+    } else {
+      setTplOvValues((prev) => ({ ...prev, [botId]: cur + mark }));
+    }
+  };
+  // 自定义消息
+  const [customForm] = Form.useForm();
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [b, t, n, p, l] = await Promise.all([
+        notifyApi.listBots(), notifyApi.listTemplates(), notifyApi.listNodes(),
+        notifyApi.preview().catch(() => null), notifyApi.listLogs(),
+      ]);
+      setBots(b?.data?.data || []);
+      setTemplates(t?.data?.data || []);
+      setNodes(n?.data?.data || []);
+      setPreview(p?.data?.data || []);
+      setLogs(l?.data?.data || []);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => { loadAll(); }, [loadAll]);
+  // 预发送内容实时刷新：每 60 秒 + 页面重新可见时重新拉取（已发送的自动移出列表、内容随模板更新）
+  useEffect(() => {
+    const timer = setInterval(loadAll, 60000);
+    const onVis = () => { if (document.visibilityState === "visible") loadAll(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVis); };
+  }, [loadAll]);
+  // 后三次预发送实时刷新：每 60 秒 + 页面重新可见时重新拉取，
+  // 保证时段发送完成后窗口自动前移（如“时段1、时段2”→“时段2、时段3”）
+  useEffect(() => {
+    const refreshPreview = async () => {
+      try {
+        const p: any = await notifyApi.preview();
+        setPreview(p?.data?.data || []);
+      } catch { /* ignore */ }
+    };
+    const timer = setInterval(refreshPreview, 60000);
+    const onVisible = () => { if (document.visibilityState === "visible") refreshPreview(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, []);
+
+  const PLATFORM_TAG: Record<string, { color: string; label: string }> = {
+    feishu: { color: "blue", label: "飞书群机器人" },
+    qq: { color: "geekblue", label: "QQ群机器人" },
+    wecom: { color: "green", label: "企业微信群机器人" },
+  };
+
+  const saveBot = async () => {
+    const v = await botForm.validateFields();
+    if (editingBot) await notifyApi.updateBot(editingBot.id, v);
+    else await notifyApi.createBot(v);
+    message.success(editingBot ? "机器人已更新" : "机器人已添加");
+    setBotModal(false);
+    loadAll();
+  };
+  const saveTpl = async () => {
+    const v = await tplForm.validateFields();
+    // 组装各群独立内容：取消勾选→不发送；有内容→该群单独内容；留空→按模板默认发送
+    const ov: Record<string, any> = {};
+    Object.keys(tplOvValues).forEach((key) => {
+      if (tplOvEnabled[key] === false) ov[key] = { enabled: false };
+      else if ((tplOvValues[key] ?? "").trim()) ov[key] = { enabled: true, content: tplOvValues[key] };
+    });
+    const payload = { ...v, overrides: ov };
+    if (editingTpl) await notifyApi.updateTemplate(editingTpl.id, payload);
+    else await notifyApi.createTemplate(payload);
+    message.success(editingTpl ? "模板已更新" : "模板已创建");
+    setTplModal(false);
+    loadAll();
+  };
+  const saveNode = async () => {
+    const v = await nodeForm.validateFields();
+    const ranges: any[] = (v.ranges || []).map((x: any) => x.range).filter(Boolean);
+    if (editingNode?.groupEdit) {
+      // 整组编辑：按新时段列表逐段更新（多退少补），各段保留自身独立内容
+      const list: any[] = editingNode.list || [];
+      const n = Math.max(list.length, ranges.length);
+      for (let i = 0; i < n; i++) {
+        const [s, e] = ranges[i] || [];
+        if (i < list.length && s) {
+          await notifyApi.updateNode(list[i].id, {
+            name: v.name, start_date: s.format("YYYY-MM-DD"), end_date: e.format("YYYY-MM-DD"),
+            template_id: v.template_id ?? null, enabled: v.enabled ?? true,
+            overrides: list[i]?.overrides || {},
+          });
+        } else if (i >= list.length && s) {
+          await notifyApi.createNode({
+            name: v.name, start_date: s.format("YYYY-MM-DD"), end_date: e.format("YYYY-MM-DD"),
+            template_id: v.template_id ?? null, enabled: v.enabled ?? true, overrides: {},
+          });
+        } else if (i < list.length && !s) {
+          await notifyApi.deleteNode(list[i].id);
+        }
+      }
+      message.success("整组节点已更新");
+      setNodeModal(false);
+      loadAll();
+      return;
+    }
+    if (editingNode) {
+      const [s, e] = ranges[0] || [];
+      if (!s) { message.error("请选择日期时段"); return; }
+      await notifyApi.updateNode(editingNode.id, {
+        name: v.name, start_date: s.format("YYYY-MM-DD"), end_date: e.format("YYYY-MM-DD"),
+        template_id: v.template_id ?? null, enabled: v.enabled ?? true,
+        overrides: editingNode?.overrides || {},
+      });
+      message.success("节点已更新");
+    } else {
+      for (const r of ranges) {
+        await notifyApi.createNode({
+          name: v.name, start_date: r[0].format("YYYY-MM-DD"), end_date: r[1].format("YYYY-MM-DD"),
+          template_id: v.template_id ?? null, enabled: v.enabled ?? true, overrides: {},
+        });
+      }
+      message.success(`已创建 ${ranges.length} 个日期时段节点，每段开始日期前一天 09:00 自动发送到各群`);
+    }
+    setNodeModal(false);
+    loadAll();
+  };
+  // 自定义消息：机器人选中与 @所有人 独立 state（避免 Checkbox 嵌套 Group 状态串扰）
+  const [customSel, setCustomSel] = useState<number[]>([]);
+  const [customAtAll, setCustomAtAll] = useState<Record<number, boolean>>({});
+  const sendCustom = async () => {
+    if (!customSel.length) { message.warning("请选择要发送的群机器人"); return; }
+    if (!customForm.getFieldValue("content")) { message.warning("请输入消息内容"); return; }
+    const v = await customForm.validateFields(["title", "content"]);
+    const atMap: Record<string, boolean> = {};
+    customSel.forEach((id) => { if (customAtAll[id]) atMap[String(id)] = true; });
+    const r: any = await notifyApi.customSend({ bot_ids: customSel, title: v.title, content: v.content, content_type: "html", at_all: atMap });
+    message.success(r?.data?.message || "已发送");
+    customForm.resetFields();
+    setCustomSel([]);
+    setCustomAtAll({});
+    loadAll();
+  };
+
+  return (
+    <Spin spinning={loading}>
+      <Card size="small" title={<span style={{ fontWeight: 600 }}>放假通知 · 群机器人</span>} extra={<Badge count={preview.filter((x) => !x.sent).length} color="#faad14" overflowCount={99} />}>
+        <Tabs
+          activeKey={tab}
+          onChange={setTab}
+          items={[
+            {
+              key: "bots", label: "机器人管理",
+              children: (
+                <>
+                  {isAdmin && (
+                    <Button type="primary" icon={<Plus size={14} />} style={{ marginBottom: 12 }}
+                      onClick={() => { setEditingBot(null); botForm.resetFields(); botForm.setFieldsValue({ platform: "feishu", enabled: true }); setBotModal(true); }}>
+                      添加消息机器人
+                    </Button>
+                  )}
+                  <Table
+                    size="small"
+                    rowKey="id"
+                    dataSource={bots}
+                    pagination={false}
+                    columns={[
+                      { title: "名称", dataIndex: "name", width: 140 },
+                      { title: "平台", dataIndex: "platform", width: 130, render: (p: string) => <Tag color={PLATFORM_TAG[p]?.color || "default"}>{PLATFORM_TAG[p]?.label || p}</Tag> },
+                      { title: "Webhook", dataIndex: "webhook_url", ellipsis: true },
+                      { title: "备注", dataIndex: "remark", width: 160, ellipsis: true },
+                      { title: "启用", dataIndex: "enabled", width: 70, render: (v: boolean) => <Tag color={v ? "green" : "default"}>{v ? "启用" : "停用"}</Tag> },
+                      ...(isAdmin ? [{
+                        title: "操作", width: 200,
+                        render: (_: any, r: any) => (
+                          <Space size={4}>
+                            <Button size="small" onClick={async () => {
+                              try { const tr: any = await notifyApi.testBot(r.id); message.success(tr?.data?.message || `已向「${r.name}」发送测试消息`); loadAll(); }
+                              catch (e: any) { message.error(e?.response?.data?.detail || "发送失败"); }
+                            }}>测试</Button>
+                            <Button size="small" onClick={() => { setEditingBot(r); botForm.setFieldsValue(r); setBotModal(true); }}>编辑</Button>
+                            <Popconfirm title="确认删除该机器人？" onConfirm={async () => { await notifyApi.deleteBot(r.id); message.success("已删除"); loadAll(); }}>
+                              <Button size="small" danger>删除</Button>
+                            </Popconfirm>
+                          </Space>
+                        ),
+                      }] : []),
+                    ]}
+                  />
+                  {!isAdmin && <Alert type="warning" showIcon style={{ marginTop: 12 }} message="机器人由管理员维护，如需添加请联系管理员。" />}
+                </>
+              ),
+            },
+            {
+              key: "holiday", label: "休假通知",
+              children: (
+                <>
+                  {/* 模板管理 */}
+                  <Card size="small" title={
+                    <Space wrap>
+                      <span>通知模板</span>
+                      {isAdmin && <Button size="small" icon={<Plus size={12} />} onClick={() => { setEditingTpl(null); tplForm.resetFields(); initTplOv(null); setTplModal(true); }}>新增模板</Button>}
+                    </Space>
+                  } style={{ marginBottom: 12 }}>
+                    {templates.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无模板（不用模板时按默认格式发送）" />}
+                    {templates.map((t) => (
+                      <div key={t.id} style={{ padding: "8px 0", borderBottom: "1px dashed #f0f0f0", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                        <div style={{ flex: 1 }}>
+                          <Space><Tag color="purple">{t.name}</Tag><Text type="secondary" style={{ fontSize: 12 }}>占位符：{"{node} 节点名 / {start} 开始 / {end} 结束 / {days} 天数"}</Text></Space>
+                          <div style={{ fontSize: 13, marginTop: 4, whiteSpace: "pre-wrap" }}>{t.content}</div>
+                        </div>
+                        {isAdmin && (
+                          <Space size={4}>
+                            <Button size="small" onClick={() => { setEditingTpl(t); tplForm.setFieldsValue(t); initTplOv(t.overrides); setTplModal(true); }}>编辑</Button>
+                            <Popconfirm title="确认删除该模板？" onConfirm={async () => { await notifyApi.deleteTemplate(t.id); message.success("已删除"); loadAll(); }}>
+                              <Button size="small" danger>删除</Button>
+                            </Popconfirm>
+                          </Space>
+                        )}
+                      </div>
+                    ))}
+                  </Card>
+
+                  {/* 日期节点 */}
+                  <Card size="small" title={
+                    <Space wrap>
+                      <span>日期节点</span>
+                      <Text type="secondary" style={{ fontSize: 12 }}>开始日期前一天 09:00 自动发送到所有启用的群机器人</Text>
+                      {isAdmin && <Button size="small" type="primary" icon={<Plus size={12} />} onClick={() => { setEditingNode(null); nodeForm.resetFields(); nodeForm.setFieldsValue({ enabled: true, ranges: [{ range: null }] }); setNodeModal(true); }}>新增节点</Button>}
+                    </Space>
+                  } style={{ marginBottom: 12 }}>
+                    {(() => {
+                      const groups: Record<string, any[]> = {};
+                      // 已结束超过一个月的时段自动不显示
+                      const monthAgo = dayjs().subtract(1, "month");
+                      nodes.filter((n) => dayjs(n.end_date).isAfter(monthAgo))
+                        .forEach((n) => { (groups[n.name] = groups[n.name] || []).push(n); });
+                      const segTag = (r: any) => r.last_sent_cycle === r.start_date
+                        ? <Tag color="green">已发送</Tag>
+                        : dayjs(r.start_date).isBefore(dayjs(), "day") ? <Tag>已过期</Tag>
+                        : <Tag color="orange">待发送</Tag>;
+                      return Object.entries(groups).map(([name, list]) => (
+                        <div key={name} style={{ padding: "10px 0", borderBottom: "1px dashed #f0f0f0" }}>
+                          <Space wrap size={6} style={{ marginBottom: 6 }}>
+                            <Tag color="purple">{name}</Tag>
+                            <Tag>{list.length} 个时段</Tag>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              模板：{templates.find((t) => t.id === list[0]?.template_id)?.name || "默认格式"}｜自动发送：{list[0]?.enabled ? "开启" : "关闭"}
+                            </Text>
+                            {isAdmin && (
+                              <Button size="small" onClick={() => {
+                                setEditingNode({ groupEdit: true, list });
+                                nodeForm.setFieldsValue({
+                                  name, enabled: list[0]?.enabled ?? true, template_id: list[0]?.template_id ?? null,
+                                  ranges: list.map((r) => ({ range: [dayjs(r.start_date), dayjs(r.end_date)] })),
+                                });
+                                setNodeModal(true);
+                              }}>编辑整组</Button>
+                            )}
+                          </Space>
+                          {list.map((r) => (
+                            <div key={r.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "4px 0" }}>
+                              <Space wrap size={6}>
+                                <Tag color="blue">{r.start_date} ~ {r.end_date}</Tag>
+                                {Object.keys(r.overrides || {}).length > 0 ? <Tag color="orange">独立内容</Tag> : null}
+                                {segTag(r)}
+                              </Space>
+                              {isAdmin && (
+                                <Space size={4}>
+                                  <Popconfirm title={`立即向所有启用的群发送「${r.start_date} ~ ${r.end_date}」通知？`} onConfirm={async () => {
+                                    const resp: any = await notifyApi.sendNodeNow(r.id);
+                                    message.success(resp?.data?.message || "已发送");
+                                    loadAll();
+                                  }}>立即发送</Popconfirm>
+                                  <Button size="small" onClick={() => { setEditingNode(r); nodeForm.setFieldsValue({ name: r.name, enabled: r.enabled, template_id: r.template_id, ranges: [{ range: [dayjs(r.start_date), dayjs(r.end_date)] }] }); setNodeModal(true); }}>编辑</Button>
+                                  <Popconfirm title="确认删除该时段？" onConfirm={async () => { await notifyApi.deleteNode(r.id); message.success("已删除"); loadAll(); }}>
+                                    <Button size="small" danger>删除</Button>
+                                  </Popconfirm>
+                                </Space>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ));
+                    })()}
+                  </Card>
+
+                  {/* 后三次预发送 */}
+                  <Card size="small" title={<Space><span>后三次预发送内容</span><Text type="secondary" style={{ fontSize: 12 }}>可在此核对，内容随模板/独立内容自动更新</Text></Space>}>
+                    {preview.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来节点" />}
+                    {preview.map((p) => (
+                      <div key={p.node_id} style={{ padding: "10px 0", borderBottom: "1px dashed #f0f0f0" }}>
+                        <Space wrap size={6}>
+                          <Tag color="purple">{p.name}</Tag>
+                          <Tag color="blue">{p.start_date} ~ {p.end_date}</Tag>
+                          <Tag color={p.sent ? "green" : "orange"}>预定发送日 {p.send_day}{p.sent ? "（已发送）" : ""}</Tag>
+                        </Space>
+                        {(p.per_bot || []).map((b: any) => (
+                          <div key={b.bot_id} style={{ fontSize: 13, marginTop: 6, background: "#fafafa", borderRadius: 6, padding: "6px 10px" }}>
+                            <Tag color={PLATFORM_TAG[bots.find((x) => x.id === b.bot_id)?.platform]?.color || "blue"} style={{ marginBottom: 2 }}>{b.bot_name}</Tag>
+                            <div style={{ whiteSpace: "pre-wrap" }}>{resolveWindowText(b.content, p.start_date)}</div>
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </Card>
+                </>
+              ),
+            },
+            {
+              key: "custom", label: "自定义消息",
+              children: (
+                <Card size="small" style={{ maxWidth: 640 }}>
+                  <Form form={customForm} layout="vertical" onFinish={sendCustom}>
+                    <Form.Item label="发送到群机器人（可按机器人选择 @所有人）" required>
+                      <div style={{ display: "grid", gap: 6 }}>
+                        {bots.map((b) => {
+                          const plat = PLATFORM_TAG[b.platform];
+                          const sel = customSel.includes(b.id);
+                          return (
+                            <div
+                              key={b.id}
+                              style={{
+                                display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10,
+                                padding: "6px 10px", borderRadius: 8, flexWrap: "wrap",
+                                background: sel ? "#f0f5ff" : "#fafafa",
+                                border: `1px solid ${sel ? "#adc6ff" : "#f0f0f0"}`,
+                              }}
+                            >
+                              <Checkbox checked={sel} onChange={(e) => setCustomSel((p) => (e.target.checked ? [...p, b.id] : p.filter((x) => x !== b.id)))}>
+                                <Space size={8}>
+                                  <span>{b.name}</span>
+                                  <Tag color={plat?.color} style={{ marginRight: 0 }}>{plat?.label || b.platform}</Tag>
+                                </Space>
+                              </Checkbox>
+                              {b.platform === "qq_official" ? (
+                                <Tooltip title="QQ 官方机器人暂不支持 @所有人">
+                                  <Checkbox disabled checked={false}>@所有人</Checkbox>
+                                </Tooltip>
+                              ) : (
+                                <Checkbox checked={!!customAtAll[b.id]} onChange={(e) => setCustomAtAll((p) => ({ ...p, [b.id]: e.target.checked }))}>
+                                  @所有人
+                                </Checkbox>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {bots.length === 0 && <Text type="secondary" style={{ fontSize: 12 }}>暂无可用机器人</Text>}
+                      </div>
+                    </Form.Item>
+                    <Form.Item name="title" label="标题（可选）"><Input placeholder="消息标题" /></Form.Item>
+                    <Form.Item name="content" label="消息内容（支持富文本：加粗/列表/引用/图片）" rules={[{ required: true, message: "请输入内容" }]}>
+                      <RichTextEditor />
+                    </Form.Item>
+                    <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 12 }}>
+                      发送时按平台自动转换：飞书→富文本消息（图片不支持）；企微→文本+图片拆条；QQ(OneBot)→文本+图片；QQ官方→纯文本+图片拆条发送（图片需公网链接）
+                    </Text>
+                    <Button type="primary" htmlType="submit">发送</Button>
+                  </Form>
+                </Card>
+              ),
+            },
+            {
+              key: "logs", label: "发送记录",
+              children: (
+                <Table
+                  size="small"
+                  rowKey="id"
+                  dataSource={logs}
+                  pagination={{ pageSize: 10, showSizeChanger: false }}
+                  columns={[
+                    { title: "时间", dataIndex: "sent_at", width: 150 },
+                    { title: "机器人", dataIndex: "bot_name", width: 130 },
+                    { title: "标题", dataIndex: "title", width: 160, ellipsis: true },
+                    { title: "内容", dataIndex: "content", ellipsis: true },
+                    { title: "方式", dataIndex: "trigger", width: 80, render: (v: string) => v === "auto" ? <Tag color="blue">自动</Tag> : v === "test" ? <Tag>测试</Tag> : <Tag color="orange">手动</Tag> },
+                    { title: "结果", dataIndex: "status", width: 90, render: (v: string, r: any) => v === "success" ? <Tag color="green">成功</Tag> : <Popconfirm title={r.error || "发送失败"}><Tag color="red">失败</Tag></Popconfirm> },
+                  ]}
+                />
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      {/* 机器人弹窗 */}
+      <Modal
+        open={botModal}
+        title={editingBot ? "编辑消息机器人" : "添加消息机器人"}
+        onOk={saveBot}
+        onCancel={() => setBotModal(false)}
+        destroyOnClose
+      >
+        <Form form={botForm} layout="vertical">
+          <Form.Item name="name" label="机器人名称" rules={[{ required: true, message: "请输入名称" }]}>
+            <Input placeholder="如：行政大群-飞书机器人" />
+          </Form.Item>
+          <Form.Item name="platform" label="平台" rules={[{ required: true }]}>
+            <Select options={[
+              { value: "feishu", label: "飞书群机器人（自定义机器人 webhook）" },
+              { value: "qq", label: "QQ群机器人（OneBot/NapCat，可主动发）" },
+              { value: "qq_official", label: "QQ群机器人（官方 API：AppID/AppSecret）" },
+              { value: "wecom", label: "企业微信群机器人" },
+            ]} />
+          </Form.Item>
+          <Form.Item noStyle shouldUpdate={(a, b) => a.platform !== b.platform}>
+            {({ getFieldValue }) => {
+              const pf = getFieldValue("platform");
+              if (pf === "qq_official") {
+                return (
+                  <>
+                    <Form.Item name="app_id" label="AppID" rules={[{ required: true, message: "请输入 AppID" }]}>
+                      <Input placeholder="QQ 开放平台机器人的 AppID" />
+                    </Form.Item>
+                    <Form.Item
+                      name="webhook_url"
+                      label="群 openid（可选，测试时自动收集）"
+                      extra="留空即可：添加后点击「测试」，先验证 AppID/AppSecret，然后在目标群 @机器人 发一条消息，系统会在 60 秒内自动收集并记录群 openid"
+                      rules={[{ required: false }]}
+                    >
+                      <Input placeholder="留空则测试时自动收集；也可手动填写 C4D2F5C0-xxxxxxxx" />
+                    </Form.Item>
+                    <Alert
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                      message="官方 API 规则：优先走被动回复（不耗额度），否则消耗主动消息日额度；需在 QQ 开放平台完成 IP 白名单（本机出口 IP）与事件回调配置。"
+                    />
+                  </>
+                );
+              }
+              return (
+                <>
+                  <Form.Item
+                    name="webhook_url"
+                    label="Webhook / 接口地址"
+                    extra={pf === "qq"
+                      ? "QQ 机器人走 OneBot/NapCat/LLBot HTTP 服务，地址需携带群号：http://127.0.0.1:5700/send_group_msg?group_id=群号"
+                      : undefined}
+                    rules={[{ required: true, message: "请输入 webhook 地址" }]}
+                  >
+                    <Input
+                      placeholder={
+                        pf === "qq"
+                          ? "http://127.0.0.1:5700/send_group_msg?group_id=123456"
+                          : pf === "wecom"
+                            ? "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx"
+                            : "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"
+                      }
+                    />
+                  </Form.Item>
+                  {pf === "qq" && (
+                    <Alert
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                      message="QQ 群机器人需本地/服务器部署 OneBot 协议服务（如 NapCat、LLoneBot、go-cqhttp），并开启 HTTP 服务端口；加签密钥填其 access_token（未启用留空）。"
+                    />
+                  )}
+                </>
+              );
+            }}
+          </Form.Item>
+          <Form.Item noStyle shouldUpdate={(a, b) => a.platform !== b.platform}>
+            {({ getFieldValue }) => (
+              <Form.Item
+                name="secret"
+                label="密钥"
+                rules={getFieldValue("platform") === "qq_official" ? [{ required: true, message: "请输入 AppSecret" }] : [{ required: false }]}
+                extra={getFieldValue("platform") === "qq_official" ? "QQ 官方机器人的 AppSecret（开发设置中获取，签名与验证必需）" : "飞书：加签密钥；QQ OneBot：access_token；QQ 官方：AppSecret"}
+              >
+                <Input.Password placeholder={getFieldValue("platform") === "qq_official" ? "QQ 开放平台 AppSecret（必填）" : "按平台填写对应密钥，未启用可留空"} />
+              </Form.Item>
+            )}
+          </Form.Item>
+          <Form.Item name="remark" label="备注"><Input placeholder="所属群聊说明（可选）" /></Form.Item>
+          <Form.Item name="enabled" label="启用" valuePropName="checked"><Checkbox /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 模板弹窗 */}
+      <Modal open={tplModal} title={editingTpl ? "编辑模板" : "新增模板"} onOk={saveTpl} onCancel={() => setTplModal(false)} destroyOnClose>
+        <Form form={tplForm} layout="vertical">
+          <Form.Item name="name" label="模板名称" rules={[{ required: true, message: "请输入模板名称" }]}>
+            <Input placeholder="如：标准放假通知" />
+          </Form.Item>
+          <div style={{ marginBottom: 4 }}>
+            <Space wrap size={4}>
+              <span>模板内容</span>
+              <Select
+                size="small"
+                showSearch
+                optionFilterProp="label"
+                style={{ minWidth: 220 }}
+                placeholder="选择时间段（节点下可选具体时段）"
+                value={tplNodeSel || undefined}
+                onChange={(v: string) => setTplNodeSel(v)}
+                options={nodeRangeOptions}
+                notFoundContent="暂无日期节点"
+              />
+              <Button size="small" type="dashed" onClick={insertTplRange}>插入时间段</Button>
+              <span style={{ color: "#999" }}>｜</span>
+              <Button size="small" type="dashed" style={{ color: "#1677ff" }} title="飞书群 @全体成员语法" onClick={() => insertTplText('<at user_id="all"></at>')}>飞书@所有人</Button>
+              <Button size="small" type="dashed" style={{ color: "#389e0d" }} title="企业微信群 @全体成员" onClick={() => insertTplText("@所有人")}>企微@所有人</Button>
+              <Button size="small" type="dashed" title="QQ 群文本 @所有人" onClick={() => insertTplText("@所有人")}>QQ@所有人</Button>
+            </Space>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>发送时自动替换为最近时段（如：11月28日（周六）~ 11月29日（周日）），已过期自动替补</Text>
+            </div>
+          </div>
+          <Form.Item
+            name="content"
+            label="模板内容"
+            getValueProps={(v) => ({ value: resolveWindowText(v || "") })}
+            getValueFromEvent={(e: any) => {
+              const cur = tplForm.getFieldValue("content") || "";
+              // 未修改（与解析后的展示文本一致）→ 保留原标记；手动编辑 → 保存为静态文本
+              return e?.target?.value === resolveWindowText(cur) ? cur : e?.target?.value;
+            }}
+            rules={[{ required: true, message: "请输入模板内容" }]}
+          >
+            <TextArea
+              ref={tplContentRef}
+              rows={5}
+              placeholder={"示例：【放假通知】{node} 放假时间：{start} ~ {end}，共 {days} 天。放假安排：11月28日（周六）~ 11月29日（周日）。\n\n可通过上方「插入时间段」在光标处插入日期节点的时间段，发送时自动按日期排序取最近的时段（最多 2 个），已过期的自动剔除、后面的往前替补。"}
+            />
+          </Form.Item>
+        </Form>
+        <div style={{ borderTop: "1px solid #f0f0f0", marginTop: 8, paddingTop: 8 }}>
+          <Alert type="info" showIcon style={{ marginBottom: 8 }} message="各群独立内容（可选）：某群填写内容后该群发送此内容（支持 {node}/{start}/{end}/{days} 与时间段插入）；留空则按模板默认内容发送；取消勾选则该群不接收此模板的通知。" />
+          <Space size={6} style={{ marginBottom: 8 }}>
+            <Select
+              size="small"
+              showSearch
+              optionFilterProp="label"
+              style={{ minWidth: 220 }}
+              placeholder="选择时间段（节点下可选具体时段）"
+              value={tplOvNodeSel || undefined}
+              onChange={(v: string) => setTplOvNodeSel(v)}
+              options={nodeRangeOptions}
+              notFoundContent="暂无日期节点"
+            />
+            <Button size="small" type="dashed" onClick={insertTplOvRange}>插入时间段</Button>
+            <Text type="secondary" style={{ fontSize: 12 }}>插入到最近点击的群内容输入框光标处</Text>
+          </Space>
+          {bots.map((b: any) => (
+            <div key={b.id} style={{ marginBottom: 10 }}>
+              <Space size={6} style={{ marginBottom: 4 }}>
+                <Checkbox
+                  checked={tplOvEnabled[String(b.id)] !== false}
+                  onChange={(e) => setTplOvEnabled((prev) => ({ ...prev, [String(b.id)]: e.target.checked }))}
+                >
+                  <Tag color={PLATFORM_TAG[b.platform]?.color || "blue"} style={{ marginRight: 0 }}>{b.name}</Tag>
+                </Checkbox>
+                <Text type="secondary" style={{ fontSize: 12 }}>勾选=发送到该群；取消勾选则此模板不发送到此群</Text>
+              </Space>
+              <TextArea
+                rows={2}
+                disabled={tplOvEnabled[String(b.id)] === false}
+                ref={(el: any) => { tplOvTaRefs.current[String(b.id)] = el; }}
+                onFocus={() => { tplOvFocusRef.current = String(b.id); }}
+                value={resolveWindowText(tplOvValues[String(b.id)] ?? "")}
+                onChange={(e) => setTplOvValues((prev) => {
+                  const key = String(b.id);
+                  const cur = prev[key] ?? "";
+                  // 未修改（与解析后的展示文本一致）→ 保留原标记；手动编辑 → 保存为静态文本
+                  return e.target.value === resolveWindowText(cur) ? prev : { ...prev, [key]: e.target.value };
+                })}
+                placeholder="该群独立内容，留空则按模板默认内容发送"
+              />
+            </div>
+          ))}
+        </div>
+      </Modal>
+
+      {/* 节点弹窗 */}
+      <Modal open={nodeModal} title={editingNode?.groupEdit ? "编辑整组日期节点" : editingNode ? "编辑日期节点" : "新增日期节点"} onOk={saveNode} onCancel={() => setNodeModal(false)} destroyOnClose>
+        <Form form={nodeForm} layout="vertical">
+          <Form.Item name="name" label="节点名称" rules={[{ required: true, message: "请输入节点名称" }]}>
+            <Input placeholder="如：元旦、春节、国庆" />
+          </Form.Item>
+          <Form.List name="ranges">
+            {(fields, { add, remove }) => (
+              <>
+                {fields.map((f) => (
+                  <Space key={f.key} align="baseline" style={{ display: "flex", marginBottom: 4 }}>
+                    <Form.Item
+                      name={[f.name, "range"]}
+                      rules={[{ required: true, message: "请选择日期时段" }]}
+                      style={{ marginBottom: 4, minWidth: 380 }}
+                    >
+                      <DatePicker.RangePicker style={{ width: "100%" }} />
+                    </Form.Item>
+                    {fields.length > 1 && <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={() => remove(f.name)} />}
+                  </Space>
+                ))}
+                <Button size="small" type="dashed" icon={<Plus size={12} />} onClick={() => add()} style={{ width: "100%", marginTop: 4 }}>
+                  添加日期时段（可多段，如春节法定假 + 调休段）
+                </Button>
+              </>
+            )}
+          </Form.List>
+          <Form.Item name="template_id" label="使用模板">
+            <Select allowClear placeholder="不选则按默认格式发送" options={templates.map((t) => ({ value: t.id, label: t.name }))} />
+          </Form.Item>
+          <Form.Item name="enabled" label="自动发送（前一天 09:00）" valuePropName="checked"><Checkbox /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 各群内容已迁移到模板：不再提供节点级各群内容编辑（后端兼容旧 node.overrides） */}
+    </Spin>
+  );
+}
+
+function NotificationModule({ kindKey }: { kindKey: string }) {
+  if (kindKey === "holiday") return <HolidayNotifyModule />;
+  const kind = NOTIF_KINDS[kindKey] || NOTIF_KINDS.custom;
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const [form] = Form.useForm();
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res: any = await adminRobotApi.getTree();
+      const cats: any[] = res?.data?.data?.categories || [];
+      const cat = cats.find((c) => c.category === kind.category);
+      const list = Object.values(cat?.groups || {})
+        .flatMap((g: any) => (g.items || []).map((it: any) => ({ ...it, group: g.group })))
+        .reverse();
+      setItems(list);
+    } finally {
+      setLoading(false);
+    }
+  }, [kind.category]);
+  useEffect(() => { load(); }, [load]);
+
+  const unread = items.filter((x) => x.status !== "已完成").length;
+
+  const publish = async (v: any) => {
+    const res: any = await adminRobotApi.createItem({
+      category: kind.category,
+      item_group: (v.type || kind.types[0]).trim() || "一般",
+      title: v.title,
+      note: v.content || undefined,
+      assignee: user?.nickname || user?.username,
+    });
+    // status 白名单仅 未开始/进行中/已完成：创建后置「未开始」，即未读
+    const id = res?.data?.data?.id;
+    if (id) await adminRobotApi.updateItem(id, { status: "未开始" });
+    message.success("通知已发布，全员可见");
+    form.resetFields();
+    load();
+  };
+
+  const markRead = async (it: any) => {
+    await adminRobotApi.updateItem(it.id, { status: "已完成" });
+    message.success("已标记为已读");
+    load();
+  };
+
+  return (
+    <Spin spinning={loading}>
+      <Card size="small" title={<span style={{ fontWeight: 600 }}>{kind.title}</span>} extra={<Badge count={unread} color="#ff4d4f" overflowCount={99} />}>
+        <Alert type="info" showIcon message={kind.desc} style={{ marginBottom: 12 }} />
+        {isAdmin && (
+          <Card size="small" style={{ marginBottom: 12, background: "#fafafa" }} title="发布通知">
+            <Form form={form} layout="vertical" onFinish={publish}>
+              <div style={{ display: "grid", gridTemplateColumns: "220px 1fr", gap: 12 }}>
+                <Form.Item name="type" label="通知类型" initialValue={kind.types[0]} rules={[{ required: true, message: "请选择类型" }]}>
+                  <Select
+                    options={kind.types.map((t) => ({ value: t, label: t }))}
+                    showSearch
+                    {...(kind.freeType ? { mode: undefined } : {})}
+                    onChange={(v) => { if (kind.freeType && v && !kind.types.includes(v)) form.setFieldValue("type", v); }}
+                    dropdownRender={(menu) =>
+                      kind.freeType ? (
+                        <>
+                          {menu}
+                          <div style={{ padding: 4 }}>
+                            <Input
+                              size="small"
+                              placeholder="自定义类型，回车确认"
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  const val = (e.target as HTMLInputElement).value.trim();
+                                  if (val) form.setFieldValue("type", val);
+                                }
+                              }}
+                            />
+                          </div>
+                        </>
+                      ) : menu
+                    }
+                  />
+                </Form.Item>
+                <Form.Item name="title" label="标题" rules={[{ required: true, message: "请输入标题" }]}>
+                  <Input placeholder="通知标题" />
+                </Form.Item>
+              </div>
+              <Form.Item name="content" label="通知内容">
+                <TextArea rows={3} placeholder="详细内容（可选）" />
+              </Form.Item>
+              <Button type="primary" htmlType="submit" icon={<Plus size={14} />}>发布通知</Button>
+            </Form>
+          </Card>
+        )}
+        {!isAdmin && <Alert type="warning" showIcon message="通知由管理员发布，如需发布请联系管理员。" style={{ marginBottom: 12 }} />}
+        <Card size="small" title={`通知记录（${items.length}）`}>
+          {items.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无通知" />}
+          {items.map((it) => {
+            const isRead = it.status === "已完成";
+            return (
+              <div key={it.id} style={{ padding: "10px 0", borderBottom: "1px dashed #f0f0f0", display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+                <div style={{ flex: 1 }}>
+                  <Space wrap size={6}>
+                    {!isRead && <Badge status="error" />}
+                    {it.group && <Tag color="blue">{it.group}</Tag>}
+                    <Text strong={!isRead} delete={false} style={isRead ? { color: "#8c8c8c" } : undefined}>{it.title}</Text>
+                    {it.assignee && <Tag>{it.assignee}</Tag>}
+                    <Tag color={isRead ? "default" : "red"}>{isRead ? "已读" : "未读"}</Tag>
+                  </Space>
+                  {it.note && <div style={{ fontSize: 13, marginTop: 4, color: isRead ? "#8c8c8c" : "#595959", lineHeight: 1.8 }}>{it.note}</div>}
+                </div>
+                <Space size={4}>
+                  {!isRead && <Button size="small" onClick={() => markRead(it)}>标记已读</Button>}
+                  {isAdmin && (
+                    <Popconfirm title="确认删除该通知？" onConfirm={async () => { await adminRobotApi.deleteItem(it.id); message.success("已删除"); load(); }}>
+                      <Button size="small" danger icon={<Trash2 size={13} />} />
+                    </Popconfirm>
+                  )}
+                </Space>
+              </div>
+            );
+          })}
+        </Card>
+      </Card>
+    </Spin>
+  );
+}
+
 // ==================== 主页面 ====================
 
 type SpecialKind = "recruit" | "announcement" | "supply" | "sms" | "leave" | null;
@@ -3806,6 +6295,7 @@ function specialKind(category: string): SpecialKind {
 export default function OASystem() {
   return (
     <ConfigProvider
+      locale={zhCN}
       theme={{
         token: {
           colorPrimary: "#3370ff",
@@ -3868,9 +6358,13 @@ function OASystemInner() {
       },
       {
         key: "perf",
-        label: "绩效统计",
+        label: "绩效板块",
         icon: <BarChart3 size={16} />,
-        subs: [{ key: "sec:绩效统计", label: "绩效统计" }],
+        subs: [
+          { key: "sub:perf-att", label: "考勤绩效" },
+          { key: "sub:perf-biz", label: "业绩绩效" },
+          { key: "sub:perf-report", label: "汇报" },
+        ],
       },
       {
         key: "approval",
@@ -3883,6 +6377,18 @@ function OASystemInner() {
           { key: "sub:ap-outing", label: "外出" },
           { key: "sub:ap-expense", label: "报销" },
           { key: "sub:ap-hiring", label: "主管申请岗位招聘" },
+        ],
+      },
+      {
+        key: "notif",
+        label: "通知中心",
+        icon: <Bell size={16} />,
+        subs: [
+          { key: "sub:notif-sms", label: "验证码" },
+          { key: "sub:notif-call", label: "来电通知" },
+          { key: "sub:notif-holiday", label: "放假通知" },
+          { key: "sub:notif-custom", label: "自定义" },
+          { key: "sub:notif-ziniao", label: "紫鸟IP监控" },
         ],
       },
       {
@@ -3941,7 +6447,12 @@ function OASystemInner() {
     if (active === "sub:ap-offboard") return <OffboardApplyModule />;
     if (active === "sub:ap-leave") return <LeaveRequestModule />;
     if (active === "sub:ap-overtime") return <OvertimeModule />;
-    if (active === "sub:ap-outing") return <GenericChecklistModule category="外出" />;
+    if (active === "sub:ap-outing") return <OutingModule />;
+    if (active === "sub:perf-att") return <PerformanceModule panel="att" />;
+    if (active === "sub:perf-biz") return <PerformanceModule panel="biz" />;
+    if (active === "sub:perf-report") return <PerformanceModule panel="report" />;
+    if (active === "sub:notif-sms") return <SmsModule />;
+    if (active?.startsWith("sub:notif-")) return <NotificationModule kindKey={active.replace("sub:notif-", "")} />;
     if (active === "sub:ap-expense") return <ReimbursementModule />;
     if (active === "sub:ap-hiring") return <HiringRequestModule />;
     if (active === "sub:social") return <SocialSecurityModule />;

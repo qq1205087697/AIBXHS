@@ -3,7 +3,7 @@ import axios from "axios";
 const API_BASE = "/api";
 
 // 配置 axios 实例
-const apiClient = axios.create({
+export const apiClient = axios.create({
   baseURL: API_BASE,
   timeout: 180000,
   headers: {
@@ -112,6 +112,32 @@ apiClient.interceptors.response.use(
     return Promise.reject(error);
   },
 );
+
+// ========== Performance（绩效板块）API ==========
+export const perfApi = {
+  my: (month: string) => apiClient.get("/performance/my", { params: { month } }),
+  all: (month: string) => apiClient.get("/performance/all", { params: { month } }),
+  members: () => apiClient.get("/performance/members"),
+  addScore: (data: { user_id: number; month: string; category: string; score?: number; items?: { name: string; value: string }[]; remark?: string }) =>
+    apiClient.post("/performance/score", data),
+  deleteScore: (id: number) => apiClient.delete(`/performance/score/${id}`),
+  saveReport: (data: { month: string; rtype?: string; title?: string; content?: string; sections?: { name: string; text: string }[]; status?: string; user_id?: number; attachments?: { name: string; url: string }[] }) =>
+    apiClient.post("/performance/report", data),
+  deleteReport: (id: number) => apiClient.delete(`/performance/report/${id}`),
+  addComment: (id: number, text: string) => apiClient.post(`/performance/report/${id}/comment`, { text }),
+  reportTypes: () => apiClient.get("/performance/report-types"),
+  addReportType: (name: string, sort = 0, sections?: { name: string }[], allowAttachment?: boolean, richText?: boolean, dueDay?: number | null) =>
+    apiClient.post("/performance/report-types", { name, sort, sections, allow_attachment: allowAttachment ?? true, rich_text: richText ?? false, due_day: dueDay ?? undefined }),
+  updateReportType: (id: number, data: { name?: string; sections?: { name: string }[]; allow_attachment?: boolean; rich_text?: boolean; due_day?: number | null }) =>
+    apiClient.put(`/performance/report-types/${id}`, data),
+  deleteReportType: (id: number) => apiClient.delete(`/performance/report-types/${id}`),
+  getAttendance: (month: string, userId?: number) =>
+    apiClient.get("/performance/attendance", { params: { month, ...(userId ? { user_id: userId } : {}) } }),
+  saveAttendance: (data: { user_id: number; date: string; status: string; remark?: string }) =>
+    apiClient.post("/performance/attendance", data),
+  exportExcel: (month: string, category: string) =>
+    apiClient.get("/performance/export", { params: { month, category }, responseType: "blob" }),
+};
 
 // ========== Auth API ==========
 export const authApi = {
@@ -929,6 +955,31 @@ export const adminRobotApi = {
   deleteItem: (id: number) => apiClient.delete(`/admin-robot/items/${id}`),
 };
 
+// ========== 通知中心机器人 API ==========
+export const notifyApi = {
+  listBots: () => apiClient.get("/notify-bots/bots"),
+  createBot: (data: { name: string; platform: string; webhook_url: string; secret?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.post("/notify-bots/bots", data),
+  updateBot: (id: number, data: { name: string; platform: string; webhook_url: string; secret?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.put(`/notify-bots/bots/${id}`, data),
+  deleteBot: (id: number) => apiClient.delete(`/notify-bots/bots/${id}`),
+  testBot: (id: number) => apiClient.post(`/notify-bots/bots/${id}/test`),
+  listTemplates: () => apiClient.get("/notify-bots/templates"),
+  createTemplate: (data: { name: string; content: string }) => apiClient.post("/notify-bots/templates", data),
+  updateTemplate: (id: number, data: { name: string; content: string }) => apiClient.put(`/notify-bots/templates/${id}`, data),
+  deleteTemplate: (id: number) => apiClient.delete(`/notify-bots/templates/${id}`),
+  listNodes: () => apiClient.get("/notify-bots/nodes"),
+  createNode: (data: { name: string; start_date: string; end_date: string; template_id?: number | null; overrides?: Record<string, string>; enabled?: boolean }) =>
+    apiClient.post("/notify-bots/nodes", data),
+  updateNode: (id: number, data: { name: string; start_date: string; end_date: string; template_id?: number | null; overrides?: Record<string, string>; enabled?: boolean }) =>
+    apiClient.put(`/notify-bots/nodes/${id}`, data),
+  deleteNode: (id: number) => apiClient.delete(`/notify-bots/nodes/${id}`),
+  preview: () => apiClient.get("/notify-bots/preview"),
+  sendNodeNow: (id: number) => apiClient.post(`/notify-bots/nodes/${id}/send`),
+  customSend: (data: { bot_ids: number[]; title?: string; content: string; content_type?: "text" | "html"; at_all?: Record<string, boolean> }) => apiClient.post("/notify-bots/custom-send", data),
+  listLogs: () => apiClient.get("/notify-bots/logs"),
+};
+
 // ========== OA 独立系统 API ==========
 export const oaApi = {
   getSummary: () => apiClient.get("/oa/summary"),
@@ -1032,7 +1083,7 @@ export const oaApi = {
   refreshTeaMenus: () => apiClient.post("/oa/tea-menus/refresh"),
   importTeaMenu: (data: { brand: string; url?: string; items?: { name: string; price: number; description?: string }[] }) =>
     apiClient.post("/oa/tea-menus/import", data),
-  importTeaMenuSmart: (data: { brand: string; url_list: string[] }) =>
+  importTeaMenuSmart: (data: { brand: string; url_list: string }) =>
     apiClient.post("/oa/tea-menus/import-smart", data),
   listTeaOrders: (scope: "mine" | "all" = "mine") =>
     apiClient.get("/oa/tea-orders", { params: { scope } }),
