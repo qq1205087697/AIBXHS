@@ -763,74 +763,416 @@ const productAttributeLabelMap: Record<string, string> = {
   }
 
   // ===== 领星在线商品图片同步（后台任务：立即返回 + 轮询进度，不同产品可并行） =====
-  const [syncingLingxingId, setSyncingLingxingId] = useState<number | null>(null)
-  const [syncLingxingStage, setSyncLingxingStage] = useState('')
-  const handleSyncLingxingImages = async () => {
-    if (!detailModalProduct) return
-    const productId = detailModalProduct.id
-    setSyncingLingxingId(productId)
-    setSyncLingxingStage('启动中')
-    let pollTimer: ReturnType<typeof setTimeout> | null = null
-    const finishSync = () => {
-      if (pollTimer) clearTimeout(pollTimer)
-      setSyncingLingxingId((cur) => (cur === productId ? null : cur))
-    }
-    try {
-      const startRes = await productsApi.syncLingxingImages(productId)
-      const startData = startRes.data?.data
-      if (!startRes.data?.success) {
-        message.error(startRes.data?.message || '启动同步失败')
-        finishSync()
-        return
+  // 按产品记录同步状态，支持多产品同时同步、关闭弹窗再打开仍保持转圈
+  const [syncStates, setSyncStates] = useState<Record<number, { running: boolean; stage: string }>>({})
+  const syncPollingRef = useRef<Set<number>>(new Set())
+  const syncTimersRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({})
+
+  const patchSyncState = useCallback((productId: number, patch: Partial<{ running: boolean; stage: string }>) => {
+    setSyncStates((prev) => ({
+      ...prev,
+      [productId]: { ...(prev[productId] || { running: false, stage: '' }), ...patch },
+    }))
+  }, [])
+
+  // 轮询后台任务直到结束（同一产品只保留一条轮询链）
+  const startSyncPolling = useCallback((productId: number) => {
+    if (syncPollingRef.current.has(productId)) return
+    syncPollingRef.current.add(productId)
+
+    const stop = () => {
+      syncPollingRef.current.delete(productId)
+      if (syncTimersRef.current[productId]) {
+        clearTimeout(syncTimersRef.current[productId])
+        delete syncTimersRef.current[productId]
       }
-      if (startData?.started === false) {
-        // 同一产品已有任务在跑，直接接管轮询
-        message.info('该产品正在同步中，请等待当前任务完成')
-      }
-    } catch (e: any) {
-      message.error(e?.response?.data?.detail || '启动领星图片同步失败')
-      finishSync()
-      return
     }
-    // 轮询任务进度
-    const poll = async () => {
+
+    const tick = async () => {
+      delete syncTimersRef.current[productId]
       try {
         const res = await productsApi.syncLingxingImagesStatus(productId)
         const d = res.data?.data || {}
         if (d.running) {
-          setSyncLingxingStage(d.stage || '同步中')
-          pollTimer = setTimeout(poll, 2000)
+          patchSyncState(productId, { running: true, stage: d.stage || '同步中' })
+          syncTimersRef.current[productId] = setTimeout(tick, 2000)
           return
         }
+        // 任务已结束
+        stop()
+        patchSyncState(productId, { running: false, stage: '' })
         if (d.error) {
           message.error(`同步领星图片失败：${d.error}`)
-        } else if (d.result) {
-          const r = d.result
-          if (r.added > 0) {
-            const skipInfo = `跳过已存在 ${r.skipped_existing ?? 0} 张、视觉重复 ${r.skipped_duplicate ?? 0} 张`
-            message.success(`同步成功：新增 ${r.added} 张图片（${skipInfo}）`)
-          } else if (r.fetched > 0) {
-            message.info('领星在线商品图片均已存在，无新增')
-          } else {
-            message.warning('领星未返回在线商品图片（可能该商品未通过领星刊登）')
-          }
-          if (r.unmatched_stores?.length > 0) {
-            message.warning(`${r.unmatched_stores.length} 个店铺未匹配到领星店铺，已跳过`)
-          }
-          // 仍停留在该产品详情时刷新回显
-          const detail = await productsApi.getById(productId)
-          if (detail.data?.success && detail.data.data) {
-            setDetailModalProduct((cur) => (cur && cur.id === productId ? detail.data.data : cur))
-          }
+          return
+        }
+        const r = d.result
+        if (!r) return
+        if (r.added > 0) {
+          message.success(
+            `同步成功：新增 ${r.added} 张图片（跳过已存在 ${r.skipped_existing ?? 0} 张、视觉重复 ${r.skipped_duplicate ?? 0} 张）`
+          )
+        } else if (r.fetched > 0) {
+          message.info('领星在线商品图片均已存在，无新增')
+        } else {
+          message.warning('领星未返回在线商品图片（可能该商品未通过领星刊登）')
+        }
+        if (r.unmatched_stores?.length > 0) {
+          message.warning(`${r.unmatched_stores.length} 个店铺未匹配到领星店铺，已跳过`)
+        }
+        // 若仍停留在该产品详情，刷新回显
+        const detail = await productsApi.getById(productId)
+        if (detail.data?.success && detail.data.data) {
+          setDetailModalProduct((cur) => (cur && cur.id === productId ? detail.data.data : cur))
         }
       } catch {
-        message.error('查询同步进度失败')
-      } finally {
-        finishSync()
+        stop()
+        patchSyncState(productId, { running: false, stage: '' })
+        message.error('查询同步进度失败，请刷新页面确认结果')
       }
     }
-    pollTimer = setTimeout(poll, 1500)
+    syncTimersRef.current[productId] = setTimeout(tick, 1200)
+  }, [patchSyncState])
+
+  // 组件卸载时清理所有轮询定时器
+  useEffect(() => {
+    return () => {
+      Object.values(syncTimersRef.current).forEach((t) => clearTimeout(t))
+      syncTimersRef.current = {}
+      syncPollingRef.current.clear()
+    }
+  }, [])
+
+  // 打开详情时若后台仍有该产品的同步任务，自动恢复转圈状态
+  useEffect(() => {
+    const pid = detailModalProduct?.id
+    if (!pid || syncPollingRef.current.has(pid) || syncStates[pid]?.running) return
+    let cancelled = false
+    productsApi.syncLingxingImagesStatus(pid).then((res) => {
+      if (cancelled) return
+      const d = res.data?.data
+      if (d?.running) {
+        patchSyncState(pid, { running: true, stage: d.stage || '同步中' })
+        startSyncPolling(pid)
+      }
+    }).catch(() => { /* 后端未提供状态接口时静默忽略 */ })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailModalProduct?.id])
+
+  const handleSyncLingxingImages = async () => {
+    if (!detailModalProduct) return
+    const productId = detailModalProduct.id
+    if (syncStates[productId]?.running) return   // 防重复点击
+    // 立即置为同步中，给用户明确反馈（不必等接口返回）
+    patchSyncState(productId, { running: true, stage: '启动中' })
+    try {
+      const startRes = await productsApi.syncLingxingImages(productId)
+      const startData = startRes.data?.data
+      if (!startRes.data?.success) {
+        patchSyncState(productId, { running: false, stage: '' })
+        message.error(startRes.data?.message || '启动同步失败')
+        return
+      }
+      if (startData?.started === false) {
+        message.info('该产品正在同步中，请等待当前任务完成')
+      }
+      startSyncPolling(productId)
+    } catch (e: any) {
+      patchSyncState(productId, { running: false, stage: '' })
+      message.error(e?.response?.data?.detail || '启动领星图片同步失败（请确认后端服务已重启）')
+    }
   }
+
+  // ===== 同步产品/信息（库存机器人「产品库未收录」→ 领星平台信息，后台任务） =====
+  const [platformSyncRunning, setPlatformSyncRunning] = useState(false)
+  const [platformSyncStage, setPlatformSyncStage] = useState('')
+  const [platformSyncMode, setPlatformSyncMode] = useState<'preview' | 'sync'>('preview')
+  const [platformPreviewResult, setPlatformPreviewResult] = useState<any | null>(null)
+  const [platformPreviewOpen, setPlatformPreviewOpen] = useState(false)
+  const [platformPreviewSelectedKeys, setPlatformPreviewSelectedKeys] = useState<string[]>([])
+  const [platformPreviewSearch, setPlatformPreviewSearch] = useState('')
+  const [platformPreviewAction, setPlatformPreviewAction] = useState('all')
+  const [platformSyncResult, setPlatformSyncResult] = useState<any | null>(null)
+  const [platformSyncResultOpen, setPlatformSyncResultOpen] = useState(false)
+  const [platformHistoryOpen, setPlatformHistoryOpen] = useState(false)
+  const [platformHistory, setPlatformHistory] = useState<any[]>([])
+  const [platformHistoryLoading, setPlatformHistoryLoading] = useState(false)
+  const [platformRollbackLoading, setPlatformRollbackLoading] = useState('')
+  const platformSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (platformSyncTimerRef.current) clearTimeout(platformSyncTimerRef.current)
+    }
+  }, [])
+
+  const startPlatformSyncPolling = () => {
+    const tick = async () => {
+      try {
+        const res = await productsApi.syncLingxingPlatformInfoStatus()
+        const d = res.data?.data || {}
+        if (d.running) {
+          setPlatformSyncRunning(true)
+          setPlatformSyncStage(d.stage || '同步中')
+          platformSyncTimerRef.current = setTimeout(tick, 2000)
+          return
+        }
+        setPlatformSyncRunning(false)
+        setPlatformSyncStage('')
+        if (d.error) {
+          message.error(`同步产品/信息失败：${d.error}`)
+          return
+        }
+        const r = d.result
+        if (!r) return
+        // 预览任务：打开同一个弹窗，勾选后再执行同步
+        if (d.dry_run) {
+          setPlatformPreviewResult(r)
+          setPlatformPreviewSelectedKeys((r.rows || []).map((x: any) => x.row_key))
+          setPlatformPreviewSearch('')
+          setPlatformPreviewAction('all')
+          setPlatformPreviewOpen(true)
+          return
+        }
+        setPlatformPreviewOpen(false)
+        setPlatformSyncResult(r)
+        setPlatformSyncResultOpen(true)
+        const parts: string[] = []
+        if (r.products_created) parts.push(`新建产品 ${r.products_created} 个`)
+        if (r.platform_created) parts.push(`新增平台信息 ${r.platform_created} 条`)
+        if (r.platform_updated) parts.push(`补全平台信息 ${r.platform_updated} 条`)
+        if (parts.length) message.success(`同步完成：${parts.join('，')}`)
+        else message.info('没有需要同步的产品/平台信息')
+        if (r.skipped_ambiguous) message.warning(`${r.skipped_ambiguous} 行品名对应多个产品，已跳过`)
+        if (r.skipped_no_name) message.warning(`${r.skipped_no_name} 行没有品名或无法匹配，已跳过`)
+        if (r.errors?.length) message.warning(`部分数据同步失败（${r.errors.length} 条），详见后端日志`)
+        fetchData()
+      } catch {
+        setPlatformSyncRunning(false)
+        setPlatformSyncStage('')
+        message.error('查询同步进度失败，请刷新页面确认结果')
+      }
+    }
+    platformSyncTimerRef.current = setTimeout(tick, 1200)
+  }
+
+  // 点击「同步产品/信息」：先跑预览（dry_run），预览结果在弹窗里勾选后再执行
+  const handlePlatformSyncClick = async () => {
+    if (platformSyncRunning || platformPreviewOpen) return
+    setPlatformSyncMode('preview')
+    setPlatformSyncRunning(true)
+    setPlatformSyncStage('预览中')
+    try {
+      const res = await productsApi.previewLingxingPlatformInfo()
+      if (!res.data?.success) {
+        setPlatformSyncRunning(false)
+        setPlatformSyncStage('')
+        message.error(res.data?.message || '启动预览失败')
+        return
+      }
+      if (res.data?.data?.started === false) {
+        message.info('当前已有同步/预览任务在执行，请稍候')
+      }
+      startPlatformSyncPolling()
+    } catch (e: any) {
+      setPlatformSyncRunning(false)
+      setPlatformSyncStage('')
+      message.error(e?.response?.data?.detail || '启动预览失败（请确认后端服务已重启）')
+    }
+  }
+
+  // 预览弹窗内点「执行同步」：按勾选项（新增产品 / 同步平台）正式写入
+  const handleExecutePlatformSync = async () => {
+    if (platformSyncRunning) return
+    if (platformPreviewSelectedKeys.length === 0) {
+      message.warning('请至少勾选一行需要同步的数据')
+      return
+    }
+    setPlatformPreviewOpen(false)
+    setPlatformSyncMode('sync')
+    setPlatformSyncRunning(true)
+    setPlatformSyncStage('启动中')
+    try {
+      const res = await productsApi.executePlatformSync({
+        create_products: true,
+        sync_platform: true,
+        selected_keys: platformPreviewSelectedKeys,
+      })
+      if (!res.data?.success) {
+        setPlatformSyncRunning(false)
+        setPlatformSyncStage('')
+        message.error(res.data?.message || '启动同步失败')
+        return
+      }
+      if (res.data?.data?.started === false) {
+        message.info('同步任务正在执行中，请稍候')
+      }
+      startPlatformSyncPolling()
+    } catch (e: any) {
+      setPlatformSyncRunning(false)
+      setPlatformSyncStage('')
+      message.error(e?.response?.data?.detail || '启动同步失败（请确认后端服务已重启）')
+    }
+  }
+
+  // ===== 批量同步领星图片（所选产品 → 平台 SKU 查领星刊登图 → 回填主图/图集） =====
+  const imgSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const imgSyncRunningRef = useRef(false)
+
+  useEffect(() => () => {
+    if (imgSyncTimerRef.current) clearTimeout(imgSyncTimerRef.current)
+  }, [])
+
+  const startImgSyncPolling = () => {
+    const tick = async () => {
+      try {
+        const res = await productsApi.batchSyncLingxingImagesStatus()
+        const d = res.data?.data || {}
+        if (d.running) {
+          message.loading({
+            key: 'imgSyncProgress',
+            content: `批量同步领星图片：${d.stage || '处理中'}`,
+            duration: 0,
+          })
+          imgSyncTimerRef.current = setTimeout(tick, 2000)
+          return
+        }
+        imgSyncRunningRef.current = false
+        if (d.error) {
+          message.error({ key: 'imgSyncProgress', content: `批量同步领星图片失败：${d.error}`, duration: 6 })
+          return
+        }
+        const r = d.result
+        if (!r) {
+          message.destroy('imgSyncProgress')
+          return
+        }
+        message.success({
+          key: 'imgSyncProgress',
+          content: `图片同步完成：回填 ${r.updated || 0} 个产品，${r.skipped_has_image || 0} 个已有图片跳过，${r.skipped_no_image || 0} 个领星无图片`,
+          duration: 8,
+        })
+        if (r.errors?.length) message.warning(`部分店铺查询失败（${r.errors.length} 条），详见后端日志`)
+        fetchData()
+      } catch {
+        imgSyncRunningRef.current = false
+        message.error({ key: 'imgSyncProgress', content: '查询同步进度失败，请刷新页面确认结果', duration: 6 })
+      }
+    }
+    imgSyncTimerRef.current = setTimeout(tick, 1200)
+  }
+
+  const handleBatchSyncImages = () => {
+    if (imgSyncRunningRef.current) {
+      message.info('批量同步图片任务正在执行中，请稍候')
+      return
+    }
+    if (selectedRowKeys.length === 0) {
+      message.warning('请先选择要同步图片的商品')
+      return
+    }
+    Modal.confirm({
+      title: '批量同步领星图片',
+      content: `将用所选 ${selectedRowKeys.length} 个产品的 Amazon 平台 SKU 查询领星刊登图片，回填产品主图/图集（只填充缺图的产品，已有图片不覆盖）。勾选较多时可能需要几分钟。`,
+      okText: '开始同步',
+      cancelText: '取消',
+      onOk: async () => {
+        imgSyncRunningRef.current = true
+        message.loading({ key: 'imgSyncProgress', content: '批量同步领星图片：启动中', duration: 0 })
+        try {
+          const res = await productsApi.batchSyncLingxingImages({
+            product_ids: selectedRowKeys as number[],
+          })
+          if (!res.data?.success) {
+            imgSyncRunningRef.current = false
+            message.error({ key: 'imgSyncProgress', content: res.data?.message || '启动同步失败', duration: 6 })
+            return
+          }
+          if (res.data?.data?.started === false) {
+            message.info('已有同步任务在执行，本次未启动')
+          }
+          startImgSyncPolling()
+        } catch (e: any) {
+          imgSyncRunningRef.current = false
+          message.error({
+            key: 'imgSyncProgress',
+            content: e?.response?.data?.detail || '启动同步失败（请确认后端服务已重启）',
+            duration: 6,
+          })
+        }
+      },
+    })
+  }
+
+  // ===== 同步记录 / 撤回 =====
+  const fetchPlatformHistory = async () => {
+    setPlatformHistoryLoading(true)
+    try {
+      const res = await productsApi.getPlatformSyncBatches(50)
+      if (res.data?.success) setPlatformHistory(res.data.data || [])
+    } catch {
+      message.error('获取同步记录失败')
+    } finally {
+      setPlatformHistoryLoading(false)
+    }
+  }
+
+  const openPlatformHistory = () => {
+    setPlatformHistoryOpen(true)
+    fetchPlatformHistory()
+  }
+
+  const handleRollbackBatch = (batchId: string) => {
+    Modal.confirm({
+      title: '撤回本次同步',
+      content: '将删除本批新增的平台信息、恢复被补全的字段、软删除本批新增的产品。是否继续？',
+      okText: '撤回',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setPlatformRollbackLoading(batchId)
+        try {
+          const res = await productsApi.rollbackPlatformSyncBatch(batchId)
+          if (res.data?.success) {
+            const d = res.data.data || {}
+            if (d.already_reverted) {
+              message.info('该批次已撤回，无需重复操作')
+            } else {
+              message.success(
+                `撤回完成：删除平台信息 ${d.platforms_deleted || 0} 条、恢复字段 ${d.platforms_restored || 0} 条、删除产品 ${d.products_deleted || 0} 个`
+              )
+            }
+            setPlatformSyncResultOpen(false)
+            fetchData()
+            fetchPlatformHistory()
+          } else {
+            message.error(res.data?.message || '撤回失败')
+          }
+        } catch (e: any) {
+          message.error(e?.response?.data?.detail || '撤回失败')
+        } finally {
+          setPlatformRollbackLoading('')
+        }
+      },
+    })
+  }
+
+  // 预览列表的客户端搜索/动作筛选
+  const platformPreviewRows = ((platformPreviewResult?.rows || []) as any[]).filter((r) => {
+    const kw = platformPreviewSearch.trim().toLowerCase()
+    const matchKw = !kw || [r.product_name, r.sku, r.asin]
+      .some((v: string) => (v || '').toLowerCase().includes(kw))
+    const matchAction = platformPreviewAction === 'all' || r.action === platformPreviewAction
+    return matchKw && matchAction
+  })
+  const selectedPreviewRows = ((platformPreviewResult?.rows || []) as any[])
+    .filter((r) => platformPreviewSelectedKeys.includes(r.row_key))
+  const selectedNewProductCount = new Set(
+    selectedPreviewRows.filter((r) => r.action === 'create_product').map((r) => r.product_name)
+  ).size
+  const previewAllSelected = platformPreviewRows.length > 0
+    && platformPreviewRows.every((r: any) => platformPreviewSelectedKeys.includes(r.row_key))
+  const previewSomeSelected = platformPreviewRows.some((r: any) => platformPreviewSelectedKeys.includes(r.row_key))
 
   // ===== 视频上传向导（勾选产品已有视频 → 勾选 AMAZON SKU → 写入飞书多维表） =====
   const openVideoUploadModal = () => {
@@ -2361,6 +2703,54 @@ const productAttributeLabelMap: Record<string, string> = {
     },
   }
 
+  // 主表格高度：以视口为锚点计算（表格顶部 → 窗口底部 - 合计/分页区），
+  // 不读取容器自身高度，避免布局链或反馈循环导致测量偏小
+  const tableWrapperRef = useRef<HTMLDivElement | null>(null)
+  const summaryBarRef = useRef<HTMLDivElement | null>(null)
+  const [tableScrollY, setTableScrollY] = useState(400)
+  useEffect(() => {
+    const update = () => {
+      const el = tableWrapperRef.current
+      if (!el || !el.isConnected) return
+      const header = el.querySelector<HTMLElement>('.ant-table-header')
+      const headerH = header ? header.offsetHeight : 55
+      const summaryH = summaryBarRef.current?.offsetHeight || 48
+      const top = el.getBoundingClientRect().top
+      // 56 = 卡片body底部内边距16 + 合计行上边距16 + 页面底部内边距24
+      const h = window.innerHeight - top - headerH - 8 - 56 - summaryH
+      setTableScrollY(Math.max(120, Math.floor(h)))
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    const el = tableWrapperRef.current
+    if (el) ro.observe(el)
+    window.addEventListener('resize', update)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', update)
+    }
+  }, [])
+
+  // 预览弹窗表格高度：仅表格内部滚动，弹窗本体不滚动
+  const previewTableWrapperRef = useRef<HTMLDivElement | null>(null)
+  const [previewTableScrollY, setPreviewTableScrollY] = useState(300)
+  useEffect(() => {
+    if (!platformPreviewOpen || !platformPreviewResult) return
+    const el = previewTableWrapperRef.current
+    if (!el) return
+    const update = () => {
+      const header = el.querySelector<HTMLElement>('.ant-table-header')
+      const pager = el.querySelector<HTMLElement>('.ant-pagination')
+      const headerH = header ? header.offsetHeight : 40
+      const pagerH = pager ? pager.offsetHeight + 8 : 56
+      setPreviewTableScrollY(Math.max(160, el.clientHeight - headerH - pagerH - 8))
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [platformPreviewOpen, platformPreviewResult])
+
   return (
     <div style={{ padding: 24, height: '100%', display: 'flex', flexDirection: 'column' }}>
       <style>{`
@@ -2407,7 +2797,7 @@ const productAttributeLabelMap: Record<string, string> = {
               />
             </Space>
             <div style={{ display: 'flex', alignItems: 'center', width: '100%', flexWrap: 'wrap', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: 794, flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>新增商品</Button>
                 <Dropdown
                   menu={{
@@ -2435,6 +2825,11 @@ const productAttributeLabelMap: Record<string, string> = {
                           setBatchBindOpen(true)
                         },
                       } : null,
+                      hasPermission('product:edit') ? {
+                        key: 'syncImages',
+                        label: '批量同步领星图片',
+                        onClick: handleBatchSyncImages,
+                      } : null,
                       hasPermission('shipment:create') ? {
                         key: 'shipment',
                         label: '批量生成发货单',
@@ -2456,6 +2851,26 @@ const productAttributeLabelMap: Record<string, string> = {
                 <Button icon={<ExportOutlined />} onClick={handleExport}>导出</Button>
                 <Button icon={<CheckCircleOutlined />} onClick={handleCountClick}>仓库盘存</Button>
                 <Button onClick={openDataFix}>数据补齐</Button>
+                {(hasPermission('product:create') || hasPermission('platform:create')) && (
+                  <>
+                    <Button
+                      icon={<SyncOutlined spin={platformSyncRunning} />}
+                      loading={platformSyncRunning}
+                      disabled={platformSyncRunning || platformPreviewOpen}
+                      onClick={handlePlatformSyncClick}
+                      title={platformSyncRunning
+                        ? `${platformSyncMode === 'preview' ? '预览' : '同步'}中：${platformSyncStage || '处理中'}`
+                        : '按库存机器人「产品库未收录」清单：先预览，再勾选新增产品/同步平台信息执行'}
+                    >
+                      {platformSyncRunning
+                        ? (platformSyncMode === 'preview' ? '预览中…' : '同步中…')
+                        : '同步产品/信息'}
+                    </Button>
+                    <Button type="link" onClick={openPlatformHistory} style={{ padding: '0 4px' }}>
+                      同步记录
+                    </Button>
+                  </>
+                )}
               </div>
               <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
                 <Button onClick={() => setImportRecordModalOpen(true)}>导入记录</Button>
@@ -2614,26 +3029,28 @@ const productAttributeLabelMap: Record<string, string> = {
             </div>
           </div>
         }
-        style={{ flex: 1, display: 'flex', flexDirection: 'column' }}
-        styles={{ body: { padding: 16 } }}
+        style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+        styles={{ body: { padding: 16, flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' } }}
       >
-        <Table
-          dataSource={products}
-          columns={getColumns()}
-          rowKey="id"
-          components={components}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys) => setSelectedRowKeys(keys),
-          }}
-          scroll={{ x: 2000, y: 'calc(100vh - 380px)' }}
-          pagination={false}
-          tableLayout="fixed"
-          sticky={{ offsetHeader: 0 }}
-        />
+        <div ref={tableWrapperRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+          <Table
+            dataSource={products}
+            columns={getColumns()}
+            rowKey="id"
+            components={components}
+            rowSelection={{
+              selectedRowKeys,
+              onChange: (keys) => setSelectedRowKeys(keys),
+            }}
+            scroll={{ x: 2000, y: tableScrollY }}
+            pagination={false}
+            tableLayout="fixed"
+            sticky={{ offsetHeader: 0 }}
+          />
+        </div>
       </Card>
 
-      <div style={{ marginTop: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingRight: 8 }}>
+      <div ref={summaryBarRef} style={{ marginTop: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingRight: 8 }}>
         <span style={{ fontSize: 13, color: '#666' }}>
           货值合计：
           <span style={{ color: '#1677ff', fontWeight: 600 }}>
@@ -3938,6 +4355,8 @@ const productAttributeLabelMap: Record<string, string> = {
                       const galleryImages = detailModalProduct.images?.length
                         ? detailModalProduct.images
                         : (detailModalProduct.main_image ? [detailModalProduct.main_image] : [])
+                      const syncState = syncStates[detailModalProduct.id]
+                      const isSyncing = !!syncState?.running
                       return galleryImages.length > 0 ? (
                         <Card
                           size="small"
@@ -3945,15 +4364,16 @@ const productAttributeLabelMap: Record<string, string> = {
                           extra={
                             <Button
                               size="small"
-                              icon={<SyncOutlined />}
-                              loading={syncingLingxingId === detailModalProduct.id}
+                              icon={<SyncOutlined spin={isSyncing} />}
+                              loading={isSyncing}
+                              disabled={isSyncing}
                               onClick={handleSyncLingxingImages}
-                              title={syncingLingxingId === detailModalProduct.id
-                                ? `同步中：${syncLingxingStage || '处理中'}（可同时打开其他产品同步）`
+                              title={isSyncing
+                                ? `同步中：${syncState?.stage || '处理中'}（可同时打开其他产品同步）`
                                 : '从领星同步在线商品主副图（自动跳过相同/相似图片）'}
                             >
-                              {syncingLingxingId === detailModalProduct.id
-                                ? `同步中(${syncLingxingStage || '处理中'})`
+                              {isSyncing
+                                ? `同步中${syncState?.stage ? `（${syncState.stage}）` : '…'}`
                                 : '同步领星图片'}
                             </Button>
                           }
@@ -3967,15 +4387,16 @@ const productAttributeLabelMap: Record<string, string> = {
                           extra={
                             <Button
                               size="small"
-                              icon={<SyncOutlined />}
-                              loading={syncingLingxingId === detailModalProduct.id}
+                              icon={<SyncOutlined spin={isSyncing} />}
+                              loading={isSyncing}
+                              disabled={isSyncing}
                               onClick={handleSyncLingxingImages}
-                              title={syncingLingxingId === detailModalProduct.id
-                                ? `同步中：${syncLingxingStage || '处理中'}（可同时打开其他产品同步）`
+                              title={isSyncing
+                                ? `同步中：${syncState?.stage || '处理中'}（可同时打开其他产品同步）`
                                 : '从领星同步在线商品主副图（自动跳过相同/相似图片）'}
                             >
-                              {syncingLingxingId === detailModalProduct.id
-                                ? `同步中(${syncLingxingStage || '处理中'})`
+                              {isSyncing
+                                ? `同步中${syncState?.stage ? `（${syncState.stage}）` : '…'}`
                                 : '同步领星图片'}
                             </Button>
                           }
@@ -4769,6 +5190,253 @@ const productAttributeLabelMap: Record<string, string> = {
             <InputNumber min={1} style={{ width: '100%' }} placeholder="请输入出库时自动扣除的配件数量" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 同步预览结果（dry-run，不写库） */}
+      <Modal
+        title="同步产品/信息（预览确认）"
+        open={platformPreviewOpen}
+        onCancel={() => setPlatformPreviewOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setPlatformPreviewOpen(false)}>取消</Button>
+            <Button
+              type="primary"
+              onClick={handleExecutePlatformSync}
+              disabled={platformPreviewSelectedKeys.length === 0}
+            >
+              执行同步（{platformPreviewSelectedKeys.length} 行）
+            </Button>
+          </Space>
+        }
+        width={1100}
+        centered
+        styles={{ body: { height: 'calc(100vh - 160px)', display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
+      >
+        {platformPreviewResult && (
+          <>
+            <Descriptions
+              column={3}
+              size="small"
+              bordered
+              style={{ marginBottom: 16, flexShrink: 0 }}
+            >
+              <Descriptions.Item label="快照日期">{platformPreviewResult.snapshot_date || '-'}</Descriptions.Item>
+              <Descriptions.Item label="未收录行数">{platformPreviewResult.uncovered_total ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="本次处理行数">{platformPreviewResult.candidate_rows ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="将新建产品">{platformPreviewResult.products_created ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="将新增平台信息">{platformPreviewResult.platform_created ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="将补全平台信息">{platformPreviewResult.platform_updated ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="品名歧义跳过">{platformPreviewResult.skipped_ambiguous ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="无品名/无SKU/无店铺跳过">
+                {(platformPreviewResult.skipped_no_name || 0)
+                  + (platformPreviewResult.skipped_no_sku || 0)
+                  + (platformPreviewResult.skipped_no_store || 0)}
+              </Descriptions.Item>
+              <Descriptions.Item label="领星命中">{platformPreviewResult.lingxing_hits ?? 0}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 12, flexShrink: 0 }}>
+              勾选需要处理的行；执行时会按行首「动作」处理。可跨页全选或取消全选。
+            </div>
+            <Space style={{ marginBottom: 8, flexShrink: 0 }} wrap>
+              <Input
+                allowClear
+                placeholder="搜索品名/SKU/ASIN"
+                value={platformPreviewSearch}
+                onChange={(e) => setPlatformPreviewSearch(e.target.value)}
+                style={{ width: 220 }}
+              />
+              <Select
+                value={platformPreviewAction}
+                onChange={setPlatformPreviewAction}
+                style={{ width: 150 }}
+                options={[
+                  { label: '全部动作', value: 'all' },
+                  { label: '新建产品+平台行', value: 'create_product' },
+                  { label: '新增平台行', value: 'create' },
+                  { label: '补全平台行', value: 'update' },
+                  { label: '无需变更', value: 'unchanged' },
+                ]}
+              />
+              <span style={{ color: '#666' }}>
+                已选 {platformPreviewSelectedKeys.length} 行（其中将新建产品 {selectedNewProductCount} 个），当前筛选 {platformPreviewRows.length} 行
+              </span>
+            </Space>
+            <div ref={previewTableWrapperRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+              <Table
+                size="small"
+                rowKey="row_key"
+                dataSource={platformPreviewRows}
+                rowSelection={{
+                  selectedRowKeys: platformPreviewSelectedKeys,
+                  onChange: (keys) => setPlatformPreviewSelectedKeys(keys as string[]),
+                  preserveSelectedRowKeys: true,
+                  columnTitle: (
+                    <Checkbox
+                      checked={previewAllSelected}
+                      indeterminate={!previewAllSelected && previewSomeSelected}
+                      onChange={(e) => {
+                        const filteredKeys = platformPreviewRows.map((r: any) => r.row_key)
+                        if (e.target.checked) {
+                          setPlatformPreviewSelectedKeys(
+                            Array.from(new Set([...platformPreviewSelectedKeys, ...filteredKeys]))
+                          )
+                        } else {
+                          const removeSet = new Set(filteredKeys)
+                          setPlatformPreviewSelectedKeys(
+                            platformPreviewSelectedKeys.filter((k) => !removeSet.has(k))
+                          )
+                        }
+                      }}
+                    />
+                  ),
+                }}
+                pagination={{
+                  defaultPageSize: 20,
+                  showSizeChanger: true,
+                  pageSizeOptions: ['20', '50', '100'],
+                  showTotal: (total) => `共 ${total} 行`,
+                }}
+                scroll={{ x: 1400, y: previewTableScrollY }}
+                columns={[
+                {
+                  title: '动作',
+                  dataIndex: 'action',
+                  width: 130,
+                  render: (v: string) => ({
+                    create: '新增平台行',
+                    update: '补全平台行',
+                    unchanged: '无需变更',
+                    create_product: '新建产品+平台行',
+                  }[v] || v),
+                },
+                { title: '品名', dataIndex: 'product_name', width: 180, ellipsis: true },
+                { title: 'SKU', dataIndex: 'sku', width: 120 },
+                { title: 'ASIN', dataIndex: 'asin', width: 110 },
+                {
+                  title: '店铺',
+                  dataIndex: 'store_names',
+                  width: 220,
+                  render: (v: string[], r: any) => {
+                    if (v?.length) return v.join('、')
+                    return (r.store_ids || []).map((id: number) => {
+                      const store = stores.find((s: any) => s.id === id)
+                      return store?.inventory_name || store?.name || `店铺ID:${id}`
+                    }).join('、')
+                  },
+                },
+                { title: '标题', dataIndex: 'title', width: 320, ellipsis: true },
+                { title: '币种', dataIndex: 'currency', width: 70 },
+                { title: '价格', dataIndex: 'price', width: 80 },
+                {
+                  title: '状态',
+                  dataIndex: 'status',
+                  width: 80,
+                  render: (v: string) => (v === 'on_sale' ? '在售' : '停售'),
+                },
+              ]}
+              />
+            </div>
+            {platformPreviewResult.errors?.length > 0 && (
+              <div style={{ marginTop: 12, color: '#d4380d', flexShrink: 0 }}>
+                查询失败 {platformPreviewResult.errors.length} 条：{platformPreviewResult.errors.slice(0, 3).join('；')}
+              </div>
+            )}
+            <div style={{ marginTop: 12, color: '#888', fontSize: 12, flexShrink: 0 }}>
+              预览不调用领星、不写库；可搜索/筛选并勾选需要处理的行，再点「执行同步」。价格/币种/图片等字段会在同步时从领星补全。
+            </div>
+          </>
+        )}
+      </Modal>
+
+      {/* 同步结果（含撤回入口） */}
+      <Modal
+        title="同步结果"
+        open={platformSyncResultOpen}
+        onCancel={() => setPlatformSyncResultOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => { setPlatformSyncResultOpen(false); openPlatformHistory() }}>
+              同步记录
+            </Button>
+            <Button
+              danger
+              loading={!!platformRollbackLoading}
+              disabled={!platformSyncResult?.batch_id
+                || (!platformSyncResult?.products_created
+                  && !platformSyncResult?.platform_created
+                  && !platformSyncResult?.platform_updated)}
+              onClick={() => platformSyncResult?.batch_id && handleRollbackBatch(platformSyncResult.batch_id)}
+            >
+              撤回本次同步
+            </Button>
+            <Button type="primary" onClick={() => setPlatformSyncResultOpen(false)}>关闭</Button>
+          </Space>
+        }
+      >
+        {platformSyncResult && (
+          <>
+            <Descriptions column={2} size="small" bordered>
+              <Descriptions.Item label="批次">{platformSyncResult.batch_id || '-'}</Descriptions.Item>
+              <Descriptions.Item label="新建产品">{platformSyncResult.products_created ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="产品回填图片">{platformSyncResult.product_images_synced ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="新增平台信息">{platformSyncResult.platform_created ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="补全平台信息">{platformSyncResult.platform_updated ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="品名歧义跳过">{platformSyncResult.skipped_ambiguous ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="领星命中">{platformSyncResult.lingxing_hits ?? 0}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginTop: 12, color: '#888', fontSize: 12 }}>
+              本次操作已留档，可在「同步记录」里按批次撤回。
+            </div>
+          </>
+        )}
+      </Modal>
+
+      {/* 同步记录 / 撤回 */}
+      <Modal
+        title="同步记录"
+        open={platformHistoryOpen}
+        onCancel={() => setPlatformHistoryOpen(false)}
+        footer={<Button onClick={() => setPlatformHistoryOpen(false)}>关闭</Button>}
+        width={900}
+      >
+        <Table
+          size="small"
+          rowKey="batch_id"
+          loading={platformHistoryLoading}
+          dataSource={platformHistory}
+          pagination={false}
+          scroll={{ y: 420 }}
+          columns={[
+            { title: '批次', dataIndex: 'batch_id', width: 150, render: (v: string) => <span title={v}>{v || '-'}</span> },
+            { title: '时间', dataIndex: 'created_at', width: 160 },
+            { title: '操作人', dataIndex: 'operator_name', width: 100 },
+            { title: '新增产品', dataIndex: 'products_created', width: 90 },
+            { title: '新增平台', dataIndex: 'platforms_created', width: 90 },
+            { title: '补全平台', dataIndex: 'platforms_updated', width: 90 },
+            {
+              title: '状态',
+              dataIndex: 'reverted',
+              width: 90,
+              render: (v: boolean) => (v ? <Tag>已撤回</Tag> : <Tag color="success">可撤回</Tag>),
+            },
+            {
+              title: '操作',
+              width: 90,
+              render: (_: any, r: any) => (r.reverted ? null : (
+                <Button
+                  type="link"
+                  danger
+                  size="small"
+                  loading={platformRollbackLoading === r.batch_id}
+                  onClick={() => handleRollbackBatch(r.batch_id)}
+                >
+                  撤回
+                </Button>
+              )),
+            },
+          ]}
+        />
       </Modal>
 
     </div>

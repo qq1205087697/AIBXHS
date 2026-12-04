@@ -154,6 +154,70 @@ def latest_run(db: Session, tenant_id: int):
     """), {"tid": tenant_id}).fetchone()
 
 
+def _mark_failed_run(db: Session, run_id: int, error: str) -> None:
+    """后端侧标记批次失败（子进程异常退出时避免永远卡在 running）。"""
+    try:
+        db.execute(text("""
+            UPDATE media_check_runs SET status = 'failed', finished_at = NOW(),
+                   summary = :s WHERE id = :rid AND status = 'running'
+        """), {"s": json.dumps({"error": str(error)[:500]}, ensure_ascii=False), "rid": run_id})
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"[媒体检测] 标记批次失败出错: {e}", flush=True)
+
+
+def get_or_create_patch_run(db: Session, tenant_id: int) -> int:
+    """增量补测（单条/勾选行）专用批次：每租户复用同一条 run，结论完成后覆盖原数据。"""
+    row = db.execute(text("""
+        SELECT id FROM media_check_runs
+        WHERE tenant_id = :tid AND trigger_type = 'manual_patch'
+        ORDER BY id DESC LIMIT 1
+    """), {"tid": tenant_id}).fetchone()
+    if row:
+        return int(row[0])
+    return create_run(db, tenant_id, "manual_patch", 0)
+
+
+def merge_patch_run(db: Session, tenant_id: int, run_id: int) -> Dict[str, Any]:
+    """补测批次完成：把新结论覆盖到其他批次的原数据行上并删除补测行；
+    没有旧行可覆盖的（极少）保留在补测批次里。"""
+    rows = db.execute(text("""
+        SELECT id, check_site, asin, status, has_video, image_count, has_aplus,
+               aplus_modules, detail, checked_at
+        FROM media_check_results
+        WHERE run_id = :rid AND tenant_id = :tid
+    """), {"rid": run_id, "tid": tenant_id}).fetchall()
+    merged, kept = 0, 0
+    for r in rows:
+        old = db.execute(text("""
+            SELECT id FROM media_check_results
+            WHERE tenant_id = :tid AND check_site = :cs AND asin = :asin AND run_id <> :rid
+            ORDER BY id DESC LIMIT 1
+        """), {"tid": tenant_id, "cs": r.check_site, "asin": r.asin, "rid": run_id}).fetchone()
+        if old:
+            db.execute(text("""
+                UPDATE media_check_results SET status = :st, has_video = :hv,
+                       image_count = :ic, has_aplus = :ha, aplus_modules = :am,
+                       detail = :dt, checked_at = :ck
+                WHERE id = :oid
+            """), {"st": r.status, "hv": r.has_video, "ic": r.image_count,
+                   "ha": r.has_aplus, "am": r.aplus_modules, "dt": r.detail,
+                   "ck": r.checked_at, "oid": old[0]})
+            db.execute(text("DELETE FROM media_check_results WHERE id = :id"), {"id": r.id})
+            merged += 1
+        else:
+            kept += 1
+    # 批次计数归零（保留无法合并的行数），避免进度条残留旧数字
+    db.execute(text("""
+        UPDATE media_check_runs SET status = 'finished', finished_at = NOW(),
+               scanned = :kept, total_targets = :kept
+        WHERE id = :rid
+    """), {"kept": kept, "rid": run_id})
+    db.commit()
+    return {"merged": merged, "kept": kept}
+
+
 def get_run(db: Session, tenant_id: int, run_id: int):
     return db.execute(text("""
         SELECT id, status, total_targets, scanned, created_tasks, summary,
@@ -618,8 +682,9 @@ def _run_scan_subprocess(tenant_id: int, run_id: int, targets_path: str, workers
 
 
 def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any]]],
-               workers: int = 6, auto_create: bool = True, wait: bool = False) -> Dict[str, Any]:
-    """启动扫描：写目标文件 → 子进程 → 可选自动建单 + 通知。"""
+               workers: int = 6, auto_create: bool = True, wait: bool = False,
+               patch: bool = False) -> Dict[str, Any]:
+    """启动扫描：写目标文件 → 子进程 → 补测合并 / 可选自动建单 + 通知。"""
     os.makedirs(CACHE_DIR, exist_ok=True)
     targets_path = ""
     if targets is not None:
@@ -633,8 +698,13 @@ def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any
         try:
             code = _run_scan_subprocess(tenant_id, run_id, targets_path, workers)
             if code != 0:
+                # 子进程失败必须标记，否则批次永远卡在 running
+                print(f"[媒体检测] 批次 {run_id} 扫描子进程异常退出（code={code}）", flush=True)
+                _mark_failed_run(db, run_id, f"扫描子进程异常退出 code={code}")
                 return
-            if auto_create:
+            if patch:
+                merge_patch_run(db, tenant_id, run_id)
+            elif auto_create:
                 stats = run_gap_creation(db, tenant_id, run_id)
                 total = stats["video_created"] + stats["image_created"] + stats["aplus_created"]
                 db.execute(text("""

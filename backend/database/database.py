@@ -166,6 +166,7 @@ def init_db():
         from models.video_binding_request import VideoBindingRequest
         from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
+        from models.platform_sync_log import PlatformSyncLog
 
         # 创建所有表
         Base.metadata.create_all(bind=engine)

@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     )
     H3_POLL_INTERVAL: int = 15          # 轮询任务状态间隔（秒）
     H3_MAX_WAIT_MINUTES: int = 240      # 单条视频最长等待时间（分钟）
+    # 成片严格比例裁剪用的 ffmpeg 路径；留空自动查找系统 ffmpeg，找不到则用 imageio-ffmpeg 内置二进制
+    FFMPEG_PATH: str = ""
 
     # 视频超分（Topaz 星光 2.6）工作流模板，与 H3 共用同一台 ComfyUI
     UPSCALE_WORKFLOW_PATH: str = os.path.join(

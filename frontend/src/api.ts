@@ -835,6 +835,23 @@ export const productsApi = {
     apiClient.post(`/products/${productId}/sync-lingxing-images`),
   syncLingxingImagesStatus: (productId: number) =>
     apiClient.get(`/products/${productId}/sync-lingxing-images/status`),
+  previewLingxingPlatformInfo: () =>
+    apiClient.post("/products/sync-platform-info", null, { params: { dry_run: true } }),
+  executePlatformSync: (body: {
+    create_products: boolean;
+    sync_platform: boolean;
+    selected_keys?: string[];
+  }) => apiClient.post("/products/sync-platform-info/execute", body),
+  syncLingxingPlatformInfoStatus: () =>
+    apiClient.get("/products/sync-platform-info/status"),
+  getPlatformSyncBatches: (limit = 20) =>
+    apiClient.get("/products/sync-platform-info/batches", { params: { limit } }),
+  rollbackPlatformSyncBatch: (batchId: string) =>
+    apiClient.post(`/products/sync-platform-info/batches/${batchId}/rollback`),
+  batchSyncLingxingImages: (body: { product_ids: number[]; overwrite?: boolean }) =>
+    apiClient.post("/products/sync-product-images", body),
+  batchSyncLingxingImagesStatus: () =>
+    apiClient.get("/products/sync-product-images/status"),
   getImportRecordStatus: (recordId: number) =>
     apiClient.get(`/products/import-records/${recordId}/status`),
   getIncompleteList: (params: {
@@ -2029,7 +2046,7 @@ export type VideoMarket =
   | 'JP' | 'KR' | 'BR'
   | 'ME' | 'SEA' | 'CN';
 export type VideoDuration = 5 | 10 | 15;
-export type VideoRatio = 'auto' | '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '21:9';
+export type VideoRatio = '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '21:9';
 export type VideoModel = 'minimax-h3' | 'minimax-h3-lite';
 /** 视频分辨率档位：0.3 / 0.5 为 megapixels 档位，768P 即 0.98 满画幅 */
 export type VideoResolution = '0.3' | '0.5' | '768P';

@@ -431,8 +431,7 @@ const DURATION_MARKS: Record<number, React.ReactNode> = {
 }
 
 // 参考图片中的视频比例样式：小方块图标 + 文字，4 个一行
-const RATIO_OPTIONS: { label: string; value: VideoRatio; w: number; h: number; dashed?: boolean }[] = [
-  { label: '自适应', value: 'auto', w: 26, h: 26, dashed: true },
+const RATIO_OPTIONS: { label: string; value: VideoRatio; w: number; h: number }[] = [
   { label: '9:16', value: '9:16', w: 15, h: 26 },
   { label: '16:9', value: '16:9', w: 26, h: 15 },
   { label: '1:1', value: '1:1', w: 22, h: 22 },
@@ -566,6 +565,7 @@ const AICreationCenter: React.FC = () => {
     setConcepts(null)
     setConceptsDirty(false)
     setPromptText('')
+    setProductName('')
     setPlanRefreshLeft(2)
     setPlanModalOpen(false)
   }
@@ -1591,7 +1591,7 @@ const AICreationCenter: React.FC = () => {
                 style={{
                   width: opt.w,
                   height: opt.h,
-                  border: `1.5px ${opt.dashed ? 'dashed' : 'solid'} ${active ? currentTheme.primary : '#bfbfbf'}`,
+                  border: `1.5px solid ${active ? currentTheme.primary : '#bfbfbf'}`,
                   borderRadius: 3,
                 }}
               />

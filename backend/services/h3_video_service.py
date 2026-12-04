@@ -12,6 +12,9 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,13 +38,24 @@ RESOLUTION_MP: Dict[str, float] = {
 
 # 视频比例 → ComfyUI ResolutionSelector 的选项字符串
 ASPECT_RATIO_MAP: Dict[str, str] = {
-    "auto": "9:16 (Portrait Widescreen)",
+    "auto": "9:16 (Portrait Widescreen)",  # 仅兼容历史任务记录（前端已移除自适应选项）
     "9:16": "9:16 (Portrait Widescreen)",
     "16:9": "16:9 (Widescreen)",
     "1:1": "1:1 (Square)",
     "4:3": "4:3 (Standard)",
     "3:4": "3:4 (Portrait Standard)",
     "21:9": "21:9 (Ultrawide)",
+}
+
+# 视频比例 → 化简后的 (宽, 高)，用于成片严格等比裁剪（21:9 = 7:3）
+RATIO_FRACTIONS: Dict[str, Tuple[int, int]] = {
+    "auto": (9, 16),  # 仅兼容历史任务记录（前端已移除自适应选项，ComfyUI auto 档按 9:16 生成）
+    "9:16": (9, 16),
+    "16:9": (16, 9),
+    "1:1": (1, 1),
+    "4:3": (4, 3),
+    "3:4": (3, 4),
+    "21:9": (7, 3),
 }
 
 # 工作流中的固定节点编号（与 workflows/h3_workflow_template.json 对应，2026-09-27 三重加速版：
@@ -248,6 +262,127 @@ def _download_video(finfo: Dict[str, Any]) -> Tuple[bytes, str]:
     raise last_err
 
 
+_FFMPEG: Optional[str] = None
+_FFMPEG_RESOLVED = False
+
+
+def _get_ffmpeg() -> Optional[str]:
+    """定位 ffmpeg 可执行文件：配置路径 → 系统 PATH → imageio-ffmpeg 内置二进制"""
+    global _FFMPEG, _FFMPEG_RESOLVED
+    if _FFMPEG_RESOLVED:
+        return _FFMPEG
+    _FFMPEG_RESOLVED = True
+    exe = (settings.FFMPEG_PATH or "").strip() or shutil.which("ffmpeg")
+    if not exe:
+        try:
+            import imageio_ffmpeg
+
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            exe = None
+    _FFMPEG = exe or None
+    return _FFMPEG
+
+
+def _probe_video_size(path: str, ffmpeg: str) -> Optional[Tuple[int, int]]:
+    """用 ffmpeg -i 输出解析视频宽高（imageio-ffmpeg 不带 ffprobe）"""
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+    )
+    m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", proc.stderr or "")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _strict_crop_size(w: int, h: int, ratio: str) -> Optional[Tuple[int, int, int, int]]:
+    """计算严格等比的居中裁剪参数，返回 (宽, 高, x, y)；无需裁剪时返回 None
+
+    以 (rw*k, rh*k) 取尺寸，比例精确等于 rw:rh；k 取偶数保证宽高均为偶数
+    （yuv420p 编码要求），因此是「只裁剪不缩放」且严格等比。
+    """
+    frac = RATIO_FRACTIONS.get(ratio)
+    if not frac:
+        return None
+    rw, rh = frac
+    k = min(w // rw, h // rh)
+    k -= k % 2
+    if k <= 0:
+        return None
+    tw, th = rw * k, rh * k
+    if tw >= w and th >= h:
+        return None
+    x = ((w - tw) // 2) & ~1
+    y = ((h - th) // 2) & ~1
+    return tw, th, x, y
+
+
+def _normalize_video_aspect(content: bytes, ratio: str) -> Optional[bytes]:
+    """把成片裁剪为严格目标比例，返回新的 mp4 字节；无需/无法处理时返回 None
+
+    生成模型输出的比例是近似值（如 16:9 输出 736x416），亚马逊等平台按精确
+    宽高比校验会被判为不合规。这里只做居中裁剪、不缩放，保证宽高比精确匹配。
+    缺少 ffmpeg、探测失败或裁剪失败时返回 None，由调用方上传原片。
+    """
+    if not ratio or ratio not in RATIO_FRACTIONS:
+        return None
+    ffmpeg = _get_ffmpeg()
+    if not ffmpeg:
+        logger.warning("[H3视频] 未找到 ffmpeg，跳过成片比例校正（可安装 ffmpeg 或 imageio-ffmpeg）")
+        return None
+
+    tmpdir = tempfile.mkdtemp(prefix="h3-aspect-")
+    src = os.path.join(tmpdir, "src.mp4")
+    dst = os.path.join(tmpdir, "out.mp4")
+    try:
+        with open(src, "wb") as f:
+            f.write(content)
+        size = _probe_video_size(src, ffmpeg)
+        if not size:
+            logger.warning("[H3视频] 无法解析成片分辨率，跳过比例校正")
+            return None
+        w, h = size
+        crop = _strict_crop_size(w, h, ratio)
+        if not crop:
+            return None
+        tw, th, x, y = crop
+        proc = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+                "-vf", f"crop={tw}:{th}:{x}:{y}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", dst,
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
+        )
+        if proc.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
+            logger.warning(f"[H3视频] 成片比例裁剪失败，使用原片上传: {(proc.stderr or '')[:300]}")
+            return None
+        with open(dst, "rb") as f:
+            out = f.read()
+        logger.info(f"[H3视频] 成片比例校正: {w}x{h} → {tw}x{th}（{ratio}）")
+        return out
+    except Exception as e:
+        logger.warning(f"[H3视频] 成片比例裁剪异常，使用原片上传: {e}")
+        return None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _get_task_ratio(task_id: int) -> str:
+    """读取任务的视频比例（轮询收片阶段已无准备参数，需回库读取）"""
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        r = db.query(AIVideoTask.ratio).filter(AIVideoTask.id == task_id).first()
+        return (r[0] if r else "") or ""
+    finally:
+        db.close()
+
+
 def _update_task(task_id: int, only_active: bool = False, **fields) -> None:
     """独立会话更新任务记录（后台线程中使用）
 
@@ -394,6 +529,12 @@ def _run_task(task_id: int, h3_prompt_id: str) -> None:
 
                 content, filename = _download_video(finfo)
                 logger.info(f"[H3视频] 任务 {task_id} 成片已下载，{len(content) // 1024}KB")
+                # 上传前严格校正比例：模型输出为近似比例（如 16:9 → 736x416），
+                # 亚马逊等平台按精确宽高比校验会判不合规
+                cropped = _normalize_video_aspect(content, _get_task_ratio(task_id))
+                if cropped is not None:
+                    content = cropped
+                    filename = os.path.splitext(filename)[0] + ".mp4"
                 video_url = tos_service.upload_file(
                     content, filename, content_type="video/mp4", subdir="ai-video",
                 )

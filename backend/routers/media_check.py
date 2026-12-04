@@ -128,18 +128,25 @@ async def list_results(
     if not run:
         return {"success": True, "data": {"items": [], "total": 0, "run": None}}
 
-    where = ["run_id = :rid", "tenant_id = :tid"]
-    params: Dict[str, Any] = {"rid": run.id, "tid": tenant_id}
+    # 跨批次合并：按 (check_site, asin) 取最新一条结论，
+    # 单条/勾选检测只更新对应行，不会让页面只剩最新批次的数据
+    sub_where = ["tenant_id = :tid"]
+    params: Dict[str, Any] = {"tid": tenant_id}
     if keyword.strip():
-        where.append("(asin LIKE :kw OR product_code LIKE :kw)")
+        sub_where.append("(asin LIKE :kw OR product_code LIKE :kw)")
         params["kw"] = f"%{keyword.strip()}%"
     if site.strip():
-        where.append("site = :site")
+        sub_where.append("site = :site")
         params["site"] = site.strip()
     rows = db.execute(text(f"""
         SELECT id, product_id, product_code, site, asin, status,
                has_video, image_count, has_aplus, aplus_modules, detail, checked_at
-        FROM media_check_results WHERE {' AND '.join(where)}
+        FROM media_check_results
+        WHERE id IN (
+            SELECT MAX(id) FROM media_check_results
+            WHERE {' AND '.join(sub_where)}
+            GROUP BY check_site, asin
+        )
         ORDER BY product_code IS NULL, product_code, id
     """), params).fetchall()
 
@@ -149,13 +156,22 @@ async def list_results(
     items = []
     for r in rows:
         ok = r.status == "ok"
+        # 非 ok 状态 = 检测了但没拿到有效结论：按原因细分展示（blocked/error/not_found）
+        fail_state = {
+            "blocked": "验证码拦截",
+            "not_found": "详情页不存在",
+            "error": "检测异常",
+        }.get(r.status or "", "未检测")
         lang = gap.lang_of_site(r.site or "")
-        video_state = _state(ok, ok and not r.has_video, r.product_id in pv)
-        # image_count/has_aplus 为 NULL 表示该项未检测（如历史视频结果导入），显示未检测而非缺失
-        image_state = "未检测" if r.image_count is None else _state(
-            ok, ok and r.image_count == 0, r.product_id in pim)
-        aplus_state = "未检测" if r.has_aplus is None else _state(
-            ok, ok and not r.has_aplus, (r.product_id, lang) in pap)
+        if ok:
+            video_state = _state(True, not r.has_video, r.product_id in pv)
+            # image_count/has_aplus 为 NULL 表示该项未检测（如历史视频结果导入），显示未检测而非缺失
+            image_state = "未检测" if r.image_count is None else _state(
+                True, r.image_count == 0, r.product_id in pim)
+            aplus_state = "未检测" if r.has_aplus is None else _state(
+                True, not r.has_aplus, (r.product_id, lang) in pap)
+        else:
+            video_state = image_state = aplus_state = fail_state
         item = {
             "id": r.id, "product_code": r.product_code or "", "asin": r.asin,
             "site": r.site or "", "status": r.status,
@@ -218,10 +234,12 @@ async def start_scan(
     cfg = gap.get_config(db, tenant_id)
 
     if body.mode == "all":
+        # 整批检测：新建批次
         targets = gap.build_targets(db, tenant_id, cfg.get("scope", "active"),
                                     store_ids=body.stores, sites=body.sites,
                                     statuses=body.statuses)
     else:
+        # 单条/勾选行增量补测：复用固定批次，结论完成后直接覆盖原数据行
         targets = []
         for t in body.targets:
             asin = (t.asin or "").strip().upper()
@@ -232,10 +250,39 @@ async def start_scan(
     if not targets:
         raise HTTPException(status_code=400, detail="没有可检测的目标")
 
-    trigger = "manual_all" if body.mode == "all" else "manual_selected"
-    run_id = gap.create_run(db, tenant_id, trigger, total_targets=len(targets))
+    if body.mode == "all":
+        run_id = gap.create_run(db, tenant_id, "manual_all", total_targets=len(targets))
+        patch = False
+    else:
+        run_id = gap.get_or_create_patch_run(db, tenant_id)
+        existing = db.execute(text(
+            "SELECT status FROM media_check_runs WHERE id = :rid"
+        ), {"rid": run_id}).fetchone()
+        if existing and existing[0] == "running":
+            # 判断是否僵尸批次：结果 10 分钟未推进且批次启动超过 2 分钟仍无结果 → 自动恢复
+            last = db.execute(text(
+                "SELECT MAX(checked_at) FROM media_check_results WHERE run_id = :rid"
+            ), {"rid": run_id}).scalar()
+            started = db.execute(text(
+                "SELECT started_at FROM media_check_runs WHERE id = :rid"
+            ), {"rid": run_id}).scalar()
+            from datetime import datetime
+            progressing = bool(last and (datetime.now() - last).total_seconds() < 600)
+            just_started = bool(started and (datetime.now() - started).total_seconds() < 120)
+            if progressing or (not last and just_started):
+                raise HTTPException(status_code=400, detail="上一次增量检测还在进行中，请稍候")
+            gap._kill_orphan_browsers(run_id)
+        # 清掉上次补测遗留的未合并行（本次会重新检测这些目标）
+        db.execute(text("DELETE FROM media_check_results WHERE run_id = :rid"), {"rid": run_id})
+        db.execute(text("""
+            UPDATE media_check_runs SET status = 'running', started_at = NOW(),
+                   total_targets = :n, scanned = 0, finished_at = NULL
+            WHERE id = :rid
+        """), {"n": len(targets), "rid": run_id})
+        db.commit()
+        patch = True
     gap.start_scan(tenant_id, run_id, targets, workers=int(cfg.get("workers") or 6),
-                   auto_create=bool(body.auto_create))
+                   auto_create=bool(body.auto_create), patch=patch)
     return {"success": True, "data": {"run_id": run_id, "count": len(targets)}}
 
 

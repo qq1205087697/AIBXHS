@@ -20,6 +20,9 @@ const STATE_COLOR: Record<string, string> = {
   缺失: 'red',
   申请中: 'orange',
   未检测: 'default',
+  验证码拦截: 'orange',
+  详情页不存在: 'default',
+  检测异常: 'gold',
 }
 
 const STATE_LABELS: { key: string; label: string }[] = [
@@ -28,6 +31,9 @@ const STATE_LABELS: { key: string; label: string }[] = [
   { key: '申请中', label: '申请中' },
   { key: '正常', label: '正常' },
   { key: '未检测', label: '未检测' },
+  { key: '验证码拦截', label: '验证码拦截' },
+  { key: '详情页不存在', label: '详情页不存在' },
+  { key: '检测异常', label: '检测异常' },
 ]
 
 const KIND_LABEL: Record<string, string> = { video: '视频', aplus: 'A+', image: '图片' }
@@ -332,7 +338,13 @@ const MediaCheckCenter: React.FC = () => {
     }
   }
 
-  const stateTag = (s: string) => <Tag color={STATE_COLOR[s] || 'default'}>{s || '-'}</Tag>
+  const stateTag = (s: string, row?: MediaCheckResultItem) => {
+    const tag = <Tag color={STATE_COLOR[s] || 'default'}>{s || '-'}</Tag>
+    if (row && row.detail && !['正常', '缺失', '申请中'].includes(s)) {
+      return <Tooltip title={`检测失败原因：${row.detail}`}>{tag}</Tooltip>
+    }
+    return tag
+  }
 
   const columns: ColumnsType<MediaCheckResultItem> = [
     {
@@ -361,15 +373,15 @@ const MediaCheckCenter: React.FC = () => {
     },
     {
       title: '视频', dataIndex: 'video_state', width: 90,
-      render: (v: string) => stateTag(v),
+      render: (v: string, row) => stateTag(v, row),
     },
     {
       title: 'A+', dataIndex: 'aplus_state', width: 90,
-      render: (v: string) => stateTag(v),
+      render: (v: string, row) => stateTag(v, row),
     },
     {
       title: '图片', dataIndex: 'image_state', width: 90,
-      render: (v: string) => stateTag(v),
+      render: (v: string, row) => stateTag(v, row),
     },
     {
       title: '操作', key: 'op', width: 150,
