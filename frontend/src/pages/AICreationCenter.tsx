@@ -61,6 +61,7 @@ import {
   AIVideoTask,
   VoiceoverPlanResult,
 } from '../api'
+import { strictDims } from '../utils/videoAspect'
 
 const { Text } = Typography
 const { TextArea } = Input
@@ -322,13 +323,14 @@ const estimateSourceRes = (task: AIVideoTask | null): { w: number; h: number } |
   if (!task) return null
   const base = H3_SIZE_TABLE[task.resolution] || H3_SIZE_TABLE['0.5']
   // 16:9 / 9:16 直接用官方表（互为转置）
-  if (task.ratio === '16:9') return { w: base[0], h: base[1] }
-  if (task.ratio === '9:16') return { w: base[1], h: base[0] }
+  if (task.ratio === '16:9') return strictDims(base[0], base[1], task.ratio)
+  if (task.ratio === '9:16') return strictDims(base[1], base[0], task.ratio)
   // 其他比例按面积与宽高比推算，宽高取 32 的倍数；auto 按主流竖屏估算
   const rv = RATIO_VALUE[task.ratio] ?? 9 / 16
   const area = base[0] * base[1]
   const h = round32(Math.sqrt(area / rv))
-  return { w: round32(h * rv), h }
+  // 成片上传前已按严格比例裁剪，尺寸推算与超分提交统一使用裁剪后的尺寸
+  return strictDims(round32(h * rv), h, task.ratio)
 }
 
 interface ProductOptionItem {
