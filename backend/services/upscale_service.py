@@ -18,7 +18,8 @@ from config import get_settings
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-MAX_SCALE = 4.0  # 与工作流模板 TopazStarlight 放大倍数上限一致
+# 仅允许整数倍放大：×2 / ×3（整数倍才能保证成片宽高比严格不变）
+ALLOWED_SCALES = (2.0, 3.0)
 
 
 class UpscaleError(Exception):
@@ -374,8 +375,8 @@ def submit_upscale_task(
 
     if not source_video_url:
         raise UpscaleError("缺少源视频地址")
-    if not 1.0 <= float(scale) <= MAX_SCALE:
-        raise UpscaleError(f"放大倍数需在 1.0 ~ {MAX_SCALE} 之间")
+    if float(scale) not in ALLOWED_SCALES:
+        raise UpscaleError("放大倍数仅支持 ×2 / ×3")
 
     db = SessionLocal()
     try:
