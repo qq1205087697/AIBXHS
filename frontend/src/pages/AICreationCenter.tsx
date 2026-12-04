@@ -258,17 +258,8 @@ const touchImgCache = async () => {
   }
 }
 
-// ===== 变高清（Topaz 星光 2.6）：放大倍数与 2K 上限自动计算 =====
-// 处理后总像素不得超过 2K（2560×1440），否则运行时长过久；倍数按 0.05 卡位拖动
-const TARGET_2K_PIXELS = 2560 * 1440
-const maxScaleFor = (w?: number | null, h?: number | null): number => {
-  if (!w || !h || w <= 0 || h <= 0) return 1
-  return Math.min(4, Math.max(1, Math.sqrt(TARGET_2K_PIXELS / (w * h))))
-}
-// 2K 上限落到 0.05 卡位（不低于 1 倍）
-const maxCardScaleFor = (w?: number | null, h?: number | null): number =>
-  Math.max(1, Math.floor(maxScaleFor(w, h) * 20) / 20)
-const evenDim = (v: number) => Math.max(2, Math.round(v / 2) * 2)
+// ===== 变高清（Topaz 星光 2.6）：只提供 ×2 / ×3 整数倍，放大后宽高比保持不变 =====
+const UPSCALE_SCALES = [2, 3] as const
 const formatMp = (w?: number | null, h?: number | null): string => {
   if (!w || !h) return '-'
   return `${((w * h) / 1000000).toFixed(1)}MP`
@@ -1163,10 +1154,9 @@ const AICreationCenter: React.FC = () => {
 
   const openUpscaleModal = (item: AIVideoTask) => {
     setUpscaleTask(item)
-    // 分辨率档位 + 画面比例直接换算，默认拉满 2K 上限卡位
-    const res = estimateSourceRes(item)
-    setUpscaleRes(res)
-    setUpscaleScale(res ? maxCardScaleFor(res.w, res.h) : null)
+    // 分辨率档位 + 画面比例直接换算，固定默认 ×2
+    setUpscaleRes(estimateSourceRes(item))
+    setUpscaleScale(2)
     setUpscaleModalOpen(true)
   }
 
@@ -2480,7 +2470,7 @@ const renderHistoryModals = () => (
         cancelText="取消"
         centered
         confirmLoading={upscaleSubmitting}
-        okButtonProps={{ disabled: !upscaleScale }}
+        okButtonProps={{ disabled: !upscaleRes }}
         onOk={handleUpscaleSubmit}
         onCancel={() => setUpscaleModalOpen(false)}
       >
@@ -2509,22 +2499,19 @@ const renderHistoryModals = () => (
             <Text strong style={{ fontSize: 13 }}>
               放大倍数
             </Text>
-            <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-              最高不超过 2K 画质（自动限制）
-            </Text>
           </div>
-          <Slider
-            min={1}
-            max={upscaleRes ? maxCardScaleFor(upscaleRes.w, upscaleRes.h) : 1}
-            step={0.05}
-            value={upscaleScale ?? 1}
+          <Radio.Group
+            value={upscaleScale ?? 2}
             disabled={!upscaleRes}
-            onChange={(v) => setUpscaleScale(v)}
-            tooltip={{ formatter: (v) => `×${Number(v ?? 0).toFixed(2)}` }}
-          />
-          <div>
+            onChange={(e) => setUpscaleScale(e.target.value)}
+          >
+            {UPSCALE_SCALES.map((v) => (
+              <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+            ))}
+          </Radio.Group>
+          <div style={{ marginTop: 6 }}>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              当前倍数：×{(upscaleScale ?? 1).toFixed(2)}
+              当前倍数：×{upscaleScale ?? 2}
             </Text>
           </div>
           <div>
@@ -2542,9 +2529,9 @@ const renderHistoryModals = () => (
             <Text type="secondary" style={{ fontSize: 12 }}>
               处理后分辨率：
               {upscaleRes
-                ? `${evenDim(upscaleRes.w * (upscaleScale ?? 1))}×${evenDim(upscaleRes.h * (upscaleScale ?? 1))}（${formatMp(
-                    evenDim(upscaleRes.w * (upscaleScale ?? 1)),
-                    evenDim(upscaleRes.h * (upscaleScale ?? 1)),
+                ? `${upscaleRes.w * (upscaleScale ?? 2)}×${upscaleRes.h * (upscaleScale ?? 2)}（${formatMp(
+                    upscaleRes.w * (upscaleScale ?? 2),
+                    upscaleRes.h * (upscaleScale ?? 2),
                   )}）`
                 : '-'}
             </Text>

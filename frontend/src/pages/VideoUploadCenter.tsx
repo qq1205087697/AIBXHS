@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Slider, Space, Spin,
+  Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Spin,
   Switch, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
@@ -89,9 +89,9 @@ const nwCell = () => ({ style: { whiteSpace: 'nowrap' as const } })
 const MODAL_BODY_STYLE = { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' as const }
 
 // ===== 高清放大弹窗（与 AI 创作中心「视频高清放大」同款逻辑） =====
-// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例），处理后总像素不超过 2K
+// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；仅支持 ×2 / ×3 整数倍
 const { Text } = Typography
-const HD_2K_PIXELS = 2560 * 1440
+const HD_UPSCALE_SCALES = [2, 3] as const
 const HD_H3_SIZE: Record<string, [number, number]> = {
   '0.3': [736, 416], '0.5': [960, 544], '0.9': [1280, 736],
 }
@@ -104,7 +104,6 @@ const hdSourceRes = (ratio?: string | null, resolution?: string | null): { w: nu
   const w = Math.max(32, Math.round((base[0] * base[1]) / h / 32) * 32)
   return { w, h }
 }
-const hdMaxCard = (w: number, h: number) => Math.max(1, Math.floor(Math.min(4, Math.sqrt(HD_2K_PIXELS / (w * h))) * 20) / 20)
 const hdFormatMp = (w: number, h: number) => `${((w * h) / 1000000).toFixed(1)}MP`
 // 耗时估算（分钟，实测拟合）：耗时 ≈ 4.05 × 输出MP × 时长秒/5
 const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
@@ -1948,7 +1947,6 @@ const VideoUploadCenter: React.FC = () => {
         {hdModal && (() => {
           const row = hdModal.ids.length === 1 ? items.find((i) => i.id === hdModal.ids[0]) : null
           const res = row ? hdSourceRes(row.ratio, row.resolution) : null
-          const maxCard = res ? hdMaxCard(res.w, res.h) : 4
           return (
             <>
               <div style={{ marginBottom: 12 }}><Text strong>品名：</Text><Text>{hdModal.label}</Text></div>
@@ -1963,14 +1961,16 @@ const VideoUploadCenter: React.FC = () => {
               <div style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px 8px' }}>
                 <div style={{ marginBottom: 2 }}>
                   <Text strong style={{ fontSize: 13 }}>放大倍数</Text>
-                  <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>最高不超过 2K 画质（自动限制）</Text>
                 </div>
-                <Slider
-                  min={1} max={maxCard} step={0.05} value={hdModal.scale}
-                  onChange={(v) => setHdModal({ ...hdModal, scale: v })}
-                  tooltip={{ formatter: (v) => `×${Number(v ?? 0).toFixed(2)}` }}
-                />
-                <div><Text type="secondary" style={{ fontSize: 12 }}>当前倍数：×{hdModal.scale.toFixed(2)}</Text></div>
+                <Radio.Group
+                  value={hdModal.scale}
+                  onChange={(e) => setHdModal({ ...hdModal, scale: e.target.value })}
+                >
+                  {HD_UPSCALE_SCALES.map((v) => (
+                    <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+                  ))}
+                </Radio.Group>
+                <div style={{ marginTop: 6 }}><Text type="secondary" style={{ fontSize: 12 }}>当前倍数：×{hdModal.scale}</Text></div>
                 {res && row && (
                   <div><Text type="secondary" style={{ fontSize: 12 }}>
                     预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, hdModal.scale, row.duration || 15)))} 分钟

@@ -1496,15 +1496,15 @@ async def upscale_media_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(WORK_PERM),
 ):
-    """待高清页提交超分任务（Topaz 星光 2.6，档位 1.0~4.0x）：完成后自动绑定产品并进入「待上传」。"""
+    """待高清页提交超分任务（Topaz 星光 2.6，档位 ×2 / ×3）：完成后自动绑定产品并进入「待上传」。"""
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待高清":
         raise HTTPException(status_code=400, detail="只有「待高清」的单据可以提交高清")
     if row.hd_status == "高清中":
         raise HTTPException(status_code=400, detail="该单据正在高清处理中，请等待完成")
     scale = float(body.scale or 2.0)
-    if not 1.0 <= scale <= 4.0:
-        raise HTTPException(status_code=400, detail="高清倍数仅支持 1.0 ~ 4.0")
+    if scale not in (2.0, 3.0):
+        raise HTTPException(status_code=400, detail="高清倍数仅支持 ×2 / ×3")
     media_url = (row.media_url or "").strip()
     if not media_url:
         raise HTTPException(status_code=400, detail="单据缺少成片地址，无法提交高清")
