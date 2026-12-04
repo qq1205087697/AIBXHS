@@ -412,21 +412,33 @@ def _finish_run(run_id):
 
 
 def _cleanup_old_runs(db):
-    """保留最近 5 个批次：自动删除更早批次的检测结果（running 状态不清理，避免影响断点续跑）。"""
+    """分级保留批次（running 状态不清理，避免影响断点续跑）：
+    - 整批检测（定时/全量/文件/导入）：保留最近 5 个；
+    - 增量补测（单条/勾选行）：保留最近 20 个，避免频繁单条检测把大批次挤掉。
+    """
     from sqlalchemy import text
     try:
-        keep = "SELECT id FROM (SELECT id FROM media_check_runs ORDER BY id DESC LIMIT 5) t"
+        keep_batch = ("SELECT id FROM (SELECT id FROM media_check_runs "
+                      "WHERE trigger_type IN ('scheduled','manual_all','manual_file','import') "
+                      "ORDER BY id DESC LIMIT 5) t")
+        keep_incr = ("SELECT id FROM (SELECT id FROM media_check_runs "
+                     "WHERE trigger_type IN ('manual_single','manual_selected') "
+                     "ORDER BY id DESC LIMIT 20) t")
         db.execute(text(f"""
             DELETE r FROM media_check_results r
             JOIN media_check_runs c ON c.id = r.run_id
-            WHERE c.status IN ('finished', 'failed') AND c.id NOT IN ({keep})
+            WHERE c.status IN ('finished', 'failed')
+              AND c.trigger_type <> 'manual_patch'
+              AND c.id NOT IN ({keep_batch}) AND c.id NOT IN ({keep_incr})
         """))
         db.execute(text(f"""
             DELETE FROM media_check_runs
-            WHERE status IN ('finished', 'failed') AND id NOT IN ({keep})
+            WHERE status IN ('finished', 'failed')
+              AND trigger_type <> 'manual_patch'
+              AND id NOT IN ({keep_batch}) AND id NOT IN ({keep_incr})
         """))
         db.commit()
-        print("[清理] 已删除最近 5 个批次之外的旧检测结果", flush=True)
+        print("[清理] 已清理旧批次（整批保留5个 / 增量保留20个，补测批次不清理）", flush=True)
     except Exception as e:
         db.rollback()
         print(f"[清理失败] {type(e).__name__}: {e}", flush=True)

@@ -2838,6 +2838,234 @@ async def sync_lingxing_images_status(
     }}
 
 
+# ============ 库存未收录 SKU → 产品/平台信息同步（全局任务，按租户） ============
+_platform_sync_jobs: dict = {}
+_platform_sync_lock = threading.Lock()
+
+
+def _run_platform_sync_job(tenant_id: int, dry_run: bool = False,
+                           create_products: bool = True, sync_platform: bool = True,
+                           operator_id: int = None, operator_name: str = None,
+                           selected_keys: Optional[List[str]] = None):
+    """后台线程执行：库存未收录 SKU 按品名归属产品，并用领星刊登信息补全平台信息
+
+    dry_run=True 时只统计与返回预览结果，不写库。
+    create_products / sync_platform 由预览弹窗的勾选项传入。
+    正式同步会生成 batch_id，并在 platform_sync_logs 留档用于撤回。
+    """
+    import uuid
+    from database.database import SessionLocal
+
+    batch_id = None if dry_run else uuid.uuid4().hex[:16]
+
+    def _set(stage=None, **fields):
+        with _platform_sync_lock:
+            job = _platform_sync_jobs.setdefault(tenant_id, {})
+            if stage is not None:
+                job["stage"] = stage
+            job.update(fields)
+
+    _set(stage="启动中", running=True, dry_run=bool(dry_run), batch_id=batch_id,
+         create_products=bool(create_products), sync_platform=bool(sync_platform))
+    db = SessionLocal()
+    try:
+        result = lingxing_service.sync_uncovered_platform_info(
+            db, tenant_id,
+            progress=lambda stage: _set(stage=stage),
+            create_products=create_products,
+            sync_platform=sync_platform,
+            dry_run=dry_run,
+            selected_keys=selected_keys,
+            batch_id=batch_id,
+            operator_id=operator_id,
+            operator_name=operator_name,
+        )
+        _set(running=False, result=result, stage="完成")
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _set(running=False, error=str(e), stage="失败")
+    finally:
+        db.close()
+
+
+class PlatformSyncExecuteRequest(BaseModel):
+    create_products: bool = True
+    sync_platform: bool = True
+    selected_keys: Optional[List[str]] = None
+
+
+def _start_platform_sync_job(current_user: User, dry_run: bool,
+                             create_products: bool, sync_platform: bool,
+                             selected_keys: Optional[List[str]] = None):
+    """按租户启动一个同步/预览后台任务（同一租户同时只允许一个）"""
+    tenant_id = current_user.tenant_id
+    with _platform_sync_lock:
+        job = _platform_sync_jobs.get(tenant_id)
+        if job and job.get("running"):
+            return {"success": True, "data": {"started": False, "running": True,
+                                              "stage": job.get("stage") or "同步中",
+                                              "dry_run": bool(job.get("dry_run"))}}
+        _platform_sync_jobs[tenant_id] = {"running": True, "stage": "启动中",
+                                          "result": None, "error": None,
+                                          "dry_run": bool(dry_run), "batch_id": None,
+                                          "create_products": bool(create_products),
+                                          "sync_platform": bool(sync_platform)}
+    thread = threading.Thread(
+        target=_run_platform_sync_job,
+        args=(tenant_id, bool(dry_run), bool(create_products), bool(sync_platform),
+              current_user.id, current_user.nickname or current_user.username,
+              selected_keys),
+        daemon=True,
+    )
+    thread.start()
+    return {"success": True, "data": {"started": True, "running": True,
+                                      "stage": "启动中", "dry_run": bool(dry_run)}}
+
+
+@router.post("/sync-platform-info")
+async def sync_platform_info(
+    dry_run: bool = Query(False, description="true=仅预览，不写库"),
+    create_products: bool = Query(True, description="false=不为搜不到品名的行新建产品"),
+    sync_platform: bool = Query(True, description="false=只新增产品，不写平台信息"),
+    current_user: User = Depends(PermissionChecker("product:create", "platform:create"))
+):
+    """启动「同步产品/信息」后台任务：库存未收录 SKU → 匹配/新建产品 → 补全 Amazon 平台信息
+
+    dry_run=true 时只生成预览统计与样例，不写入任何数据。
+    create_products / sync_platform 对应预览弹窗里的两个勾选项。
+    """
+    return _start_platform_sync_job(current_user, dry_run, create_products, sync_platform)
+
+
+@router.post("/sync-platform-info/execute")
+async def execute_platform_sync(
+    body: PlatformSyncExecuteRequest,
+    current_user: User = Depends(PermissionChecker("product:create", "platform:create"))
+):
+    """按预览勾选行正式同步：selected_keys 为空表示全部行"""
+    return _start_platform_sync_job(
+        current_user, False, body.create_products, body.sync_platform, body.selected_keys
+    )
+
+
+@router.get("/sync-platform-info/status")
+async def sync_platform_info_status(current_user: User = Depends(get_current_user)):
+    """查询「同步产品/信息」任务进度/结果"""
+    with _platform_sync_lock:
+        job = dict(_platform_sync_jobs.get(current_user.tenant_id) or {})
+    return {"success": True, "data": {
+        "running": bool(job.get("running")),
+        "stage": job.get("stage"),
+        "result": job.get("result"),
+        "error": job.get("error"),
+        "dry_run": bool(job.get("dry_run")),
+        "batch_id": job.get("batch_id"),
+    }}
+
+
+@router.get("/sync-platform-info/batches")
+async def list_platform_sync_batches(
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """同步记录：最近同步批次（含可撤回状态）"""
+    return {"success": True,
+            "data": lingxing_service.list_sync_batches(db, current_user.tenant_id, limit)}
+
+
+@router.post("/sync-platform-info/batches/{batch_id}/rollback")
+async def rollback_platform_sync_batch(
+    batch_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("product:delete", "platform:delete")),
+):
+    """撤回指定同步批次：删除本批新增平台行、恢复补全字段、软删本批新增产品"""
+    try:
+        result = lingxing_service.rollback_sync_batch(db, current_user.tenant_id, batch_id)
+        return {"success": True, "data": result}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"撤回失败: {str(e)}")
+
+
+# ============ 批量同步领星图片（按所选产品回填主图/图集，后台任务，按租户） ============
+_product_image_jobs: dict = {}
+
+
+class ProductImageSyncRequest(BaseModel):
+    product_ids: List[int]
+    overwrite: bool = False
+
+
+def _run_product_image_job(tenant_id: int, product_ids: List[int],
+                           overwrite: bool, operator_id: int = None, operator_name: str = None):
+    from database.database import SessionLocal
+
+    def _set(stage=None, **fields):
+        job = _product_image_jobs.setdefault(tenant_id, {})
+        if stage is not None:
+            job["stage"] = stage
+        job.update(fields)
+
+    _set(stage="启动中", running=True)
+    db = SessionLocal()
+    try:
+        result = lingxing_service.sync_product_images_from_lingxing(
+            db, tenant_id, product_ids,
+            progress=lambda stage: _set(stage=stage),
+            overwrite=overwrite,
+        )
+        _set(running=False, result=result, stage="完成")
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _set(running=False, error=str(e), stage="失败")
+    finally:
+        db.close()
+
+
+@router.post("/sync-product-images")
+async def sync_product_images(
+    body: ProductImageSyncRequest,
+    current_user: User = Depends(PermissionChecker("product:edit"))
+):
+    """批量同步领星图片：用所选产品的 Amazon 平台 SKU 查领星刊登图，回填产品主图/图集"""
+    tenant_id = current_user.tenant_id
+    if not body.product_ids:
+        raise HTTPException(status_code=400, detail="未选择产品")
+    job = _product_image_jobs.get(tenant_id)
+    if job and job.get("running"):
+        return {"success": True, "data": {"started": False, "running": True,
+                                          "stage": job.get("stage") or "同步中"}}
+    _product_image_jobs[tenant_id] = {"running": True, "stage": "启动中",
+                                      "result": None, "error": None}
+    threading.Thread(
+        target=_run_product_image_job,
+        args=(tenant_id, body.product_ids, bool(body.overwrite),
+              current_user.id, current_user.nickname or current_user.username),
+        daemon=True,
+    ).start()
+    return {"success": True, "data": {"started": True, "running": True, "stage": "启动中"}}
+
+
+@router.get("/sync-product-images/status")
+async def sync_product_images_status(current_user: User = Depends(get_current_user)):
+    """查询批量同步领星图片任务进度/结果"""
+    job = dict(_product_image_jobs.get(current_user.tenant_id) or {})
+    return {"success": True, "data": {
+        "running": bool(job.get("running")),
+        "stage": job.get("stage"),
+        "result": job.get("result"),
+        "error": job.get("error"),
+    }}
+
+
 @router.delete("/{product_id}")
 async def delete_product(
     product_id: int,

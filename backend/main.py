@@ -341,7 +341,11 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    if path == "/api/health":
+    # 健康检查与同步任务进度轮询不记录，避免后台任务期间控制台被轮询日志刷屏
+    if path == "/api/health" or path.endswith("/status") and (
+        path.startswith("/api/products/sync-platform-info/")
+        or path.startswith("/api/products/sync-product-images")
+    ):
         return await call_next(request)
 
     user_desc = "匿名"
