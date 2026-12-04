@@ -58,6 +58,8 @@ import {
   Film,
   Image as ImageIcon,
   UploadCloud,
+  Zap,
+  Clock,
   Layers,
   Trophy,
   ClipboardCheck,
@@ -103,6 +105,7 @@ const HOME_TAB: PageTab = { path: "/", title: "首页" };
 // 不在侧边栏菜单中的页面：补充面包屑层级（不含首页）
 const EXTRA_PAGE_TRAILS: Record<string, string[]> = {
   "/business-settings": ["系统设置", "业务设置"],
+  "/scheduled-tasks": ["系统设置", "定时任务设置"],
   "/development/new": ["开发机器人", "添加新品"],
   "/video-binding-review": ["媒体创作中心", "媒体任务中心", "媒体绑定审核"],
   "/inventory/allocate-test": ["进销存", "分配发货测试"],
@@ -278,10 +281,11 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     "/operation-logs",
     "/tenants",
     "/stores",
+    "/scheduled-tasks",
   ];
   // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级
   const imagePaths = ["/ai-image", "/ai-image-aplus", "/ai-image-main"];
-  const mediaPaths = ["/ai-creation", ...imagePaths];
+  const mediaPaths = ["/ai-creation", "/media-check", "/video-upload", ...imagePaths];
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
@@ -433,6 +437,11 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   key: '/video-upload',
                   icon: <UploadCloud size={18} />,
                   label: '媒体任务中心',
+                },
+                {
+                  key: '/media-check',
+                  icon: <Zap size={18} />,
+                  label: '媒体检测中心',
                 }]
               : []),
           ],
@@ -568,6 +577,11 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 icon: <Settings size={20} />,
                 label: "业务设置",
               },
+              {
+                key: "/scheduled-tasks",
+                icon: <Clock size={20} />,
+                label: "定时任务设置",
+              },
             ]
           : []),
         ...(hasPermission("store:view")
@@ -656,6 +670,8 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       '/video-binding-review': '媒体绑定审核',
       "/publish-task": "发布任务",
       '/video-upload': '媒体任务中心',
+      '/media-check': '媒体检测中心',
+      '/scheduled-tasks': '定时任务设置',
     };
     return pathMap[location.pathname] || "未知页面";
   };

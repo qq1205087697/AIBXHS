@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     )
     H3_POLL_INTERVAL: int = 15          # 轮询任务状态间隔（秒）
     H3_MAX_WAIT_MINUTES: int = 240      # 单条视频最长等待时间（分钟）
+    # 成片严格比例裁剪用的 ffmpeg 路径；留空自动查找系统 ffmpeg，找不到则用 imageio-ffmpeg 内置二进制
+    FFMPEG_PATH: str = ""
 
     # 视频超分（Topaz 星光 2.6）工作流模板，与 H3 共用同一台 ComfyUI
     UPSCALE_WORKFLOW_PATH: str = os.path.join(
@@ -186,6 +188,10 @@ class Settings(BaseSettings):
     # 桶访问域名（用于拼接公网访问URL，若为空则使用 https://{bucket}.{endpoint} 形式）
     TOS_CUSTOM_DOMAIN: str = ""
 
+    # 领星开放平台凭证（在线商品图片同步等）
+    LINGXING_APP_ID: str = ""
+    LINGXING_APP_SECRET: str = ""
+
     # JWT配置
     SECRET_KEY: str = "your-secret-key-change-this-in-production"
     ALGORITHM: str = "HS256"
@@ -213,7 +219,9 @@ class Settings(BaseSettings):
             pwd = self.DB_PASSWORD
             db = self.DB_NAME
         encoded_password = urllib.parse.quote_plus(pwd)
-        return f"mysql+pymysql://{user}:{encoded_password}@{host}:{port}/{db}?charset=utf8mb4"
+        # connect_timeout：pymysql 默认 10s，远程库链路抖动时建连可能需要
+        # 15s+（实测），超时会抛 2003 Can't connect (timed out)
+        return f"mysql+pymysql://{user}:{encoded_password}@{host}:{port}/{db}?charset=utf8mb4&connect_timeout=30"
     
     # extra="ignore"：.env 中存在一些由其他模块直接 os.getenv 读取的键
     # （image_relay_* / feishu_sync_* / ziniao_account_map 等），

@@ -128,6 +128,16 @@ let inflightPlanReq: InflightPlanPromise | null = null
 // SPA 切页用内存快照（blob 地址仍有效）；页面刷新后从 IndexedDB 恢复 File 并重建 blob 地址
 let cachedFileList: UploadFile[] | null = null
 
+// 生成历史内存快照：切页返回时先用上次结果秒开，避免每次都等接口返回
+let cachedHistory: {
+  items: AIVideoTask[]
+  total: number
+  page: number
+  pageSize: number
+  keyword: string
+  bind: string
+} | null = null
+
 const openImgCacheDb = (): Promise<IDBDatabase | null> =>
   new Promise((resolve) => {
     try {
@@ -248,17 +258,8 @@ const touchImgCache = async () => {
   }
 }
 
-// ===== 变高清（Topaz 星光 2.6）：放大倍数与 2K 上限自动计算 =====
-// 处理后总像素不得超过 2K（2560×1440），否则运行时长过久；倍数按 0.05 卡位拖动
-const TARGET_2K_PIXELS = 2560 * 1440
-const maxScaleFor = (w?: number | null, h?: number | null): number => {
-  if (!w || !h || w <= 0 || h <= 0) return 1
-  return Math.min(4, Math.max(1, Math.sqrt(TARGET_2K_PIXELS / (w * h))))
-}
-// 2K 上限落到 0.05 卡位（不低于 1 倍）
-const maxCardScaleFor = (w?: number | null, h?: number | null): number =>
-  Math.max(1, Math.floor(maxScaleFor(w, h) * 20) / 20)
-const evenDim = (v: number) => Math.max(2, Math.round(v / 2) * 2)
+// ===== 变高清（Topaz 星光 2.6）：只提供 ×2 / ×3 整数倍，放大后宽高比保持不变 =====
+const UPSCALE_SCALES = [2, 3] as const
 const formatMp = (w?: number | null, h?: number | null): string => {
   if (!w || !h) return '-'
   return `${((w * h) / 1000000).toFixed(1)}MP`
@@ -421,8 +422,7 @@ const DURATION_MARKS: Record<number, React.ReactNode> = {
 }
 
 // 参考图片中的视频比例样式：小方块图标 + 文字，4 个一行
-const RATIO_OPTIONS: { label: string; value: VideoRatio; w: number; h: number; dashed?: boolean }[] = [
-  { label: '自适应', value: 'auto', w: 26, h: 26, dashed: true },
+const RATIO_OPTIONS: { label: string; value: VideoRatio; w: number; h: number }[] = [
   { label: '9:16', value: '9:16', w: 15, h: 26 },
   { label: '16:9', value: '16:9', w: 26, h: 15 },
   { label: '1:1', value: '1:1', w: 22, h: 22 },
@@ -452,6 +452,8 @@ const AICreationCenter: React.FC = () => {
   const [ratio, setRatio] = useState<VideoRatio>('9:16')
   const [model, setModel] = useState<VideoModel>('minimax-h3')
   const [promptText, setPromptText] = useState('')
+  // 人工填写的品名：生成方案前必填，AI 不再自动识别命名
+  const [productName, setProductName] = useState('')
   const [planModalOpen, setPlanModalOpen] = useState(false)
   const [planRefreshLeft, setPlanRefreshLeft] = useState(2)
   const [productInfoExpanded, setProductInfoExpanded] = useState(false)
@@ -462,6 +464,10 @@ const AICreationCenter: React.FC = () => {
   // 失败任务重试中标记（一次只允许一个重试请求，防止重复提交）
   const [retryingId, setRetryingId] = useState<number | null>(null)
   const [previewTask, setPreviewTask] = useState<AIVideoTask | null>(null)
+  // 详情弹窗内编辑品名：行内输入 + 保存（同步任务标题与关联品名）
+  const [previewTitleEditing, setPreviewTitleEditing] = useState(false)
+  const [previewTitleDraft, setPreviewTitleDraft] = useState('')
+  const [previewTitleSaving, setPreviewTitleSaving] = useState(false)
   // 生成历史缩略图大图预览：记录当前打开的历史项 id 与图片下标（受控，支持"+N"直达后面的图）
   const [historyPreview, setHistoryPreview] = useState<{ id: number; index: number } | null>(null)
   // ===== 绑定至产品 / 变高清（仅已完成任务）=====
@@ -550,6 +556,7 @@ const AICreationCenter: React.FC = () => {
     setConcepts(null)
     setConceptsDirty(false)
     setPromptText('')
+    setProductName('')
     setPlanRefreshLeft(2)
     setPlanModalOpen(false)
   }
@@ -641,8 +648,11 @@ const AICreationCenter: React.FC = () => {
     setTasksLoading(true)
     try {
       const resp = await aiCreationApi.listVideoTasks(page, size, kw, bind)
-      setHistory(resp.data.data.items || [])
-      setHistoryTotal(resp.data.data.total || 0)
+      const items = resp.data.data.items || []
+      const total = resp.data.data.total || 0
+      setHistory(items)
+      setHistoryTotal(total)
+      cachedHistory = { items, total, page, pageSize: size, keyword: kw, bind }
     } catch {
       // 拉取失败时保留原有列表，避免界面闪烁
     } finally {
@@ -656,13 +666,19 @@ const AICreationCenter: React.FC = () => {
     isRefresh: boolean,
     productForState?: AmazonProductAnalysisResult,
   ) => {
-    const finalResult = productForState || data.product
+    // 品名以人工填写为准：AI 返回卡片里的名称强制回写为人工品名，避免模型另起命名
+    const manual = productName.trim()
+    const finalResult = productForState
+      ? productForState
+      : manual
+        ? { ...data.product, product_name_cn: manual }
+        : data.product
     setResult(finalResult)
     setConcepts(data.concepts)
     setConceptsDirty(false)
-    // 每次打开弹窗时商品信息默认收起
-    setProductInfoExpanded(false)
-    setDraftProduct(null)
+    // 商品信息默认展开：打开弹窗即可查看/修改，保存后可刷新方案
+    setProductInfoExpanded(true)
+    setDraftProduct(buildProductDraft(finalResult))
     setProductDraftDirty(false)
     setPlanModalOpen(true)
     if (isRefresh) {
@@ -684,6 +700,17 @@ const AICreationCenter: React.FC = () => {
   }
 
   useEffect(() => {
+    // 切页返回：先用上次「全部/第1页/无搜索」的快照秒开列表，再由 loadTasks 后台刷新
+    if (
+      cachedHistory &&
+      cachedHistory.page === 1 &&
+      cachedHistory.pageSize === historyPageSize &&
+      !cachedHistory.keyword &&
+      cachedHistory.bind === 'all'
+    ) {
+      setHistory(cachedHistory.items)
+      setHistoryTotal(cachedHistory.total)
+    }
     loadTasks(1)
     setHistoryPage(1)
     // 恢复 30 分钟内的方案缓存（切页/刷新回来不丢已生成的方案）
@@ -696,6 +723,12 @@ const AICreationCenter: React.FC = () => {
       setSelectedProducts(cached.selectedProducts)
       setPromptText(cached.promptText)
       if (cached.planModalOpen && cached.concepts && cached.concepts.length > 0) {
+        // 商品信息默认展开，与新生成方案后的展示一致
+        if (cached.result) {
+          setProductInfoExpanded(true)
+          setDraftProduct(buildProductDraft(cached.result))
+          setProductDraftDirty(false)
+        }
         setPlanModalOpen(true)
       }
       if (cached.result || (cached.concepts && cached.concepts.length > 0)) {
@@ -774,11 +807,7 @@ const AICreationCenter: React.FC = () => {
     loadTasks(1, historyPageSize, historyKeyword, v)
   }
 
-  useEffect(() => {
-    loadTasks(1)
-    setHistoryPage(1)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  // 历史列表初次加载已由上面的挂载 effect（含缓存恢复）统一处理，这里不再重复请求
 
   useEffect(() => {
     const running = history.some((t) => t.status === '排队中' || t.status === '生成中')
@@ -846,6 +875,13 @@ const AICreationCenter: React.FC = () => {
   ) => {
     // 先置 loading 再取图：URL 图并行下载仍可能耗时数秒，避免按钮无反馈
     setLoading(true)
+    // 品名必须人工填写：AI 不再自动识别命名，人工品名随 confirmed_card 交给 AI 直接采用
+    const manualName = (productForState?.product_name_cn || productName).trim()
+    if (!manualName) {
+      message.warning('请先填写产品名称再生成方案')
+      setLoading(false)
+      return
+    }
     const files = await collectFiles()
 
     if (files.length === 0) {
@@ -866,12 +902,12 @@ const AICreationCenter: React.FC = () => {
         voiceover_language: voiceoverLanguage,
         video_type: videoType,
         aspect_ratio: ratio,
-        product_name: productForState?.product_name_cn || result?.product_name_cn || '',
+        product_name: manualName,
         avoid_types:
           isRefresh && concepts
             ? concepts.map((c) => c.marketing_goal).filter(Boolean)
             : undefined,
-        confirmed_card: confirmedCard,
+        confirmed_card: confirmedCard || `[产品名称] ${manualName}`,
       })
       // 注册进行中请求：生成期间切页后，切回时可接续恢复结果
       inflightPlanReq = reqPromise
@@ -974,6 +1010,8 @@ const AICreationCenter: React.FC = () => {
       )
     }
     setPromptText(item.prompt)
+    // 回填该历史的品名：重新生成方案时继续沿用人工品名
+    setProductName(item.product_name || item.title || '')
     // 恢复编辑来源的产品信息：重新生成时标题与产品关联不再丢失
     setSelectedProducts(
       item.product_code
@@ -1092,6 +1130,23 @@ const AICreationCenter: React.FC = () => {
   }
 
   // ===== 绑定至产品 / 变高清 =====
+  // 详情弹窗：列表接口不返回 h3_prompt 长文本，先立即打开已有数据，再按需补拉完整详情
+  const openPreviewModal = (item: AIVideoTask) => {
+    setPreviewTask(item)
+    setPreviewTitleEditing(false)
+    setPreviewTitleDraft('')
+    if (item.h3_prompt) return
+    aiCreationApi
+      .getVideoTask(item.id)
+      .then((resp) => {
+        const detail = resp.data?.data
+        if (detail?.h3_prompt) {
+          setPreviewTask((prev) => (prev && prev.id === item.id ? { ...prev, ...detail } : prev))
+        }
+      })
+      .catch(() => {})
+  }
+
   const openBindModal = (item: AIVideoTask) => {
     setBindTask(item)
     setBindModalOpen(true)
@@ -1099,11 +1154,42 @@ const AICreationCenter: React.FC = () => {
 
   const openUpscaleModal = (item: AIVideoTask) => {
     setUpscaleTask(item)
-    // 分辨率档位 + 画面比例直接换算，默认拉满 2K 上限卡位
-    const res = estimateSourceRes(item)
-    setUpscaleRes(res)
-    setUpscaleScale(res ? maxCardScaleFor(res.w, res.h) : null)
+    // 分辨率档位 + 画面比例直接换算，固定默认 ×2
+    setUpscaleRes(estimateSourceRes(item))
+    setUpscaleScale(2)
     setUpscaleModalOpen(true)
+  }
+
+  // 详情弹窗内保存修改后的品名：更新任务标题，原记录有品名时同步更新
+  const savePreviewTitle = async () => {
+    if (!previewTask) return
+    const title = previewTitleDraft.trim()
+    if (!title) {
+      message.warning('品名不能为空')
+      return
+    }
+    setPreviewTitleSaving(true)
+    try {
+      const resp = await aiCreationApi.updateVideoTask(previewTask.id, {
+        title,
+        product_name: previewTask.product_name ? title : undefined,
+      })
+      const updated = resp.data?.data
+      if (updated) {
+        setPreviewTask((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev))
+        // 当前正在编辑该历史时，同步左侧方案卡片名称，避免编辑回填拿到旧品名
+        if (activeHistoryId === updated.id && result) {
+          setResult({ ...result, product_name_cn: title })
+        }
+      }
+      setPreviewTitleEditing(false)
+      message.success('品名已更新')
+      loadTasks() // 刷新历史列表标题
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '品名更新失败，请稍后重试')
+    } finally {
+      setPreviewTitleSaving(false)
+    }
   }
 
   // 提交超分任务（不跳转，提示去高清处理页面看进度）
@@ -1155,14 +1241,17 @@ const AICreationCenter: React.FC = () => {
     return parsed
   }
 
+  // 由产品信息卡构建编辑表单草稿（默认展开与手动展开共用）
+  const buildProductDraft = (p: AmazonProductAnalysisResult): ProductDraft => ({
+    product_name_cn: p.product_name_cn || p.product_name_en || '',
+    product_size: p.product_size || '',
+    target_audience: (p.target_audience || []).join('、'),
+    details: buildDetailsText(p),
+  })
+
   const startEditProduct = () => {
     if (!result) return
-    setDraftProduct({
-      product_name_cn: result.product_name_cn || result.product_name_en || '',
-      product_size: result.product_size || '',
-      target_audience: (result.target_audience || []).join('、'),
-      details: buildDetailsText(result),
-    })
+    setDraftProduct(buildProductDraft(result))
     setProductDraftDirty(false)
     setProductInfoExpanded(true)
   }
@@ -1287,6 +1376,10 @@ const AICreationCenter: React.FC = () => {
       const ids = new Set(prev.map((p) => p.id))
       return [...prev, ...matched.filter((p) => !ids.has(p.id))]
     })
+    // 品名为空时用所选产品名称自动回填，减少手工输入（已有输入不覆盖）
+    if (!productName.trim() && matched.length > 0 && matched[0].name) {
+      setProductName(matched[0].name)
+    }
     setSelectedImageUrls([])
     setProductModalOpen(false)
     message.success('已添加所选产品图片')
@@ -1488,7 +1581,7 @@ const AICreationCenter: React.FC = () => {
                 style={{
                   width: opt.w,
                   height: opt.h,
-                  border: `1.5px ${opt.dashed ? 'dashed' : 'solid'} ${active ? currentTheme.primary : '#bfbfbf'}`,
+                  border: `1.5px solid ${active ? currentTheme.primary : '#bfbfbf'}`,
                   borderRadius: 3,
                 }}
               />
@@ -1611,7 +1704,7 @@ const AICreationCenter: React.FC = () => {
 
         {loading && (
           <div style={{ textAlign: 'center', padding: '48px 0' }}>
-            <Spin tip={result ? '正在生成方案，请稍候...' : '正在识别商品信息并生成方案，请稍候...'} />
+            <Spin tip={result ? '正在生成方案，请稍候...' : '正在根据品名与参考图生成方案，请稍候...'} />
           </div>
         )}
 
@@ -1780,10 +1873,11 @@ const AICreationCenter: React.FC = () => {
                           />
                         </span>
                       ))}
-                      {/* 前三张之后的图片以隐藏方式纳入预览组：放大后可左右切换查看全部 */}
-                      {item.images.slice(3).map((url, i) => (
-                        <Image key={`${item.id}-hidden-${i}`} src={url} style={{ display: 'none' }} />
-                      ))}
+                      {/* 前三张之后的图片仅在打开预览时挂载：避免列表一次性下载全部参考图 */}
+                      {historyPreview?.id === item.id &&
+                        item.images.slice(3).map((url, i) => (
+                          <Image key={`${item.id}-hidden-${i}`} src={url} style={{ display: 'none' }} />
+                        ))}
                       {item.images.length > 3 && (
                         <span
                           onClick={() => setHistoryPreview({ id: item.id, index: 3 })}
@@ -1827,7 +1921,7 @@ const AICreationCenter: React.FC = () => {
                   </>
                 ) : null}
                 <div style={{ flex: 1 }} />
-                <Button icon={<EyeOutlined />} onClick={() => setPreviewTask(item)}>
+                <Button icon={<EyeOutlined />} onClick={() => openPreviewModal(item)}>
                   详情
                 </Button>
                 <Button icon={<FormOutlined />} onClick={() => restoreHistory(item)}>
@@ -1951,14 +2045,14 @@ const AICreationCenter: React.FC = () => {
                   muted
                   loop
                   playsInline
-                  preload="metadata"
+                  preload="none"
                   onMouseEnter={(e) => {
                     e.currentTarget.play().catch(() => {})
                   }}
                   onMouseLeave={(e) => {
                     e.currentTarget.pause()
                   }}
-                  onClick={() => setPreviewTask(item)}
+                  onClick={() => openPreviewModal(item)}
                   style={{
                     width: 220,
                     maxHeight: 200,
@@ -2173,6 +2267,25 @@ const AICreationCenter: React.FC = () => {
           bodyStyle={{ padding: 16 }}
         >
           <div style={{ display: 'flex', alignItems: 'center', marginBottom: 12 }}>
+            <Text strong style={{ flexShrink: 0, position: 'relative' }}>
+              {/* 必填星号悬挂在标签左侧负偏移处，不挤占标签宽度，保证四行标题对齐 */}
+              <span style={{ color: '#ff4d4f', position: 'absolute', left: -10 }}>*</span>产品名称：
+            </Text>
+            <Input
+              value={productName}
+              onChange={(e) => {
+                setProductName(e.target.value)
+                // 品名变化后旧方案基于旧命名，需重新生成
+                if (concepts && e.target.value.trim() !== productName.trim()) invalidatePlans()
+              }}
+              placeholder="必填，方案与任务标题将使用该品名（不再由 AI 自动识别）"
+              maxLength={100}
+              allowClear
+              disabled={loading}
+            />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 12 }}>
             <Text strong style={{ flexShrink: 0 }}>视频类型：</Text>
             <Select<VideoType>
               value={videoType}
@@ -2230,7 +2343,7 @@ const AICreationCenter: React.FC = () => {
               onChange={(e) => setPromptText(e.target.value)}
               rows={11}
               maxLength={MAX_PROMPT_LENGTH}
-              placeholder={'点击右下角"生成方案"，AI 将自动识别商品信息并生成 3 套视频方案，选择一套后自动填入；也可直接在此编辑提示词'}
+              placeholder={'填写产品名称并上传参考图后，点击右下角"生成方案"，AI 将基于人工品名生成 3 套视频方案，选择一套后自动填入；也可直接在此编辑提示词'}
               style={{ fontFamily: 'monospace', fontSize: 13, paddingBottom: 44, resize: 'none' }}
             />
             <Button
@@ -2240,9 +2353,12 @@ const AICreationCenter: React.FC = () => {
               onClick={() => {
                 // 参考图有删改或无结果时重新生成；结果未变时直接回看，不重复调用 AI
                 if (concepts && concepts.length > 0 && !conceptsDirty) {
-                  setProductInfoExpanded(false)
-                  setDraftProduct(null)
-                  setProductDraftDirty(false)
+                  // 商品信息默认展开，与生成后展示一致
+                  if (result) {
+                    setProductInfoExpanded(true)
+                    setDraftProduct(buildProductDraft(result))
+                    setProductDraftDirty(false)
+                  }
                   setPlanModalOpen(true)
                 } else {
                   handleGeneratePlans(false)
@@ -2354,7 +2470,7 @@ const renderHistoryModals = () => (
         cancelText="取消"
         centered
         confirmLoading={upscaleSubmitting}
-        okButtonProps={{ disabled: !upscaleScale }}
+        okButtonProps={{ disabled: !upscaleRes }}
         onOk={handleUpscaleSubmit}
         onCancel={() => setUpscaleModalOpen(false)}
       >
@@ -2383,22 +2499,19 @@ const renderHistoryModals = () => (
             <Text strong style={{ fontSize: 13 }}>
               放大倍数
             </Text>
-            <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-              最高不超过 2K 画质（自动限制）
-            </Text>
           </div>
-          <Slider
-            min={1}
-            max={upscaleRes ? maxCardScaleFor(upscaleRes.w, upscaleRes.h) : 1}
-            step={0.05}
-            value={upscaleScale ?? 1}
+          <Radio.Group
+            value={upscaleScale ?? 2}
             disabled={!upscaleRes}
-            onChange={(v) => setUpscaleScale(v)}
-            tooltip={{ formatter: (v) => `×${Number(v ?? 0).toFixed(2)}` }}
-          />
-          <div>
+            onChange={(e) => setUpscaleScale(e.target.value)}
+          >
+            {UPSCALE_SCALES.map((v) => (
+              <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+            ))}
+          </Radio.Group>
+          <div style={{ marginTop: 6 }}>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              当前倍数：×{(upscaleScale ?? 1).toFixed(2)}
+              当前倍数：×{upscaleScale ?? 2}
             </Text>
           </div>
           <div>
@@ -2416,9 +2529,9 @@ const renderHistoryModals = () => (
             <Text type="secondary" style={{ fontSize: 12 }}>
               处理后分辨率：
               {upscaleRes
-                ? `${evenDim(upscaleRes.w * (upscaleScale ?? 1))}×${evenDim(upscaleRes.h * (upscaleScale ?? 1))}（${formatMp(
-                    evenDim(upscaleRes.w * (upscaleScale ?? 1)),
-                    evenDim(upscaleRes.h * (upscaleScale ?? 1)),
+                ? `${upscaleRes.w * (upscaleScale ?? 2)}×${upscaleRes.h * (upscaleScale ?? 2)}（${formatMp(
+                    upscaleRes.w * (upscaleScale ?? 2),
+                    upscaleRes.h * (upscaleScale ?? 2),
                   )}）`
                 : '-'}
             </Text>
@@ -2501,6 +2614,56 @@ const renderHistoryModals = () => (
                 background: '#fff',
               }}
             >
+              {/* 品名：支持行内编辑，保存后同步历史列表与任务标题 */}
+              <div style={{ marginBottom: 16 }}>
+                <Text strong style={{ fontSize: 13, display: 'block' }}>产品品名：</Text>
+                {previewTitleEditing ? (
+                  <div style={{ marginTop: 6, display: 'flex', gap: 8 }}>
+                    <Input
+                      value={previewTitleDraft}
+                      onChange={(e) => setPreviewTitleDraft(e.target.value)}
+                      onPressEnter={savePreviewTitle}
+                      maxLength={100}
+                      disabled={previewTitleSaving}
+                      autoFocus
+                    />
+                    <Button
+                      type="primary"
+                      size="small"
+                      loading={previewTitleSaving}
+                      onClick={savePreviewTitle}
+                    >
+                      保存
+                    </Button>
+                    <Button
+                      size="small"
+                      disabled={previewTitleSaving}
+                      onClick={() => setPreviewTitleEditing(false)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Text style={{ fontSize: 13, wordBreak: 'break-all', flex: 1, minWidth: 0 }}>
+                      {previewTask.title || '-'}
+                    </Text>
+                    <Tooltip title="编辑品名">
+                      <Button
+                        type="link"
+                        size="small"
+                        icon={<FormOutlined />}
+                        style={{ padding: 0, flexShrink: 0 }}
+                        onClick={() => {
+                          setPreviewTitleDraft(previewTask.title || '')
+                          setPreviewTitleEditing(true)
+                        }}
+                      />
+                    </Tooltip>
+                  </div>
+                )}
+              </div>
+
               {[
                 { label: '任务ID：', value: previewTask.h3_prompt_id || '-' },
                 { label: '生成状态：', value: previewTask.status },
