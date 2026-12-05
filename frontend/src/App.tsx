@@ -26,6 +26,7 @@ import ShipmentManagement from './pages/ShipmentManagement'
 import SupplierManagement from './pages/SupplierManagement'
 import WarehouseManagement from './pages/WarehouseManagement'
 import BaseTableManagement from './pages/BaseTableManagement'
+import DeadStockManagement from './pages/DeadStockManagement'
 import TenantManagement from "./pages/TenantManagement";
 import PermissionManagement from "./pages/PermissionManagement";
 import AllocateShipmentTest from "./pages/Inventory/AllocateShipmentTest";
@@ -258,6 +259,16 @@ function AppRoutes() {
           <ProtectedRoute>
             <MainLayout>
               <StockTransferManagement />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/dead-stock"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <DeadStockManagement />
             </MainLayout>
           </ProtectedRoute>
         }

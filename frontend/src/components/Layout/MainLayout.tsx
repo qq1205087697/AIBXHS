@@ -506,6 +506,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <ArrowLeftRight size={18} />,
               label: '挪货管理',
             }] : []),
+        ...(hasPermission('dead_stock:view')
+          ? [{
+              key: '/dead-stock',
+              icon: <Layers size={18} />,
+              label: '呆滞库存',
+            }] : []),
         ...(hasPermission('shipment:view')
           ? [{
               key: '/shipment',
@@ -653,6 +659,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/purchase": "采购管理",
       "/replenishment": "补货管理",
       "/stock-transfer": "挪货管理",
+      "/dead-stock": "呆滞库存",
       "/shipment": "发货管理",
       "/suppliers": "供应商管理",
       "/warehouses": "仓库管理",

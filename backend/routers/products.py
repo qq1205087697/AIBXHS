@@ -3014,7 +3014,7 @@ def _run_product_image_job(tenant_id: int, product_ids: List[int],
     _set(stage="启动中", running=True)
     db = SessionLocal()
     try:
-        result = lingxing_service.sync_product_images_from_lingxing(
+        result = lingxing_service.sync_products_images_from_lingxing(
             db, tenant_id, product_ids,
             progress=lambda stage: _set(stage=stage),
             overwrite=overwrite,

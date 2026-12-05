@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Switch, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Badge, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, CheckCircleOutlined, WarningOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { Resizable, ResizeCallbackData } from 'react-resizable'
-import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, inventoryCountApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
+import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
 import PlatformSkuSelector, { skuKey } from '../components/PlatformSkuSelector'
 import apiClient from '../api'
 import { loadCustomPlatforms, saveCustomPlatform } from '../utils/customPlatforms'
@@ -464,13 +464,6 @@ const ProductManagement: React.FC = () => {
 
   // 平台商品列表的列状态
   const [ppColumnStates, setPpColumnStates] = useState<ColumnState[]>(defaultPpColumns)
-
-  // 仓库盘存
-  const [countModalOpen, setCountModalOpen] = useState(false)
-  const [countUploading, setCountUploading] = useState(false)
-  const [countResult, setCountResult] = useState<any>(null)
-  const [countConfirming, setCountConfirming] = useState(false)
-  const countFileRef = useRef<HTMLInputElement>(null)
 
   // 成品配件绑定管理
   const [bindingDrawerOpen, setBindingDrawerOpen] = useState(false)
@@ -1873,30 +1866,6 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
-  const downloadCountTemplate = async () => {
-    try {
-      const res = await inventoryCountApi.downloadTemplate()
-      const url = window.URL.createObjectURL(new Blob([res.data], {
-        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-      }))
-      const link = document.createElement('a')
-      link.href = url
-      link.setAttribute('download', '仓库盘存模板_' + new Date().toISOString().split('T')[0] + '.xlsx')
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      window.URL.revokeObjectURL(url)
-      message.success('盘存模板下载成功')
-    } catch (e: any) {
-      message.error('模板下载失败: ' + (e.message || '未知错误'))
-    }
-  }
-
-  const handleCountClick = () => {
-    setCountResult(null)
-    setCountModalOpen(true)
-  }
-
   const handleBatchCreateShipment = async () => {
     const selectedProducts = products.filter(p => selectedRowKeys.includes(p.id))
     if (selectedProducts.length === 0) {
@@ -1968,56 +1937,6 @@ const productAttributeLabelMap: Record<string, string> = {
         }
       },
     })
-  }
-
-  const handleCountFileUpload = () => {
-    countFileRef.current?.click()
-  }
-
-  const handleCountFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-
-    setCountUploading(true)
-    try {
-      const res = await inventoryCountApi.upload(file)
-      if (res.data.success) {
-        setCountResult(res.data.data)
-        message.success(res.data.message)
-      } else {
-        message.error(res.data.message || '盘存文件解析失败')
-      }
-    } catch (e: any) {
-      const errorMsg = e.response?.data?.detail || e.message || '盘存文件解析失败'
-      message.error(errorMsg)
-    } finally {
-      setCountUploading(false)
-      e.target.value = ''
-    }
-  }
-
-  const handleCountConfirm = async () => {
-    if (!countResult || !countResult.items) {
-      message.warning('没有可确认的盘存数据')
-      return
-    }
-    setCountConfirming(true)
-    try {
-      const res = await inventoryCountApi.confirm({ items: countResult.items })
-      if (res.data.success) {
-        message.success(res.data.message)
-        setCountModalOpen(false)
-        setCountResult(null)
-        fetchData()
-      } else {
-        message.error(res.data.message || '确认失败')
-      }
-    } catch (e: any) {
-      const errorMsg = e.response?.data?.detail || e.message || '确认盘存失败'
-      message.error(errorMsg)
-    } finally {
-      setCountConfirming(false)
-    }
   }
 
   const fetchDataFix = useCallback(async (page = dataFixPage, issue = dataFixIssue, keyword = dataFixKeyword, pageSize = dataFixPageSize) => {
@@ -2849,7 +2768,6 @@ const productAttributeLabelMap: Record<string, string> = {
                 <Button icon={<DownloadOutlined />} onClick={downloadTemplate}>模板</Button>
                 <Button icon={<UploadOutlined />} onClick={handleImportClick} loading={uploading}>导入</Button>
                 <Button icon={<ExportOutlined />} onClick={handleExport}>导出</Button>
-                <Button icon={<CheckCircleOutlined />} onClick={handleCountClick}>仓库盘存</Button>
                 <Button onClick={openDataFix}>数据补齐</Button>
                 {(hasPermission('product:create') || hasPermission('platform:create')) && (
                   <>
@@ -4868,115 +4786,6 @@ const productAttributeLabelMap: Record<string, string> = {
             },
           ]}
         />
-      </Modal>
-
-      <input
-        ref={countFileRef}
-        type="file"
-        accept=".xlsx,.xls"
-        style={{ display: 'none' }}
-        onChange={handleCountFileChange}
-      />
-
-      <Modal
-        title="仓库盘存"
-        open={countModalOpen}
-        onCancel={() => { setCountModalOpen(false); setCountResult(null) }}
-        width={res.isMobile ? '95vw' : 900}
-        footer={
-          countResult ? (
-            <Space>
-              <Button onClick={() => { setCountResult(null) }}>重新上传</Button>
-              <Button onClick={() => { setCountModalOpen(false); setCountResult(null) }}>取消</Button>
-              <Button
-                type="primary"
-                icon={<CheckCircleOutlined />}
-                onClick={handleCountConfirm}
-                loading={countConfirming}
-                danger={countResult.has_diff}
-              >
-                {countResult.has_diff ? '确认并更新库存差异' : '确认'}
-              </Button>
-            </Space>
-          ) : null
-        }
-      >
-        {!countResult ? (
-          <div style={{ textAlign: 'center', padding: '40px 0' }}>
-            <div style={{ marginBottom: 24 }}>
-              <Button size="large" icon={<DownloadOutlined />} onClick={downloadCountTemplate} style={{ marginRight: 16 }}>
-                下载盘存模板
-              </Button>
-              <Button
-                size="large"
-                type="primary"
-                icon={<UploadOutlined />}
-                loading={countUploading}
-                onClick={handleCountFileUpload}
-              >
-                上传盘存文件
-              </Button>
-            </div>
-            <div style={{ color: '#999', fontSize: 13 }}>
-              请先下载模板，按模板格式填写盘点数据后上传，系统将自动对比库存差异
-            </div>
-          </div>
-        ) : (
-          <div>
-            <div style={{ marginBottom: 16, display: 'flex', gap: 24, alignItems: 'center' }}>
-              <div>
-                <span style={{ color: '#666' }}>盘点总数：</span>
-                <strong>{countResult.total}</strong>
-              </div>
-              <div>
-                <span style={{ color: '#666' }}>差异数量：</span>
-                <strong style={{ color: countResult.has_diff ? '#ff4d4f' : '#52c41a' }}>
-                  {countResult.diff_count}
-                </strong>
-              </div>
-              {countResult.has_diff && (
-                <Tag color="error" icon={<WarningOutlined />}>存在库存差异，请确认后更新</Tag>
-              )}
-              {!countResult.has_diff && (
-                <Tag color="success" icon={<CheckCircleOutlined />}>库存一致</Tag>
-              )}
-            </div>
-            <Table
-              dataSource={countResult.items}
-              rowKey={(record: any) => `${record.product_code}-${record.product_id || Math.random()}`}
-              size="small"
-              scroll={{ y: 400 }}
-              pagination={false}
-              columns={[
-                { title: '产品编码', dataIndex: 'product_code', width: 120 },
-                { title: '产品名称', dataIndex: 'product_name', width: 150 },
-                { title: '仓库', dataIndex: 'warehouse', width: 100 },
-                { title: '系统库存', dataIndex: 'system_quantity', width: 90, align: 'center' as const },
-                { title: '盘点数量', dataIndex: 'count_quantity', width: 90, align: 'center' as const },
-                {
-                  title: '差异',
-                  dataIndex: 'difference',
-                  width: 90,
-                  align: 'center' as const,
-                  render: (val: number) => {
-                    if (val === 0) return <Tag color="default">0</Tag>
-                    return (
-                      <Tag color={val > 0 ? 'green' : 'red'}>
-                        {val > 0 ? '+' : ''}{val}
-                      </Tag>
-                    )
-                  },
-                },
-                { title: '备注', dataIndex: 'notes', width: 120, ellipsis: true },
-              ]}
-              rowClassName={(record: any) => record.has_difference ? 'inventory-count-diff-row' : ''}
-            />
-            <style>{`
-              .inventory-count-diff-row { background-color: #fff2f0 !important; }
-              .inventory-count-diff-row:hover { background-color: #ffe7e5 !important; }
-            `}</style>
-          </div>
-        )}
       </Modal>
 
       {/* 成品配件绑定管理 */}

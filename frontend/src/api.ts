@@ -942,6 +942,13 @@ export const inventoryCountApi = {
   },
   confirm: (data: { items: any[] }) =>
     apiClient.post("/inventory-count/confirm", data),
+  getUnallocated: () => apiClient.get("/inventory-count/unallocated"),
+  getRelatedProducts: (name: string) =>
+    apiClient.get("/inventory-count/related-products", { params: { name } }),
+  allocate: (itemId: number, allocations: { product_id: number; quantity: number }[]) =>
+    apiClient.post(`/inventory-count/unallocated/${itemId}/allocate`, { allocations }),
+  deleteUnallocated: (itemId: number) =>
+    apiClient.delete(`/inventory-count/unallocated/${itemId}`),
 };
 
 // ========== Store Groups API ==========
