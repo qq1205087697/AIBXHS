@@ -1272,7 +1272,7 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
     }
 
 
-def sync_product_images_from_lingxing(db: Session, tenant_id: int,
+def sync_products_images_from_lingxing(db: Session, tenant_id: int,
                                       product_ids: List[int],
                                       progress: Optional[callable] = None,
                                       overwrite: bool = False) -> dict:

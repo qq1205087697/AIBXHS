@@ -151,6 +151,7 @@ def init_db():
         from models.local_inventory import LocalInventory
         from models.overseas_inventory import OverseasInventory
         from models.inventory_management import PurchaseOrder, PurchaseOrderItem, InboundOrder, InboundOrderItem, OutboundOrder, OutboundOrderItem, InventoryBatch, OperationLog, StockTransferOrder, StockTransferOrderItem, Warehouse, ReplenishmentOrder, ReplenishmentItem, ShipmentOrder, ShipmentOrderItem
+        from models.inventory_unallocated import InventoryUnallocatedItem
         from models.ad_campaign import AdCampaign, AdGroup, AdKeyword, AdTarget, AdProductAd, AdNegativeKeyword
         from models.ad_report import AdReportSnapshot, AdOptimizationRule, AdOptimizationLog
         from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
