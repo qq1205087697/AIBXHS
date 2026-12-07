@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from typing import Dict, Optional, Tuple
@@ -78,6 +79,129 @@ def probe_audio_sample_rate(path: str, ffmpeg: str) -> Optional[int]:
 TARGET_AUDIO_SAMPLE_RATE = 44100
 
 
+# ---------------------------------------------------------------------------
+# 合成内容标记（Windows 资源管理器"详细信息→标记"栏）
+# Windows 对 MP4 只读微软私有的 moov/udta/Xtra 原子，标准 iTunes ilst（keyw/©key）
+# 一概不认。Xtra 里 Keywords 属性名即 System.Keywords 的 PROPERTYKEY 字符串，
+# 值为 UTF-16LE。格式规格逆向自 ExifTool Microsoft.pm 的 ProcessXtra/WriteXtra。
+# ---------------------------------------------------------------------------
+SYNTHETIC_MARKER = "contains-synthetic-performer"
+_KEYWORDS_PROP_KEY = b"{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 5"
+
+
+def _build_xtra_keywords_atom(marker: str) -> bytes:
+    """构造包含单个 Keywords 属性的 Xtra 原子字节"""
+    val = marker.encode("utf-16-le") + b"\x00\x00"
+    value_block = struct.pack(">IIH", 1, len(val) + 6, 8) + val  # count=1, 长度=数据+6, 类型8=Unicode
+    entry = (
+        struct.pack(">II", 8 + len(_KEYWORDS_PROP_KEY) + len(value_block), len(_KEYWORDS_PROP_KEY))
+        + _KEYWORDS_PROP_KEY
+        + value_block
+    )
+    return struct.pack(">I", 8 + len(entry)) + b"Xtra" + entry
+
+
+def _iter_mp4_children(buf: bytes, start: int, end: int):
+    """迭代 [start, end) 区间内的 MP4 box，产出 (位置, 总大小, 头大小, 类型)"""
+    pos = start
+    while pos + 8 <= end:
+        size = struct.unpack(">I", buf[pos:pos + 4])[0]
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                return
+            size = struct.unpack(">Q", buf[pos + 8:pos + 16])[0]
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            return
+        yield pos, size, header, buf[pos + 4:pos + 8]
+        pos += size
+
+
+_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"udta", b"edts"}
+
+
+def _patch_chunk_offsets(buf: bytearray, start: int, end: int, delta: int) -> None:
+    """递归查找 stco/co64 并把所有块偏移加上 delta（moov 在 mdat 前被插入字节时必需）"""
+    for pos, size, header, typ in list(_iter_mp4_children(bytes(buf), start, end)):
+        if typ in _CONTAINER_BOXES:
+            _patch_chunk_offsets(buf, pos + header, pos + size, delta)
+        elif typ == b"stco" and delta:
+            base = pos + header
+            count = struct.unpack_from(">I", buf, base + 4)[0]
+            for i in range(count):
+                off = base + 8 + i * 4
+                struct.pack_into(">I", buf, off, struct.unpack_from(">I", buf, off)[0] + delta)
+        elif typ == b"co64" and delta:
+            base = pos + header
+            count = struct.unpack_from(">I", buf, base + 4)[0]
+            for i in range(count):
+                off = base + 8 + i * 8
+                struct.pack_into(">Q", buf, off, struct.unpack_from(">Q", buf, off)[0] + delta)
+
+
+def _moov_udta_xtra_state(content: bytes) -> bool:
+    """检查 moov/udta 下是否已存在带 Keywords 属性的 Xtra 原子"""
+    for cpos, csize, cheader, ctyp in _iter_mp4_children(content, 0, len(content)):
+        if ctyp != b"moov":
+            continue
+        for upos, usize, uheader, utyp in _iter_mp4_children(content, cpos + 8, cpos + csize):
+            if utyp != b"udta":
+                continue
+            for xpos, xsize, xheader, xtyp in _iter_mp4_children(content, upos + uheader, upos + usize):
+                if xtyp == b"Xtra" and _KEYWORDS_PROP_KEY in content[xpos + xheader:xpos + xsize]:
+                    return True
+    return False
+
+
+def add_synthetic_performer_marker(content: bytes) -> bytes:
+    """在 MP4 的 moov/udta 下写入 Xtra Keywords 合成内容标记，返回新字节
+
+    幂等：已带标记时原样返回；结构异常时不阻塞交付，原样返回并记 warning。
+    """
+    if _moov_udta_xtra_state(content):
+        return content
+    try:
+        n = len(content)
+        top = list(_iter_mp4_children(content, 0, n))
+        moov = next((b for b in top if b[3] == b"moov"), None)
+        if not moov:
+            logger.warning("[视频标记] 未找到 moov 原子，跳过合成内容标记")
+            return content
+        moov_start, moov_size, _, _ = moov
+        moov_body_start = moov_start + 8
+        body = content[moov_body_start:moov_start + moov_size]
+
+        xtra_atom = _build_xtra_keywords_atom(SYNTHETIC_MARKER)
+        udta = next((b for b in _iter_mp4_children(content, moov_body_start, moov_start + moov_size) if b[3] == b"udta"), None)
+        if udta:
+            upos, usize, uheader, _ = udta
+            udta_body = content[upos + uheader:upos + usize]
+            new_udta = struct.pack(">I", 8 + len(udta_body) + len(xtra_atom)) + b"udta" + udta_body + xtra_atom
+            rel = upos - moov_body_start
+            new_body = body[:rel] + new_udta + body[rel + usize:]
+        else:
+            new_body = body + struct.pack(">I", 8 + len(xtra_atom)) + b"udta" + xtra_atom
+
+        delta = len(new_body) + 8 - moov_size
+        new_moov = struct.pack(">I", len(new_body) + 8) + b"moov" + new_body
+
+        if delta:
+            # moov 位于 mdat 之前时，插入字节使 mdat 的块偏移整体后移，需修正 stco/co64
+            mdat = next((b for b in top if b[3] == b"mdat"), None)
+            if mdat and mdat[0] > moov_start:
+                mutable = bytearray(new_moov)
+                _patch_chunk_offsets(mutable, 8, len(mutable), delta)
+                new_moov = bytes(mutable)
+
+        return content[:moov_start] + new_moov + content[moov_start + moov_size:]
+    except Exception:
+        logger.warning("[视频标记] Xtra 标记写入异常，使用原片交付", exc_info=True)
+        return content
+
+
 def strict_crop_size(w: int, h: int, ratio: str) -> Optional[Tuple[int, int, int, int]]:
     """计算严格等比的居中裁剪参数，返回 (宽, 高, x, y)；无需裁剪时返回 None"""
     frac = RATIO_FRACTIONS.get(ratio)
@@ -121,7 +245,8 @@ def normalize_video_aspect(content: bytes, ratio: str = "") -> Optional[bytes]:
 
     1. 比例校正：居中裁剪为严格目标比例（视频重编码）
     2. 音频兜底：无需裁剪时若音频采样率不是 44.1 kHz，仅重封装音频（视频流拷贝，秒级完成）
-    3. 音频重编码统一采样率 44.1 kHz（裁剪路径与兜底路径均生效）
+    3. 合成内容标记：所有路径统一写入 Xtra Keywords 标记（contains-synthetic-performer，
+       Windows"详细信息→标记"可见），纯字节操作无重编码
 
     :param ratio: 目标比例（如 "16:9"）；为空或未识别时按成片自身比例就近匹配标准比例
     """
@@ -161,30 +286,37 @@ def normalize_video_aspect(content: bytes, ratio: str = "") -> Optional[bytes]:
             with open(dst, "rb") as f:
                 out = f.read()
             logger.info(f"[视频比例] 比例校正: {w}x{h} → {tw}x{th}（{target_ratio}），音频统一 {TARGET_AUDIO_SAMPLE_RATE} Hz")
-            return out
+            return add_synthetic_performer_marker(out)
 
-        # 兜底：无需裁剪时，仅当存在音轨且采样率不是目标值时重封装（视频流不重编码）
+        # 兜底：无需裁剪时，先看音频采样率是否需要重封装
         sample_rate = probe_audio_sample_rate(src, ffmpeg)
-        if sample_rate is None:
+        need_audio_fix = sample_rate is not None and sample_rate != TARGET_AUDIO_SAMPLE_RATE
+        if need_audio_fix:
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+                    "-c:v", "copy",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", str(TARGET_AUDIO_SAMPLE_RATE),
+                    "-movflags", "+faststart", dst,
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+            )
+            if proc.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
+                logger.warning(f"[视频比例] 音频采样率重封装失败，使用原片上传: {(proc.stderr or '')[:300]}")
+                return None
+            with open(dst, "rb") as f:
+                out = f.read()
+            logger.info(f"[视频比例] 音频采样率校正: {sample_rate} Hz → {TARGET_AUDIO_SAMPLE_RATE} Hz（视频流原样拷贝）")
+            return add_synthetic_performer_marker(out)
+
+        # 音频无需处理：仅补写合成内容标记（纯字节操作，已带标记则无需任何处理）
+        if _moov_udta_xtra_state(content):
             return None
-        if sample_rate == TARGET_AUDIO_SAMPLE_RATE:
-            return None
-        proc = subprocess.run(
-            [
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
-                "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", str(TARGET_AUDIO_SAMPLE_RATE),
-                "-movflags", "+faststart", dst,
-            ],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
-        )
-        if proc.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
-            logger.warning(f"[视频比例] 音频采样率重封装失败，使用原片上传: {(proc.stderr or '')[:300]}")
-            return None
-        with open(dst, "rb") as f:
-            out = f.read()
-        logger.info(f"[视频比例] 音频采样率校正: {sample_rate} Hz → {TARGET_AUDIO_SAMPLE_RATE} Hz（视频流原样拷贝）")
-        return out
+        marked = add_synthetic_performer_marker(content)
+        if marked is not content:
+            logger.info("[视频比例] 无需裁剪/转码，直接写入合成内容标记")
+            return marked
+        return None
     except Exception as e:
         logger.warning(f"[视频比例] 比例校正异常，使用原片上传: {e}")
         return None
