@@ -403,12 +403,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
-    {
-      key: "/finance",
-      icon: <Wallet size={20} />,
-      label: "财务机器人",
-      shortLabel: "财务",
-    },
+    ...(hasPermission("finance:view")
+      ? [
+          {
+            key: "/finance",
+            icon: <Wallet size={20} />,
+            label: "财务机器人",
+            shortLabel: "财务",
+          },
+        ]
+      : []),
     ...(hasPermission("product:view")
       ? [
           {

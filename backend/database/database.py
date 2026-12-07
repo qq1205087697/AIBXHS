@@ -164,7 +164,7 @@ def init_db():
         from models.ai_image_task import AIImageTask
         from models.ai_image_layout import AIImageLayout
         from models.video_binding_request import VideoBindingRequest
-        from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate
+        from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
 
         # 创建所有表
         Base.metadata.create_all(bind=engine)
@@ -177,6 +177,8 @@ def init_db():
                  "ALTER TABLE finance_records ADD COLUMN category_id INT NULL COMMENT '一级分类ID，关联 finance_categories.id'"),
                 ("finance_records", "sub_category_id",
                  "ALTER TABLE finance_records ADD COLUMN sub_category_id INT NULL COMMENT '二级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "status",
+                 "ALTER TABLE finance_records ADD COLUMN status VARCHAR(10) NULL COMMENT '状态：支出-待支付/已支付/部分支付/待审批；收入-待收款/已收款/部分收款'"),
                 ("product_sales", "deleted_at",
                  "ALTER TABLE product_sales ADD COLUMN deleted_at DATETIME NULL"),
                 # 差评分析表新增部门板块分类字段

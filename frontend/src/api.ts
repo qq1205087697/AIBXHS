@@ -2528,6 +2528,7 @@ export interface FinanceRecordItem {
   subCategoryId: number | null;
   subCategoryName: string;
   flowType: "收入" | "支出";
+  status?: string; // 后端已接入；旧数据为空时前端按收支类型给演示状态
   recordDate: string;
   amount: number;
   description: string;
@@ -2539,7 +2540,7 @@ export const financeApi = {
   /** 查询财务流水（按板块/日期范围过滤），附带二级分类名 */
   list: (params: { category?: string; start_date?: string; end_date?: string }) =>
     apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
-  /** 登记一条财务流水（挂分类 ID） */
+  /** 登记一条财务流水（挂分类 ID，可带状态） */
   create: (data: {
     category_id: number;
     sub_category_id?: number;
@@ -2547,14 +2548,64 @@ export const financeApi = {
     record_date: string;
     amount: number;
     description?: string;
+    status?: string;
   }) =>
     apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
+  /** 编辑财务流水（全量可选字段） */
+  update: (id: number, data: {
+    record_date?: string;
+    amount?: number;
+    flow_type?: string;
+    category_id?: number | null;
+    sub_category_id?: number | null;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.put<{ success: boolean; data: FinanceRecordItem }>(`/finance/records/${id}`, data),
+  /** 更新流水状态（表格状态 Tag 快捷编辑） */
+  updateStatus: (id: number, status: string) =>
+    apiClient.patch<{ success: boolean; data: { id: number; status: string } }>(`/finance/records/${id}/status`, { status }),
   /** 删除财务流水（软删除） */
   remove: (id: number) =>
     apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
+  /** 查询流水附件列表 */
+  listAttachments: (recordId: number) =>
+    apiClient.get<{ success: boolean; data: FinanceAttachmentItem[] }>(`/finance/records/${recordId}/attachments`),
+  /** 上传流水附件（multipart 多文件，图片/PDF） */
+  uploadAttachments: (recordId: number, files: File[]) => {
+    const fd = new FormData();
+    files.forEach(f => fd.append("files", f));
+    return apiClient.post<{ success: boolean; data: FinanceAttachmentItem[] }>(
+      `/finance/records/${recordId}/attachments`, fd,
+      { headers: { "Content-Type": "multipart/form-data" } },
+    );
+  },
+  /** 删除单个附件（软删 + 清理 TOS 文件） */
+  removeAttachment: (attId: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/attachments/${attId}`),
+  /** 收款人常用标签：查询（租户首访自动种子演示标签） */
+  listPayeeTags: () =>
+    apiClient.get<{ success: boolean; data: FinancePayeeTagItem[] }>("/finance/payee-tags"),
+  /** 收款人常用标签：新增（同名幂等） */
+  addPayeeTag: (name: string) =>
+    apiClient.post<{ success: boolean; data: FinancePayeeTagItem }>("/finance/payee-tags", { name }),
 };
 
 // ========== Finance Categories API（财务机器人分类，一级+二级共用一张表） ==========
+export interface FinancePayeeTagItem {
+  id: number;
+  name: string;
+}
+
+export interface FinanceAttachmentItem {
+  id: number;
+  recordId: number;
+  fileName: string;
+  fileType: 'image' | 'pdf';
+  fileUrl: string;
+  fileSize: number | null;
+}
+
 export interface FinanceCategoryItem {
   id: number;
   parentId: number | null; // null=一级分类
@@ -2580,31 +2631,13 @@ export const financeCategoryApi = {
   reorder: (ids: number[]) =>
     apiClient.put<{ success: boolean }>("/finance/categories/reorder", { ids }),
   /** 删除分类（内置分类/有子级/被流水引用会被后端拦截） */
-  remove: (id: number) =>
-    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/categories/${id}`),
-};
-
-// ========== Finance Templates API（财务机器人登记模板） ==========
-export interface FinanceTemplateItem {
-  id: number;
-  name: string;
-  categoryId: number;
-  items: { subCategoryId: number; subName: string }[];
-}
-
-export const financeTemplateApi = {
-  /** 查询模板列表（含子项二级分类名） */
-  list: () =>
-    apiClient.get<{ success: boolean; data: FinanceTemplateItem[] }>("/finance/templates"),
-  /** 新增模板 */
-  create: (data: { name: string; category_id: number; sub_category_ids: number[] }) =>
-    apiClient.post<{ success: boolean; data: FinanceTemplateItem }>("/finance/templates", data),
-  /** 编辑模板（名称/子项） */
-  update: (id: number, data: { name?: string; sub_category_ids?: number[] }) =>
-    apiClient.put<{ success: boolean; data: FinanceTemplateItem }>(`/finance/templates/${id}`, data),
-  /** 删除模板（软删除） */
-  remove: (id: number) =>
-    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/templates/${id}`),
+  /** 删除分类；reassign=true 时先把引用流水归入「其他」分类再删除。
+   *  未带 reassign 且被引用时返回 409：detail = { code, count, samples } */
+  remove: (id: number, reassign?: boolean) =>
+    apiClient.delete<{ success: boolean; data: { id: number; reassigned: boolean } }>(
+      `/finance/categories/${id}`,
+      reassign ? { params: { reassign: true } } : undefined,
+    ),
 };
 
 export const aiCreationApi = {

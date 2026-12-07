@@ -751,6 +751,17 @@ async def init_default_permissions(
         {"name": "上传产品图", "code": "development:designer_upload", "type": "function", "module": "开发机器人", "sort_order": 93},
         {"name": "审核产品图", "code": "development:review", "type": "function", "module": "开发机器人", "sort_order": 94},
         {"name": "回传飞书", "code": "development:push_feishu", "type": "function", "module": "开发机器人", "sort_order": 95},
+        # 数据驾驶舱（独立模块）
+        {"name": "查看数据驾驶舱", "code": "data_alert:view", "type": "function", "module": "数据驾驶舱", "sort_order": 30},
+        # 财务机器人 功能权限
+        {"name": "查看财务机器人", "code": "finance:view", "type": "function", "module": "财务机器人", "sort_order": 96},
+        {"name": "登记流水", "code": "finance:create", "type": "function", "module": "财务机器人", "sort_order": 97},
+        {"name": "编辑流水", "code": "finance:edit", "type": "function", "module": "财务机器人", "sort_order": 98},
+        {"name": "删除流水", "code": "finance:delete", "type": "function", "module": "财务机器人", "sort_order": 99},
+        {"name": "更新收款状态", "code": "finance:status", "type": "function", "module": "财务机器人", "sort_order": 100},
+        {"name": "管理附件", "code": "finance:attachment", "type": "function", "module": "财务机器人", "sort_order": 101},
+        {"name": "分类管理", "code": "finance:category", "type": "function", "module": "财务机器人", "sort_order": 102},
+        {"name": "登记工资", "code": "finance:payroll", "type": "function", "module": "财务机器人", "sort_order": 103},
     ]
 
     for perm in default_permissions:
@@ -880,6 +891,15 @@ async def add_missing_permissions(
         {"name": "上传产品图", "code": "development:designer_upload", "type": "function", "module": "开发机器人", "sort_order": 93},
         {"name": "审核产品图", "code": "development:review", "type": "function", "module": "开发机器人", "sort_order": 94},
         {"name": "回传飞书", "code": "development:push_feishu", "type": "function", "module": "开发机器人", "sort_order": 95},
+        # 财务机器人 功能权限
+        {"name": "查看财务机器人", "code": "finance:view", "type": "function", "module": "财务机器人", "sort_order": 96},
+        {"name": "登记流水", "code": "finance:create", "type": "function", "module": "财务机器人", "sort_order": 97},
+        {"name": "编辑流水", "code": "finance:edit", "type": "function", "module": "财务机器人", "sort_order": 98},
+        {"name": "删除流水", "code": "finance:delete", "type": "function", "module": "财务机器人", "sort_order": 99},
+        {"name": "更新收款状态", "code": "finance:status", "type": "function", "module": "财务机器人", "sort_order": 100},
+        {"name": "管理附件", "code": "finance:attachment", "type": "function", "module": "财务机器人", "sort_order": 101},
+        {"name": "分类管理", "code": "finance:category", "type": "function", "module": "财务机器人", "sort_order": 102},
+        {"name": "登记工资", "code": "finance:payroll", "type": "function", "module": "财务机器人", "sort_order": 103},
     ]
 
     # 先清理无用的旧权限码
