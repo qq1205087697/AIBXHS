@@ -244,7 +244,16 @@ class AttendanceIn(PyBaseModel):
 
 @router.get("/attendance")
 def get_attendance(month: str, user_id: Optional[int] = None, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """考勤记录 + 当月命中的放假日期节点（日历展示用）"""
+    """考勤记录 + 当月命中的放假日期节点（日历展示用）；查看前自动检测请假覆盖修正异常考勤"""
+    from routers.leave_extra import sync_leave_attendance
+    target_username = None
+    if user_id:
+        u = db.query(User).filter(User.id == user_id).first()
+        target_username = u.username if u else None
+    try:
+        sync_leave_attendance(db, username=target_username, month=month)
+    except Exception:
+        pass  # 自检失败不阻塞考勤查询
     q = db.query(PerfAttendance).filter(
         PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None))
     if user_id:

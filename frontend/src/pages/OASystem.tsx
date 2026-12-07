@@ -5279,11 +5279,14 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
 
   // 考勤记录（日历）：panel === "att" 时内容看板下半部分展示，可录入 正常/异常
   const [attRecords, setAttRecords] = useState<Record<string, { status: string; remark?: string }>>({});
+  const [importing, setImporting] = useState(false);
   const [attHolidays, setAttHolidays] = useState<{ name: string; start_date: string; end_date: string }[]>([]);
   const [attModal, setAttModal] = useState<{ open: boolean; date?: string; status?: string; remark?: string }>({ open: false });
+  const [attLoading, setAttLoading] = useState(false);
 
   const loadAttendance = useCallback(async () => {
     if (!selUser) { setAttRecords({}); setAttHolidays([]); return; }
+    setAttLoading(true);
     try {
       const r: any = await perfApi.getAttendance(month, selUser.user_id);
       const d = r?.data?.data || {};
@@ -5291,7 +5294,9 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
       (d.records || []).forEach((x: any) => { recs[x.date] = { status: x.status, remark: x.remark }; });
       setAttRecords(recs);
       setAttHolidays(d.holidays || []);
-    } catch { /* ignore */ }
+    } catch { /* ignore */ } finally {
+      setAttLoading(false);
+    }
   }, [month, selUser]);
   useEffect(() => { if (panel === "att") loadAttendance(); }, [panel, loadAttendance]);
 
@@ -5362,13 +5367,58 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
     loadAttendance();
   };
 
+  // 考勤异常详情（展示在绩效记录区上方）
+  const attAbnormalList = (() => {
+    const items = Object.entries(attRecords).filter(([, r]) => r.status === "异常").sort();
+    if (!items.length) return null;
+    return (
+      <div style={{ marginBottom: 12, padding: "10px 14px", background: "#fff7f7", border: "1px solid #ffdada", borderRadius: 10 }}>
+        <Text strong style={{ fontSize: 13, color: "#d03a3f" }}>考勤异常详情（{items.length} 天）</Text>
+        <div style={{ marginTop: 6, display: "grid", gap: 4 }}>
+          {items.map(([d, r]) => (
+            <div key={d} style={{ fontSize: 12, display: "flex", gap: 8 }}>
+              <Tag color="red" style={{ marginInlineEnd: 0 }}>{d.slice(5).replace("-", "/")} 异常</Tag>
+              <span style={{ color: "#646a73", lineHeight: "22px" }}>{r.remark || "无签到/签退记录"}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  })();
+
   const attCalendar = (
+    <Spin spinning={attLoading} tip="考勤加载中…">
     <div style={{ marginTop: 20, paddingTop: 14, borderTop: "1px solid #f0f0f0" }}>
       <Space size={10} wrap style={{ marginBottom: 10 }}>
         <Text strong style={{ fontSize: 14 }}>考勤记录</Text>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          {isAdmin ? "点击日期录入考勤：" : ""}正常=绿色｜异常=红色｜未到日期/未记录=白色｜放假日期节点按正常显示绿色
+          {isAdmin ? "点击日期录入考勤：" : ""}正常=绿色｜异常=红色｜未到日期/未记录=白色｜放假日期节点按正常显示绿色｜请假日期显示请假类型
         </Text>
+        {isAdmin && (
+          <Upload
+            accept=".xlsx,.xls"
+            showUploadList={false}
+            customRequest={async (opts: any) => {
+              setImporting(true);
+              try {
+                const r: any = await oaApi.attendanceImport(opts.file as File);
+                const d = r?.data?.data || {};
+                const unk: string[] = Object.keys(d.unknown_names || {});
+                message.success(d.message || "导入完成", 5);
+                if (unk.length) message.warning(`未匹配到账号：${unk.join("、")}`, 6);
+                opts.onSuccess?.({}, opts.file);
+                loadAttendance();
+              } catch (e: any) {
+                message.error(e?.response?.data?.detail || "导入失败");
+                opts.onError?.(e, opts.file);
+              } finally {
+                setImporting(false);
+              }
+            }}
+          >
+            <Button size="small" icon={<UploadIcon size={13} />} loading={importing}>导入考勤Excel</Button>
+          </Upload>
+        )}
       </Space>
       {/* 个人假期概况：年假 / 调休 / 迟到 / 异常 / 请假 */}
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
@@ -5416,7 +5466,10 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
           const hol = holidayOf(d);
           const future = dayjs(d).isAfter(dayjs(), "day");
           let bg = "#ffffff", border = "#e5e6eb", label = "", labelColor = "#646a73";
-          if (rec?.status === "正常") { bg = "#e8f7ec"; border = "#6fbf85"; label = "正常"; labelColor = "#3a9a5c"; }
+          if (rec?.remark?.startsWith("请假·")) { bg = "#f4f1ff"; border = "#a18cf5"; label = rec.remark; labelColor = "#6e5ae0"; }
+          else if (rec?.remark?.startsWith("迟到")) { bg = "#fff8e6"; border = "#f0c14b"; label = rec.remark; labelColor = "#d48806"; }
+          else if (rec?.remark === "放假") { bg = "#e8f7ec"; border = "#b7dfc2"; label = "放假"; labelColor = "#3a9a5c"; }
+          else if (rec?.status === "正常") { bg = "#e8f7ec"; border = "#6fbf85"; label = "正常"; labelColor = "#3a9a5c"; }
           else if (rec?.status === "异常") { bg = "#fdeaea"; border = "#e5545b"; label = "异常"; labelColor = "#d03a3f"; }
           else if (hol) { bg = "#e8f7ec"; border = "#b7dfc2"; label = `假·${hol.name}`; labelColor = "#3a9a5c"; }
           if (future && !rec && !hol) { bg = "#ffffff"; border = "#f2f3f5"; label = ""; }
@@ -5427,7 +5480,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
               style={{ border: `1px solid ${border}`, background: bg, borderRadius: 8, padding: "7px 8px", minHeight: 58, cursor: isAdmin ? "pointer" : "default" }}
             >
               <div style={{ fontSize: 13, color: future && !rec ? "#bbbfc4" : "#1f2329" }}>{dayjs(d).date()}</div>
-              {label && <div style={{ fontSize: 11, color: labelColor, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}{rec?.remark ? `·${rec.remark}` : ""}</div>}
+              {label && <div style={{ fontSize: 11, color: labelColor, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}{rec?.remark && !label.includes(rec.remark) && rec.status !== "异常" ? `·${rec.remark}` : ""}</div>}
             </div>
           );
         })}
@@ -5436,11 +5489,14 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
         <Space size={8} wrap>
           <Tag color="green">正常</Tag>
           <Tag color="red">异常</Tag>
+          <Tag color="purple">请假</Tag>
+          <Tag color="gold">迟到（9:00-9:30 签到）</Tag>
           <Tag>未到日期/未记录</Tag>
           <Tag color="green">放假节点（绿色）</Tag>
         </Space>
       </div>
     </div>
+    </Spin>
   );
 
   const saveScore = async () => {
@@ -5703,7 +5759,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
 
   // ---- 管理员视图：左侧员工列表（搜索/排序/部门分组） + 右侧内容看板 ----
   return (
-    <Spin spinning={loading}>
+    <Spin spinning={loading || importing} tip={importing ? "正在导入考勤 Excel，请稍候…" : "数据加载中，请稍候…"} size="large">
       <div style={{ marginBottom: 16 }}>
         <Text strong style={{ fontSize: 16, display: "block", marginBottom: 10 }}>
           {panel === "report" ? "汇报" : category}
@@ -5799,6 +5855,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
             reportList(selUser.reports || [], true)
           ) : (
             <>
+              {panel === "att" && attAbnormalList}
               {(selUser[category] || []).length === 0 ? (
                 <Empty description={`本月暂无${category}记录`} style={{ padding: "24px 0" }} />
               ) : (

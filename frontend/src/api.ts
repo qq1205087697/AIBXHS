@@ -904,6 +904,14 @@ export const oaApi = {
   // 调休请假联动：审批通过扣调休、驳回/删除恢复
   syncCompLeave: (data: { leave_id: number; status: string; days?: number }) =>
     apiClient.post("/oa-extra/leave/comp-leave-sync", data),
+  // 考勤 Excel 导入（飞书考勤结果统计-考勤详情表）
+  attendanceImport: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return apiClient.post("/oa-extra/leave/attendance/import", fd, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+  },
   // 加班
   listOvertimes: (scope: "mine" | "all" = "mine") =>
     apiClient.get("/oa/overtimes", { params: { scope } }),
