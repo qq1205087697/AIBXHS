@@ -195,4 +195,16 @@ def main(args):
     saved_files = export_cell_images(xlsx_path, sheet_name, cell, out_dir)
     xlog(f"已导出图片: {saved_files}")
 
-    return {"saved_files": saved_files[0]}
+    result = saved_files[0]
+
+    # 方式1：直接修改 args（影刀部分版本通过 args 回传输出参数）
+    try:
+        if hasattr(args, "get"):
+            args["saved_files"] = result
+        else:
+            args.saved_files = result
+    except Exception:
+        pass
+
+    # return 纯文本路径：「调用模块」指令（返回值类型=字符串）直接得到路径
+    return result

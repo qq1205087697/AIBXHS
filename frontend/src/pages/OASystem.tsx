@@ -1,4 +1,4 @@
-﻿﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Alert,
@@ -14,6 +14,7 @@ import {
   Form,
   Input,
   InputNumber,
+  Image,
   Modal,
   Popconfirm,
   Segmented,
@@ -52,7 +53,7 @@ import {
 import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
-import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notifyApi, oaApi, perfApi, socialPriceApi, socialSecurityApi } from "../api";
+import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, socialPriceApi, socialSecurityApi } from "../api";
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -115,6 +116,31 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     }
   }, []);
 
+  // 工作台对接通知中心休假通知：未来四周发送安排 + 管理员推送提醒（点击查看跳转预发送内容）
+  const WEEK_CN_D = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const [holidayPreview, setHolidayPreview] = useState<any[]>([]);
+  const [holidayPush, setHolidayPush] = useState<any[]>([]);
+  const [holidayNodes, setHolidayNodes] = useState<any[]>([]);
+  const [holidayModal, setHolidayModal] = useState(false);
+  // 弹窗内编辑：{id, range:[开始,结束], send_day}
+  const [holidayEditing, setHolidayEditing] = useState<{ id: number; range: [Dayjs, Dayjs]; send_day: Dayjs | null } | null>(null);
+  const loadHoliday = useCallback(async () => {
+    try {
+      const p: any = await notifyApi.preview().catch(() => null);
+      setHolidayPreview(p?.data?.data || []);
+    } catch { /* ignore */ }
+    try {
+      const n: any = await notifyApi.listNodes();
+      setHolidayNodes(n?.data?.data || []);
+    } catch { /* ignore */ }
+    try {
+      const n: any = await notificationsApi.getList({ page: 1, page_size: 10 });
+      const list: any[] = n?.data?.data || n?.data || [];
+      setHolidayPush(list.filter((x) => (x.link || "") === "sub:notif-holiday").slice(0, 3));
+    } catch { /* ignore */ }
+  }, []);
+  useEffect(() => { loadHoliday(); const t = setInterval(loadHoliday, 60000); return () => clearInterval(t); }, [loadHoliday]);
+
   useEffect(() => {
     (async () => {
       setLoading(true);
@@ -168,6 +194,18 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   const { user } = useAuth();
   const isAdmin = user?.role === "admin" || user?.role === "administrator";
   const [pendingLeaves, setPendingLeaves] = useState<any[]>([]);
+  // 请假详情查看（详情 + 事假通知部门主管截图 / 主管代请凭证）
+  const [leaveDetail, setLeaveDetail] = useState<{ open: boolean; item: any; urls: string[] }>({ open: false, item: null, urls: [] });
+  const viewLeaveDetail = async (it: any) => {
+    setLeaveDetail({ open: true, item: it, urls: [] });
+    try {
+      const r: any = await oaApi.leaveAttachmentsMap([it.id]);
+      const urls: string[] = r?.data?.data?.[String(it.id)] || [];
+      setLeaveDetail((prev) => (prev.open && prev.item?.id === it.id ? { ...prev, urls } : prev));
+    } catch {
+      /* 获取截图失败不阻塞详情 */
+    }
+  };
   const [otPending, setOtPending] = useState<any[]>([]);
   const [pendingReimb, setPendingReimb] = useState<any[]>([]);
   const [pendingHiring, setPendingHiring] = useState<any[]>([]);
@@ -420,6 +458,9 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                         {g.key === "rb" && Array.isArray(it.details) && it.details.length > 0 && (
                           <Button size="small" onClick={() => setRbDetail(it)}>明细</Button>
                         )}
+                        {g.key === "leave" && (
+                          <Button size="small" onClick={() => viewLeaveDetail(it)}>查看详情</Button>
+                        )}
                         <Button size="small" type="primary" onClick={() => approveGeneric(g.key, it.id, "已通过")}>通过</Button>
                         <Button size="small" danger onClick={() => approveGeneric(g.key, it.id, "已驳回")}>驳回</Button>
                       </Space>
@@ -445,6 +486,44 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           </div>
         </Card>
       )}
+
+      {/* 请假详情弹窗 */}
+      <Modal
+        title={leaveDetail.item ? `请假详情（${leaveDetail.item.nickname || leaveDetail.item.username}）` : "请假详情"}
+        open={leaveDetail.open}
+        onCancel={() => setLeaveDetail({ open: false, item: null, urls: [] })}
+        footer={null}
+        width={680}
+      >
+        {leaveDetail.item && (
+          <>
+            <Descriptions size="small" column={2} bordered>
+              <Descriptions.Item label="申请人">{leaveDetail.item.nickname || leaveDetail.item.username}</Descriptions.Item>
+              <Descriptions.Item label="请假类型">
+                <Tag color={leaveDetail.item.leave_type === "主管代请" ? "geekblue" : "blue"}>{leaveDetail.item.leave_type || "—"}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="开始时间">{leaveDetail.item.start_date || "—"}</Descriptions.Item>
+              <Descriptions.Item label="结束时间">{leaveDetail.item.end_date || "—"}</Descriptions.Item>
+              <Descriptions.Item label="状态">{statusTag(leaveDetail.item.status)}</Descriptions.Item>
+              <Descriptions.Item label="审批人">{leaveDetail.item.approver || "—"}</Descriptions.Item>
+              <Descriptions.Item label="请假事由" span={2}>{leaveDetail.item.reason || "—"}</Descriptions.Item>
+              {leaveDetail.item.approve_note && <Descriptions.Item label="审批备注" span={2}>{leaveDetail.item.approve_note}</Descriptions.Item>}
+            </Descriptions>
+            {leaveDetail.urls.length > 0 && (
+              <>
+                <div style={{ marginTop: 16, marginBottom: 8 }}><Text strong>通知部门主管截图</Text></div>
+                <Image.PreviewGroup>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                    {leaveDetail.urls.map((u, i) => (
+                      <Image key={i} src={u} width={200} style={{ borderRadius: 6 }} />
+                    ))}
+                  </div>
+                </Image.PreviewGroup>
+              </>
+            )}
+          </>
+        )}
+      </Modal>
 
       {/* 报销费用明细弹窗 */}
       <Modal
@@ -559,7 +638,50 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
         )}
       </div>
 
+      {/* 休假通知推送提醒（每 28 天推送给管理员，点击查看跳转预发送内容） */}
+      {holidayPush.length > 0 && (
+        <div style={{ marginBottom: 16, display: "grid", gap: 8 }}>
+          {holidayPush.map((n: any) => (
+            <Alert
+              key={n.id}
+              type="warning"
+              showIcon
+              message={
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span>{n.title}</span>
+                  <Button size="small" type="primary" onClick={() => { setHolidayModal(true); onNavigate("sub:notif-holiday"); }}>查看</Button>
+                </div>
+              }
+              description={<div style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>{n.content}</div>}
+            />
+          ))}
+        </div>
+      )}
+
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16 }}>
+        <Card
+          size="small"
+          title="休假通知（通知中心）"
+        >
+          {holidayPreview.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来休假安排" />}
+          {holidayPreview.length > 0 && (() => {
+            const p = holidayPreview[0];
+            return (
+              <div style={{ padding: "8px 0" }}>
+                <Space wrap>
+                  <Tag color="blue">{p.start_date} ~ {p.end_date}</Tag>
+                  <Tag color={p.mode === "confirm" ? (p.confirmed ? "green" : "red") : "orange"}>
+                    {dayjs(p.send_day).format("M月D日")}（{WEEK_CN_D[dayjs(p.send_day).day()]}）{p.send_time} 发送
+                    {p.mode === "confirm" ? (p.confirmed ? " · 已确认" : " · 待确认") : ""}
+                  </Tag>
+                  <Button size="small" type="primary" onClick={() => setHolidayModal(true)}>查看未来四周</Button>
+                </Space>
+                <div style={{ fontSize: 12, color: "#8c8c8c", marginTop: 6 }}>共 {holidayPreview.length} 周安排，点击「查看未来四周」可预览、修改与确认发送</div>
+              </div>
+            );
+          })()}
+        </Card>
+
         <Card
           size="small"
           title="放假通知 / 公告"
@@ -596,6 +718,96 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           ))}
         </Card>
       </div>
+
+      {/* 未来四周预发送内容弹窗：可修改时段，点击「确定」确认后才可发送 */}
+      <Modal
+        title="未来四周休假通知预发送内容"
+        open={holidayModal}
+        onCancel={() => { setHolidayModal(false); setHolidayEditing(null); }}
+        footer={<Button onClick={() => { setHolidayModal(false); setHolidayEditing(null); }}>关闭</Button>}
+        width={680}
+      >
+        <div style={{ display: "grid", gap: 12 }}>
+          {holidayPreview.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来休假安排" />}
+          {holidayPreview.map((p) => {
+            const editing = holidayEditing?.id === p.node_id ? holidayEditing : null;
+            const node = holidayNodes.find((x) => x.id === p.node_id);
+            return (
+              <div key={p.node_id} style={{ border: "1px solid #f0f0f0", borderRadius: 8, padding: "10px 12px" }}>
+                {editing ? (
+                  <div style={{ display: "grid", gap: 8 }}>
+                    <Space wrap>
+                      <DatePicker.RangePicker
+                        value={editing.range}
+                        onChange={(v) => setHolidayEditing((prev) => prev ? { ...prev, range: v as [Dayjs, Dayjs] } : prev)}
+                      />
+                      <DatePicker
+                        value={editing.send_day}
+                        placeholder="发送日（默认前一天）"
+                        onChange={(v) => setHolidayEditing((prev) => prev ? { ...prev, send_day: v } : prev)}
+                      />
+                    </Space>
+                    <Space>
+                      <Button size="small" type="primary" onClick={async () => {
+                        if (!node) { message.error("未找到节点数据"); return; }
+                        try {
+                          await notifyApi.updateNode(p.node_id, {
+                            name: node.name,
+                            start_date: editing.range[0].format("YYYY-MM-DD"),
+                            end_date: editing.range[1].format("YYYY-MM-DD"),
+                            template_id: node.template_id ?? null,
+                            overrides: node.overrides || {},
+                            enabled: node.enabled,
+                            send_day: editing.send_day ? editing.send_day.format("YYYY-MM-DD") : null,
+                          });
+                          message.success("已修改；确认后于发送日 18:00 自动发送");
+                          setHolidayEditing(null);
+                          loadHoliday();
+                        } catch (e: any) { message.error(e?.response?.data?.detail || "修改失败"); }
+                      }}>保存</Button>
+                      <Button size="small" onClick={() => setHolidayEditing(null)}>取消</Button>
+                    </Space>
+                  </div>
+                ) : (
+                  <>
+                    <Space wrap size={6}>
+                      <Tag color="purple">{p.name}</Tag>
+                      <Tag color="blue">{p.start_date} ~ {p.end_date}</Tag>
+                      <Tag color={p.mode === "confirm" ? (p.confirmed ? "green" : "red") : "orange"}>
+                        {dayjs(p.send_day).format("M月D日")}（{WEEK_CN_D[dayjs(p.send_day).day()]}）{p.send_time} 发送
+                        {p.mode === "confirm" ? (p.confirmed ? "（已确认）" : "（待确认）") : "（常规周五发送）"}
+                      </Tag>
+                      {isAdmin && (
+                        <Button size="small" onClick={() => setHolidayEditing({
+                          id: p.node_id,
+                          range: [dayjs(p.start_date), dayjs(p.end_date)],
+                          send_day: p.send_day ? dayjs(p.send_day) : null,
+                        })}>修改</Button>
+                      )}
+                      {isAdmin && !p.confirmed && !p.sent && (
+                        <Popconfirm title={`确定后将于 ${p.send_label} 自动发送到各群，确认发送内容？`} onConfirm={async () => {
+                          try {
+                            await notifyApi.confirmNode(p.node_id);
+                            message.success("已确定，将在发送日 18:00 自动发送");
+                            loadHoliday();
+                          } catch (e: any) { message.error(e?.response?.data?.detail || "确认失败"); }
+                        }}>
+                          <Button size="small" type="primary">确定</Button>
+                        </Popconfirm>
+                      )}
+                    </Space>
+                    {(p.per_bot || []).map((b: any) => (
+                      <div key={b.bot_id} style={{ fontSize: 13, marginTop: 8, background: "#fafafa", borderRadius: 6, padding: "6px 10px", whiteSpace: "pre-wrap" }}>
+                        {b.content}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </Modal>
     </Spin>
   );
 }
@@ -4288,12 +4500,23 @@ function LeaveRequestModule() {
   const [extMap, setExtMap] = useState<Record<number, string>>({});
   const [timeAtMap, setTimeAtMap] = useState<Record<number, { start: string; end: string }>>({});
   const [quota, setQuota] = useState<any>(null);
+  const [compDays, setCompDays] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  // 事假截图附件
+  const [attFiles, setAttFiles] = useState<any[]>([]);
+  const [attMap, setAttMap] = useState<Record<number, string[]>>({});
+  const [shotOpen, setShotOpen] = useState(false);
+  const [shotUrls, setShotUrls] = useState<string[]>([]);
+  // 主管代请
+  const [proxyItems, setProxyItems] = useState<{ key: number; name: string; leaveType: string; reason: string; start: Dayjs | null; end: Dayjs | null }[]>([]);
+  const [empOptions, setEmpOptions] = useState<{ value: string; label: string }[]>([]);
+  const [empLoading, setEmpLoading] = useState(false);
+  const proxyKeyRef = useRef(1);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -4309,6 +4532,16 @@ function LeaveRequestModule() {
       }
       setExtMap(m);
       setTimeAtMap(tm);
+      // 附件（事假截图 / 主管代请凭证）
+      try {
+        const ids = (res?.data?.data || res?.data || []).map((r: any) => r.id).filter(Boolean);
+        if (ids.length) {
+          const am: any = await oaApi.leaveAttachmentsMap(ids);
+          setAttMap(am?.data?.data || {});
+        } else setAttMap({});
+      } catch {
+        setAttMap({});
+      }
     } finally {
       setLoading(false);
     }
@@ -4317,6 +4550,7 @@ function LeaveRequestModule() {
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
     oaApi.getLeaveQuota().then((r: any) => setQuota(r?.data?.data || null)).catch(() => {});
+    oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
   }, []);
 
   // 所选类型的时长单位
@@ -4343,6 +4577,32 @@ function LeaveRequestModule() {
     const v = await form.validateFields();
     setSubmitting(true);
     try {
+      // 主管代请：循环提交每条代请记录
+      if (v.leave_type === "主管代请") {
+        if (!proxyItems.length) { message.error("请先点击「新增员工」添加代请记录"); return; }
+        for (const it of proxyItems) {
+          if (!it.name) { message.error("存在未选择员工的代请记录"); return; }
+          if (!it.start || !it.end) { message.error(`请补全「${it.name}」的开始/结束时间`); return; }
+          if (it.end.isBefore(it.start)) { message.error(`「${it.name}」的结束时间不能早于开始时间`); return; }
+        }
+        const r: any = await oaApi.proxyCreateLeave({
+          items: proxyItems.map((it) => ({
+            username: it.name,
+            nickname: it.name,
+            leave_type: it.leaveType || "事假",
+            reason: it.reason || "",
+            start_at: it.start!.format("YYYY-MM-DD HH:mm"),
+            end_at: it.end!.format("YYYY-MM-DD HH:mm"),
+          })),
+        });
+        message.success(`主管代请已提交（${r?.data?.data?.created ?? proxyItems.length} 条），等待审批`);
+        setProxyItems([]);
+        setOpen(false);
+        form.resetFields();
+        load();
+        return;
+      }
+
       const start: string = v.startTime.format("YYYY-MM-DD");
       const end: string = v.endTime.format("YYYY-MM-DD");
       const startAt: string = v.startTime.format("YYYY-MM-DD HH:mm");
@@ -4354,24 +4614,72 @@ function LeaveRequestModule() {
         end_date: end,
         reason: v.reason,
       });
-      // 关联时长扩展（找到刚创建的请假单）
+      // 关联时长扩展与附件（找到刚创建的请假单）
       try {
         const list: any = await oaApi.listLeaves("mine");
         const mine = list?.data?.data || list?.data || [];
         const latest = mine.find((r: any) => r.leave_type === v.leave_type && r.start_date === start && r.end_date === end);
         if (latest?.id) {
           await oaApi.saveLeaveExt({ leave_id: latest.id, duration: Number(duration), unit: LEAVE_UNITS[v.leave_type] || "天", start_at: startAt, end_at: endAt });
+          // 事假：保存通知部门主管截图
+          if (v.leave_type === "事假") {
+            const urls = attFiles.map((f: any) => f.url).filter(Boolean);
+            if (urls.length) await oaApi.saveLeaveAttachments({ leave_id: latest.id, attachments: urls });
+          }
         }
       } catch {
-        /* 时长关联失败不影响申请 */
+        /* 时长/附件关联失败不影响申请 */
       }
       message.success("请假申请已提交，等待审批");
       setOpen(false);
       form.resetFields();
+      setAttFiles([]);
       load();
       oaApi.getLeaveQuota().then((r: any) => setQuota(r?.data?.data || null)).catch(() => {});
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  // 主管代请：拉取员工列表
+  const loadEmployees = useCallback(async () => {
+    if (empOptions.length) return;
+    setEmpLoading(true);
+    try {
+      const r: any = await departmentsApi.getAllUsers();
+      const list: any[] = r?.data?.data || r?.data || [];
+      setEmpOptions(list.filter((u: any) => u.username !== user?.username).map((u: any) => ({ value: u.username, label: u.nickname ? `${u.nickname}（${u.username}）` : u.username })));
+    } catch {
+      setEmpOptions([]);
+    } finally {
+      setEmpLoading(false);
+    }
+  }, [empOptions.length, user?.username]);
+
+  useEffect(() => {
+    if (watchType === "主管代请") loadEmployees();
+  }, [watchType, loadEmployees]);
+
+  const addProxyItem = () => {
+    setProxyItems((prev) => [...prev, { key: proxyKeyRef.current++, name: "", leaveType: "事假", reason: "", start: null, end: null }]);
+  };
+
+  const updateProxyItem = (key: number, patch: Partial<{ name: string; leaveType: string; reason: string; start: Dayjs | null; end: Dayjs | null }>) => {
+    setProxyItems((prev) => prev.map((it) => (it.key === key ? { ...it, ...patch } : it)));
+  };
+
+  // 事假截图上传
+  const uploadShot = async (opts: any) => {
+    const fd = new FormData();
+    fd.append("file", opts.file as File);
+    try {
+      const r: any = await apiClient.post("/upload/image", fd, { headers: { "Content-Type": "multipart/form-data" } });
+      const url = pickUrl(r);
+      if (!url) throw new Error("no url");
+      opts.onSuccess?.(url, opts.file);
+    } catch {
+      opts.onError?.(new Error("上传失败"), opts.file);
+      message.error("截图上传失败");
     }
   };
 
@@ -4395,7 +4703,7 @@ function LeaveRequestModule() {
     return <Tag color={m.c}>{m.t}</Tag>;
   };
 
-  const typeColor: Record<string, string> = { 事假: "blue", 病假: "red", 年假: "green", 调休: "cyan", 婚假: "purple", 产假: "magenta", 丧假: "gray", 其他: "default" };
+  const typeColor: Record<string, string> = { 事假: "blue", 病假: "red", 年假: "green", 调休: "cyan", 婚假: "purple", 产假: "magenta", 丧假: "gray", 其他: "default", 主管代请: "geekblue" };
 
   return (
     <Spin spinning={loading}>
@@ -4408,6 +4716,15 @@ function LeaveRequestModule() {
               <Text strong style={{ color: "#3370ff" }}>总额度 {quota.annual_days} 天</Text>
               <Text type="secondary">已休 {quota.used_days} 天</Text>
               <Text strong style={{ color: quota.remaining_days > 0 ? "#52c41a" : "#ff4d4f" }}>剩余 {quota.remaining_days} 天</Text>
+              {compDays != null && (
+                <>
+                  <Text type="secondary">　调休：</Text>
+                  <Text strong style={{ color: "#fa8c16" }}>{compDays} 天</Text>
+                  <Tooltip title="休息日/放假节点上班（考勤记录正常）每天自动累计 1 天调休">
+                    <Text type="secondary" style={{ fontSize: 12, cursor: "help" }}>(自动累计)</Text>
+                  </Tooltip>
+                </>
+              )}
             </>
           )}
         </Space>
@@ -4425,6 +4742,16 @@ function LeaveRequestModule() {
           { title: "开始时间", dataIndex: "start_date", width: 150, render: (v: string, r: any) => timeAtMap[r.id]?.start || v },
           { title: "结束时间", dataIndex: "end_date", width: 150, render: (v: string, r: any) => timeAtMap[r.id]?.end || v },
           { title: "事由", dataIndex: "reason", ellipsis: true, render: (v: string) => v || "—" },
+          {
+            title: "附件",
+            width: 90,
+            render: (_: any, r: any) =>
+              (attMap[r.id] || []).length ? (
+                <Button size="small" onClick={() => { setShotUrls(attMap[r.id]); setShotOpen(true); }}>查看</Button>
+              ) : (
+                "—"
+              ),
+          },
           { title: "状态", dataIndex: "status", width: 90, render: (v: string) => leaveStatusTag(v) },
           { title: "审批人", dataIndex: "approver", width: 90, render: (v: string) => v || "—" },
           ...(isAdmin
@@ -4446,48 +4773,133 @@ function LeaveRequestModule() {
             : []),
         ]}
       />
-      <Modal title="申请请假" open={open} onOk={submit} confirmLoading={submitting} onCancel={() => setOpen(false)} okText="提交申请" cancelText="取消">
+      <Modal title="申请请假" open={open} onOk={submit} confirmLoading={submitting} onCancel={() => { setOpen(false); setAttFiles([]); setProxyItems([]); }} okText="提交申请" cancelText="取消" width={680}>
         <Form form={form} layout="vertical" initialValues={{ leave_type: "事假" }}>
           <Form.Item name="leave_type" label="请假类型" rules={[{ required: true, message: "请选择请假类型" }]}>
             <Select
-              options={Object.keys(LEAVE_UNITS).map((t) => ({ value: t, label: t }))}
+              options={[...Object.keys(LEAVE_UNITS).map((t) => ({ value: t, label: t })), { value: "主管代请", label: "主管代请（主管代员工提交）" }]}
               placeholder="请选择"
             />
           </Form.Item>
-          {watchType === "年假" && quota && (
-            <Alert
-              type={quota.remaining_days * 8 >= (autoDuration || 0) ? "info" : "warning"}
-              showIcon
-              style={{ marginBottom: 12 }}
-              message={`本年度年假剩余 ${quota.remaining_days} 天（${quota.annual_days} 天额度，已休 ${quota.used_days} 天），时长以小时折算（8小时 = 1天）`}
-            />
+
+          {watchType === "主管代请" ? (
+            <>
+              <Alert type="info" showIcon style={{ marginBottom: 12 }} message="主管代请：为每名员工选择并填写一条代请记录，可点击「新增员工」添加更多记录" />
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
+                <Button icon={<Plus size={14} />} onClick={() => { loadEmployees(); addProxyItem(); }}>新增员工</Button>
+              </div>
+              {proxyItems.map((it, idx) => (
+                <Card key={it.key} size="small" style={{ marginTop: 8 }} title={<Text strong>代请记录 {idx + 1}</Text>} extra={<Button size="small" danger icon={<Trash2 size={13} />} onClick={() => setProxyItems((prev) => prev.filter((p) => p.key !== it.key))} />}>
+                  <Select
+                    showSearch
+                    optionFilterProp="label"
+                    loading={empLoading}
+                    options={empOptions}
+                    placeholder="选择员工"
+                    style={{ width: "100%", marginBottom: 8 }}
+                    value={it.name || undefined}
+                    onSelect={(v: any) => updateProxyItem(it.key, { name: v })}
+                  />
+                  <Select
+                    options={Object.keys(LEAVE_UNITS).map((t) => ({ value: t, label: t }))}
+                    placeholder="请假类型"
+                    style={{ width: "100%", marginBottom: 8 }}
+                    value={it.leaveType || "事假"}
+                    onChange={(v: string) => updateProxyItem(it.key, { leaveType: v })}
+                  />
+                  <Input placeholder="请假事由" value={it.reason} onChange={(e) => updateProxyItem(it.key, { reason: e.target.value })} style={{ marginBottom: 8 }} />
+                  <Space wrap>
+                    <DatePicker
+                      showTime={{ format: "HH:mm" }}
+                      format="YYYY-MM-DD HH:mm"
+                      minuteStep={30}
+                      placeholder="开始时间"
+                      value={it.start}
+                      onChange={(d) => updateProxyItem(it.key, { start: d })}
+                    />
+                    <DatePicker
+                      showTime={{ format: "HH:mm" }}
+                      format="YYYY-MM-DD HH:mm"
+                      minuteStep={30}
+                      placeholder="结束时间"
+                      value={it.end}
+                      onChange={(d) => updateProxyItem(it.key, { end: d })}
+                    />
+                  </Space>
+                </Card>
+              ))}
+            </>
+          ) : (
+            <>
+              {watchType === "年假" && quota && (
+                <Alert
+                  type={quota.remaining_days * 8 >= (autoDuration || 0) ? "info" : "warning"}
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message={`本年度年假剩余 ${quota.remaining_days} 天（${quota.annual_days} 天额度，已休 ${quota.used_days} 天），时长以小时折算（8小时 = 1天）`}
+                />
+              )}
+              <Form.Item name="startTime" label="开始时间" rules={[{ required: true, message: "请选择开始时间" }]}>
+                <DatePicker showTime={{ format: "HH:mm" }} format="YYYY-MM-DD HH:mm" minuteStep={30} style={{ width: "100%" }} placeholder="请选择开始时间" />
+              </Form.Item>
+              <Form.Item name="endTime" label="结束时间" rules={[{ required: true, message: "请选择结束时间" }]}>
+                <DatePicker showTime={{ format: "HH:mm" }} format="YYYY-MM-DD HH:mm" minuteStep={30} style={{ width: "100%" }} placeholder="请选择结束时间" />
+              </Form.Item>
+              <Form.Item name="duration" label="请假时长（自动计算可修改）" rules={[{ required: true, message: "请填写请假时长" }]}>
+                <InputNumber style={{ width: 160 }} min={0.5} step={unit === "天" ? 1 : 0.5} addonAfter={unit} />
+              </Form.Item>
+              <Form.Item
+                name="reason"
+                label="请假事由"
+                rules={[
+                  {
+                    validator: (_: any, v: string) => {
+                      if (watchType === "事假" && (!v || v.trim().length < 10)) {
+                        return Promise.reject("事假请假事由不得少于10个字，请详细说明");
+                      }
+                      return Promise.resolve();
+                    },
+                  },
+                ]}
+              >
+                <TextArea rows={2} placeholder={watchType === "事假" ? "请填写请假事由（不少于10个字）" : "请填写请假事由（可选）"} />
+              </Form.Item>
+              {watchType === "事假" && (
+                <Form.Item label="通知部门主管截图" tooltip="上传与部门主管沟通请假的聊天截图，供管理层审批时查看">
+                  <Upload
+                    listType="picture-card"
+                    multiple
+                    fileList={attFiles}
+                    customRequest={uploadShot}
+                    onChange={({ fileList: fl }) =>
+                      setAttFiles(fl.map((f: any) => (f.response && typeof f.response === "string" ? { ...f, url: f.response, status: "done", response: undefined } : f)))
+                    }
+                    onRemove={(f: any) => setAttFiles((prev) => prev.filter((p) => p.uid !== f.uid))}
+                    accept="image/*"
+                  >
+                    {attFiles.length < 6 && (
+                      <div>
+                        <UploadIcon size={20} />
+                        <div style={{ marginTop: 6, fontSize: 12 }}>上传截图</div>
+                      </div>
+                    )}
+                  </Upload>
+                </Form.Item>
+              )}
+            </>
           )}
-          <Form.Item name="startTime" label="开始时间" rules={[{ required: true, message: "请选择开始时间" }]}>
-            <DatePicker showTime={{ format: "HH:mm" }} format="YYYY-MM-DD HH:mm" minuteStep={30} style={{ width: "100%" }} placeholder="请选择开始时间" />
-          </Form.Item>
-          <Form.Item name="endTime" label="结束时间" rules={[{ required: true, message: "请选择结束时间" }]}>
-            <DatePicker showTime={{ format: "HH:mm" }} format="YYYY-MM-DD HH:mm" minuteStep={30} style={{ width: "100%" }} placeholder="请选择结束时间" />
-          </Form.Item>
-          <Form.Item name="duration" label="请假时长（自动计算可修改）" rules={[{ required: true, message: "请填写请假时长" }]}>
-            <InputNumber style={{ width: 160 }} min={0.5} step={unit === "天" ? 1 : 0.5} addonAfter={unit} />
-          </Form.Item>
-          <Form.Item
-            name="reason"
-            label="请假事由"
-            rules={[
-              {
-                validator: (_: any, v: string) => {
-                  if (watchType === "事假" && (!v || v.trim().length < 10)) {
-                    return Promise.reject("事假请假事由不得少于10个字，请详细说明");
-                  }
-                  return Promise.resolve();
-                },
-              },
-            ]}
-          >
-            <TextArea rows={2} placeholder={watchType === "事假" ? "请填写请假事由（不少于10个字）" : "请填写请假事由（可选）"} />
-          </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 截图查看弹窗 */}
+      <Modal title="请假截图" open={shotOpen} onCancel={() => setShotOpen(false)} footer={null} width={720}>
+        <Image.PreviewGroup>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+            {shotUrls.map((u, i) => (
+              <Image key={i} src={u} width={200} style={{ borderRadius: 6 }} />
+            ))}
+          </div>
+        </Image.PreviewGroup>
       </Modal>
     </Spin>
   );
@@ -5404,7 +5816,14 @@ function HolidayNotifyModule() {
   const fmtRangeCn = (s: string, e: string) => {
     const ds = dayjs(s), de = dayjs(e);
     if (!ds.isValid() || !de.isValid()) return `${s} ~ ${e}`;
-    if (ds.isSame(de, "day")) return `${ds.month() + 1}月${ds.date()}日（${WEEK_CN[ds.day()]}）`;
+    if (ds.isSame(de, "day")) {
+      // 单休：周日休息，前一天周六上班
+      if (ds.day() === 0) {
+        const sat = ds.subtract(1, "day");
+        return `${sat.month() + 1}月${sat.date()}日（${WEEK_CN[sat.day()]}）上班，${ds.month() + 1}月${ds.date()}日（${WEEK_CN[ds.day()]}）休息`;
+      }
+      return `${ds.month() + 1}月${ds.date()}日（${WEEK_CN[ds.day()]}）`;
+    }
     return `${ds.month() + 1}月${ds.date()}日（${WEEK_CN[ds.day()]}）到 ${de.month() + 1}月${de.date()}日（${WEEK_CN[de.day()]}）`;
   };
   /** 日期节点下拉选项：每个节点一组，含「最近第 N 个时段」（带具体日期，发送时自动替补）和各具体时段 */
@@ -5436,14 +5855,16 @@ function HolidayNotifyModule() {
   const resolveWindowText = useCallback((content: string, refDate?: string) => {
     if (!content || !content.includes("日期时段")) return content;
     const ref = refDate && dayjs(refDate).isValid() ? dayjs(refDate).startOf("day") : dayjs().startOf("day");
-    return content.replace(/【日期时段[:：]([^】@#]+?)(?:@([\d-]+)|#(\d+))?】/g, (_m, name: string, from: string, nth: string) => {
+    const EMPTY = "\x00";
+    let out = content.replace(/【日期时段[:：]([^】@#]+?)(?:@([\d-]+)|#(\d+))?】/g, (_m, name: string, from: string, nth: string) => {
       const rows = nodes.filter((n: any) => n.name === name.trim())
         .sort((a: any, b: any) => (a.start_date < b.start_date ? -1 : 1));
       let up = rows.filter((r: any) => !dayjs(r.end_date).isBefore(ref));
       if (nth) {
         const idx = parseInt(nth, 10) - 1;
-        const one = up[idx] || rows[rows.length - 1];
-        return one ? fmtRangeCn(one.start_date, one.end_date) : "";
+        // nth 超出未来时段数量时显示为空（占位符），不回退到最后时段（避免"下周"重复"本周"内容）
+        const one = up[idx];
+        return one ? fmtRangeCn(one.start_date, one.end_date) : EMPTY;
       }
       if (from) {
         const f = up.filter((r: any) => r.start_date >= from);
@@ -5459,6 +5880,14 @@ function HolidayNotifyModule() {
       if (one) return fmtRangeCn(one.start_date, one.end_date);
       return up.slice(0, 2).map((r: any) => fmtRangeCn(r.start_date, r.end_date)).join("，");
     });
+    // 空时段行处理：整行不含日期数字 → 整行隐藏（如「【下周周末安排】休息」），避免孤立文案
+    out = out.split("\n").filter((line) => {
+      if (!line.includes(EMPTY)) return true;
+      const rest = line.split(EMPTY).join("");
+      return /\d/.test(rest); // 含数字（日期）则保留该行文字，否则整行隐藏
+    }).map((line) => line.split(EMPTY).join("").replace(/^[,，、;；\s]+/, ""))
+      .join("\n").replace(/\n{3,}/g, "\n\n");
+    return out;
   }, [nodes]);
   /** 显示文本光标位置 → 存储串（含标记）位置映射。
    *  输入框展示的是解析后的中文日期文本，长度与存储的标记串不同，需按标记逐段换算。 */
@@ -5616,6 +6045,7 @@ function HolidayNotifyModule() {
   const saveNode = async () => {
     const v = await nodeForm.validateFields();
     const ranges: any[] = (v.ranges || []).map((x: any) => x.range).filter(Boolean);
+    const sendDay: string | null = v.send_day ? v.send_day.format("YYYY-MM-DD") : null;
     if (editingNode?.groupEdit) {
       // 整组编辑：按新时段列表逐段更新（多退少补），各段保留自身独立内容
       const list: any[] = editingNode.list || [];
@@ -5626,12 +6056,12 @@ function HolidayNotifyModule() {
           await notifyApi.updateNode(list[i].id, {
             name: v.name, start_date: s.format("YYYY-MM-DD"), end_date: e.format("YYYY-MM-DD"),
             template_id: v.template_id ?? null, enabled: v.enabled ?? true,
-            overrides: list[i]?.overrides || {},
+            overrides: list[i]?.overrides || {}, send_day: sendDay,
           });
         } else if (i >= list.length && s) {
           await notifyApi.createNode({
             name: v.name, start_date: s.format("YYYY-MM-DD"), end_date: e.format("YYYY-MM-DD"),
-            template_id: v.template_id ?? null, enabled: v.enabled ?? true, overrides: {},
+            template_id: v.template_id ?? null, enabled: v.enabled ?? true, overrides: {}, send_day: sendDay,
           });
         } else if (i < list.length && !s) {
           await notifyApi.deleteNode(list[i].id);
@@ -5648,17 +6078,17 @@ function HolidayNotifyModule() {
       await notifyApi.updateNode(editingNode.id, {
         name: v.name, start_date: s.format("YYYY-MM-DD"), end_date: e.format("YYYY-MM-DD"),
         template_id: v.template_id ?? null, enabled: v.enabled ?? true,
-        overrides: editingNode?.overrides || {},
+        overrides: editingNode?.overrides || {}, send_day: sendDay,
       });
-      message.success("节点已更新");
+      message.success("节点已更新；修改时段后需在预发送内容中确认，确认后于发送日 18:00 自动发送");
     } else {
       for (const r of ranges) {
         await notifyApi.createNode({
           name: v.name, start_date: r[0].format("YYYY-MM-DD"), end_date: r[1].format("YYYY-MM-DD"),
-          template_id: v.template_id ?? null, enabled: v.enabled ?? true, overrides: {},
+          template_id: v.template_id ?? null, enabled: v.enabled ?? true, overrides: {}, send_day: sendDay,
         });
       }
-      message.success(`已创建 ${ranges.length} 个日期时段节点，每段开始日期前一天 09:00 自动发送到各群`);
+      message.success(`已创建 ${ranges.length} 个日期时段节点；常规安排每周五 18:00 自动发送，人工调整的时段需确认后发送`);
     }
     setNodeModal(false);
     loadAll();
@@ -5763,18 +6193,18 @@ function HolidayNotifyModule() {
                   <Card size="small" title={
                     <Space wrap>
                       <span>日期节点</span>
-                      <Text type="secondary" style={{ fontSize: 12 }}>开始日期前一天 09:00 自动发送到所有启用的群机器人</Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>常规安排每周五 18:00 自动发送；修改过的时段确认后于发送日 18:00 发送</Text>
                       {isAdmin && <Button size="small" type="primary" icon={<Plus size={12} />} onClick={() => { setEditingNode(null); nodeForm.resetFields(); nodeForm.setFieldsValue({ enabled: true, ranges: [{ range: null }] }); setNodeModal(true); }}>新增节点</Button>}
                     </Space>
                   } style={{ marginBottom: 12 }}>
                     {(() => {
                       const groups: Record<string, any[]> = {};
-                      // 已结束超过一个月的时段自动不显示
+                      // 已发送的时段不再显示；已结束超过一个月的时段自动不显示
                       const monthAgo = dayjs().subtract(1, "month");
-                      nodes.filter((n) => dayjs(n.end_date).isAfter(monthAgo))
+                      nodes.filter((n) => n.last_sent_cycle !== n.start_date && dayjs(n.end_date).isAfter(monthAgo))
                         .forEach((n) => { (groups[n.name] = groups[n.name] || []).push(n); });
-                      const segTag = (r: any) => r.last_sent_cycle === r.start_date
-                        ? <Tag color="green">已发送</Tag>
+                      const segTag = (r: any) => r.need_confirm
+                        ? (r.confirmed ? <Tag color="green">已确认</Tag> : <Tag color="red">待确认</Tag>)
                         : dayjs(r.start_date).isBefore(dayjs(), "day") ? <Tag>已过期</Tag>
                         : <Tag color="orange">待发送</Tag>;
                       return Object.entries(groups).map(([name, list]) => (
@@ -5782,6 +6212,7 @@ function HolidayNotifyModule() {
                           <Space wrap size={6} style={{ marginBottom: 6 }}>
                             <Tag color="purple">{name}</Tag>
                             <Tag>{list.length} 个时段</Tag>
+                            {list.some((r) => r.source === "auto") && <Tag color="cyan">大小周自动</Tag>}
                             <Text type="secondary" style={{ fontSize: 12 }}>
                               模板：{templates.find((t) => t.id === list[0]?.template_id)?.name || "默认格式"}｜自动发送：{list[0]?.enabled ? "开启" : "关闭"}
                             </Text>
@@ -5800,6 +6231,7 @@ function HolidayNotifyModule() {
                             <div key={r.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "4px 0" }}>
                               <Space wrap size={6}>
                                 <Tag color="blue">{r.start_date} ~ {r.end_date}</Tag>
+                                {r.week_type === "single" ? <Tag>单休（周日）</Tag> : r.week_type === "double" ? <Tag color="geekblue">双休（周六日）</Tag> : null}
                                 {Object.keys(r.overrides || {}).length > 0 ? <Tag color="orange">独立内容</Tag> : null}
                                 {segTag(r)}
                               </Space>
@@ -5810,7 +6242,7 @@ function HolidayNotifyModule() {
                                     message.success(resp?.data?.message || "已发送");
                                     loadAll();
                                   }}>立即发送</Popconfirm>
-                                  <Button size="small" onClick={() => { setEditingNode(r); nodeForm.setFieldsValue({ name: r.name, enabled: r.enabled, template_id: r.template_id, ranges: [{ range: [dayjs(r.start_date), dayjs(r.end_date)] }] }); setNodeModal(true); }}>编辑</Button>
+                                  <Button size="small" onClick={() => { setEditingNode(r); nodeForm.setFieldsValue({ name: r.name, enabled: r.enabled, template_id: r.template_id, send_day: r.send_day ? dayjs(r.send_day) : null, ranges: [{ range: [dayjs(r.start_date), dayjs(r.end_date)] }] }); setNodeModal(true); }}>编辑</Button>
                                   <Popconfirm title="确认删除该时段？" onConfirm={async () => { await notifyApi.deleteNode(r.id); message.success("已删除"); loadAll(); }}>
                                     <Button size="small" danger>删除</Button>
                                   </Popconfirm>
@@ -5823,15 +6255,28 @@ function HolidayNotifyModule() {
                     })()}
                   </Card>
 
-                  {/* 后三次预发送 */}
-                  <Card size="small" title={<Space><span>后三次预发送内容</span><Text type="secondary" style={{ fontSize: 12 }}>可在此核对，内容随模板/独立内容自动更新</Text></Space>}>
+                  {/* 未来四周预发送 */}
+                  <Card size="small" title={<Space><span>未来四周预发送内容</span><Text type="secondary" style={{ fontSize: 12 }}>显示发送日（周几/几点）；修改过的时段需管理员确认后才发送</Text></Space>}>
                     {preview.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来节点" />}
                     {preview.map((p) => (
                       <div key={p.node_id} style={{ padding: "10px 0", borderBottom: "1px dashed #f0f0f0" }}>
                         <Space wrap size={6}>
                           <Tag color="purple">{p.name}</Tag>
                           <Tag color="blue">{p.start_date} ~ {p.end_date}</Tag>
-                          <Tag color={p.sent ? "green" : "orange"}>预定发送日 {p.send_day}{p.sent ? "（已发送）" : ""}</Tag>
+                          <Tag color={p.mode === "confirm" ? (p.confirmed ? "green" : "red") : "orange"}>
+                            {p.send_label}{p.mode === "confirm" ? (p.confirmed ? "（已确认）" : "（待确认）") : "（常规）"}
+                          </Tag>
+                          {isAdmin && p.mode === "confirm" && !p.confirmed && !p.sent && (
+                            <Popconfirm title={`确认后将于 ${p.send_label} 自动发送到各群，确认发送内容？`} onConfirm={async () => {
+                              try {
+                                const resp: any = await notifyApi.confirmNode(p.node_id);
+                                message.success(resp?.data?.message || "已确认");
+                                loadAll();
+                              } catch (e: any) { message.error(e?.response?.data?.detail || "确认失败"); }
+                            }}>
+                              <Button size="small" type="primary">确认发送</Button>
+                            </Popconfirm>
+                          )}
                         </Space>
                         {(p.per_bot || []).map((b: any) => (
                           <div key={b.bot_id} style={{ fontSize: 13, marginTop: 6, background: "#fafafa", borderRadius: 6, padding: "6px 10px" }}>
@@ -6141,7 +6586,10 @@ function HolidayNotifyModule() {
           <Form.Item name="template_id" label="使用模板">
             <Select allowClear placeholder="不选则按默认格式发送" options={templates.map((t) => ({ value: t.id, label: t.name }))} />
           </Form.Item>
-          <Form.Item name="enabled" label="自动发送（前一天 09:00）" valuePropName="checked"><Checkbox /></Form.Item>
+          <Form.Item name="send_day" label="发送日期（默认开始日期前一天，18:00 发送）">
+            <DatePicker style={{ width: "100%" }} placeholder="默认：开始日期前一天" />
+          </Form.Item>
+          <Form.Item name="enabled" label="自动发送（周五 18:00 / 确认后发送日 18:00）" valuePropName="checked"><Checkbox /></Form.Item>
         </Form>
       </Modal>
 

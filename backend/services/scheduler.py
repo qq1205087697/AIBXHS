@@ -300,15 +300,37 @@ def init_scheduler():
         replace_existing=True
     )
 
-    # 通知中心：休假日期节点前一天 09:00 自动发送群机器人
-    from routers.notify_bot import notify_holiday_auto_send_job
+    # 通知中心：休假通知发送调度（常规周五 18:00 / 改动确认后发送日 18:00 / 每 28 天推送管理员）
+    from routers.notify_bot import (
+        notify_holiday_friday_send_job,
+        notify_holiday_confirmed_send_job,
+        notify_holiday_push_admin_job,
+    )
     scheduler.add_job(
-        notify_holiday_auto_send_job,
+        notify_holiday_friday_send_job,
         trigger="cron",
-        hour=9,
+        day_of_week="fri",
+        hour=18,
         minute=0,
-        id="notify_holiday_auto_send",
-        name="休假通知前一天自动发送",
+        id="notify_holiday_friday_send",
+        name="休假通知周五常规发送",
+        replace_existing=True
+    )
+    scheduler.add_job(
+        notify_holiday_confirmed_send_job,
+        trigger="cron",
+        hour=18,
+        minute=0,
+        id="notify_holiday_confirmed_send",
+        name="休假通知确认后发送日发送",
+        replace_existing=True
+    )
+    scheduler.add_job(
+        notify_holiday_push_admin_job,
+        trigger="interval",
+        days=28,
+        id="notify_holiday_push_admin",
+        name="休假通知每28天推送管理员未来四周安排",
         replace_existing=True
     )
 

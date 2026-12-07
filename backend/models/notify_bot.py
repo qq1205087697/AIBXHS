@@ -49,6 +49,23 @@ class NotifyNode(Base):
     overrides = Column(JSON, nullable=True)
     enabled = Column(Boolean, nullable=False, default=True)
     last_sent_cycle = Column(String(10), nullable=True, comment="上次已发送的周期（开始日期），防重发")
+    source = Column(String(10), nullable=True, comment="来源：manual 手动 / auto 大小周自动生成")
+    week_type = Column(String(10), nullable=True, comment="大小周类型：single 单休（周日）/ double 双休（周六日）")
+    send_time = Column(String(5), nullable=False, server_default="18:00", comment="发送时间点 HH:MM")
+    send_day = Column(String(10), nullable=True, comment="实际发送日期（空则默认开始日期前一天）")
+    need_confirm = Column(Boolean, nullable=False, server_default="0", comment="时段被修改后需管理员确认才发送")
+    confirmed = Column(Boolean, nullable=False, server_default="0", comment="管理员已确认")
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class NotifyWeekSuppress(Base):
+    """管理员手动删除的自动生成周末时段（按周记录），自动生成时跳过该周，避免删了又被补回"""
+    __tablename__ = "notify_node_suppress"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(100), nullable=False, comment="节点名称")
+    week_start = Column(String(10), nullable=False, comment="被抑制的周一日期 YYYY-MM-DD")
     created_at = Column(DateTime, server_default=func.now())
 
 

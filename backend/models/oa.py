@@ -2,7 +2,7 @@
 
 包含：公告通知、请假申请、耗材领用登记 三张表，均按租户隔离。
 """
-from sqlalchemy import Column, String, Text, Integer, Date, DateTime
+from sqlalchemy import Column, String, Text, Integer, Date, DateTime, JSON
 from sqlalchemy.sql import func
 
 from models.base import BaseModel
@@ -37,6 +37,7 @@ class OaLeaveRequest(BaseModel):
     status = Column(String, default="待审批", comment="状态：待审批/已通过/已驳回")
     approver = Column(String, comment="审批人")
     approve_note = Column(Text, comment="审批备注")
+    attachments = Column(JSON, nullable=True, comment="附件（事假通知部门主管截图等）")
 
 
 class OaSupplyRecord(BaseModel):
@@ -51,6 +52,22 @@ class OaSupplyRecord(BaseModel):
     item_name = Column(String, comment="物品名称（纸巾/饮品/纸张/打印墨盒等）")
     quantity = Column(Integer, default=0, comment="领用数量")
     note = Column(Text, comment="用途/备注")
+
+
+class OaCompDay(BaseModel):
+    """OA调休日期表（员工休息日/放假节点上班自动累计调休天数）"""
+    __tablename__ = "oa_comp_days"
+    __table_args__ = {"comment": "OA调休日期表"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    user_id = Column(Integer, nullable=False, index=True, comment="用户ID")
+    username = Column(String(100), nullable=False, index=True, comment="用户账号")
+    nickname = Column(String(100), comment="用户姓名")
+    date = Column(String(10), nullable=False, index=True, comment="上班日期 YYYY-MM-DD（该日为休息日/放假节点）")
+    days = Column(Float, nullable=False, default=1, comment="获得调休天数（默认1）")
+    source = Column(String(20), default="考勤", comment="来源：考勤/手动调整")
+    note = Column(String(200), comment="备注")
 
 
 class OaPhoneBinding(BaseModel):

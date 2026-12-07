@@ -262,10 +262,16 @@ def get_attendance(month: str, user_id: Optional[int] = None, db: Session = Depe
 
 @router.post("/attendance")
 def save_attendance(payload: AttendanceIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    from routers.leave_extra import sync_comp_on_attendance
+
+    u = db.query(User).filter(User.id == payload.user_id).first()
+    username = u.username if u else ""
     if payload.status == "清除":
         db.query(PerfAttendance).filter(
             PerfAttendance.user_id == payload.user_id, PerfAttendance.date == payload.date,
             PerfAttendance.deleted_at.is_(None)).delete()
+        # 清除考勤同时撤销该日调休
+        sync_comp_on_attendance(db, payload.user_id, username, payload.date, "清除")
         db.commit()
         return {"success": True, "message": "已清除该日考勤记录"}
     if payload.status not in ("正常", "异常"):
@@ -277,10 +283,12 @@ def save_attendance(payload: AttendanceIn, db: Session = Depends(get_db), curren
         rec.status = payload.status
         rec.remark = payload.remark
     else:
-        u = db.query(User).filter(User.id == payload.user_id).first()
         rec = PerfAttendance(user_id=payload.user_id, date=payload.date, status=payload.status,
-                             remark=payload.remark, username=(u.username if u else ""))
+                             remark=payload.remark, username=username)
         db.add(rec)
+    db.commit()
+    # 调休联动：休息日/放假节点上班（正常）+1 天调休，否则撤销该日考勤产生的调休
+    sync_comp_on_attendance(db, payload.user_id, username, payload.date, payload.status)
     db.commit()
     return {"success": True, "message": f"已记录 {payload.date} 考勤：{payload.status}"}
 

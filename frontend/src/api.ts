@@ -772,11 +772,12 @@ export const notifyApi = {
   updateTemplate: (id: number, data: { name: string; content: string }) => apiClient.put(`/notify-bots/templates/${id}`, data),
   deleteTemplate: (id: number) => apiClient.delete(`/notify-bots/templates/${id}`),
   listNodes: () => apiClient.get("/notify-bots/nodes"),
-  createNode: (data: { name: string; start_date: string; end_date: string; template_id?: number | null; overrides?: Record<string, string>; enabled?: boolean }) =>
+  createNode: (data: { name: string; start_date: string; end_date: string; template_id?: number | null; overrides?: Record<string, string>; enabled?: boolean; send_day?: string | null; send_time?: string }) =>
     apiClient.post("/notify-bots/nodes", data),
-  updateNode: (id: number, data: { name: string; start_date: string; end_date: string; template_id?: number | null; overrides?: Record<string, string>; enabled?: boolean }) =>
+  updateNode: (id: number, data: { name: string; start_date: string; end_date: string; template_id?: number | null; overrides?: Record<string, string>; enabled?: boolean; send_day?: string | null; send_time?: string }) =>
     apiClient.put(`/notify-bots/nodes/${id}`, data),
   deleteNode: (id: number) => apiClient.delete(`/notify-bots/nodes/${id}`),
+  confirmNode: (id: number) => apiClient.post(`/notify-bots/nodes/${id}/confirm`),
   preview: () => apiClient.get("/notify-bots/preview"),
   sendNodeNow: (id: number) => apiClient.post(`/notify-bots/nodes/${id}/send`),
   customSend: (data: { bot_ids: number[]; title?: string; content: string; content_type?: "text" | "html"; at_all?: Record<string, boolean> }) => apiClient.post("/notify-bots/custom-send", data),
@@ -859,6 +860,15 @@ export const oaApi = {
     apiClient.post("/oa/leave-ext", data),
   getLeaveQuota: () => apiClient.get("/oa/leave-quota"),
   setLeaveQuota: (data: { username: string; annual_days: number }) => apiClient.post("/oa/leave-quota", data),
+  // 请假扩展：事假附件 / 主管代请
+  saveLeaveAttachments: (data: { leave_id: number; attachments: string[] }) =>
+    apiClient.post("/oa-extra/leave/attachments", data),
+  leaveAttachmentsMap: (ids: number[]) =>
+    apiClient.get("/oa-extra/leave/attachments-map", { params: { ids: ids.join(",") } }),
+  proxyCreateLeave: (data: { items: { username: string; nickname?: string; leave_type?: string; reason?: string; start_at: string; end_at: string }[] }) =>
+    apiClient.post("/oa-extra/leave/proxy", data),
+  // 调休日期（休息日/放假节点上班自动累计，与年假额度对应展示）
+  compDays: (username?: string) => apiClient.get("/oa-extra/leave/comp-days", { params: username ? { username } : {} }),
   // 加班
   listOvertimes: (scope: "mine" | "all" = "mine") =>
     apiClient.get("/oa/overtimes", { params: { scope } }),
@@ -2366,6 +2376,808 @@ export const aiCreationApi = {
       "/ai-creation/generate-video-prompts",
       { product_profile, concepts },
       { timeout: 300000 },
+    ),
+};
+
+export const tagsApi = {
+  list: (params?: {
+    asin?: string;
+    account?: string;
+    tag_type?: string;
+    keyword?: string;
+    page?: number;
+    page_size?: number;
+  }) => apiClient.get("/tags", { params }),
+  // 行级作用域：account 指定店铺行（汇总行会展开到其共享库存子行）；空串=该 ASIN 全部店铺
+  setForceReplenish: (asin: string, reason: string, sku?: string, account?: string) =>
+    apiClient.post("/tags/force-replenish", {
+      asin,
+      reason,
+      sku: sku || "",
+      account: account || "",
+    }),
+  clearForceReplenish: (asin: string, account?: string) =>
+    apiClient.delete(`/tags/force-replenish/${encodeURIComponent(asin)}`, {
+      params: { account: account || "" },
+    }),
+  setHoliday: (asin: string, holidayValue: string, sku?: string, account?: string) =>
+    apiClient.post("/tags/holiday", {
+      asin,
+      holiday_value: holidayValue,
+      sku: sku || "",
+      account: account || "",
+    }),
+  unlockHoliday: (
+    asin: string,
+    holidayValue: string,
+    clear?: boolean,
+    account?: string,
+  ) =>
+    apiClient.post("/tags/holiday/unlock", {
+      asin,
+      holiday_value: holidayValue,
+      clear: !!clear,
+      account: account || "",
+    }),
+  runAutoTagging: () => apiClient.post("/tags/auto-tagging/run"),
+  previewMatch: (asin?: string, keywords?: string[]) =>
+    apiClient.post("/tags/preview", { asin, keywords }),
+  listLexicon: (params?: {
+    holiday_name?: string;
+    page?: number;
+    page_size?: number;
+  }) => apiClient.get("/tags/lexicon", { params }),
+  addLexicon: (body: {
+    holiday_name: string;
+    keyword: string;
+    match_type?: string;
+    window_start?: string | null;
+    window_end?: string | null;
+  }) => apiClient.post("/tags/lexicon", body),
+  // US-4 AC2：修改词库条目（只传需要改的字段；未传字段保持原值）
+  updateLexicon: (
+    entryId: number,
+    body: {
+      holiday_name?: string;
+      keyword?: string;
+      match_type?: string;
+      site?: string;
+      window_start?: string | null;
+      window_end?: string | null;
+      status?: number;
+      remark?: string;
+    },
+  ) => apiClient.put(`/tags/lexicon/${entryId}`, body),
+  deleteLexicon: (entryId: number) =>
+    apiClient.delete(`/tags/lexicon/${entryId}`),
+  listAudit: (params?: {
+    asin?: string;
+    source?: string;
+    tag_type?: string;
+    page?: number;
+    page_size?: number;
+  }) => apiClient.get("/tags/audit", { params }),
+  getStartopStatus: () => apiClient.get("/tags/startop/status"),
+  pullStartop: (beginDate?: string, endDate?: string) =>
+    apiClient.post("/tags/startop/pull", {
+      begin_date: beginDate,
+      end_date: endDate,
+    }),
+  // F10 兜底通道：上传星拓定时报告导入词数据（幂等：文件哈希去重；仅 admin）
+  importStartopReport: (file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return apiClient.post("/tags/startop/report-import", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+  },
+  getFilterConfig: () => apiClient.get("/tags/filter-config"),
+  saveFilterConfig: (config: {
+    negative_margin_threshold: number;
+    tag_window_days: number;
+  }) => apiClient.post("/tags/filter-config", config),
+};
+
+export interface AIImageLayout {
+  /** 标识：preset:<内置id> 或 db:<素材id> */
+  key: string;
+  id: string | number;
+  name: string;
+  desc?: string;
+  /** horizontal / vertical / square */
+  ratio_tag?: string;
+  /** 给模型的分区描述（上传版式为空，改走版式图） */
+  structure?: string;
+  /** 缩略图分区数据（归一化坐标） */
+  zones?: { x: number; y: number; w: number; h: number; t: "img" | "txt" | "band" | "gap" }[];
+  /** 生成用参考图地址（官方模板 / 上传素材） */
+  image_url?: string;
+  /** 列表缩略图地址（<=480px，仅展示，避免 240 张原图拖死首屏） */
+  cover_url?: string;
+  source?: "preset" | "upload" | "official";
+  favorited?: boolean;
+  favorite?: boolean;
+  width?: number | null;
+  height?: number | null;
+}
+
+/** 任务子项里记录的版式快照 */
+
+export interface AIImageLayoutRef {
+  key?: string;
+  name?: string;
+  source?: string;
+  ratio_tag?: string;
+  structure?: string;
+  image_url?: string;
+}
+
+export interface AIImageResultItem {
+  type: string;
+  label: string;
+  seq: number;
+  status: "排队中" | "生成中" | "已完成" | "失败" | "已取消";
+  url: string | null;
+  error: string | null;
+  /* A+ 类型的目标尺寸 [宽, 高]（主图类型为 null） */
+  target_size?: number[] | null;
+  /* 本次提交对应的 ComfyUI 工作流 prompt_id（旧记录可能没有） */
+  prompt_id?: string;
+  /* 生图时实际提交的完整提示词（落库，ComfyUI /history 过期后仍可查看） */
+  final_prompt?: string | null;
+  /* 本地 PE 优化后的提示词（生成完成时落库；中转站无此项） */
+  enhanced_prompt?: string | null;
+  /* 中文对照（中转站：AI 设计时一并产出，仅供阅读） */
+  prompt_cn?: string | null;
+  /* 提示词是否为 AI 按产品定制（false = 模板回退） */
+  prompt_designed?: boolean;
+  /* AI 从参考图清点出的件数清单（如 "red-and-white fishing bobbers x2"） */
+  inventory?: string[] | null;
+  /* A+ 该张使用的版式（内置版式 preset:xxx / 上传版式 db:id） */
+  layout?: AIImageLayoutRef | null;
+  /* 品牌A+横幅的品牌名（保留大小写） */
+  brand_name?: string | null;
+}
+
+/** A+ 版式（官方推荐 / 我的 / 收藏） */
+
+export interface AIImageTask {
+  id: number;
+  title: string;
+  status: "排队中" | "生成中" | "已完成" | "部分完成" | "失败" | "已取消";
+  creator_name: string;
+  generation_types: string[];
+  aspect_ratio: string;
+  image_count: number;
+  product_info: string;
+  prompt: string;
+  product_code: string;
+  product_name: string;
+  images: string[];
+  result_images: AIImageResultItem[];
+  /* 与 result_images 按下标一一对应的 ComfyUI prompt_id（旧记录兜底用） */
+  comfy_prompt_ids?: string[];
+  /* v2 分组参数 + 品牌设置 */
+  aplus_type?: string | null;
+  /* v2 为类型数组；v2.1 起为 {类型: 张数} 对象，前端两种形态都要兼容 */
+  main_types?: string[] | Record<string, number>;
+  main_aspect_ratio?: string | null;
+  /** 生成通道：local=本地 Qwen Image 2.1 / relay=中转站 Nano Banana 2 */
+  provider?: "local" | "relay";
+  provider_label?: string;
+  brand_settings?: {
+    main_color?: string;
+    font_style?: string;
+    custom_text?: string;
+    country?: string;
+    language?: string;
+    platform?: string;
+    /** A+ 画面文字：no_text=不出现文字（默认）/ with_text=允许 AI 排版文案 */
+    text_mode?: string;
+    /** 品牌A+横幅的品牌名（保留大小写） */
+    brand_name?: string;
+  } | null;
+  cost_seconds: number | null;
+  error_message: string | null;
+  created_at: string;
+  /** 进行中任务的排队排位（已完成/失败为 null）：排队中到底在等什么 */
+  queue?: {
+    stage: "comfy" | "relay";
+    /** ComfyUI 队列前面还有几个任务 */
+    ahead?: number | null;
+    /** 本任务在 ComfyUI pending 中的排位（1 基） */
+    position?: number | null;
+    /** 同账号用户级队列里前面还有几单 */
+    user_ahead?: number;
+    comfy_running?: number | null;
+    comfy_pending?: number | null;
+    /** 后端拼好的中文说明，前端直接展示 */
+    hint: string;
+  } | null;
+}
+
+export interface AmazonSkuEntry {
+  pp_id: number;
+  store_id: number;
+  sku: string;
+  asin: string;
+  has_asin: boolean;
+  store_name: string;
+  site: string;
+  ziniao_account: string;
+  ziniao_start_name: string;
+}
+
+/** 统一上传用的平台 SKU 条目（Amazon 含 ASIN/紫鸟，Ozon 含凭证可用性标记） */
+
+export interface FinanceRecordItem {
+  id: number;
+  category: string;
+  flowType: "收入" | "支出";
+  recordDate: string;
+  amount: number;
+  description: string;
+  createdBy: string;
+  createdAt: string | null;
+}
+
+export interface GradePoolItem {
+  snapshot_id: number;
+  asin: string;
+  sku?: string;
+  msku?: string;
+  product_name?: string;
+  account?: string;
+  country?: string;
+  summary_flag?: string;
+  grade?: string | null;
+  monthly_sales?: number | null;
+  sales_source?: string | null;
+  prev_grade?: string | null;
+  computed_at?: string | null;
+}
+
+export interface GradePoolResult {
+  items: GradePoolItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  period?: string | null;
+  distribution: Record<string, number>;
+  /** 数据完整性提示（product_sales 覆盖率不足时后端下发） */
+  integrity_warning?: string | null;
+  grade_note?: string | null;
+}
+
+export interface GradeSummary {
+  period?: string | null;
+  distribution: Record<string, number>;
+  total: number;
+  fallback_ratio: number;
+  integrity_warning?: string | null;
+}
+
+export interface MediaPlan {
+  concept_title: string;
+  marketing_goal?: string;
+  story?: string;
+  character?: string;
+  environment?: string;
+  music?: string;
+  storyboard: MediaPlanShot[];
+  video_type?: string;
+  duration?: number;
+  ratio?: string;
+  language?: string;
+  generated_at?: string;
+}
+
+export interface MediaPlanShot {
+  timestamp: string;
+  shot_purpose?: string;
+  description?: string;
+  voiceover?: string;
+}
+
+export interface MediaPlatformItem {
+  pp_id: number;
+  store_id: number;
+  platform: string;
+  sku: string;
+  store_name: string;
+  site: string;
+  asin?: string;
+  offer_id?: string;
+  has_asin?: boolean;
+  has_credentials?: boolean;
+}
+
+export interface MediaRequestItem {
+  id: number;
+  no: number;
+  seq: string;
+  parent_id?: number | null;
+  product_id: number;
+  product_code: string;
+  product_name: string;
+  product_image?: string | null;
+  platform?: string | null;
+  platform_items: MediaPlatformItem[];
+  demand_types: string[];
+  demand_type?: string | null;
+  description?: string | null;
+  prompt?: string | null;
+  plan?: MediaPlan | null;
+  ref_images: string[];
+  ratio: string;
+  resolution: string;
+  duration: number;
+  video_type?: string | null;
+  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+  gen_options?: {
+    aplus_layout_ids?: string[];
+    aplus_image_count?: number;
+    aplus_text_mode?: string;
+  } | null;
+  stage: MediaStage;
+  gen_status?: string | null;
+  gen_task_id?: number | null;
+  gen_time?: string | null;
+  media_url?: string | null;
+  /** 成片类型：video=视频 / image=图片（已有素材提报时标记） */
+  media_type?: string | null;
+  /** 图片素材用途：主图 / 附图 / A+ */
+  media_style?: string | null;
+  hd_status?: string | null;
+  hd_task_id?: number | null;
+  hd_url?: string | null;
+  hd_time?: string | null;
+  bind_status?: string | null;
+  binding_request_id?: number | null;
+  upload_status?: string | null;
+  upload_time?: string | null;
+  upload_result?: Record<string, unknown> | null;
+  submitter_name?: string | null;
+  submit_time?: string | null;
+  reviewer_name?: string | null;
+  reviewer_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  logs?: MediaRequestLog[];
+}
+
+export interface MediaRequestLog {
+  id: number;
+  actor_name: string;
+  action: string;
+  note: string;
+  created_at: string;
+}
+
+/** 提报弹窗：跨产品的平台 SKU×店铺条目 */
+
+export type MediaStage =
+  | "待提交" | "待审核" | "待生成" | "已生成" | "待确认"
+  | "待高清" | "待绑定" | "待上传" | "已上传";
+
+/** 提报时选中的目标平台 SKU（后端落库的展示字段） */
+
+export interface OzonTaskStatusResult {
+  store_id: number;
+  task_id: number;
+  status?: string;
+  error_text?: string;
+  items?: { offer_id?: string; product_id?: number; status?: string; errors?: unknown[] }[];
+  error?: string;
+}
+
+/** ==================== 媒体创作中心 · 视频需求流转 ==================== */
+
+export interface OzonUploadResult {
+  store_id: number;
+  store_name: string;
+  task_id?: number;
+  offer_ids: string[];
+  ok: boolean;
+  error?: string;
+}
+
+/** Ozon 任务状态查询结果（每店铺一条） */
+
+export interface PlatformSkuEntry {
+  pp_id: number;
+  store_id: number;
+  platform: "amazon" | "ozon" | string;
+  sku: string;
+  store_name: string;
+  site: string;
+  // amazon 专属
+  asin?: string;
+  has_asin?: boolean;
+  ziniao_account?: string;
+  ziniao_start_name?: string;
+  // ozon 专属
+  has_offer_id?: boolean;
+  has_credentials?: boolean;
+  ozon_product_id?: string;
+}
+
+/** Ozon 上传结果（每个店铺一条） */
+
+export interface ProductSkuEntry {
+  pp_id: number;
+  store_id: number;
+  product_id: number;
+  platform: string;
+  sku: string;
+  asin: string;
+  store_name: string;
+  site: string;
+  usable: boolean;
+  unusable_reason?: string | null;
+}
+
+/** 提报弹窗：按产品分组（可展开选择具体店铺/SKU） */
+
+export interface ProductSkuGroup {
+  product_id: number;
+  product_code: string;
+  product_name: string;
+  product_image?: string | null;
+  entries: ProductSkuEntry[];
+}
+
+export const aiImageApi = {
+  /** 生成类型与比例选项（比例以 ComfyUI 实时能力为准） */
+  getOptions: () =>
+    apiClient.get<{
+      success?: boolean;
+      generation_types: Record<string, string>;
+      aspect_ratios: Record<string, string>;
+      aspect_ratios_all?: Record<string, string>;
+      /** size/desc 由服务端按 target_size 下发，前端不再写死尺寸与文案 */
+      aplus_types?: Record<
+        string,
+        { label: string; gen_ratio: string; target_size: number[]; size?: string; desc?: string }
+      >;
+      main_types?: Record<string, string>;
+      /** 主副图卡片说明（key 与 main_types 对应） */
+      main_type_descriptions?: Record<string, string>;
+      /** 场景图父项 + 两条子路径（不带人物 / 带人物） */
+      scene_group?: {
+        key: string;
+        label: string;
+        hint: string;
+        variants: { key: string; label: string; hint: string }[];
+      };
+      brand_options?: {
+        countries: string[];
+        languages: string[];
+        platforms: string[];
+        font_styles: string[];
+      };
+      /** 品牌默认值（与后端 DEFAULT_BRAND_SETTINGS 同源） */
+      brand_defaults?: { country?: string; language?: string; platform?: string };
+      max_ref_images?: number;
+      max_sheets_per_task?: number;
+      /** 可选生成模型（本地 / 中转站） */
+      providers?: { value: string; label: string; desc?: string; configured?: string }[];
+      h3_base_url?: string;
+    }>("/ai-image/options"),
+  /** 按 prompt_id 查 ComfyUI 执行历史（原始提示词 + PE 优化后提示词） */
+  getComfyHistory: (promptId: string) =>
+    apiClient.get<{
+      success?: boolean;
+      prompt_id: string;
+      found: boolean;
+      original_prompt: string;
+      enhanced_prompt: string;
+    }>(`/ai-image/comfy-history/${promptId}`),
+  /** 提交商品套图生成任务（后台生成，立即返回任务记录）
+   *  idempotencyKey：同一份表单复用同一个 key，重复点击/重试不会产生第二单 */
+  createTask: (
+    files: File[],
+    params: {
+      title: string;
+      generation_types?: string[];
+      aspect_ratio?: string;
+      image_count: number;
+      product_info: string;
+      prompt: string;
+      product_code?: string;
+      product_name?: string;
+      /* v2 分组参数 */
+      aplus_type?: string;
+      main_types?: string[] | Record<string, number>;
+      main_aspect_ratio?: string;
+      brand_settings?: Record<string, string>;
+      /** 生成通道：local=本地 Qwen Image 2.1 / relay=中转站 Nano Banana 2 */
+      provider?: "local" | "relay";
+      /** A+ 版式标识（preset:xxx / db:id），空=后端随机官方版式；品牌A+横幅忽略 */
+      layout_ids?: string[];
+      /** 品牌A+横幅必填的英文品牌名（保留大小写，2–20 字符） */
+      brand_name?: string;
+    },
+    idempotencyKey?: string,
+  ) => {
+    const formData = new FormData();
+    files.forEach((file) => formData.append("files", file));
+    formData.append("title", params.title);
+    formData.append("generation_types", JSON.stringify(params.generation_types || []));
+    formData.append("aspect_ratio", params.aspect_ratio || "1:1");
+    formData.append("image_count", String(params.image_count));
+    formData.append("product_info", params.product_info);
+    formData.append("prompt", params.prompt);
+    formData.append("product_code", params.product_code || "");
+    formData.append("product_name", params.product_name || "");
+    if (params.aplus_type) formData.append("aplus_type", params.aplus_type);
+    if (params.main_types && Object.keys(params.main_types).length > 0)
+      formData.append("main_types", JSON.stringify(params.main_types));
+    if (params.main_aspect_ratio)
+      formData.append("main_aspect_ratio", params.main_aspect_ratio);
+    if (params.brand_settings && Object.keys(params.brand_settings).length)
+      formData.append("brand_settings", JSON.stringify(params.brand_settings));
+    if (params.provider) formData.append("provider", params.provider);
+    formData.append("layout_ids", JSON.stringify(params.layout_ids || []));
+    if (params.brand_name) formData.append("brand_name", params.brand_name);
+    return apiClient.post<AIImageTask>("/ai-image/tasks", formData, {
+      headers: {
+        "Content-Type": "multipart/form-data",
+        ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+      },
+      timeout: 300000,
+    });
+  },
+  /** 套图生成任务列表（分页 + 关键词 + 状态 + 模式，状态/模式由服务端过滤保证分页自洽） */
+  listTasks: (page = 1, pageSize = 20, keyword = "", status = "", mode = "") =>
+    apiClient.get<{ items: AIImageTask[]; total: number }>("/ai-image/tasks", {
+      params: { page, page_size: pageSize, keyword, status, mode },
+    }),
+  /** 单任务详情（轮询单条用，避免整页重复传输；mode 用于校验任务属于当前页面） */
+  getTask: (taskId: number, mode = "") =>
+    apiClient.get<AIImageTask>(`/ai-image/tasks/${taskId}`, { params: { mode } }),
+  /** 取消排队中/生成中的任务 */
+  cancelTask: (taskId: number) =>
+    apiClient.post<{ success: boolean; message?: string }>(`/ai-image/tasks/${taskId}/cancel`),
+  /** 重试失败子项（indices 缺省=全部失败项） */
+  retryTask: (taskId: number, indices?: number[], mode = "") =>
+    apiClient.post<{ retried: number; failed: string[] }>(
+      `/ai-image/tasks/${taskId}/retry`,
+      indices && indices.length ? { indices } : {},
+      { params: { mode } },
+    ),
+  /** 打包下载全部已生成图片 */
+  downloadZip: (taskId: number, mode = "") =>
+    apiClient.get<Blob>(`/ai-image/tasks/${taskId}/download.zip`, {
+      params: { mode },
+      responseType: "blob",
+      timeout: 300000,
+    }),
+  /** 删除套图生成任务记录 */
+  deleteTask: (taskId: number) =>
+    apiClient.delete<{ success: boolean }>(`/ai-image/tasks/${taskId}`),
+
+  // ===== A+ 版式（选择排版 → 每种排版生成一张）=====
+  /** 版式库：官方推荐 / 我的 / 收藏 */
+  getLayouts: () =>
+    apiClient.get<{
+      presets: AIImageLayout[];
+      mine: AIImageLayout[];
+      favorites: AIImageLayout[];
+      counts?: { official?: number; structural?: number; mine?: number };
+      limit: number;
+      ratio_tags: { value: string; label: string }[];
+    }>("/ai-image/layouts"),
+  /** 上传自己的版式参考图 */
+  uploadLayout: (file: File, name = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("name", name);
+    return apiClient.post<AIImageLayout>("/ai-image/layouts/upload", fd, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    });
+  },
+  /** 收藏 / 取消收藏 */
+  favoriteLayout: (key: string, favorite: boolean) =>
+    apiClient.post<{ key: string; favorited: boolean }>("/ai-image/layouts/favorite", {
+      key,
+      favorite,
+    }),
+  /** 删除自己上传的版式 */
+  deleteLayout: (id: number) =>
+    apiClient.delete<{ ok: boolean }>(`/ai-image/layouts/${id}`),
+  /** 保存版式结构描述（分区文字约束，留空=只用参考图） */
+  saveLayoutStructure: (id: number, structure: string) =>
+    apiClient.put<{ id: number; structure: string }>(`/ai-image/layouts/${id}/structure`, {
+      structure,
+    }),
+  /** AI 读版式图生成结构描述草稿（不落库） */
+  suggestLayoutStructure: (id: number) =>
+    apiClient.post<{ id: number; structure: string; name?: string }>(
+      `/ai-image/layouts/${id}/structure/suggest`,
+      {},
+      { timeout: 120000 },
+    ),
+};
+
+// ==================== 产品月销量等级池 ====================
+
+export const financeApi = {
+  /** 查询财务流水（按板块/日期范围过滤） */
+  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
+    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
+  /** 登记一条财务流水 */
+  create: (data: {
+    category: string;
+    flow_type: string;
+    record_date: string;
+    amount: number;
+    description?: string;
+  }) =>
+    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
+  /** 删除财务流水（软删除） */
+  remove: (id: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
+};
+
+export const gradeApi = {
+  /** 等级池列表（可见性=库存页同口径；grade 逗号分隔多选） */
+  getPool: (params: {
+    keyword?: string;
+    grade?: string;
+    account?: string[];
+    country?: string[];
+    holiday_filter?: string;
+    sort_field?: string;
+    sort_order?: string;
+    page?: number;
+    page_size?: number;
+  }) => apiClient.get<GradePoolResult>("/grades/pool", { params }),
+  /** 六档统计 + 完整性提示 */
+  getSummary: (params: {
+    keyword?: string;
+    grade?: string;
+    account?: string[];
+    country?: string[];
+    holiday_filter?: string;
+  }) => apiClient.get<GradeSummary>("/grades/summary", { params }),
+  /** 手动重算（仅 admin，同步执行） */
+  recompute: (period?: string) =>
+    apiClient.post<{ ok: boolean; [k: string]: unknown }>("/grades/recompute", period ? { period } : undefined, { timeout: 180000 }),
+  /** 当前等级期与生成时间 */
+  getPeriod: () => apiClient.get<{ period: string | null; computed_at: string | null }>("/grades/period"),
+};
+
+export const groupPermissionsApi = {
+  // 群列表（含消息数、可见用户及权限）
+  getList: () => apiClient.get("/group-permissions/"),
+  // 获取指定群的可见用户及权限
+  getMembers: (groupId: number) =>
+    apiClient.get(`/group-permissions/${groupId}/members`),
+  // 设置指定群的可见用户（全量覆盖）
+  setMembers: (groupId: number, data: { user_ids: number[] }) =>
+    apiClient.put(`/group-permissions/${groupId}/members`, data),
+};
+
+// ========== Tenants API ==========
+
+export const mediaRequestApi = {
+  /** 按阶段查询单据（顺带同步 AI 生成状态） */
+  list: (params: {
+    stage: MediaStage;
+    op?: string;
+    platform?: string;
+    keyword?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiClient.get<{
+      success: boolean;
+      data: { items: MediaRequestItem[]; total: number; counts: Record<string, number> };
+    }>("/media-requests", { params }),
+  /** 单据详情（含操作日志时间线） */
+  get: (id: number) =>
+    apiClient.get<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`),
+  /** 各阶段数量（「待绑定」数量由绑定审核接口单独提供） */
+  counts: () =>
+    apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
+  /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
+  listProductSkus: (params: { keyword?: string; platform?: string; page?: number; page_size?: number }) =>
+    apiClient.get<{ success: boolean; data: { items: ProductSkuGroup[]; total: number } }>(
+      "/media-requests/product-skus",
+      { params },
+    ),
+  /** 待生成页 A+ 参数：版式库（官方推荐 / 我的上传 / 收藏） */
+  getAplusLayouts: () =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        presets: AIImageLayout[];
+        mine: AIImageLayout[];
+        favorites: AIImageLayout[];
+        limit?: number;
+      };
+    }>("/media-requests/aplus-layouts"),
+  /** 运营提报（待提交页签）；待绑定/待上传页签可传 media_url+media_kind 直接上传已有素材（落待绑定） */
+  create: (data: {
+    product_id: number;
+    demand_types: string[];
+    description?: string;
+    prompt?: string;
+    ref_images?: string[];
+    platform_items: { pp_id: number; store_id: number }[];
+    media_url?: string;
+    media_kind?: 'video' | 'image';
+    /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
+    media_style?: string;
+  }) => apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>("/media-requests", data),
+  /** 待提交改需求描述/类型；待生成改提示词/参考图/参数 */
+  update: (
+    id: number,
+    data: {
+      description?: string;
+      demand_types?: string[];
+      prompt?: string;
+      ref_images?: string[];
+      ratio?: string;
+      resolution?: string;
+      duration?: number;
+      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+      gen_options?: {
+        aplus_layout_ids?: string[];
+        aplus_image_count?: number;
+        aplus_text_mode?: string;
+      };
+    },
+  ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
+  /** 待提交 → 待审核 */
+  submit: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/submit`),
+  /** 删除单据（软删，不可恢复）：待提交页签=「取消」，其余页签=「删除」，任意阶段可用 */
+  remove: (id: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}`),
+  /** 运营主管审核（通过时按需求类型拆单） */
+  review: (id: number, data: { passed: boolean; reason?: string }) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/review`, data),
+  /** 美工点击生成：提交真实 AI 视频任务 */
+  generate: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
+  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入已生成 */
+  generateImage: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate-image`),
+  /** 待生成页「AI 生成方案」：只生成 1 套方案并回填提示词（大模型耗时较长，单独放宽超时） */
+  generatePlan: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: { prompt: string; plan: MediaPlan } }>(
+      `/media-requests/${id}/generate-plan`,
+      undefined,
+      { timeout: 600000 },
+    ),
+  /** 美工审核成片 → 待确认 / 退回待生成 */
+  genReview: (id: number, data: { passed: boolean; reason?: string }) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
+  /** 运营二次审核 → 待高清 / 退回待生成 */
+  confirm: (id: number, data: { passed: boolean; reason?: string }) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
+  /** 待高清 → 提交超分任务（强制高清门禁，scale 1.0~4.0x），完成后自动进入待绑定 */
+  upscale: (id: number, scale?: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
+      `/media-requests/${id}/upscale`,
+      scale ? { scale } : undefined,
+    ),
+  /** 待绑定 → 提交绑定至产品申请（上传前门禁），审核通过后进入待上传 */
+  bind: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/bind`),
+  /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
+   * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
+   * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
+  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false) =>
+    apiClient.post<{ success: boolean; message: string; data?: Record<string, unknown>; item?: MediaRequestItem }>(
+      `/media-requests/${id}/upload`,
+      {
+        confirm_language_mismatch: confirmLanguageMismatch,
+        confirm_language_unknown: confirmLanguageUnknown,
+      },
     ),
 };
 

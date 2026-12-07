@@ -1,4 +1,4 @@
-﻿﻿from sqlalchemy import create_engine, text, event
+from sqlalchemy import create_engine, text, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import QueuePool
@@ -216,6 +216,9 @@ def init_db():
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
             _ensure_columns(conn, [
+                # OA请假表附件列（事假通知部门主管截图、主管代请凭证）
+                ("oa_leave_requests", "attachments",
+                 "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),
                 ("product_sales", "deleted_at",
                  "ALTER TABLE product_sales ADD COLUMN deleted_at DATETIME NULL"),
                 # 差评分析表新增部门板块分类字段
@@ -289,6 +292,34 @@ def init_db():
                 conn.commit()
             except Exception:
                 pass
+
+        # 休假通知日期节点：大小周自动生成 + 发送日/确认流程字段（2026-12）
+        with engine.connect() as conn:
+            for ddl in [
+                "ALTER TABLE notify_nodes ADD COLUMN source VARCHAR(10) NULL COMMENT '来源：manual 手动 / auto 大小周自动生成'",
+                "ALTER TABLE notify_nodes ADD COLUMN week_type VARCHAR(10) NULL COMMENT '大小周类型：single 单休（周日）/ double 双休（周六日）'",
+                "ALTER TABLE notify_nodes ADD COLUMN send_time VARCHAR(5) NULL DEFAULT '18:00' COMMENT '发送时间点 HH:MM'",
+                "ALTER TABLE notify_nodes ADD COLUMN send_day VARCHAR(10) NULL COMMENT '实际发送日期（空则默认开始日期前一天）'",
+                "ALTER TABLE notify_nodes ADD COLUMN need_confirm TINYINT NULL DEFAULT 0 COMMENT '时段被修改后需管理员确认才发送'",
+                "ALTER TABLE notify_nodes ADD COLUMN confirmed TINYINT NULL DEFAULT 0 COMMENT '管理员已确认'",
+            ]:
+                try:
+                    conn.execute(text(ddl))
+                except Exception:
+                    pass  # 列已存在则忽略
+            # 结构性防重复：先清理历史重复（同租户同名同开始日期保留 id 最小），再加唯一索引
+            try:
+                conn.execute(text(
+                    "DELETE n1 FROM notify_nodes n1 JOIN notify_nodes n2 "
+                    "ON n1.tenant_id = n2.tenant_id AND n1.name = n2.name AND n1.start_date = n2.start_date "
+                    "AND n1.id > n2.id"
+                ))
+                conn.execute(text(
+                    "ALTER TABLE notify_nodes ADD UNIQUE KEY uk_notify_node (tenant_id, name, start_date)"
+                ))
+            except Exception:
+                pass  # 索引已存在则忽略
+            conn.commit()
 
         # 汇报表新增飞书汇报风格字段
         with engine.connect() as conn:

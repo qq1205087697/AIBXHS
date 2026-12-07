@@ -6,7 +6,7 @@ import json
 import time as _time
 import logging
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import httpx
@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 
 from database.database import get_db
-from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
+from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog, NotifyWeekSuppress
 from dependencies import get_current_user, get_current_admin_user
 from models.user import User
 
@@ -50,6 +50,8 @@ class NodeIn(BaseModel):
     template_id: Optional[int] = None
     overrides: Optional[dict] = None
     enabled: bool = True
+    send_day: Optional[str] = None    # 实际发送日期（空则默认开始日期前一天）
+    send_time: Optional[str] = None   # 发送时间点 HH:MM（默认 18:00）
 
 
 class CustomSendIn(BaseModel):
@@ -81,15 +83,21 @@ _WEEK_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"
 
 
 def _fmt_range(start_s: str, end_s: str) -> str:
-    """时段转中文文本：11月28日（周六）到 11月29日（周日）；单日只显示一天"""
+    """时段转中文文本：
+    - 双休：11月28日（周六）到 11月29日（周日）
+    - 单休（仅周日休息）：12月5日（周六）上班，12月6日（周日）休息
+    - 其他单日只显示一天"""
     try:
         s = _as_date(start_s)
         e = _as_date(end_s)
         if not s or not e:
             return f"{start_s} ~ {end_s}"
         if s == e:
+            if s.weekday() == 6:  # 单休：周日休息，前一天周六上班
+                sat = s - timedelta(days=1)
+                return f"{sat.month}月{sat.day}日（{_WEEK_CN[sat.weekday()]}）上班，{s.month}月{s.day}日（{_WEEK_CN[s.weekday()]}）休息"
             return f"{s.month}月{s.day}日（{_WEEK_CN[s.weekday()]}）"
-        return f"{s.month}月{s.day}日（{_WEEK_CN[s.weekday()]}）到 {e.month}月{e.day}日（{_WEEK_CN[e.weekday()]}）"
+        return f"{s.month}月{s.day}日（{_WEEK_CN[s.weekday()]}）到 {e.month}月{e.day}日（{_WEEK_CN[e.weekday()]}）休息"
     except Exception:
         return f"{start_s} ~ {end_s}"
 
@@ -122,7 +130,8 @@ def _rolling_window_text(db: Session, tenant_id: int, name: str, from_start: str
     rows.sort(key=lambda r: _as_date(r.start_date))
     upcoming = [r for r in rows if _as_date(r.end_date) >= today_]
     if nth > 0:
-        picked = upcoming[nth - 1:nth] or (rows[-1:] if rows else [])
+        # nth 超出未来时段数量时返回空（不再回退到最后时段，避免"下周"重复显示"本周"内容）
+        picked = upcoming[nth - 1:nth]
         return _fmt_range(picked[0].start_date, picked[0].end_date) if picked else ""
     if from_start:
         fs = _as_date(from_start)
@@ -139,15 +148,30 @@ def _rolling_window_text(db: Session, tenant_id: int, name: str, from_start: str
 def _apply_time_window(db: Session, tenant_id: int, content: str, ref_date: str = "") -> str:
     """把内容中的【日期时段:节点名】/【日期时段:节点名@2027-02-10】/【日期时段:节点名#1】标记
     替换为自然中文日期文本（发送时计算，相对 ref_date 参照日期滚动），
-    并清除任何残留标记，保证最终文本不含特殊符号"""
+    并清除任何残留标记，保证最终文本不含特殊符号。
+    标记解析为空（如 #2 超出未来时段数量）时，若整行只剩标签文字且不含任何日期数字，
+    则整行隐藏（如「【下周周末安排】休息」），避免出现没有日期的孤立文案。"""
     if not content:
         return content
+    _EMPTY = "\x00"  # 空时段占位符
     def _rep(m):
-        return _rolling_window_text(db, tenant_id, m.group(1).strip(), (m.group(2) or "").strip(),
-                                    ref_date=ref_date, nth=int(m.group(3) or 0))
+        txt = _rolling_window_text(db, tenant_id, m.group(1).strip(), (m.group(2) or "").strip(),
+                                   ref_date=ref_date, nth=int(m.group(3) or 0))
+        return txt or _EMPTY
     out = re.sub(r"【日期时段[:：]([^】@#]+?)(?:@([\d-]{8,10})|#(\d+))?】", _rep, content)
     # 兜底：清除未识别的残留标记（如节点不存在），避免发送内容出现【日期时段:xx@xx】字样
     out = re.sub(r"【日期时段[:：][^】]*】", "", out)
+    # 空时段行处理：整行不含日期数字 → 删除整行；否则仅去掉占位符及行首残留标点
+    cleaned = []
+    for line in out.split("\n"):
+        if _EMPTY in line:
+            rest = line.replace(_EMPTY, "")
+            if not re.search(r"\d", rest):
+                continue  # 整行隐藏
+            line = re.sub(r"^[,，、;；\s]+", "", rest)
+        cleaned.append(line)
+    out = "\n".join(cleaned)
+    out = re.sub(r"\n{3,}", "\n\n", out)  # 收敛删除行后产生的连续空行
     return out
 
 
@@ -788,15 +812,175 @@ def delete_template(tpl_id: int, db: Session = Depends(get_db), current_user: Us
     return {"success": True}
 
 
+# ---------- 大小周自动时段计算 ----------
+
+def _week_monday(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def _node_week_type(n: NotifyNode) -> Optional[str]:
+    """按时段判断大小周类型：覆盖周六到周日 → double（双休），仅周日（或单日周六）→ single（单休）"""
+    s, e = _as_date(n.start_date), _as_date(n.end_date)
+    if not s or not e:
+        return None
+    if s.weekday() == 5 and e >= s + timedelta(days=1):
+        return "double"
+    if s.weekday() in (5, 6):
+        return "single"
+    return None
+
+
+def auto_generate_weekend_nodes(db: Session, tenant_id: int, name: str, weeks: int = 8) -> list:
+    """按大小周规则自动计算未来 N 周的周末时段节点。
+    锚点：该节点名最近一个周末时段（周六日双休 → double，仅周日 → single），
+    从当前周起单休/双休交替生成；已有人工/已发送时段的周跳过；未发送的旧自动时段先清理再重建；
+    管理员手动删除过的自动周次（抑制表）不再补回。
+    加分布式锁防止多进程/多请求并发执行造成重复数据。"""
+    from services.scheduler import acquire_distributed_lock, release_distributed_lock
+    lock_key = f"notify_weekend_gen_{tenant_id}_{name}"
+    if not acquire_distributed_lock(db, lock_key, timeout_minutes=2):
+        return []
+    try:
+        return _auto_generate_weekend_nodes_locked(db, tenant_id, name, weeks)
+    finally:
+        release_distributed_lock(db, lock_key)
+
+
+def _auto_generate_weekend_nodes_locked(db: Session, tenant_id: int, name: str, weeks: int = 8) -> list:
+    today = date.today()
+    this_monday = _week_monday(today)
+    rows = db.query(NotifyNode).filter(
+        NotifyNode.tenant_id == tenant_id, NotifyNode.name == name
+    ).all()
+    if not rows:
+        return []
+    rows.sort(key=lambda r: r.start_date)
+    # 清理历史并发产生的重复自动时段（同名同开始日期的 auto 节点只保留 id 最小的一条）
+    seen_start: dict = {}
+    for r in rows:
+        if r.source == "auto":
+            kept = seen_start.get(r.start_date)
+            if kept is not None:
+                db.delete(r)
+                continue
+            seen_start[r.start_date] = r
+    db.commit()
+    rows = db.query(NotifyNode).filter(
+        NotifyNode.tenant_id == tenant_id, NotifyNode.name == name
+    ).order_by(NotifyNode.start_date).all()
+    # 锚点：最近一个能判断类型的周末时段
+    anchor, anchor_type = None, None
+    for r in reversed(rows):
+        t = _node_week_type(r)
+        if t:
+            anchor, anchor_type = _week_monday(_as_date(r.start_date)), t
+            break
+    if not anchor:
+        return []  # 无周末时段锚点（如春节节点），不做大小周生成
+    tpl_id = rows[-1].template_id
+    # 管理员删除过的自动周次：不再自动补回
+    suppressed = {
+        s.week_start for s in db.query(NotifyWeekSuppress).filter(
+            NotifyWeekSuppress.tenant_id == tenant_id, NotifyWeekSuppress.name == name
+        ).all()
+    }
+    # 清理未来未发送的自动时段（重新生成）
+    for r in rows:
+        if (r.source == "auto" and _as_date(r.end_date) and _as_date(r.end_date) >= today
+                and (r.last_sent_cycle or "") != r.start_date):
+            db.delete(r)
+    occupied = []
+    for r in rows:
+        if (r.source == "auto" and _as_date(r.end_date) and _as_date(r.end_date) >= today
+                and (r.last_sent_cycle or "") != r.start_date):
+            continue  # 刚被清理的
+        s, e = _as_date(r.start_date), _as_date(r.end_date)
+        if s and e:
+            occupied.append((s, e))
+    created = []
+    for i in range(weeks):
+        monday = this_monday + timedelta(days=7 * i)
+        sat = monday + timedelta(days=5)
+        sun = monday + timedelta(days=6)
+        if sun < today:
+            continue  # 本周周末已过去
+        if monday.isoformat() in suppressed:
+            continue  # 管理员删过该周，不补回
+        offset = (monday - anchor).days // 7
+        if anchor_type == "double":
+            wt = "double" if offset % 2 == 0 else "single"
+        else:
+            wt = "single" if offset % 2 == 0 else "double"
+        s, e = (sat, sun) if wt == "double" else (sun, sun)
+        if any(not (e < os_ or s > oe) for os_, oe in occupied):
+            continue  # 该周已有时段，跳过（保留人工编辑）
+        n = NotifyNode(
+            tenant_id=tenant_id, name=name, start_date=s.isoformat(), end_date=e.isoformat(),
+            template_id=tpl_id, overrides={}, enabled=True,
+            source="auto", week_type=wt, send_time="18:00",
+        )
+        db.add(n)
+        created.append(n)
+    try:
+        db.commit()
+    except Exception as e:
+        # 唯一约束兜底：并发场景下另一进程已插入同时段时回滚，保证不产生重复数据
+        db.rollback()
+        logger.warning(f"大小周时段生成提交冲突（唯一约束保护）: {e}")
+    return created
+
+
+def _auto_recalc(db: Session, tenant_id: int):
+    """及时计算：对存在大小周规律（≥2 个周末时段锚点，或最新时段为自动生成）的节点组，
+    自动刷新未来八周周末时段，无需手动触发"""
+    try:
+        rows = db.query(NotifyNode).filter(NotifyNode.tenant_id == tenant_id).all()
+        groups: dict = {}
+        for r in rows:
+            groups.setdefault(r.name, []).append(r)
+        for name, lst in groups.items():
+            lst.sort(key=lambda r: r.start_date)
+            weekend_cnt = sum(1 for r in lst if _node_week_type(r))
+            # 排除春节等节假日组（无周末时段锚点 / 仅 1 个周末时段且非自动来源）
+            if weekend_cnt >= 2 or (lst and lst[-1].source == "auto" and _node_week_type(lst[-1])):
+                auto_generate_weekend_nodes(db, tenant_id, name)
+    except Exception as e:
+        logger.warning(f"大小周时段自动计算失败: {e}")
+        db.rollback()
+
+
+def _notify_admins(db: Session, tenant_id: int, title: str, content: str, link: str = "sub:notif-holiday"):
+    """站内通知推送给管理员（写 notifications 表，工作台可见并可跳转预发送内容）"""
+    from sqlalchemy import text as _text
+    try:
+        admins = db.execute(_text(
+            "SELECT id FROM users WHERE tenant_id = :tid "
+            "AND role IN ('admin', 'administrator') AND deleted_at IS NULL AND status = 'active'"
+        ), {"tid": tenant_id}).fetchall()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for (uid,) in admins:
+            db.execute(_text(
+                "INSERT INTO notifications (tenant_id, user_id, type, title, content, link, created_at, updated_at) "
+                "VALUES (:tid, :uid, 'warning', :title, :content, :link, :now, :now)"
+            ), {"tid": tenant_id, "uid": uid, "title": title, "content": content, "link": link, "now": now})
+        db.commit()
+    except Exception as e:
+        logger.warning(f"管理员站内通知推送失败: {e}")
+        db.rollback()
+
+
 # ---------- 日期节点 ----------
 
 @router.get("/nodes")
 def list_nodes(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    _auto_recalc(db, current_user.tenant_id)  # 及时计算：刷新已开启大小周的节点组未来八周时段
     rows = db.query(NotifyNode).filter(NotifyNode.tenant_id == current_user.tenant_id).order_by(NotifyNode.start_date).all()
     return {"success": True, "data": [
         {"id": r.id, "name": r.name, "start_date": r.start_date, "end_date": r.end_date,
          "template_id": r.template_id, "overrides": r.overrides or {}, "enabled": r.enabled,
-         "last_sent_cycle": r.last_sent_cycle} for r in rows
+         "last_sent_cycle": r.last_sent_cycle, "source": r.source, "week_type": r.week_type,
+         "send_day": r.send_day, "send_time": r.send_time or "18:00",
+         "need_confirm": bool(r.need_confirm), "confirmed": bool(r.confirmed)} for r in rows
     ]}
 
 
@@ -805,15 +989,23 @@ def create_node(payload: NodeIn, db: Session = Depends(get_db), current_user: Us
     try:
         date.fromisoformat(payload.start_date)
         date.fromisoformat(payload.end_date)
+        if payload.send_day:
+            date.fromisoformat(payload.send_day)
     except Exception:
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
     n = NotifyNode(
         tenant_id=current_user.tenant_id, name=payload.name.strip(),
         start_date=payload.start_date, end_date=payload.end_date,
         template_id=payload.template_id, overrides=payload.overrides or {}, enabled=payload.enabled,
+        source="manual", send_day=payload.send_day, send_time=payload.send_time or "18:00",
+        need_confirm=False, confirmed=False,  # 新增节点按常规周五 18:00 发送；仅修改日期才走确认流程
     )
     db.add(n)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(400, "该节点名称下已存在相同开始日期的时段，请勿重复添加")
     db.refresh(n)
     return {"success": True, "data": {"id": n.id}}
 
@@ -823,12 +1015,23 @@ def update_node(node_id: int, payload: NodeIn, db: Session = Depends(get_db), cu
     n = db.query(NotifyNode).filter(NotifyNode.id == node_id, NotifyNode.tenant_id == current_user.tenant_id).first()
     if not n:
         raise HTTPException(404, "节点不存在")
+    dates_changed = (n.start_date != payload.start_date or n.end_date != payload.end_date)
     n.name, n.start_date, n.end_date = payload.name.strip(), payload.start_date, payload.end_date
     n.template_id, n.overrides, n.enabled = payload.template_id, payload.overrides or {}, payload.enabled
-    # 日期变化后允许重新自动发送
-    if n.last_sent_cycle and n.last_sent_cycle != n.start_date:
-        n.last_sent_cycle = None
-    db.commit()
+    n.send_day, n.send_time = payload.send_day, payload.send_time or "18:00"
+    # 修改了放假时段 → 走确认流程：管理员确认后于发送日 18:00 自动发送
+    if dates_changed:
+        n.need_confirm, n.confirmed = True, False
+        if n.source == "auto":
+            n.source = "manual"  # 人工调整过的自动时段转为手动，避免被自动重算清理/重建
+        # 日期变化后允许重新自动发送
+        if n.last_sent_cycle and n.last_sent_cycle != n.start_date:
+            n.last_sent_cycle = None
+        db.commit()
+        _notify_admins(db, current_user.tenant_id, "放假时段已修改待确认",
+                       f"时段已修改为 {n.start_date} ~ {n.end_date}，请到「通知中心-放假通知」预发送内容中确认。")
+    else:
+        db.commit()
     return {"success": True}
 
 
@@ -837,25 +1040,56 @@ def delete_node(node_id: int, db: Session = Depends(get_db), current_user: User 
     n = db.query(NotifyNode).filter(NotifyNode.id == node_id, NotifyNode.tenant_id == current_user.tenant_id).first()
     if not n:
         raise HTTPException(404, "节点不存在")
+    # 删除自动生成的时段时记录被抑制的周次，避免自动重算把刚删的时段又补回来
+    if n.source == "auto":
+        sd = _as_date(n.start_date)
+        if sd:
+            ws = _week_monday(sd).isoformat()
+            exists = db.query(NotifyWeekSuppress).filter(
+                NotifyWeekSuppress.tenant_id == current_user.tenant_id,
+                NotifyWeekSuppress.name == n.name, NotifyWeekSuppress.week_start == ws,
+            ).first()
+            if not exists:
+                db.add(NotifyWeekSuppress(tenant_id=current_user.tenant_id, name=n.name, week_start=ws))
     db.delete(n)
     db.commit()
     return {"success": True}
 
 
-@router.get("/preview")
-def preview_upcoming(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """未来三次预发送：取未发送且未过期的前 3 个节点（已发送的不再显示），渲染各群实际将发送的内容"""
+@router.post("/nodes/{node_id}/confirm")
+def confirm_node(node_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    """管理员确认修改后的时段：确认后于发送日 18:00 自动发送"""
+    n = db.query(NotifyNode).filter(NotifyNode.id == node_id, NotifyNode.tenant_id == current_user.tenant_id).first()
+    if not n:
+        raise HTTPException(404, "节点不存在")
+    n.need_confirm, n.confirmed = True, True
+    db.commit()
+    return {"success": True, "message": "已确认，将在发送日 18:00 自动发送"}
+
+
+def _effective_send_day(n: NotifyNode) -> str:
+    """实际发送日：手动指定 send_day，否则开始日期前一天"""
+    if n.send_day:
+        return n.send_day
+    sd = _as_date(n.start_date)
+    return (sd - timedelta(days=1)).isoformat() if sd else n.start_date
+
+
+def _build_preview_rows(db: Session, tenant_id: int, limit: int = 4) -> list:
+    """未来四周预发送内容：未发送且未过期的前 N 个节点，含发送日/周几/发送时间/确认状态"""
     today = date.today().isoformat()
     rows = db.query(NotifyNode).filter(
-        NotifyNode.tenant_id == current_user.tenant_id, NotifyNode.enabled == True,  # noqa: E712
+        NotifyNode.tenant_id == tenant_id, NotifyNode.enabled == True,  # noqa: E712
         NotifyNode.end_date >= today,
         or_(NotifyNode.last_sent_cycle == None, NotifyNode.last_sent_cycle != NotifyNode.start_date),  # noqa: E711
-    ).order_by(NotifyNode.start_date).limit(3).all()
-    bots = db.query(NotifyBot).filter(NotifyBot.tenant_id == current_user.tenant_id, NotifyBot.enabled == True).all()  # noqa: E712
+    ).order_by(NotifyNode.start_date).limit(limit).all()
+    bots = db.query(NotifyBot).filter(NotifyBot.tenant_id == tenant_id, NotifyBot.enabled == True).all()  # noqa: E712
     out = []
     for n in rows:
-        sd = _as_date(n.start_date)
-        send_day = (sd - timedelta(days=1)).isoformat() if sd else n.start_date
+        send_day = _effective_send_day(n)
+        sdd = _as_date(send_day)
+        weekday = _WEEK_CN[sdd.weekday()] if sdd else ""
+        send_time = n.send_time or "18:00"
         per_bot = []
         for b in bots:
             c = node_content_for_bot(db, n, b.id)
@@ -864,10 +1098,21 @@ def preview_upcoming(db: Session = Depends(get_db), current_user: User = Depends
             per_bot.append({"bot_id": b.id, "bot_name": b.name, "content": c})
         out.append({
             "node_id": n.id, "name": n.name, "start_date": n.start_date, "end_date": n.end_date,
-            "send_day": send_day, "sent": n.last_sent_cycle == n.start_date,
+            "send_day": send_day, "weekday": weekday, "send_time": send_time,
+            "send_label": f"{send_day}（{weekday}）{send_time}",
+            "mode": "confirm" if n.need_confirm else "regular",
+            "need_confirm": bool(n.need_confirm), "confirmed": bool(n.confirmed),
+            "sent": n.last_sent_cycle == n.start_date,
             "per_bot": per_bot,
         })
-    return {"success": True, "data": out}
+    return out
+
+
+@router.get("/preview")
+def preview_upcoming(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """未来四周预发送：显示发送日（周几/几点），改动过的时段需管理员确认后才发送"""
+    _auto_recalc(db, current_user.tenant_id)  # 及时计算：刷新已开启大小周的节点组
+    return {"success": True, "data": _build_preview_rows(db, current_user.tenant_id, limit=4)}
 
 
 @router.post("/nodes/{node_id}/send")
@@ -930,28 +1175,100 @@ def list_logs(db: Session = Depends(get_db), current_user: User = Depends(get_cu
     ]}
 
 
-# ---------- 定时任务：日期前一天自动发送 ----------
+# ---------- 定时任务：周五 18:00 常规发送 / 确认后发送日 18:00 发送 / 每 28 天推送管理员 ----------
 
-def notify_holiday_auto_send_job():
-    """每天 09:00 检查：节点开始日期前一天 → 自动发送到所有启用的群机器人"""
+def _claim_node(db: Session, node_id: int, start_date: str) -> bool:
+    """原子抢占发送权（last_sent_cycle 仍为旧值时才置为目标值），
+    即使多个后端进程同时挂了调度器，也只有一个进程真正发送，避免重复推送"""
+    from sqlalchemy import update
+    claimed = db.execute(
+        update(NotifyNode)
+        .where(NotifyNode.id == node_id,
+               or_(NotifyNode.last_sent_cycle == None,  # noqa: E711
+                   NotifyNode.last_sent_cycle != start_date))
+        .values(last_sent_cycle=start_date)
+    ).rowcount
+    db.commit()
+    return bool(claimed)
+
+
+def _try_send_nodes(db: Session, nodes: list, trigger: str):
+    """逐个抢占并发送节点（发送失败回滚抢占标记，下个触发点还能重试）"""
+    for n in nodes:
+        if not _claim_node(db, n.id, n.start_date):
+            continue
+        try:
+            ok = send_node_to_all_bots(db, n, trigger=trigger)
+            logger.info(f"休假通知自动发送：{n.name} {n.start_date}~{n.end_date} → 成功 {ok} 个机器人")
+        except Exception as e:
+            n.last_sent_cycle = None
+            db.commit()
+            logger.error(f"休假通知自动发送失败（节点 {n.id} {n.name}）: {e}")
+
+
+def notify_holiday_friday_send_job():
+    """每周五 18:00：常规安排（未被修改、无需确认）的节点，向未来 7 天内开始的时段直接发送到群"""
     from database.database import SessionLocal
     db = SessionLocal()
     try:
-        today = date.today()
-        tomorrow = (today + timedelta(days=1)).isoformat()
+        today = date.today().isoformat()
+        horizon = (date.today() + timedelta(days=7)).isoformat()
         nodes = db.query(NotifyNode).filter(
             NotifyNode.enabled == True,  # noqa: E712
-            NotifyNode.start_date == tomorrow,
-        ).all()
-        for n in nodes:
-            if n.last_sent_cycle == n.start_date:
-                continue
-            ok = send_node_to_all_bots(db, n, trigger="auto")
-            n.last_sent_cycle = n.start_date
-            db.commit()
-            logger.info(f"休假通知自动发送：{n.name} → 成功 {ok} 个机器人")
+            NotifyNode.start_date >= today,
+            NotifyNode.start_date <= horizon,
+            or_(NotifyNode.need_confirm == None, NotifyNode.need_confirm == False),  # noqa: E711,E712
+        ).order_by(NotifyNode.start_date).all()
+        _try_send_nodes(db, nodes, trigger="auto")
     except Exception as e:
-        logger.error(f"休假通知自动发送任务失败: {e}")
+        logger.error(f"休假通知周五常规发送任务失败: {e}")
         db.rollback()
+    finally:
+        db.close()
+
+
+def notify_holiday_confirmed_send_job():
+    """每天 18:00：修改后已确认的节点，到达发送日（默认开始日期前一天）18:00 自动发送"""
+    from database.database import SessionLocal
+    db = SessionLocal()
+    try:
+        today = date.today().isoformat()
+        rows = db.query(NotifyNode).filter(
+            NotifyNode.enabled == True,  # noqa: E712
+            NotifyNode.need_confirm == True,  # noqa: E712
+            NotifyNode.confirmed == True,  # noqa: E712
+        ).all()
+        nodes = [n for n in rows if _effective_send_day(n) == today]
+        _try_send_nodes(db, nodes, trigger="auto")
+    except Exception as e:
+        logger.error(f"休假通知确认后发送任务失败: {e}")
+        db.rollback()
+    finally:
+        db.close()
+
+
+def notify_holiday_push_admin_job():
+    """每 28 天：把接下来四周要发送的内容推送给管理员（工作台展示，点击查看跳转预发送内容）"""
+    from database.database import SessionLocal
+    from sqlalchemy import text as _text
+    db = SessionLocal()
+    try:
+        tenant_ids = [t[0] for t in db.query(NotifyNode.tenant_id).distinct().all()]
+        for tid in tenant_ids:
+            try:
+                _auto_recalc(db, tid)
+                rows = _build_preview_rows(db, tid, limit=4)
+                if not rows:
+                    continue
+                lines = [f"{r['start_date']} ~ {r['end_date']} → {r['send_label']} 发送"
+                         + ("（待确认）" if r["need_confirm"] and not r["confirmed"] else "")
+                         for r in rows]
+                content = "接下来四周休假通知发送安排：\n" + "\n".join(lines) + "\n\n点击查看进入预发送内容。"
+                _notify_admins(db, tid, "休假通知未来四周发送安排", content)
+            except Exception as e:
+                logger.error(f"28 天推送管理员失败（租户 {tid}）: {e}")
+                db.rollback()
+    except Exception as e:
+        logger.error(f"休假通知推送管理员任务失败: {e}")
     finally:
         db.close()
