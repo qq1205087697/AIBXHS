@@ -901,6 +901,9 @@ export const oaApi = {
     apiClient.post("/oa-extra/leave/proxy", data),
   // 调休日期（休息日/放假节点上班自动累计，与年假额度对应展示）
   compDays: (username?: string) => apiClient.get("/oa-extra/leave/comp-days", { params: username ? { username } : {} }),
+  // 调休请假联动：审批通过扣调休、驳回/删除恢复
+  syncCompLeave: (data: { leave_id: number; status: string; days?: number }) =>
+    apiClient.post("/oa-extra/leave/comp-leave-sync", data),
   // 加班
   listOvertimes: (scope: "mine" | "all" = "mine") =>
     apiClient.get("/oa/overtimes", { params: { scope } }),

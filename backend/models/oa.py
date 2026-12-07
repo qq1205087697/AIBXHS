@@ -2,7 +2,7 @@
 
 包含：公告通知、请假申请、耗材领用登记 三张表，均按租户隔离。
 """
-from sqlalchemy import Column, String, Text, Integer, Date, DateTime, JSON
+from sqlalchemy import Column, String, Text, Integer, Date, DateTime, Float, JSON
 from sqlalchemy.sql import func
 
 from models.base import BaseModel

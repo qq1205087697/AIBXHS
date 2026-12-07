@@ -297,7 +297,12 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   ) => {
     let note = "";
     if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
-    if (kind === "leave") await oaApi.reviewLeave(id, { status, approve_note: note });
+    if (kind === "leave") {
+      await oaApi.reviewLeave(id, { status, approve_note: note });
+      // 调休请假联动：通过扣调休天数、驳回恢复（天数不传由后端按日期跨度估算）
+      const it = pendingLeaves.find((x) => x.id === id);
+      if (it?.leave_type === "调休") await oaApi.syncCompLeave({ leave_id: id, status }).catch(() => {});
+    }
     if (kind === "ot") await oaApi.reviewOvertime(id, { status, approve_note: note });
     if (kind === "rb") await oaApi.reviewReimbursement(id, { status, approve_note: note });
     if (kind === "hr") await oaApi.reviewHiringRequest(id, { status, approve_note: note });
@@ -4683,12 +4688,28 @@ function LeaveRequestModule() {
     }
   };
 
+  // 调休请假联动：通过扣调休、驳回/删除恢复（时长文本折算天数，8小时=1天）
+  const extDaysOf = (id: number): number | undefined => {
+    const s = extMap[id];
+    const m = s?.match(/([\d.]+)(小时|天)/);
+    if (!m) return undefined;
+    return m[2] === "小时" ? Number(m[1]) / 8 : Number(m[1]);
+  };
+  const syncComp = async (id: number, status: string, days?: number) => {
+    try {
+      await oaApi.syncCompLeave({ leave_id: id, status, days });
+      oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
+    } catch { /* 联动失败不影响审批 */ }
+  };
+
   const review = async (id: number, status: "已通过" | "已驳回") => {
     let note: string | undefined;
     if (status === "已驳回") {
       note = window.prompt("请输入驳回原因（可选）") || undefined;
     }
+    const r = rows.find((x: any) => x.id === id);
     await oaApi.reviewLeave(id, { status, approve_note: note });
+    if (r?.leave_type === "调休") await syncComp(id, status, extDaysOf(id));
     message.success(status === "已通过" ? "已通过该请假申请" : "已驳回该请假申请");
     load();
   };
@@ -4705,29 +4726,53 @@ function LeaveRequestModule() {
 
   const typeColor: Record<string, string> = { 事假: "blue", 病假: "red", 年假: "green", 调休: "cyan", 婚假: "purple", 产假: "magenta", 丧假: "gray", 其他: "default", 主管代请: "geekblue" };
 
+  // 额度统计芯片：左侧色条 + 大数字（等宽数字字体特性，避免跳动）
+  const statChip = (label: string, value: React.ReactNode, color: string, suffix = "天", extra?: React.ReactNode) => (
+    <div
+      style={{
+        display: "flex", alignItems: "baseline", gap: 7,
+        background: "linear-gradient(180deg, #ffffff 0%, #fbfcfe 100%)",
+        border: "1px solid #eef0f4", borderLeft: `3px solid ${color}`,
+        borderRadius: 10, padding: "9px 16px 9px 13px",
+        boxShadow: "0 1px 3px rgba(31,35,41,0.05)",
+      }}
+    >
+      <span style={{ fontSize: 12, color: "#8f959e", letterSpacing: "0.03em", whiteSpace: "nowrap" }}>{label}</span>
+      <span
+        style={{
+          fontSize: 24, fontWeight: 700, color, lineHeight: 1,
+          fontVariantNumeric: "tabular-nums", letterSpacing: "-0.02em",
+          fontFamily: '"Helvetica Neue", "DIN Alternate", Arial, sans-serif',
+        }}
+      >
+        {value}
+      </span>
+      <span style={{ fontSize: 12, color: "#a8adb5", whiteSpace: "nowrap" }}>{suffix}</span>
+      {extra}
+    </div>
+  );
+
   return (
     <Spin spinning={loading}>
-      {/* 飞书式额度概览 */}
-      <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <Space size={16}>
+      {/* 飞书式额度概览（统计芯片风格） */}
+      <div style={{ marginBottom: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "stretch" }}>
           {quota && (
             <>
-              <Text type="secondary">本年度年假：</Text>
-              <Text strong style={{ color: "#3370ff" }}>总额度 {quota.annual_days} 天</Text>
-              <Text type="secondary">已休 {quota.used_days} 天</Text>
-              <Text strong style={{ color: quota.remaining_days > 0 ? "#52c41a" : "#ff4d4f" }}>剩余 {quota.remaining_days} 天</Text>
-              {compDays != null && (
-                <>
-                  <Text type="secondary">　调休：</Text>
-                  <Text strong style={{ color: "#fa8c16" }}>{compDays} 天</Text>
-                  <Tooltip title="休息日/放假节点上班（考勤记录正常）每天自动累计 1 天调休">
-                    <Text type="secondary" style={{ fontSize: 12, cursor: "help" }}>(自动累计)</Text>
-                  </Tooltip>
-                </>
-              )}
+              {statChip("年假总额度", quota.annual_days, "#3370ff")}
+              {statChip("已休", quota.used_days, "#646a73")}
+              {statChip("年假剩余", quota.remaining_days, quota.remaining_days > 0 ? "#16a34a" : "#e5484d")}
             </>
           )}
-        </Space>
+          {compDays != null && (
+            <Tooltip title="休息日/放假节点上班（考勤记录正常）每天自动累计 1 天调休；调休请假审批通过后自动扣除">
+              <div style={{ cursor: "help" }}>
+                {statChip("调休余额", compDays, "#f59e0b", "天",
+                  <span style={{ fontSize: 11, color: "#c4c9d0", alignSelf: "center", marginLeft: 2 }}>ⓘ</span>)}
+              </div>
+            </Tooltip>
+          )}
+        </div>
         <Button type="primary" onClick={() => setOpen(true)}>申请请假</Button>
       </div>
       <Table
@@ -4766,7 +4811,7 @@ function LeaveRequestModule() {
                         <Button size="small" danger onClick={() => review(r.id, "已驳回")}>驳回</Button>
                       </Space>
                     ) : (
-                      <Button size="small" danger icon={<Trash2 size={13} />} onClick={async () => { await oaApi.deleteLeave(r.id); message.success("已删除"); load(); }} />
+                      <Button size="small" danger icon={<Trash2 size={13} />} onClick={async () => { await oaApi.deleteLeave(r.id); if (r.leave_type === "调休") await syncComp(r.id, "已删除", extDaysOf(r.id)); message.success("已删除"); load(); }} />
                     ),
                 },
               ]
@@ -5250,6 +5295,55 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
   }, [month, selUser]);
   useEffect(() => { if (panel === "att") loadAttendance(); }, [panel, loadAttendance]);
 
+  // 个人假期概况：年假 / 调休 / 迟到 / 请假（考勤绩效面板按选中人员展示）
+  const [attStat, setAttStat] = useState<{
+    annual: number | null; usedAnnual: number | null; comp: number | null;
+    late: number; abnormal: number; leaves: { type: string; count: number; days: number }[];
+  }>({ annual: null, usedAnnual: null, comp: null, late: 0, abnormal: 0, leaves: [] });
+  useEffect(() => {
+    if (panel !== "att" || !selUser) return;
+    const uname = selUser.username;
+    // 年假额度（尽量带 username 查询，接口仅支持本人时回退显示 —）
+    apiClient.get("/oa/leave-quota", { params: { username: uname } })
+      .then((r: any) => {
+        const d = r?.data?.data ?? r?.data;
+        if (d && typeof d === "object" && d.remaining_days != null) {
+          setAttStat((p) => ({ ...p, annual: d.remaining_days, usedAnnual: d.used_days }));
+        } else setAttStat((p) => ({ ...p, annual: null, usedAnnual: null }));
+      })
+      .catch(() => setAttStat((p) => ({ ...p, annual: null, usedAnnual: null })));
+    // 调休余额
+    oaApi.compDays(uname)
+      .then((r: any) => setAttStat((p) => ({ ...p, comp: r?.data?.data?.days ?? null })))
+      .catch(() => setAttStat((p) => ({ ...p, comp: null })));
+    // 当月请假记录
+    oaApi.listLeaves("all")
+      .then((r: any) => {
+        const rows: any[] = r?.data?.data || r?.data || [];
+        const mine = rows.filter((x) => x.username === uname && (x.start_date || "").startsWith(month));
+        const byType: Record<string, { count: number; days: number }> = {};
+        mine.forEach((x) => {
+          const t = byType[x.leave_type] || { count: 0, days: 0 };
+          t.count += 1;
+          const s = dayjs(x.start_date || month);
+          const e = dayjs(x.end_date || month);
+          t.days += Math.max(1, e.diff(s, "day") + 1);
+          byType[x.leave_type] = t;
+        });
+        setAttStat((p) => ({ ...p, leaves: Object.entries(byType).map(([type, v]) => ({ type, ...v })) }));
+      })
+      .catch(() => {});
+  }, [panel, selUser, month]);
+  // 迟到/异常从考勤记录统计（备注含「迟到」计迟到，异常状态计异常）
+  useEffect(() => {
+    let late = 0, abnormal = 0;
+    Object.values(attRecords).forEach((r) => {
+      if ((r.remark || "").includes("迟到")) late += 1;
+      if (r.status === "异常") abnormal += 1;
+    });
+    setAttStat((p) => ({ ...p, late, abnormal }));
+  }, [attRecords]);
+
   // 当月日历格子（周一开头）
   const calCells = useMemo(() => {
     const m = dayjs(month);
@@ -5276,6 +5370,42 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
           {isAdmin ? "点击日期录入考勤：" : ""}正常=绿色｜异常=红色｜未到日期/未记录=白色｜放假日期节点按正常显示绿色
         </Text>
       </Space>
+      {/* 个人假期概况：年假 / 调休 / 迟到 / 异常 / 请假 */}
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        {[
+          { label: "年假剩余", value: attStat.annual == null ? "—" : attStat.annual, color: "#3370ff", suffix: "天", tip: attStat.usedAnnual != null ? `已休 ${attStat.usedAnnual} 天` : undefined },
+          { label: "调休余额", value: attStat.comp == null ? "—" : attStat.comp, color: "#f59e0b", suffix: "天", tip: "休息日/放假节点上班自动累计" },
+          { label: "迟到", value: attStat.late, color: attStat.late > 0 ? "#e5484d" : "#646a73", suffix: "次", tip: "考勤备注含「迟到」" },
+          { label: "考勤异常", value: attStat.abnormal, color: attStat.abnormal > 0 ? "#e5484d" : "#646a73", suffix: "次", tip: "当月异常记录数" },
+          ...attStat.leaves.map((l) => ({
+            label: `请假·${l.type}`, value: l.count, color: "#16a34a", suffix: `次 / ${l.days}天`, tip: `${month} ${l.type}请假`,
+          })),
+        ].map((c, i) => (
+          <Tooltip key={i} title={c.tip}>
+            <div
+              style={{
+                display: "flex", alignItems: "baseline", gap: 7, cursor: "default",
+                background: "linear-gradient(180deg, #ffffff 0%, #fbfcfe 100%)",
+                border: "1px solid #eef0f4", borderLeft: `3px solid ${c.color}`,
+                borderRadius: 10, padding: "8px 14px 8px 11px",
+                boxShadow: "0 1px 3px rgba(31,35,41,0.05)",
+              }}
+            >
+              <span style={{ fontSize: 12, color: "#8f959e", letterSpacing: "0.03em", whiteSpace: "nowrap" }}>{c.label}</span>
+              <span
+                style={{
+                  fontSize: 20, fontWeight: 700, color: c.color, lineHeight: 1,
+                  fontVariantNumeric: "tabular-nums", letterSpacing: "-0.02em",
+                  fontFamily: '"Helvetica Neue", "DIN Alternate", Arial, sans-serif',
+                }}
+              >
+                {c.value}
+              </span>
+              <span style={{ fontSize: 11, color: "#a8adb5", whiteSpace: "nowrap" }}>{c.suffix}</span>
+            </div>
+          </Tooltip>
+        ))}
+      </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 6 }}>
         {["一", "二", "三", "四", "五", "六", "日"].map((w) => (
           <div key={w} style={{ textAlign: "center", fontSize: 12, color: "#8f959e", padding: "4px 0" }}>{w}</div>

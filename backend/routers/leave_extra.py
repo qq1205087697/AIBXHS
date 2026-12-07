@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database.database import get_db
-from dependencies import get_current_user
+from dependencies import get_current_user, get_current_admin_user
 from models.oa import OaLeaveRequest, OaCompDay
 from models.notify_bot import NotifyNode
 from models.user import User
@@ -103,6 +103,48 @@ def comp_days(username: Optional[str] = None, db: Session = Depends(get_db), use
         "days": total,
         "records": [{"date": r.date, "days": r.days, "source": r.source, "note": r.note} for r in rows],
     }}
+
+
+class CompLeaveSyncIn(BaseModel):
+    leave_id: int
+    status: str  # 已通过/已驳回/已删除
+    days: Optional[float] = None  # 扣除天数（小时按 8h=1天 由前端折算；不传按日期跨度估算）
+
+
+@router.post("/comp-leave-sync")
+def comp_leave_sync(data: CompLeaveSyncIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """调休请假联动：审批通过扣调休天数，驳回/删除恢复"""
+    leave = db.query(OaLeaveRequest).filter(OaLeaveRequest.id == data.leave_id).first()
+    if not leave or leave.leave_type != "调休":
+        return {"success": True, "data": {"changed": False}}
+    rec = db.query(OaCompDay).filter(
+        OaCompDay.source == "请假扣除",
+        OaCompDay.note == f"leave:{leave.id}",
+        OaCompDay.deleted_at.is_(None)).first()
+    if data.status == "已通过":
+        days = abs(data.days) if data.days is not None else max(1, (leave.end_date - leave.start_date).days + 1)
+        if rec:
+            rec.days = -days
+            rec.date = str(leave.start_date or "")
+            rec.note = f"leave:{leave.id}"
+        else:
+            u = db.query(User).filter(User.username == leave.username, User.deleted_at.is_(None)).first()
+            db.add(OaCompDay(
+                tenant_id=leave.tenant_id or 0,
+                user_id=(u.id if u else 0),
+                username=leave.username,
+                nickname=leave.nickname or leave.username,
+                date=str(leave.start_date or ""),
+                days=-days,
+                source="请假扣除",
+                note=f"leave:{leave.id}",
+            ))
+    else:
+        # 已驳回/已删除：撤销扣除记录
+        if rec:
+            db.delete(rec)
+    db.commit()
+    return {"success": True, "data": {"changed": True}}
 
 
 @router.post("/comp-days")
