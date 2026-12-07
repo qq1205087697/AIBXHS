@@ -161,9 +161,9 @@ def add_synthetic_performer_marker(content: bytes) -> bytes:
 
     幂等：已带标记时原样返回；结构异常时不阻塞交付，原样返回并记 warning。
     """
-    if _moov_udta_xtra_state(content):
-        return content
     try:
+        if _moov_udta_xtra_state(content):
+            return content
         n = len(content)
         top = list(_iter_mp4_children(content, 0, n))
         moov = next((b for b in top if b[3] == b"moov"), None)
@@ -200,6 +200,23 @@ def add_synthetic_performer_marker(content: bytes) -> bytes:
     except Exception:
         logger.warning("[视频标记] Xtra 标记写入异常，使用原片交付", exc_info=True)
         return content
+
+
+def _safe_mark(content: bytes) -> bytes:
+    """写入合成内容标记的兜底封装：打标失败绝不能丢弃已完成的裁剪/转码成片"""
+    try:
+        return add_synthetic_performer_marker(content)
+    except Exception:
+        logger.warning("[视频标记] 标记写入异常，交付未打标成片", exc_info=True)
+        return content
+
+
+def has_synthetic_marker(content: bytes) -> bool:
+    """判断成片是否已带合成内容标记（供调用方上传前校验）"""
+    try:
+        return _moov_udta_xtra_state(content)
+    except Exception:
+        return False
 
 
 def strict_crop_size(w: int, h: int, ratio: str) -> Optional[Tuple[int, int, int, int]]:
@@ -285,8 +302,12 @@ def normalize_video_aspect(content: bytes, ratio: str = "") -> Optional[bytes]:
                 return None
             with open(dst, "rb") as f:
                 out = f.read()
-            logger.info(f"[视频比例] 比例校正: {w}x{h} → {tw}x{th}（{target_ratio}），音频统一 {TARGET_AUDIO_SAMPLE_RATE} Hz")
-            return add_synthetic_performer_marker(out)
+            verified = probe_video_size(dst, ffmpeg) or (tw, th)
+            logger.info(
+                f"[视频比例] 比例校正: {w}x{h} → {tw}x{th}（{target_ratio}），"
+                f"音频统一 {TARGET_AUDIO_SAMPLE_RATE} Hz，输出验证 {verified[0]}x{verified[1]}"
+            )
+            return _safe_mark(out)
 
         # 兜底：无需裁剪时，先看音频采样率是否需要重封装
         sample_rate = probe_audio_sample_rate(src, ffmpeg)
@@ -307,12 +328,10 @@ def normalize_video_aspect(content: bytes, ratio: str = "") -> Optional[bytes]:
             with open(dst, "rb") as f:
                 out = f.read()
             logger.info(f"[视频比例] 音频采样率校正: {sample_rate} Hz → {TARGET_AUDIO_SAMPLE_RATE} Hz（视频流原样拷贝）")
-            return add_synthetic_performer_marker(out)
+            return _safe_mark(out)
 
         # 音频无需处理：仅补写合成内容标记（纯字节操作，已带标记则无需任何处理）
-        if _moov_udta_xtra_state(content):
-            return None
-        marked = add_synthetic_performer_marker(content)
+        marked = _safe_mark(content)
         if marked is not content:
             logger.info("[视频比例] 无需裁剪/转码，直接写入合成内容标记")
             return marked
