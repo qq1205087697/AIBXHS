@@ -259,12 +259,16 @@ async def startup_event():
         logger.error(f"媒体检测批次恢复失败: {e}")
 
     try:
-        from services.upscale_service import resume_pending_tasks as resume_upscale_tasks
+        from services.upscale_service import (
+            resume_pending_tasks as resume_upscale_tasks,
+            start_worker_scanner as start_upscale_scanner,
+        )
         resumed_upscale = resume_upscale_tasks()
         if resumed_upscale is None:
             logger.error("超分未完成任务恢复已跳过（H3_BASE_URL 未配置）")
         else:
             logger.info(f"超分未完成任务已恢复监听（{resumed_upscale} 条）")
+        start_upscale_scanner()
     except Exception as e:
         logger.error(f"超分任务恢复失败: {e}")
 

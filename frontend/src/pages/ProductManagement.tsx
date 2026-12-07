@@ -3452,10 +3452,10 @@ const productAttributeLabelMap: Record<string, string> = {
             </Form.Item>
           </div>
           <Form.Item name="images" label="产品图片">
-            <ImagesUpload placeholder="上传产品图片" maxCount={0} customName={form.getFieldValue('product_code') || undefined} />
+            <ImagesUpload placeholder="上传产品图片" maxCount={0} canDelete={hasPermission('media:delete')} customName={form.getFieldValue('product_code') || undefined} />
           </Form.Item>
           <Form.Item name="videos" label="产品视频">
-            <VideosUpload placeholder="上传产品视频" />
+            <VideosUpload placeholder="上传产品视频" canDelete={hasPermission('media:delete')} />
           </Form.Item>
           <Divider orientation="left" plain>尺寸/重量</Divider>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 12 }}>
@@ -3701,6 +3701,7 @@ const productAttributeLabelMap: Record<string, string> = {
             <ImagesUpload
               placeholder="上传商品图片"
               maxCount={9}
+              canDelete={hasPermission('media:delete')}
               customName={(file, index) => {
                 const productCode = detailModalProduct?.product_code || 'unknown'
                 const platform = ppForm.getFieldValue('platform') || 'unknown'
@@ -4200,13 +4201,13 @@ const productAttributeLabelMap: Record<string, string> = {
                       </Form.Item>
                     </div>
                     <Form.Item name="images" label="产品图片">
-                      <ImagesUpload placeholder="上传产品图片" maxCount={0} customName={form.getFieldValue('product_code') || undefined} />
+                      <ImagesUpload placeholder="上传产品图片" maxCount={0} canDelete={hasPermission('media:delete')} customName={form.getFieldValue('product_code') || undefined} />
                     </Form.Item>
                     <Form.Item name="videos" label="产品视频">
-                      <VideosUpload placeholder="上传产品视频" />
+                      <VideosUpload placeholder="上传产品视频" canDelete={hasPermission('media:delete')} />
                     </Form.Item>
                     <Form.Item name="aplus_images" label="A+ 图片">
-                      <ImagesUpload placeholder="上传 A+ 图片" maxCount={9} customName={form.getFieldValue('product_code') || undefined} />
+                      <ImagesUpload placeholder="上传 A+ 图片" maxCount={9} canDelete={hasPermission('media:delete')} customName={form.getFieldValue('product_code') || undefined} />
                     </Form.Item>
                     <Divider orientation="left" plain>尺寸/重量</Divider>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 12 }}>
