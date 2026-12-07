@@ -1620,16 +1620,20 @@ def _check_forbidden_terms(text: str, forbidden_list: list) -> list:
     return hits
 
 
-def _get_library_forbidden_words(db: Session, site_group: str, position_label: str) -> list:
-    """从违禁词库读取当前站点区域+适用位置匹配的生效词条
+def _get_library_forbidden_words(db: Session, tenant_id: int, site_group: str, position_label: str) -> list:
+    """从违禁词库读取当前租户+站点区域+适用位置匹配的生效词条
 
-    筛选条件：未删除、状态为生效中(active)、生效时间已到、失效时间未过；
+    筛选条件：本租户、未删除、状态为生效中(active)、生效时间已到、失效时间未过；
     站点/位置存库为逗号分隔字符串，取回后在Python侧按精确项匹配。
     """
     now = datetime.now()
     rows = (
         db.query(ForbiddenWord)
-        .filter(ForbiddenWord.is_deleted == 0, ForbiddenWord.status == "active")
+        .filter(
+            ForbiddenWord.tenant_id == tenant_id,
+            ForbiddenWord.is_deleted == 0,
+            ForbiddenWord.status == "active",
+        )
         .all()
     )
     matched = []
@@ -1810,7 +1814,7 @@ async def ai_write_content(
     position_label = field_position_label_map.get(field_type, "")
     if site_group and position_label:
         try:
-            library_forbidden_words = _get_library_forbidden_words(db, site_group, position_label)
+            library_forbidden_words = _get_library_forbidden_words(db, current_user.tenant_id, site_group, position_label)
         except Exception as e:
             logger.warning(f"违禁词库读取失败: {e} (item_id={item_id}, site={site_group}, position={position_label})")
     library_forbidden_block = _build_library_forbidden_block(library_forbidden_words)

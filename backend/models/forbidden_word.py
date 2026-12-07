@@ -9,6 +9,7 @@ class ForbiddenWord(Base):
     __tablename__ = "amazon_listing_forbidden_word"
 
     id = Column(Integer, primary_key=True, index=True, comment="词条ID")
+    tenant_id = Column(Integer, comment="租户ID")
     main_word = Column(String(255), nullable=False, comment="主词")
     applicable_sites = Column(String(200), comment="适用站点（逗号分隔：英国/北美/欧洲）")
     applicable_positions = Column(String(200), comment="适用 Listing 位置（逗号分隔）")

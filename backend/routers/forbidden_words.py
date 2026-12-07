@@ -77,11 +77,14 @@ async def list_forbidden_words(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """违禁词条列表（软删除过滤，按更新时间倒序）
+    """违禁词条列表（租户隔离+软删除过滤，按更新时间倒序）
 
-    可见范围：管理员可见所有创建人的词条，其他用户仅可见自己创建的词条。
+    可见范围：仅本租户词条；管理员可见租户内所有创建人的词条，其他用户仅可见自己创建的词条。
     """
-    query = db.query(ForbiddenWord).filter(ForbiddenWord.is_deleted == 0)
+    query = db.query(ForbiddenWord).filter(
+        ForbiddenWord.tenant_id == current_user.tenant_id,
+        ForbiddenWord.is_deleted == 0,
+    )
     if not _is_admin(db, current_user):
         query = query.filter(ForbiddenWord.created_by == current_user.username)
     rows = query.order_by(ForbiddenWord.updated_at.desc(), ForbiddenWord.id.desc()).all()
@@ -99,6 +102,7 @@ async def create_forbidden_word(
     if not word:
         return {"success": False, "message": "主词不能为空"}
     row = ForbiddenWord(
+        tenant_id=current_user.tenant_id,
         main_word=word[:255],
         applicable_sites=",".join(payload.applicable_sites)[:200],
         applicable_positions=",".join(payload.applicable_positions)[:200],
@@ -126,7 +130,11 @@ async def update_forbidden_word(
     """编辑词条（全量更新可编辑字段）"""
     row = (
         db.query(ForbiddenWord)
-        .filter(ForbiddenWord.id == word_id, ForbiddenWord.is_deleted == 0)
+        .filter(
+            ForbiddenWord.id == word_id,
+            ForbiddenWord.tenant_id == current_user.tenant_id,
+            ForbiddenWord.is_deleted == 0,
+        )
         .first()
     )
     if not row:
@@ -166,7 +174,11 @@ async def update_forbidden_word_status(
         return {"success": False, "message": "状态不合法"}
     row = (
         db.query(ForbiddenWord)
-        .filter(ForbiddenWord.id == word_id, ForbiddenWord.is_deleted == 0)
+        .filter(
+            ForbiddenWord.id == word_id,
+            ForbiddenWord.tenant_id == current_user.tenant_id,
+            ForbiddenWord.is_deleted == 0,
+        )
         .first()
     )
     if not row:
@@ -189,7 +201,11 @@ async def delete_forbidden_word(
     """软删除词条"""
     row = (
         db.query(ForbiddenWord)
-        .filter(ForbiddenWord.id == word_id, ForbiddenWord.is_deleted == 0)
+        .filter(
+            ForbiddenWord.id == word_id,
+            ForbiddenWord.tenant_id == current_user.tenant_id,
+            ForbiddenWord.is_deleted == 0,
+        )
         .first()
     )
     if not row:
