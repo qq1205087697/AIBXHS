@@ -23,6 +23,7 @@ import {
   type LanguageMismatchInfo,
   type LanguageUnknownInfo,
 } from '../utils/languageMismatch'
+import { strictDims } from '../utils/videoAspect'
 
 /**
  * 媒体任务中心
@@ -97,12 +98,20 @@ const HD_H3_SIZE: Record<string, [number, number]> = {
 }
 const hdSourceRes = (ratio?: string | null, resolution?: string | null): { w: number; h: number } => {
   const base = HD_H3_SIZE[resolution || '0.5'] || HD_H3_SIZE['0.5']
-  if (!ratio || ratio === '16:9') return { w: base[0], h: base[1] }
-  if (ratio === '9:16') return { w: base[1], h: base[0] }
-  const rv = ratio === '1:1' ? 1 : ratio === '3:4' ? 3 / 4 : 9 / 16
-  const h = Math.max(32, Math.round(Math.sqrt((base[0] * base[1]) / rv) / 32) * 32)
-  const w = Math.max(32, Math.round((base[0] * base[1]) / h / 32) * 32)
-  return { w, h }
+  const r = ratio || '16:9'
+  let res: { w: number; h: number }
+  if (r === '16:9') {
+    res = { w: base[0], h: base[1] }
+  } else if (r === '9:16') {
+    res = { w: base[1], h: base[0] }
+  } else {
+    const rv = r === '1:1' ? 1 : r === '3:4' ? 3 / 4 : 9 / 16
+    const h = Math.max(32, Math.round(Math.sqrt((base[0] * base[1]) / rv) / 32) * 32)
+    const w = Math.max(32, Math.round((base[0] * base[1]) / h / 32) * 32)
+    res = { w, h }
+  }
+  // 成片上传前已按严格比例裁剪，展示与超分提交统一使用裁剪后的尺寸
+  return strictDims(res.w, res.h, r)
 }
 const hdFormatMp = (w: number, h: number) => `${((w * h) / 1000000).toFixed(1)}MP`
 // 耗时估算（分钟，实测拟合）：耗时 ≈ 4.05 × 输出MP × 时长秒/5

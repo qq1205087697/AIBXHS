@@ -6,6 +6,7 @@
 import io
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -14,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from config import get_settings
+from services.video_aspect import normalize_video_aspect
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -301,6 +303,12 @@ def _run_task(task_id: int) -> None:
 
                 result, filename = _download_comfy_file(finfo)
                 logger.info(f"[超分] 任务 {task_id} 成片已下载，{len(result) // 1024}KB")
+                # 超分输出会受 Topaz 内部对齐影响（如 736×414 ×2 → 1472×832），
+                # 上传前按自身比例就近归一到严格标准比例
+                normalized = normalize_video_aspect(result)
+                if normalized is not None:
+                    result = normalized
+                    filename = os.path.splitext(filename)[0] + ".mp4"
                 video_url = tos_service.upload_file(
                     result, filename, content_type="video/mp4", subdir="upscale-video",
                 )
