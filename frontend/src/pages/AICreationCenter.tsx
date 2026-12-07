@@ -45,6 +45,7 @@ import {
 } from '@ant-design/icons'
 import type { UploadFile } from 'antd/es/upload'
 import { useTheme } from '../contexts/ThemeContext'
+import { useAuth } from '../contexts/AuthContext'
 import BindProductModal from '../components/BindProductModal'
 import {
   aiCreationApi,
@@ -442,6 +443,7 @@ interface ProductDraft {
 
 const AICreationCenter: React.FC = () => {
   const { currentTheme } = useTheme()
+  const { hasPermission } = useAuth()
   const [fileList, setFileList] = useState<UploadFile[]>([])
   const [result, setResult] = useState<AmazonProductAnalysisResult | null>(null)
   const [concepts, setConcepts] = useState<VideoConcept[] | null>(null)
@@ -1984,13 +1986,17 @@ const AICreationCenter: React.FC = () => {
                             },
                           ]
                         : []),
-                      {
-                        key: 'delete',
-                        label: '删除记录',
-                        icon: <DeleteOutlined />,
-                        danger: true,
-                        onClick: () => removeHistory(item.id),
-                      },
+                      ...(hasPermission('media:delete')
+                        ? [
+                            {
+                              key: 'delete',
+                              label: '删除记录',
+                              icon: <DeleteOutlined />,
+                              danger: true,
+                              onClick: () => removeHistory(item.id),
+                            },
+                          ]
+                        : []),
                     ],
                   }}
                 >

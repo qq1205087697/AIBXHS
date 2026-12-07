@@ -2565,6 +2565,22 @@ async def bind_product_video(
     return {"success": True, "data": {"videos": videos}}
 
 
+def _can_delete_media(db: Session, user: User) -> bool:
+    """是否具备删除媒体权限：管理员默认拥有，其他角色需显式授予 media:delete"""
+    if is_admin_user(user, db):
+        return True
+    if not user.role_id:
+        return False
+    hit = db.execute(text("""
+        SELECT 1
+        FROM role_permissions rp
+        JOIN permissions p ON rp.permission_id = p.id AND p.deleted_at IS NULL
+        WHERE rp.role_id = :role_id AND rp.deleted_at IS NULL AND p.code = 'media:delete'
+        LIMIT 1
+    """), {"role_id": user.role_id}).fetchone()
+    return bool(hit)
+
+
 @router.put("/{product_id}")
 async def update_product(
     product_id: int,
@@ -2591,6 +2607,38 @@ async def update_product(
         ).fetchone()
         if not product_row:
             raise HTTPException(status_code=404, detail="商品不存在")
+
+        # ===== 媒体删除仅管理员（或显式授予 media:delete 的角色）可操作 =====
+        # 只在新媒体列表确实移除了旧媒体时校验；新增媒体、修改其它字段不受影响
+        old_images = set(_parse_json_images(product_row[12]))
+        old_videos = set(_parse_json_images(product_row[25]))
+        old_aplus = set(_parse_json_images(product_row[26]))
+        removed_media = set()
+        if product_data.images is not None:
+            removed_media |= old_images - set(product_data.images)
+        if product_data.videos is not None:
+            removed_media |= old_videos - set(product_data.videos)
+        if product_data.aplus_images is not None:
+            removed_media |= old_aplus - set(product_data.aplus_images)
+        # 主图/单视频字段被直接改掉同样视为删除
+        if product_data.main_image is not None and product_row[11] and product_data.main_image != product_row[11]:
+            removed_media.add(product_row[11])
+        if product_data.video_url is not None and product_row[13] and product_data.video_url != product_row[13]:
+            removed_media.add(product_row[13])
+
+        # 同一地址仍保留在产品其它媒体字段中时不会被清理，不算删除
+        kept_media = set()
+        kept_media |= set(product_data.images) if product_data.images is not None else old_images
+        kept_media |= set(product_data.videos) if product_data.videos is not None else old_videos
+        kept_media |= set(product_data.aplus_images) if product_data.aplus_images is not None else old_aplus
+        if product_data.main_image:
+            kept_media.add(product_data.main_image)
+        if product_data.video_url:
+            kept_media.add(product_data.video_url)
+        removed_media -= kept_media
+        removed_media.discard("")
+        if removed_media and not _can_delete_media(db, current_user):
+            raise HTTPException(status_code=403, detail="仅管理员可删除已上传的图片/视频")
 
         if product_data.product_code is not None:
             exists = db.execute(
