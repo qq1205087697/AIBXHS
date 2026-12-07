@@ -26,6 +26,7 @@ import ShipmentManagement from './pages/ShipmentManagement'
 import SupplierManagement from './pages/SupplierManagement'
 import WarehouseManagement from './pages/WarehouseManagement'
 import BaseTableManagement from './pages/BaseTableManagement'
+import DeadStockManagement from './pages/DeadStockManagement'
 import TenantManagement from "./pages/TenantManagement";
 import PermissionManagement from "./pages/PermissionManagement";
 import AllocateShipmentTest from "./pages/Inventory/AllocateShipmentTest";
@@ -36,6 +37,8 @@ import AICreationCenter from './pages/AICreationCenter';
 import UpscaleCenter from './pages/UpscaleCenter';
 import AIImageStudio from './pages/AIImageStudio';
 import VideoUploadCenter from './pages/VideoUploadCenter';
+import MediaCheckCenter from './pages/MediaCheckCenter';
+import ScheduledTasks from './pages/ScheduledTasks';
 import GradePool from './pages/GradePool';
 import VideoBindingReview from './pages/VideoBindingReview';
 import PublishTask from './pages/PublishTask';
@@ -261,6 +264,16 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/dead-stock"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <DeadStockManagement />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/shipment"
         element={
           <ProtectedRoute>
@@ -401,7 +414,8 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <MainLayout>
-              <VideoUploadCenter initialTab="binding" />
+              {/* 旧路径兼容：待绑定页签已取消，与 /video-upload 渲染同一页面 */}
+              <VideoUploadCenter />
             </MainLayout>
           </ProtectedRoute>
         }
@@ -412,6 +426,26 @@ function AppRoutes() {
           <ProtectedRoute>
             <MainLayout>
               <VideoUploadCenter />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/media-check"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <MediaCheckCenter />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/scheduled-tasks"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <ScheduledTasks />
             </MainLayout>
           </ProtectedRoute>
         }

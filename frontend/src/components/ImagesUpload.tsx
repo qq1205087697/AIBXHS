@@ -8,7 +8,7 @@ interface ImagesUploadProps {
   value?: string[]
   /** 值变化回调 */
   onChange?: (value: string[]) => void
-  /** 最大数量，默认9 */
+  /** 最大数量，默认9；0 表示不限数量 */
   maxCount?: number
   /** 占位提示文字 */
   placeholder?: string
@@ -49,14 +49,14 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
     if (targetIndex < 0) targetIndex = 0
     if (targetIndex > previewImages.length) targetIndex = previewImages.length
 
-    // 数量校验
-    if (targetIndex >= previewImages.length) {
+    // 数量校验（maxCount<=0 表示不限数量）
+    if (maxCount > 0 && targetIndex >= previewImages.length) {
       if (previewImages.length + fileList.length > maxCount) {
         message.warning(`最多上传 ${maxCount} 张图片`)
         activeIndexRef.current = null
         return
       }
-    } else if (fileList.length > maxCount) {
+    } else if (maxCount > 0 && fileList.length > maxCount) {
       message.warning(`最多上传 ${maxCount} 张图片`)
       activeIndexRef.current = null
       return
@@ -164,7 +164,7 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
       let targetIndex = activeIndexRef.current ?? previewImages.length
       if (targetIndex < 0) targetIndex = 0
       if (targetIndex > previewImages.length) targetIndex = previewImages.length
-      if (previewImages.length >= maxCount && targetIndex >= previewImages.length) {
+      if (maxCount > 0 && previewImages.length >= maxCount && targetIndex >= previewImages.length) {
         message.warning(`最多上传 ${maxCount} 张图片`)
         return
       }
@@ -186,7 +186,7 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
   }
 
   const handleAdd = () => {
-    if (previewImages.length >= maxCount) {
+    if (maxCount > 0 && previewImages.length >= maxCount) {
       message.warning(`最多上传 ${maxCount} 张图片`)
       return
     }
@@ -291,7 +291,7 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
             )}
           </div>
         ))}
-        {previewImages.length < maxCount && !disabled && (
+        {(maxCount <= 0 || previewImages.length < maxCount) && !disabled && (
           <div
             onClick={handleAdd}
             style={{
@@ -312,7 +312,7 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
               {placeholder || '上传图片'}
             </div>
             <div style={{ fontSize: 11 }}>
-              {previewImages.length}/{maxCount}
+              {maxCount > 0 ? `${previewImages.length}/${maxCount}` : `已上传 ${previewImages.length} 张`}
             </div>
           </div>
         )}

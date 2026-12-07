@@ -762,6 +762,11 @@ async def init_default_permissions(
         {"name": "管理附件", "code": "finance:attachment", "type": "function", "module": "财务机器人", "sort_order": 101},
         {"name": "分类管理", "code": "finance:category", "type": "function", "module": "财务机器人", "sort_order": 102},
         {"name": "登记工资", "code": "finance:payroll", "type": "function", "module": "财务机器人", "sort_order": 103},
+        # 呆滞库存
+        {"name": "查看呆滞库存", "code": "dead_stock:view", "type": "function", "module": "呆滞库存", "sort_order": 96},
+        {"name": "仓库盘存", "code": "dead_stock:count", "type": "function", "module": "呆滞库存", "sort_order": 97},
+        {"name": "分配呆滞库存", "code": "dead_stock:allocate", "type": "function", "module": "呆滞库存", "sort_order": 98},
+        {"name": "删除呆滞库存", "code": "dead_stock:delete", "type": "function", "module": "呆滞库存", "sort_order": 99},
     ]
 
     for perm in default_permissions:
@@ -900,6 +905,11 @@ async def add_missing_permissions(
         {"name": "管理附件", "code": "finance:attachment", "type": "function", "module": "财务机器人", "sort_order": 101},
         {"name": "分类管理", "code": "finance:category", "type": "function", "module": "财务机器人", "sort_order": 102},
         {"name": "登记工资", "code": "finance:payroll", "type": "function", "module": "财务机器人", "sort_order": 103},
+        # 呆滞库存
+        {"name": "查看呆滞库存", "code": "dead_stock:view", "type": "function", "module": "呆滞库存", "sort_order": 96},
+        {"name": "仓库盘存", "code": "dead_stock:count", "type": "function", "module": "呆滞库存", "sort_order": 97},
+        {"name": "分配呆滞库存", "code": "dead_stock:allocate", "type": "function", "module": "呆滞库存", "sort_order": 98},
+        {"name": "删除呆滞库存", "code": "dead_stock:delete", "type": "function", "module": "呆滞库存", "sort_order": 99},
     ]
 
     # 先清理无用的旧权限码

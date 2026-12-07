@@ -4,6 +4,7 @@ import { DeleteOutlined, SearchOutlined, VideoCameraOutlined, LinkOutlined, Paus
 import BindProductModal from '../components/BindProductModal'
 import CompareVideoModal from '../components/CompareVideoModal'
 import { aiCreationApi, VideoUpscaleTask } from '../api'
+import { snapDimsToStandardRatio } from '../utils/videoAspect'
 
 const { Text } = Typography
 
@@ -190,10 +191,22 @@ const UpscaleCenter: React.FC = () => {
     })
   }
 
+  // 源尺寸回显：历史记录按提交时的估算尺寸存储，先就近归一到标准比例（与成片严格裁剪一致）
+  const sourceRes = (t: VideoUpscaleTask): { w: number; h: number } | null => {
+    if (!t.source_width || !t.source_height) return null
+    return snapDimsToStandardRatio(t.source_width, t.source_height)
+  }
+
+  const sourceResText = (t: VideoUpscaleTask): string => {
+    const res = sourceRes(t)
+    return res ? `${res.w}×${res.h}` : '-'
+  }
+
   const targetRes = (t: VideoUpscaleTask): string => {
-    if (!t.source_width || !t.source_height || !t.scale) return '-'
+    const res = sourceRes(t)
+    if (!res || !t.scale) return '-'
     const even = (v: number) => Math.max(2, Math.round(v / 2) * 2)
-    return `${even(t.source_width * t.scale)}×${even(t.source_height * t.scale)}`
+    return `${even(res.w * t.scale)}×${even(res.h * t.scale)}`
   }
 
   const videoCell = (url: string, task: VideoUpscaleTask) => (
@@ -380,7 +393,7 @@ const UpscaleCenter: React.FC = () => {
                     {item.created_at} · {item.creator_name || '-'} · 放大{' '}
                     {item.scale ? `×${item.scale}` : '-'} ·{' '}
                     {item.source_width && item.source_height
-                      ? `${item.source_width}×${item.source_height}`
+                      ? sourceResText(item)
                       : '-'}{' '}
                     → {targetRes(item)}
                   </Text>

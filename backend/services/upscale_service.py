@@ -6,6 +6,7 @@
 import io
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -14,11 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from config import get_settings
+from services.video_aspect import normalize_video_aspect, has_synthetic_marker
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-MAX_SCALE = 4.0  # 与工作流模板 TopazStarlight 放大倍数上限一致
+# 仅允许整数倍放大：×2 / ×3（整数倍才能保证成片宽高比严格不变）
+ALLOWED_SCALES = (2.0, 3.0)
 
 
 class UpscaleError(Exception):
@@ -127,8 +130,8 @@ def _download_comfy_file(finfo: Dict[str, Any]) -> Tuple[bytes, str]:
     raise last_err
 
 
-def _update_task(task_id: int, only_active: bool = False, **fields) -> None:
-    """独立会话更新任务记录（后台线程中使用）
+def _update_task(task_id: int, only_active: bool = False, **fields) -> bool:
+    """独立会话更新任务记录（后台线程中使用），返回是否真正写入
 
     only_active=True 时仅在任务仍处于「排队中/处理中」才写入，
     防止双后端同库场景下，本进程的迟到结果覆盖另一进程已写入的「已完成」。
@@ -145,9 +148,49 @@ def _update_task(task_id: int, only_active: bool = False, **fields) -> None:
         db.commit()
         if only_active and not updated:
             logger.info(f"[超分] 任务 {task_id} 状态已被其他进程更新，跳过写入 {fields.get('status')}")
+        return bool(updated)
     except Exception as e:
         logger.error(f"[超分] 更新任务 {task_id} 状态失败: {e}")
         db.rollback()
+        return False
+    finally:
+        db.close()
+
+
+def _overwrite_if_same_prompt(task_id: int, prompt_id: str, video_url: str) -> bool:
+    """并发收片冲突兜底：同一 ComfyUI 任务的另一 worker 已抢先写「已完成」时，
+    用本进程已完成比例/音频/标记校正的成片覆盖其旧结果；归属已变（如用户重试换了
+    prompt）则不动，避免覆盖更新的结果。返回是否覆盖成功。
+    """
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(VideoUpscaleTask).filter(VideoUpscaleTask.id == task_id).first()
+        if not task:
+            return False
+        if task.status != "已完成" or (task.comfy_prompt_id or "") != prompt_id:
+            logger.warning(
+                f"[超分] 任务 {task_id} 收片冲突但归属已变（status={task.status}），"
+                f"保留现有成片: {task.video_url}"
+            )
+            return False
+        if task.video_url == video_url:
+            return False
+        old_url = task.video_url
+        task.video_url = video_url
+        task.finished_at = datetime.now()
+        task.error_message = None
+        db.commit()
+        logger.warning(
+            f"[超分] 任务 {task_id} 检测到并发收片，已用本进程校正后成片覆盖旧结果: {old_url} → {video_url}"
+        )
+        return True
+    except Exception as e:
+        logger.error(f"[超分] 任务 {task_id} 并发收片冲突处理失败: {e}")
+        db.rollback()
+        return False
     finally:
         db.close()
 
@@ -163,11 +206,6 @@ def _run_task(task_id: int) -> None:
     期间任务状态保持「排队中」，入队成功后改「处理中」。
     """
     from services import tos_service
-
-    with _lock:
-        if task_id in _running:
-            return
-        _running.add(task_id)
 
     interval = max(5, int(settings.H3_POLL_INTERVAL))
     max_polls = max(1, int(settings.H3_MAX_WAIT_MINUTES * 60 / interval))
@@ -300,12 +338,32 @@ def _run_task(task_id: int) -> None:
 
                 result, filename = _download_comfy_file(finfo)
                 logger.info(f"[超分] 任务 {task_id} 成片已下载，{len(result) // 1024}KB")
+                # 超分输出会受 Topaz 内部对齐影响（如 736×414 ×2 → 1472×832），
+                # 上传前按自身比例就近归一到严格标准比例
+                normalized = normalize_video_aspect(result)
+                if normalized is not None:
+                    result = normalized
+                    filename = os.path.splitext(filename)[0] + ".mp4"
+                logger.info(
+                    f"[超分] 任务 {task_id} 待上传成片: {len(result) // 1024}KB，"
+                    f"合成内容标记: {'已写入' if has_synthetic_marker(result) else '缺失'}"
+                )
                 video_url = tos_service.upload_file(
                     result, filename, content_type="video/mp4", subdir="upscale-video",
                 )
-                _update_task(task_id, only_active=True, status="已完成", video_url=video_url,
-                             finished_at=datetime.now(), error_message=None)
-                logger.info(f"[超分] 任务 {task_id} 完成: {video_url}")
+                written = _update_task(task_id, only_active=True, status="已完成", video_url=video_url,
+                                       finished_at=datetime.now(), error_message=None)
+                if written:
+                    logger.info(f"[超分] 任务 {task_id} 完成: {video_url}")
+                elif normalized is not None and _overwrite_if_same_prompt(task_id, prompt_id, video_url):
+                    logger.warning(
+                        f"[超分] 任务 {task_id} 并发收片冲突：他进程先写入了原始成片，"
+                        f"已用本进程校正后成片覆盖: {video_url}"
+                    )
+                else:
+                    logger.warning(
+                        f"[超分] 任务 {task_id} 完成写入被跳过（他进程已完成），本进程成片未入库: {video_url}"
+                    )
                 return
 
             if status_str in ("error", "failed"):
@@ -328,9 +386,6 @@ def _run_task(task_id: int) -> None:
         _update_task(task_id, only_active=True, status="失败",
                      error_message=f"收片阶段异常（ComfyUI 生成结果不受影响，可点重试收片）：{str(e)[:600]}",
                      finished_at=datetime.now())
-    finally:
-        with _lock:
-            _running.discard(task_id)
 
 
 def _get_scale(task_id: int) -> float:
@@ -347,12 +402,24 @@ def _get_scale(task_id: int) -> float:
 
 
 def _ensure_worker(task_id: int) -> None:
-    """确保某任务有后台线程在跑（避免重复启动）"""
+    """确保某任务有后台线程在跑（避免重复启动）
+
+    登记与启动在同一把锁内完成，避免两次并发调用同时通过检查、启动两个 worker。
+    """
     with _lock:
         if task_id in _running:
             return
+        _running.add(task_id)
+
+    def _runner() -> None:
+        try:
+            _run_task(task_id)
+        finally:
+            with _lock:
+                _running.discard(task_id)
+
     threading.Thread(
-        target=_run_task, args=(task_id,), daemon=True,
+        target=_runner, daemon=True,
         name=f"upscale-task-{task_id}",
     ).start()
 
@@ -374,8 +441,8 @@ def submit_upscale_task(
 
     if not source_video_url:
         raise UpscaleError("缺少源视频地址")
-    if not 1.0 <= float(scale) <= MAX_SCALE:
-        raise UpscaleError(f"放大倍数需在 1.0 ~ {MAX_SCALE} 之间")
+    if float(scale) not in ALLOWED_SCALES:
+        raise UpscaleError("放大倍数仅支持 ×2 / ×3")
 
     db = SessionLocal()
     try:

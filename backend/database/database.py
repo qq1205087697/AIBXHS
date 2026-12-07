@@ -151,6 +151,7 @@ def init_db():
         from models.local_inventory import LocalInventory
         from models.overseas_inventory import OverseasInventory
         from models.inventory_management import PurchaseOrder, PurchaseOrderItem, InboundOrder, InboundOrderItem, OutboundOrder, OutboundOrderItem, InventoryBatch, OperationLog, StockTransferOrder, StockTransferOrderItem, Warehouse, ReplenishmentOrder, ReplenishmentItem, ShipmentOrder, ShipmentOrderItem
+        from models.inventory_unallocated import InventoryUnallocatedItem
         from models.ad_campaign import AdCampaign, AdGroup, AdKeyword, AdTarget, AdProductAd, AdNegativeKeyword
         from models.ad_report import AdReportSnapshot, AdOptimizationRule, AdOptimizationLog
         from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
@@ -165,9 +166,22 @@ def init_db():
         from models.ai_image_layout import AIImageLayout
         from models.video_binding_request import VideoBindingRequest
         from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
+        from models.low_star import LowStarListing, LowStarSnapshot
+        from models.platform_sync_log import PlatformSyncLog
 
         # 创建所有表
         Base.metadata.create_all(bind=engine)
+
+        # 演示租户低分产品统计演示数据（已有数据则跳过；真实租户不播种）
+        try:
+            from services.low_star_service import seed_demo_low_star
+            _seed_db = SessionLocal()
+            try:
+                seed_demo_low_star(_seed_db)
+            finally:
+                _seed_db.close()
+        except Exception as _seed_err:  # noqa: BLE001
+            print(f"低分产品统计演示数据播种跳过: {_seed_err}")
         
         # 检查并添加缺失的字段（幂等：已存在则跳过，不再伪造「失败」日志）
         with engine.connect() as conn:
@@ -193,6 +207,10 @@ def init_db():
                 ("ai_image_layouts", "thumb_url",
                  "ALTER TABLE ai_image_layouts ADD COLUMN thumb_url VARCHAR(1000) NULL "
                  "COMMENT '列表缩略图地址（TOS，<=480px，仅展示）'"),
+                # 绑定申请：一次提交多张图片（媒体任务中心 A+ 多版式生成）
+                ("video_binding_requests", "media_urls",
+                 "ALTER TABLE video_binding_requests ADD COLUMN media_urls TEXT NULL "
+                 "COMMENT '附加媒体地址（JSON 数组，图片多版式批量绑定）'"),
                 # 库存快照海外仓字段（飞书多维表同步写入主行）
                 ("inventory_snapshots", "overseas_inventory",
                  "ALTER TABLE inventory_snapshots ADD COLUMN overseas_inventory FLOAT NULL DEFAULT 0 "
@@ -315,6 +333,12 @@ def init_db():
                 conn.commit()
             except Exception:
                 pass  # 列已存在则忽略
+            # 产品表新增 A+ 图片字段（JSON 数组，产品详情页展示/编辑）
+            try:
+                conn.execute(text("ALTER TABLE products ADD COLUMN aplus_images TEXT NULL COMMENT 'A+ 图片列表（JSON 数组）' AFTER videos"))
+                conn.commit()
+            except Exception:
+                pass  # 列已存在则忽略
             # 视频超分任务表（Topaz 星光 2.6）
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS video_upscale_tasks (
@@ -369,9 +393,11 @@ def init_db():
                     gen_status VARCHAR(20) NULL COMMENT '生成状态：生成中/失败',
                     gen_task_id INT NULL COMMENT 'AI视频任务ID',
                     gen_kind VARCHAR(10) NULL COMMENT '生成任务类型：video=AI视频/image=AI生图',
+                    gen_options TEXT NULL COMMENT '生图参数（JSON：A+版式/张数/无文字模式）',
                     gen_user_id INT NULL COMMENT '触发生成的用户ID（生图排队时用于并发判断）',
                     gen_time DATETIME NULL COMMENT '生成时间',
                     media_url VARCHAR(1000) NULL COMMENT '生成成片地址',
+                    media_urls TEXT NULL COMMENT '生成成片地址列表（JSON，图片多版式/多张）',
                     hd_status VARCHAR(20) NULL COMMENT '高清状态：高清中/失败',
                     hd_task_id INT NULL COMMENT '超分任务ID',
                     hd_url VARCHAR(1000) NULL COMMENT '高清成片地址',
@@ -410,11 +436,54 @@ def init_db():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体创作中心操作日志'
             """))
             conn.commit()
+            # 媒体检测中心：检测批次表
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_check_runs (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    trigger_type VARCHAR(20) DEFAULT 'schedule' COMMENT '触发方式：schedule/manual_all/manual_selected/manual_file',
+                    status VARCHAR(20) DEFAULT 'running' COMMENT '状态：running/finished/failed',
+                    total_targets INT DEFAULT 0 COMMENT '目标总数',
+                    scanned INT DEFAULT 0 COMMENT '已检测数',
+                    created_tasks INT DEFAULT 0 COMMENT '本次建单数',
+                    summary TEXT NULL COMMENT '汇总统计（JSON）',
+                    started_at DATETIME NULL COMMENT '开始时间',
+                    finished_at DATETIME NULL COMMENT '结束时间',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mcr_tenant (tenant_id, id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体缺失检测批次'
+            """))
+            # 媒体检测中心：检测结果表（每行 = 一个 ASIN+站点）
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_check_results (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    run_id INT NOT NULL COMMENT '检测批次ID',
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    product_id INT NULL COMMENT '产品ID（未匹配为空）',
+                    product_code VARCHAR(100) NULL COMMENT '产品编码快照',
+                    check_site VARCHAR(20) NOT NULL COMMENT '实际检测站点（欧洲小站映射德国）',
+                    site VARCHAR(20) NULL COMMENT '原始站点（展示用）',
+                    asin VARCHAR(20) NOT NULL COMMENT 'ASIN',
+                    status VARCHAR(20) NOT NULL COMMENT '检测状态：ok/blocked/error/not_found',
+                    has_video TINYINT DEFAULT 0 COMMENT '是否有视频',
+                    image_count INT DEFAULT 0 COMMENT '去重后图片数（0=无主图）',
+                    has_aplus TINYINT DEFAULT 0 COMMENT '是否有A+',
+                    aplus_modules INT DEFAULT 0 COMMENT 'A+模块数',
+                    detail VARCHAR(500) NULL COMMENT '备注',
+                    checked_at DATETIME NULL COMMENT '检测时间',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mcr_run (run_id, status),
+                    INDEX idx_mcr_tenant_asin (tenant_id, asin, check_site)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体缺失检测结果'
+            """))
+            conn.commit()
             # 已存在的 media_requests 表补 plan / 高清 / 绑定门禁字段
             _media_extra_columns = [
                 ("plan", "ALTER TABLE media_requests ADD COLUMN plan TEXT NULL COMMENT 'AI生成的视频方案（JSON）' AFTER prompt"),
                 ("gen_kind", "ALTER TABLE media_requests ADD COLUMN gen_kind VARCHAR(10) NULL COMMENT '生成任务类型：video=AI视频/image=AI生图' AFTER gen_task_id"),
+                ("gen_options", "ALTER TABLE media_requests ADD COLUMN gen_options TEXT NULL COMMENT '生图参数（JSON：A+版式/张数/无文字模式）' AFTER gen_kind"),
                 ("gen_user_id", "ALTER TABLE media_requests ADD COLUMN gen_user_id INT NULL COMMENT '触发生成的用户ID（生图排队时用于并发判断）' AFTER gen_kind"),
+                ("media_urls", "ALTER TABLE media_requests ADD COLUMN media_urls TEXT NULL COMMENT '生成成片地址列表（JSON，图片多版式/多张）' AFTER media_url"),
                 ("hd_status", "ALTER TABLE media_requests ADD COLUMN hd_status VARCHAR(20) NULL COMMENT '高清状态：高清中/失败' AFTER media_url"),
                 ("hd_task_id", "ALTER TABLE media_requests ADD COLUMN hd_task_id INT NULL COMMENT '超分任务ID' AFTER hd_status"),
                 ("hd_url", "ALTER TABLE media_requests ADD COLUMN hd_url VARCHAR(1000) NULL COMMENT '高清成片地址' AFTER hd_task_id"),
