@@ -5,6 +5,7 @@ import BindProductModal from '../components/BindProductModal'
 import CompareVideoModal from '../components/CompareVideoModal'
 import { aiCreationApi, VideoUpscaleTask } from '../api'
 import { snapDimsToStandardRatio } from '../utils/videoAspect'
+import { useAuth } from '../contexts/AuthContext'
 
 const { Text } = Typography
 
@@ -18,6 +19,7 @@ const formatCost = (s?: number | null): string => {
 }
 
 const UpscaleCenter: React.FC = () => {
+  const { hasPermission } = useAuth()
   const [tasks, setTasks] = useState<VideoUpscaleTask[]>([])
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(1)
@@ -379,12 +381,14 @@ const UpscaleCenter: React.FC = () => {
                       重试
                     </Button>
                   )}
-                  <Button
-                    type="text"
-                    size="small"
-                    icon={<DeleteOutlined />}
-                    onClick={() => removeTask(item.id)}
-                  />
+                  {hasPermission('media:delete') && (
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<DeleteOutlined />}
+                      onClick={() => removeTask(item.id)}
+                    />
+                  )}
                 </div>
 
                 {/* 第二行：参数 */}

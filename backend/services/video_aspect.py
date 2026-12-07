@@ -81,16 +81,17 @@ TARGET_AUDIO_SAMPLE_RATE = 44100
 
 # ---------------------------------------------------------------------------
 # 合成内容标记（Windows 资源管理器"详细信息→标记"栏）
-# Windows 对 MP4 只读微软私有的 moov/udta/Xtra 原子，标准 iTunes ilst（keyw/©key）
-# 一概不认。Xtra 里 Keywords 属性名即 System.Keywords 的 PROPERTYKEY 字符串，
-# 值为 UTF-16LE。格式规格逆向自 ExifTool Microsoft.pm 的 ProcessXtra/WriteXtra。
+# 实测结论（2026-12-07）：Windows 属性页把"标记"写入 moov/udta/Xtra 原子里
+# 属性名 = "WM/Category"、类型 8（UTF-16LE 带终止符）的条目，且只认这一种写法；
+# 标准 iTunes ilst（keyw/©key）、mdta Keys、以及 System.Keywords 的 GUID 属性名
+# 均不会显示。格式规格与 Windows 实际写出的字节逐字节一致（ExifTool Microsoft.pm）。
 # ---------------------------------------------------------------------------
 SYNTHETIC_MARKER = "contains-synthetic-performer"
-_KEYWORDS_PROP_KEY = b"{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 5"
+_KEYWORDS_PROP_KEY = b"WM/Category"
 
 
 def _build_xtra_keywords_atom(marker: str) -> bytes:
-    """构造包含单个 Keywords 属性的 Xtra 原子字节"""
+    """构造包含单个"标记"属性（WM/Category）的 Xtra 原子字节"""
     val = marker.encode("utf-16-le") + b"\x00\x00"
     value_block = struct.pack(">IIH", 1, len(val) + 6, 8) + val  # count=1, 长度=数据+6, 类型8=Unicode
     entry = (
@@ -143,7 +144,7 @@ def _patch_chunk_offsets(buf: bytearray, start: int, end: int, delta: int) -> No
 
 
 def _moov_udta_xtra_state(content: bytes) -> bool:
-    """检查 moov/udta 下是否已存在带 Keywords 属性的 Xtra 原子"""
+    """检查 moov/udta 下是否已存在带"标记"属性的 Xtra 原子"""
     for cpos, csize, cheader, ctyp in _iter_mp4_children(content, 0, len(content)):
         if ctyp != b"moov":
             continue
@@ -157,7 +158,7 @@ def _moov_udta_xtra_state(content: bytes) -> bool:
 
 
 def add_synthetic_performer_marker(content: bytes) -> bytes:
-    """在 MP4 的 moov/udta 下写入 Xtra Keywords 合成内容标记，返回新字节
+    """在 MP4 的 moov/udta 下写入 Xtra "标记"（WM/Category）合成内容标记，返回新字节
 
     幂等：已带标记时原样返回；结构异常时不阻塞交付，原样返回并记 warning。
     """

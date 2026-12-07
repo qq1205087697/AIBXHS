@@ -98,6 +98,10 @@ class Settings(BaseSettings):
     UPSCALE_WORKFLOW_PATH: str = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "workflows", "upscale_workflow_template.json"
     )
+    # 超分后台 worker 开关：只有开启的进程才会轮询 ComfyUI / 下载成片 / 上传 TOS / 写完成状态
+    # 生产环境只在云服务器 .env 设 ENABLE_UPSCALE_WORKER=true；
+    # 开发机等其他共库实例保持默认 false（仅提供 API，任务由启用 worker 的实例扫描接管）
+    ENABLE_UPSCALE_WORKER: bool = False
 
     # H3 提示词二次优化：按官方 h3-prompt-writing 指南把中文方案改写为 Ref2VA 六段式英文提示词
     H3_PROMPT_OPTIMIZE: bool = True     # 关闭后直接提交原始方案文本

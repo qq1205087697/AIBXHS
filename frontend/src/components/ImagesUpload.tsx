@@ -14,6 +14,8 @@ interface ImagesUploadProps {
   placeholder?: string
   /** 是否禁用 */
   disabled?: boolean
+  /** 是否允许删除/替换已有图片（媒体删除权限） */
+  canDelete?: boolean
   /** 自定义文件名（如产品编码），不含扩展名；也可传入函数动态生成 */
   customName?: string | ((file: File, index: number) => string)
 }
@@ -24,6 +26,7 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
   maxCount = 9,
   placeholder,
   disabled,
+  canDelete = true,
   customName,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null)
@@ -259,7 +262,7 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
                 </div>
               }
             />
-            {!disabled && (
+            {!disabled && canDelete && (
               <>
                 <Button
                   size="small"

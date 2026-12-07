@@ -212,8 +212,10 @@ export const VideosUpload: React.FC<{
   value?: string[]
   onChange?: (value: string[] | undefined) => void
   disabled?: boolean
+  /** 是否允许删除已有视频（媒体删除权限） */
+  canDelete?: boolean
   placeholder?: string
-}> = ({ value, onChange, disabled, placeholder }) => {
+}> = ({ value, onChange, disabled, canDelete = true, placeholder }) => {
   const inputRef = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
   const videos = value || []
@@ -279,7 +281,7 @@ export const VideosUpload: React.FC<{
             preload="metadata"
             style={{ width: 200, maxHeight: 150, borderRadius: 4, background: '#000' }}
           />
-          {!disabled && (
+          {!disabled && canDelete && (
             <Button
               size="small"
               danger

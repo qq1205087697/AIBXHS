@@ -48,6 +48,7 @@ import {
 import type { UploadFile } from 'antd/es/upload'
 import BindProductModal from '../components/BindProductModal'
 import AIImageLayoutPicker from '../components/AIImageLayoutPicker'
+import { useAuth } from '../contexts/AuthContext'
 import {
   aiImageApi,
   aiCreationApi,
@@ -190,6 +191,7 @@ const TASK_LIST_PREFETCHED: Record<'aplus' | 'main', boolean> = { aplus: false, 
 /** mode：aplus=只看 A+ 套图，main=只看主副图。两页共用同一实现，生成与提交逻辑完全一致 */
 const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }) => {
   const isAplus = mode === 'aplus'
+  const { hasPermission } = useAuth()
   // 主题色：上传区/类型卡片等自绘边框必须跟 antd token 走，不能写死紫色
   const { token } = theme.useToken()
   // ===== 左栏表单状态 =====
@@ -2096,12 +2098,14 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               编辑
                             </Button>
                           </Tooltip>
-                          <Popconfirm
-                            title="确定删除该记录？"
-                            onConfirm={() => handleDelete(task.id)}
-                          >
-                            <Button size="small" danger icon={<DeleteOutlined />} />
-                          </Popconfirm>
+                          {hasPermission('media:delete') && (
+                            <Popconfirm
+                              title="确定删除该记录？"
+                              onConfirm={() => handleDelete(task.id)}
+                            >
+                              <Button size="small" danger icon={<DeleteOutlined />} />
+                            </Popconfirm>
+                          )}
                         </Space>
                       }
                     >
