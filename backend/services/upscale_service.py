@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from config import get_settings
-from services.video_aspect import normalize_video_aspect
+from services.video_aspect import normalize_video_aspect, has_synthetic_marker
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -309,6 +309,10 @@ def _run_task(task_id: int) -> None:
                 if normalized is not None:
                     result = normalized
                     filename = os.path.splitext(filename)[0] + ".mp4"
+                logger.info(
+                    f"[超分] 任务 {task_id} 待上传成片: {len(result) // 1024}KB，"
+                    f"合成内容标记: {'已写入' if has_synthetic_marker(result) else '缺失'}"
+                )
                 video_url = tos_service.upload_file(
                     result, filename, content_type="video/mp4", subdir="upscale-video",
                 )
