@@ -29,7 +29,8 @@ MEDIA_LABELS = {"video": "视频", "image": "图片"}
 
 # 与产品详情页的限制保持一致
 MAX_PRODUCT_VIDEOS = 6
-MAX_PRODUCT_IMAGES = 9
+# 产品图库不限数量（领星同步/绑定追加均不再设 9 张上限）；0 表示不限制
+MAX_PRODUCT_IMAGES = 0
 
 
 def _parse_store_ids(raw) -> List[int]:
@@ -155,9 +156,11 @@ def _load_ozon_store_credentials(db: Session, tenant_id: int, store_ids: List[in
 
 class VideoBindingSubmit(BaseModel):
     video_url: str
+    # 图片多版式/多张生成：video_url 为首图，media_urls 为其余图片（仅 image 生效）
+    media_urls: List[str] = []
     product_id: int
     source: str = "ai_video"
-    # video=视频（写 products.videos，上限 6）/ image=图片（写 products.images，上限 9）
+    # video=视频（写 products.videos，上限 6）/ image=图片（写 products.images，不限数量）
     media_type: str = "video"
     task_title: Optional[str] = None
 
@@ -179,6 +182,10 @@ async def submit_video_binding(
     if not media_url:
         raise HTTPException(status_code=400, detail="媒体地址不能为空")
     media_type = body.media_type if body.media_type in MEDIA_LABELS else "video"
+    # 图片多版式：首图 + 附加图一起去重；视频忽略附加地址
+    extra_urls = ([u.strip() for u in (body.media_urls or []) if u and u.strip()]
+                  if media_type == "image" else [])
+    bind_urls = list(dict.fromkeys([media_url] + extra_urls))
     kind = MEDIA_LABELS[media_type]
     if body.source not in SOURCE_LABELS:
         body.source = "ai_image" if media_type == "image" else "ai_video"
@@ -200,31 +207,37 @@ async def submit_video_binding(
             existing = [product[3]]
         limit = MAX_PRODUCT_VIDEOS
 
-    if media_url in existing:
+    new_urls = [u for u in bind_urls if u not in existing]
+    if not new_urls:
         raise HTTPException(status_code=400, detail=f"该{kind}已绑定至该产品")
-    if len(existing) >= limit:
-        raise HTTPException(status_code=400, detail=f"产品已达到{kind}上限")
+    if limit and len(existing) + len(new_urls) > limit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"产品{kind}数量不足（已绑定 {len(existing)} 个，本次 {len(new_urls)} 个，上限 {limit} 个）",
+        )
 
-    duplicate = db.execute(text("""
-        SELECT id FROM video_binding_requests
-        WHERE tenant_id = :tid AND video_url = :url AND product_id = :pid
+    pending_rows = db.execute(text("""
+        SELECT video_url FROM video_binding_requests
+        WHERE tenant_id = :tid AND product_id = :pid
           AND media_type = :mtype AND status = 'pending' AND deleted_at IS NULL
-        LIMIT 1
-    """), {"tid": current_user.tenant_id, "url": media_url, "pid": body.product_id,
-           "mtype": media_type}).fetchone()
-    if duplicate:
+    """), {"tid": current_user.tenant_id, "pid": body.product_id,
+           "mtype": media_type}).fetchall()
+    pending_urls = {r[0] for r in pending_rows}
+    if any(u in pending_urls for u in new_urls):
         raise HTTPException(status_code=400, detail=f"该{kind}已提交过绑定申请，请等待审核")
 
     db.execute(text("""
         INSERT INTO video_binding_requests
-            (tenant_id, video_url, media_type, product_id, product_code, product_name, source, task_title,
+            (tenant_id, video_url, media_urls, media_type, product_id, product_code, product_name, source, task_title,
              status, requester_id, requester_name, created_at, updated_at)
         VALUES
-            (:tid, :url, :mtype, :pid, :pcode, :pname, :source, :title,
+            (:tid, :url, :urls, :mtype, :pid, :pcode, :pname, :source, :title,
              'pending', :uid, :uname, NOW(), NOW())
     """), {
         "tid": current_user.tenant_id,
-        "url": media_url,
+        # 首图作为主地址，其余附加图落 media_urls（审核通过后一并绑定）
+        "url": new_urls[0],
+        "urls": json.dumps(new_urls[1:], ensure_ascii=False) if len(new_urls) > 1 else None,
         "mtype": media_type,
         "pid": product[0],
         "pcode": product[1],
@@ -279,7 +292,7 @@ async def list_video_bindings(
     page = max(1, page)
     rows = db.execute(text(f"""
         SELECT r.id, r.video_url, r.media_type, r.product_id, r.product_code, r.product_name,
-               r.source, r.task_title,
+               r.source, r.task_title, r.media_urls,
                r.status, r.requester_name, r.reject_reason, r.reviewer_name, r.reviewed_at, r.created_at
         FROM video_binding_requests r
         WHERE {where_clause}
@@ -291,10 +304,16 @@ async def list_video_bindings(
     for row in rows:
         mtype = row[2] if row[2] in MEDIA_LABELS else "video"
         src = row[6] if row[6] in SOURCE_LABELS else "ai_video"
+        extra_urls = []
+        try:
+            extra_urls = [u for u in (json.loads(row[8]) if row[8] else []) if u]
+        except Exception:
+            extra_urls = []
         items.append({
             "id": row[0],
             "video_url": row[1],
             "media_url": row[1],
+            "media_urls": extra_urls,
             "media_type": mtype,
             "media_type_label": MEDIA_LABELS[mtype],
             "product_id": row[3],
@@ -303,12 +322,12 @@ async def list_video_bindings(
             "source": src,
             "source_label": SOURCE_LABELS.get(src),
             "task_title": row[7],
-            "status": row[8],
-            "requester_name": row[9],
-            "reject_reason": row[10],
-            "reviewer_name": row[11],
-            "reviewed_at": row[12].strftime("%Y-%m-%d %H:%M:%S") if row[12] else None,
-            "created_at": row[13].strftime("%Y-%m-%d %H:%M:%S") if row[13] else None,
+            "status": row[9],
+            "requester_name": row[10],
+            "reject_reason": row[11],
+            "reviewer_name": row[12],
+            "reviewed_at": row[13].strftime("%Y-%m-%d %H:%M:%S") if row[13] else None,
+            "created_at": row[14].strftime("%Y-%m-%d %H:%M:%S") if row[14] else None,
         })
 
     # 各状态计数（审核页页签括号展示，不受搜索条件影响）
@@ -328,8 +347,8 @@ async def list_video_bindings(
 
 
 def _do_bind_media(db: Session, tenant_id: int, product_id: int, media_url: str,
-                   media_type: str = "video"):
-    """审核通过后执行真实绑定：视频写 products.videos（上限 6），图片写 products.images（上限 9）"""
+                   media_type: str = "video", extra_urls: Optional[List[str]] = None):
+    """审核通过后执行真实绑定：视频写 products.videos（上限 6），图片写 products.images（不限数量）"""
     row = db.execute(text("""
         SELECT video_url, videos, images, main_image, product_code FROM products
         WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
@@ -352,26 +371,36 @@ def _do_bind_media(db: Session, tenant_id: int, product_id: int, media_url: str,
             items = [row[0]]
         limit, column, subdir = MAX_PRODUCT_VIDEOS, "videos", "videos"
 
-    if media_url in items:
+    # 多版式图片：首图 + 附加图一起绑定（去重、跳过已绑定）
+    target_urls = []
+    for url in [media_url] + list(extra_urls or []):
+        url = (url or "").strip()
+        if url and url not in items and url not in target_urls:
+            target_urls.append(url)
+    if not target_urls:
         raise HTTPException(status_code=400, detail=f"该{kind}已绑定至该产品")
-    if len(items) >= limit:
-        raise HTTPException(status_code=400, detail=f"产品已达到{kind}上限")
+    if limit and len(items) + len(target_urls) > limit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"产品{kind}数量不足（已绑定 {len(items)} 个，本次 {len(target_urls)} 个，上限 {limit} 个）",
+        )
 
     # TOS 复制改名为「产品编码_序号_时间戳」（时间戳防删除重绑后 URL 复用命中缓存旧内容），
     # 失败回退原地址不阻断绑定
-    final_url = media_url
-    try:
-        from services.tos_service import bound_video_target_name, rename_file
-        final_url = rename_file(
-            media_url, bound_video_target_name(row[4], len(items) + 1), subdir=subdir
-        )
-    except Exception as rename_err:
-        import logging
-        logging.getLogger(__name__).warning(
-            "审核绑定%s TOS 改名失败，回退原地址: %s, err=%s", kind, media_url, rename_err
-        )
+    from services.tos_service import bound_video_target_name, rename_file
 
-    items.append(final_url)
+    for url in target_urls:
+        final_url = url
+        try:
+            final_url = rename_file(
+                url, bound_video_target_name(row[4], len(items) + 1), subdir=subdir
+            )
+        except Exception as rename_err:
+            logger.warning(
+                "审核绑定%s TOS 改名失败，回退原地址: %s, err=%s", kind, url, rename_err
+            )
+        items.append(final_url)
+
     db.execute(text(f"""
         UPDATE products SET {column} = :items, updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
@@ -387,7 +416,7 @@ async def approve_video_binding(
 ):
     """通过绑定申请：视频写入产品 videos 列表，图片写入产品 images 列表"""
     req = db.execute(text("""
-        SELECT id, video_url, product_id, status, media_type FROM video_binding_requests
+        SELECT id, video_url, product_id, status, media_type, media_urls FROM video_binding_requests
         WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
     """), {"id": request_id, "tid": current_user.tenant_id}).fetchone()
     if not req:
@@ -395,9 +424,16 @@ async def approve_video_binding(
     if req[3] != "pending":
         raise HTTPException(status_code=400, detail="该申请已处理，请刷新列表")
 
+    extra_urls: List[str] = []
+    try:
+        extra_urls = [u for u in (json.loads(req[5]) if req[5] else []) if u]
+    except Exception:
+        extra_urls = []
+
     videos = _do_bind_media(
         db, current_user.tenant_id, req[2], req[1],
         req[4] if req[4] in MEDIA_LABELS else "video",
+        extra_urls=extra_urls,
     )
     db.execute(text("""
         UPDATE video_binding_requests

@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Alert, Button, Card, Checkbox, Descriptions, Empty, Image, Input, InputNumber, Modal, Pagination, Popconfirm, Popover, Radio, Select, Slider, Space, Spin,
+  Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Spin,
   Switch, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
+import type { MenuProps } from 'antd'
 import {
   AppstoreOutlined, CheckCircleOutlined, CloudUploadOutlined, DeleteOutlined, DownOutlined, EyeOutlined,
-  BulbOutlined, PictureOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SendOutlined, ThunderboltOutlined, VideoCameraOutlined,
+  BulbOutlined, MoreOutlined, PictureOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SendOutlined, ThunderboltOutlined, VideoCameraOutlined,
 } from '@ant-design/icons'
 import {
-  mediaRequestApi, MediaPlan, MediaRequestItem, MediaStage, ProductSkuEntry, ProductSkuGroup, productsApi, videoBindingApi,
+  mediaRequestApi, MediaPlan, MediaRequestItem, MediaStage, ProductSkuEntry, ProductSkuGroup, productsApi,
 } from '../api'
 import AIImageLayoutPicker from '../components/AIImageLayoutPicker'
 import TosUpload from '../components/TosUpload'
@@ -22,30 +23,29 @@ import {
   type LanguageMismatchInfo,
   type LanguageUnknownInfo,
 } from '../utils/languageMismatch'
+import { strictDims } from '../utils/videoAspect'
 
 /**
  * 媒体任务中心
  *
- * 运营提报 → 运营主管审核需求 → 美工微调提示词并生成 → 美工审核成片
- * → 运营二次审核 → 待高清（强制 Topaz 超分）→ 待绑定（绑定至产品审核）
- * → 待上传 → Amazon（飞书 + RPA）/ Ozon（Seller API）上传 → 已上传
+ * 运营提报（提交时按需求类型自动拆单）→ 美工微调提示词并生成 → 美工审核成片
+ * → 运营二次审核 → 待高清（强制 Topaz 超分，图片类免高清）→ 自动绑定产品 → 待上传
+ * → Amazon（飞书 + RPA）/ Ozon（Seller API）上传 → 已上传
  *
  * 单据存 media_requests，生成走 AI 视频（MiniMax H3），高清复用超分服务，
- * 绑定复用媒体绑定审核通道，上传走 video_bindings 统一通道。
- * 门禁在后端强校验：未高清不能绑定，未绑定不能上传。
+ * 成片在高清完成/图片确认通过/已有素材提报时自动写入产品（不单独审核绑定），
+ * 上传走 video_bindings 统一通道。门禁在后端强校验：未绑定产品的成片不能上传。
  */
 
-const STAGES: MediaStage[] = ['待提交', '待审核', '待生成', '已生成', '待确认', '待高清', '待绑定', '待上传', '已上传']
+const STAGES: MediaStage[] = ['待提交', '待生成', '已生成', '待确认', '待高清', '待上传', '已上传']
 
 const STAGE_HINT: Record<MediaStage, string> = {
-  待提交: '运营提报视频需求：选择产品与目标平台 SKU，填写需求类型与需求描述后提交。可在此阶段修改需求描述/需求类型。',
-  待审核: '运营主管审核需求：通过后按需求类型拆成待生成子单（勾 N 个类型拆 N 条）；驳回退回待提交。',
-  待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例/分辨率，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后自动进入已生成。',
+  待提交: '运营提报视频需求：选择产品与目标平台 SKU，填写需求类型与需求描述后提交；提交后直接进入「待生成」（多需求类型自动拆单）。可在此阶段修改需求描述/需求类型。',
+  待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后自动进入已生成。',
   已生成: '美工审核成片内容：通过后进入待确认；不通过退回待生成，需重新生成。',
-  待确认: '运营二次审核内容：通过后进入待高清（图片类需求免高清，直接进入待绑定）；驳回退回待生成重新生成。',
-  待高清: '强制高清门禁：成片必须先完成高清处理（Topaz 超分，档位可选）才能进入绑定；高清中自动等待，失败可重新提交。',
-  待绑定: '绑定门禁：提交「绑定至产品」申请，审核人直接在本页任务行上通过/拒绝；通过后视频写入产品并自动进入待上传。也可用「新增提报（已有素材）」直接上传已有视频/图片进入绑定。',
-  待上传: '已绑定产品后，按提报时选择的平台 SKU 上传：Amazon 写飞书多维表由 RPA 上传，Ozon 走 Seller API 直传（异步审核）。点「上传」后单据变为「上传排队中」（按钮置灰），RPA/平台完成上传后自动进入已上传。',
+  待确认: '运营二次审核内容：通过后视频进入待高清、图片类免高清直接绑定产品进入待上传；驳回退回待生成重新生成。',
+  待高清: '强制高清门禁：成片必须先完成高清处理（Topaz 超分，档位可选）；高清完成后自动绑定产品并进入待上传，失败可重新提交。',
+  待上传: '成片已绑定产品，按提报时选择的平台 SKU 上传：Amazon 写飞书多维表由 RPA 上传，Ozon 走 Seller API 直传（异步审核）。点「上传」后单据变为「上传排队中」（按钮置灰），RPA/平台完成上传后自动进入已上传。',
   已上传: '流程结束：RPA/平台完成上传后进入本页签，可查看上传时间与上传结果。',
 }
 
@@ -70,11 +70,6 @@ const isImageDemand = (t?: string | null) => !!t && IMAGE_TYPES.includes(t)
 const APLUS_DEMAND_TYPES = ['高级A+图', '普通A+图', '手机A+图']
 const isAplusDemand = (t?: string | null) => !!t && APLUS_DEMAND_TYPES.includes(t)
 const RATIOS = ['9:16', '16:9', '1:1', '3:4']
-const RESOLUTIONS: { value: string; label: string }[] = [
-  { value: '0.3', label: '0.3K 快速' },
-  { value: '0.5', label: '0.5K 标清' },
-  { value: '0.9', label: '0.9K 高清' },
-]
 const DURATIONS = [5, 10, 15]
 const PAGE_SIZE = 20
 
@@ -95,28 +90,35 @@ const nwCell = () => ({ style: { whiteSpace: 'nowrap' as const } })
 const MODAL_BODY_STYLE = { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' as const }
 
 // ===== 高清放大弹窗（与 AI 创作中心「视频高清放大」同款逻辑） =====
-// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例），处理后总像素不超过 2K
+// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；仅支持 ×2 / ×3 整数倍
 const { Text } = Typography
-const HD_2K_PIXELS = 2560 * 1440
+const HD_UPSCALE_SCALES = [2, 3] as const
 const HD_H3_SIZE: Record<string, [number, number]> = {
   '0.3': [736, 416], '0.5': [960, 544], '0.9': [1280, 736],
 }
 const hdSourceRes = (ratio?: string | null, resolution?: string | null): { w: number; h: number } => {
   const base = HD_H3_SIZE[resolution || '0.5'] || HD_H3_SIZE['0.5']
-  if (!ratio || ratio === '16:9') return { w: base[0], h: base[1] }
-  if (ratio === '9:16') return { w: base[1], h: base[0] }
-  const rv = ratio === '1:1' ? 1 : ratio === '3:4' ? 3 / 4 : 9 / 16
-  const h = Math.max(32, Math.round(Math.sqrt((base[0] * base[1]) / rv) / 32) * 32)
-  const w = Math.max(32, Math.round((base[0] * base[1]) / h / 32) * 32)
-  return { w, h }
+  const r = ratio || '16:9'
+  let res: { w: number; h: number }
+  if (r === '16:9') {
+    res = { w: base[0], h: base[1] }
+  } else if (r === '9:16') {
+    res = { w: base[1], h: base[0] }
+  } else {
+    const rv = r === '1:1' ? 1 : r === '3:4' ? 3 / 4 : 9 / 16
+    const h = Math.max(32, Math.round(Math.sqrt((base[0] * base[1]) / rv) / 32) * 32)
+    const w = Math.max(32, Math.round((base[0] * base[1]) / h / 32) * 32)
+    res = { w, h }
+  }
+  // 成片上传前已按严格比例裁剪，展示与超分提交统一使用裁剪后的尺寸
+  return strictDims(res.w, res.h, r)
 }
-const hdMaxCard = (w: number, h: number) => Math.max(1, Math.floor(Math.min(4, Math.sqrt(HD_2K_PIXELS / (w * h))) * 20) / 20)
 const hdFormatMp = (w: number, h: number) => `${((w * h) / 1000000).toFixed(1)}MP`
 // 耗时估算（分钟，实测拟合）：耗时 ≈ 4.05 × 输出MP × 时长秒/5
 const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
   (((w * h) / 1000000) * scale * scale * 4.05 * duration) / 5
 
-const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ initialTab = 'tasks' }) => {
+const VideoUploadCenter: React.FC = () => {
   const { hasPermission } = useAuth()
   const canReport = hasPermission('ai_video:use') || hasPermission('product:edit')
   const canReview = hasPermission('ai_video:approve')
@@ -124,7 +126,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
   const canUpload = hasPermission('ai_video:approve') || hasPermission('product:edit')
 
   // ===== 列表 =====
-  const [stage, setStage] = useState<MediaStage>(initialTab === 'binding' && canReview ? '待绑定' : '待提交')
+  const [stage, setStage] = useState<MediaStage>('待提交')
   const [items, setItems] = useState<MediaRequestItem[]>([])
   const [counts, setCounts] = useState<Record<string, number>>({})
   const [total, setTotal] = useState(0)
@@ -177,8 +179,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
   // ===== 新增提报 =====
   const [createOpen, setCreateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
-  // normal=待提交需求提报；media=待绑定页签上传已有素材（跳过生成/审核/高清，直接落待绑定）
-  const [createMode, setCreateMode] = useState<'normal' | 'media'>('normal')
+  // 已有素材（选填）：上传后跳过生成/审核/高清，自动绑定产品直接落待上传；不上传则走正常生成流程
   const [extKind, setExtKind] = useState<'video' | 'image'>('video')
   const [extStyle, setExtStyle] = useState<'主图' | '附图' | 'A+'>('附图')
   const [extUrl, setExtUrl] = useState<string | undefined>()
@@ -260,8 +261,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
     }
   }, [skuKeyword, skuPlatform])
 
-  const openCreate = (mode: 'normal' | 'media' = 'normal') => {
-    setCreateMode(mode)
+  const openCreate = () => {
     setSkuKeyword(''); setSkuKeywordInput(''); setSkuPlatform(undefined)
     setSkuSelected({}); setSkuPage(1)
     setExtKind('video'); setExtStyle('附图'); setExtUrl(undefined)
@@ -310,9 +310,8 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
   const handleCreate = async () => {
     const selected = Object.values(skuSelected)
     if (!selected.length) { message.warning('请先展开勾选要提报的店铺/SKU'); return }
-    // 已有素材模式：成片必传，多个产品共用同一素材各建一条单据
-    const isMedia = createMode === 'media'
-    if (isMedia && !extUrl) { message.warning('请先上传已有素材（视频或图片）'); return }
+    // 已有素材（选填）：上传后跳过生成流程，自动绑定产品直接进「待上传」
+    const isMedia = !!extUrl
 
     // 按产品分组：同一产品的多个 SKU 合为一张提报单；需求在添加后逐条填写（提交前必填）
     const byProduct = new Map<number, ProductSkuEntry[]>()
@@ -330,6 +329,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
         try {
           await mediaRequestApi.create({
             product_id: pid,
+            demand_types: [],
             platform_items: entries.map((e) => ({ pp_id: e.pp_id, store_id: e.store_id })),
             ...(isMedia ? { media_url: extUrl, media_kind: extKind, media_style: extKind === 'image' ? extStyle : undefined } : {}),
           })
@@ -340,10 +340,10 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
       }
       if (okCount) {
         if (isMedia) {
-          message.success(`已创建 ${okCount} 张素材提报单${failCount ? `，失败 ${failCount} 张` : ''}，请提交绑定申请，审核通过后进入「待上传」`)
+          message.success(`已创建 ${okCount} 张素材提报单${failCount ? `，失败 ${failCount} 张` : ''}，已自动绑定产品并进入「待上传」`)
           setCreateOpen(false)
           resetCreate()
-          setStage('待绑定'); setPage(1)
+          setStage('待上传'); setPage(1)
           load()
         } else {
           message.success(`已添加 ${okCount} 张提报单${failCount ? `，失败 ${failCount} 张` : ''}，请在「待提交」逐条填写需求后提交`)
@@ -369,7 +369,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
   const doSubmit = async (id: number) => {
     try {
       const r = await mediaRequestApi.submit(id)
-      await refreshAfter(r.data?.message || '已提交至「待审核」')
+      await refreshAfter(r.data?.message || '已提交至「待生成」')
     } catch (e: any) { message.error(errText(e)) }
   }
 
@@ -405,13 +405,6 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
       cancelText: '取消',
       onOk: () => onOk(reasonRef.current),
     })
-  }
-
-  const doReview = async (id: number, passed: boolean, reason?: string) => {
-    try {
-      const r = await mediaRequestApi.review(id, { passed, reason })
-      await refreshAfter(r.data?.message || (passed ? '审核通过' : '已驳回'))
-    } catch (e: any) { message.error(errText(e)) }
   }
 
   const doGenerate = async (id: number) => {
@@ -471,23 +464,6 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
     } finally {
       setBatchLoading(false)
     }
-  }
-
-  const doBind = async (id: number) => {
-    try {
-      const r = await mediaRequestApi.bind(id)
-      await refreshAfter(r.data?.message || '绑定申请已提交')
-    } catch (e: any) { message.error(errText(e)) }
-  }
-
-  // 待绑定行内直接审核：通过后视频写入产品并自动流转「待上传」，拒绝则留在待绑定可重提
-  const doBindReview = async (bindingId: number, passed: boolean, reason?: string) => {
-    try {
-      const r = passed
-        ? await videoBindingApi.approve(bindingId)
-        : await videoBindingApi.reject(bindingId, reason)
-      await refreshAfter(r.data?.message || (passed ? '绑定审核通过' : '已拒绝'))
-    } catch (e: any) { message.error(errText(e)) }
   }
 
   // 真正发起上传；两个 confirmed 分别表示已确认「语言不匹配」「语言无法识别」弹窗
@@ -773,21 +749,57 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
   }
 
   // ===== 表格 =====
-  // 成片缩略图：视频显示首帧 + 播放图标，图片显示缩略图；点击仍打开原有预览弹窗
+  // 成片地址列表：图片类多版式/多张生成时返回全部图片
+  const mediaUrlsOf = (item?: MediaRequestItem | null): string[] => {
+    if (!item) return []
+    const urls = (item.media_urls || []).length ? item.media_urls! : (item.media_url ? [item.media_url] : [])
+    return Array.from(new Set(urls.filter(Boolean)))
+  }
+  // 成片缩略图：视频显示首帧 + 播放图标；图片只显示首张，多张用 +N 角标，
+  // 点开预览后可左右切换（与差评机器人的图片展示一致）
   const mediaThumb = (url?: string | null, item?: MediaRequestItem) => {
-    if (!url) return <span style={{ color: '#bfbfbf' }}>—</span>
     const isImage = item?.media_type === 'image' || isImageDemand(item?.demand_type)
     if (isImage) {
+      const urls = mediaUrlsOf(item)
+      if (url && !urls.includes(url)) urls.unshift(url)
+      if (!urls.length) return <span style={{ color: '#bfbfbf' }}>—</span>
       return (
-        <Image
-          src={url}
-          width={64}
-          height={44}
-          style={{ objectFit: 'cover', borderRadius: 6, cursor: 'pointer' }}
-          preview={{ mask: <EyeOutlined /> }}
-        />
+        <div style={{ position: 'relative', display: 'inline-block', lineHeight: 0 }}>
+          {/* 预览组包含全部图片：多余的隐藏占位，放大后可左右切换 */}
+          <Image.PreviewGroup>
+            <Image
+              src={urls[0]}
+              width={64}
+              height={44}
+              style={{ objectFit: 'cover', borderRadius: 6, cursor: 'pointer' }}
+              preview={{ mask: <EyeOutlined /> }}
+            />
+            {urls.slice(1).map((u, idx) => (
+              <Image key={`hidden-${idx}`} src={u} style={{ display: 'none' }} />
+            ))}
+          </Image.PreviewGroup>
+          {urls.length > 1 && (
+            <span
+              style={{
+                position: 'absolute',
+                right: -6,
+                top: -6,
+                background: 'rgba(0,0,0,0.6)',
+                color: '#fff',
+                borderRadius: 10,
+                fontSize: 10,
+                padding: '1px 5px',
+                lineHeight: 1.4,
+                pointerEvents: 'none',
+              }}
+            >
+              +{urls.length - 1}
+            </span>
+          )}
+        </div>
       )
     }
+    if (!url) return <span style={{ color: '#bfbfbf' }}>—</span>
     return (
       <Tooltip title="点击查看成片">
         <div
@@ -986,10 +998,6 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
       },
     ]
 
-    if (stage === '待审核') {
-      base.push({ title: '提交时间', dataIndex: 'submit_time', width: 150, render: (v) => v || '-' })
-    }
-
     if (['待生成', '已生成', '待确认', '待上传', '已上传'].includes(stage)) {
       base.push({
         title: '提示词 / 方案', dataIndex: 'prompt', width: 280,
@@ -1141,18 +1149,14 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
           }
           return editable
             ? (
-              <Space size={4} direction="vertical" align="center" style={{ width: 190 }}>
-                <Space size={4}>
-                  <Select size="small" value={r.ratio} style={{ width: 78 }} options={RATIOS.map((v) => ({ value: v, label: v }))}
-                    onChange={(v) => patch(r.id, { ratio: v }, '比例已保存')} />
-                  <Select size="small" value={String(r.duration)} style={{ width: 76 }} options={DURATIONS.map((v) => ({ value: String(v), label: `${v}s` }))}
-                    onChange={(v) => patch(r.id, { duration: Number(v) }, '时长已保存')} />
-                </Space>
-                <Select size="small" value={r.resolution} style={{ width: 160 }} options={RESOLUTIONS.map((o) => ({ value: o.value, label: o.label }))}
-                  onChange={(v) => patch(r.id, { resolution: v }, '分辨率已保存')} />
+              <Space size={4} align="center" style={{ width: 170 }}>
+                <Select size="small" value={r.ratio} style={{ width: 78 }} options={RATIOS.map((v) => ({ value: v, label: v }))}
+                  onChange={(v) => patch(r.id, { ratio: v }, '比例已保存')} />
+                <Select size="small" value={String(r.duration)} style={{ width: 76 }} options={DURATIONS.map((v) => ({ value: String(v), label: `${v}s` }))}
+                  onChange={(v) => patch(r.id, { duration: Number(v) }, '时长已保存')} />
               </Space>
             )
-            : <span style={{ fontSize: 12 }}>{r.ratio} · {r.duration}s · {RESOLUTIONS.find((o) => o.value === r.resolution)?.label || r.resolution}</span>
+            : <span style={{ fontSize: 12 }}>{r.ratio} · {r.duration}s</span>
         },
       })
     }
@@ -1189,38 +1193,27 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
       })
     }
 
-    if (['待高清', '待绑定', '待上传', '已上传'].includes(stage)) {
+    if (['待高清', '待上传', '已上传'].includes(stage)) {
       base.push({ title: '高清时间', dataIndex: 'hd_time', width: 150, render: (v) => v || '-' })
     }
 
     if (['已生成', '待确认', '待高清'].includes(stage)) {
       base.push({
-        title: '成片', dataIndex: 'media_url', width: 96,
+        title: '成片', dataIndex: 'media_url', width: 120,
         render: (_, r) => mediaThumb(r.media_url, r),
       })
     }
 
-    // 待绑定/待上传/已上传只保留一列成片：视频优先生效高清成片，图片用原图
-    if (['待绑定', '待上传', '已上传'].includes(stage)) {
+    // 待上传/已上传只保留一列成片：视频优先生效高清成片，图片用原图
+    if (['待上传', '已上传'].includes(stage)) {
       base.push({
-        title: '成片', dataIndex: 'hd_url', width: 96,
+        title: '成片', dataIndex: 'hd_url', width: 120,
         render: (_, r) => {
           const isImage = r.media_type === 'image' || isImageDemand(r.demand_type)
-          const url = isImage ? r.media_url : r.hd_url
+          const url = isImage ? mediaUrlsOf(r)[0] : r.hd_url
           if (url) return mediaThumb(url, r)
-          return <span style={{ color: '#bfbfbf' }}>{stage === '待绑定' ? '未高清' : '—'}</span>
+          return <span style={{ color: '#bfbfbf' }}>—</span>
         },
-      })
-    }
-
-    if (stage === '待绑定') {
-      base.push({
-        title: '绑定状态', dataIndex: 'bind_status', width: 110,
-        render: (v) => v === '审核中'
-          ? <Tag color="processing">审核中</Tag>
-          : v === '已拒绝'
-            ? <Tag color="error">已拒绝</Tag>
-            : <Tag>未提交</Tag>,
       })
     }
 
@@ -1237,27 +1230,23 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
     }
 
     base.push({
-      title: '操作', key: 'ops', width: stage === '待提交' ? 224 : 264, fixed: 'right',
+      // 行内只保留主操作（通过 / 不通过，或当前阶段的主按钮），其余统一收进「更多」，
+      // 避免按钮把固定列宽撑破导致表头 / 表体错位
+      title: '操作', key: 'ops', width: 190, fixed: 'right',
       render: (_, r) => {
-        const btns: React.ReactNode[] = []
+        const primary: React.ReactNode[] = []
+        const more: NonNullable<MenuProps['items']> = []
+
         if (stage === '待提交' && canReport) {
-          btns.push(<Button key="submit" size="small" type="primary" icon={<SendOutlined />} onClick={() => doSubmit(r.id)}>提交</Button>)
-          btns.push(
-            <Popconfirm key="cancel" title="取消这条提报？" description="取消后单据将被删除，不可恢复" okText="取消单据" cancelText="返回"
-              okButtonProps={{ danger: true }} onConfirm={() => doCancel(r.id)}>
-              <Button key="cancel" size="small" danger>取消</Button>
-            </Popconfirm>,
+          primary.push(
+            <Button key="submit" size="small" type="primary" icon={<SendOutlined />} onClick={() => doSubmit(r.id)}>提交</Button>,
           )
-        }
-        if (stage === '待审核' && canReview) {
-          btns.push(<Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doReview(r.id, true)}>通过</Button>)
-          btns.push(<Button key="reject" size="small" danger onClick={() => askReason('驳回需求（退回待提交）', (reason) => doReview(r.id, false, reason))}>驳回</Button>)
         }
         if (stage === '待生成' && canWork) {
           // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
           const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
           const isImg = isImageDemand(r.demand_type)
-          btns.push(
+          primary.push(
             <Tooltip
               key="gen"
               title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「已生成」' : undefined}
@@ -1272,16 +1261,20 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
           )
         }
         if (stage === '已生成' && canWork) {
-          btns.push(<Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doGenReview(r.id, true)}>通过</Button>)
-          btns.push(<Button key="reject" size="small" danger onClick={() => askReason('成片审核不通过（退回待生成）', (reason) => doGenReview(r.id, false, reason))}>不通过</Button>)
+          primary.push(
+            <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doGenReview(r.id, true)}>通过</Button>,
+            <Button key="reject" size="small" danger onClick={() => askReason('成片审核不通过（退回待生成）', (reason) => doGenReview(r.id, false, reason))}>不通过</Button>,
+          )
         }
         if (stage === '待确认' && canReview) {
-          btns.push(<Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doConfirm(r.id, true)}>确认</Button>)
-          btns.push(<Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>驳回</Button>)
+          primary.push(
+            <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doConfirm(r.id, true)}>通过</Button>,
+            <Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
+          )
         }
         if (stage === '待高清' && canWork) {
           const hdBusy = r.hd_status === '高清中'
-          btns.push(
+          primary.push(
             <Tooltip key="hd" title={r.media_url ? '' : '缺少成片地址，无法提交高清'}>
               <Button
                 size="small" type="primary" icon={<ThunderboltOutlined />}
@@ -1293,53 +1286,74 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
             </Tooltip>,
           )
         }
-        if (stage === '待绑定' && canWork) {
-          const binding = r.bind_status === '审核中'
-          if (binding && canReview && r.binding_request_id) {
-            // 绑定申请审核中：审核人直接在任务行上通过/拒绝
-            btns.push(<Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doBindReview(r.binding_request_id!, true)}>通过</Button>)
-            btns.push(<Button key="reject" size="small" danger onClick={() => askReason('拒绝绑定申请（可修改后重新提交）', (reason) => doBindReview(r.binding_request_id!, false, reason))}>拒绝</Button>)
-          } else {
-            const bindable = r.media_type === 'image' ? !!r.media_url : !!r.hd_url
-            btns.push(
-              <Tooltip key="bind" title={bindable ? '' : r.media_type === 'image' ? '缺少素材图片地址' : '请先完成高清，再提交绑定申请'}>
-                <Button
-                  size="small" type="primary" icon={<CheckCircleOutlined />}
-                  disabled={binding || !bindable} onClick={() => doBind(r.id)}
-                >
-                  {binding ? '审核中…' : r.bind_status === '已拒绝' ? '重新提交绑定' : '提交绑定'}
-                </Button>
-              </Tooltip>,
-            )
-          }
-        }
         if (stage === '待上传' && canUpload) {
           const bound = r.bind_status === '已通过'
           const queued = r.upload_status === '上传排队中'
           const running = r.upload_status === '上传中'
-          btns.push(
-            <Tooltip key="upload" title={queued ? '已提交上传、排队等待 RPA 处理' : running ? 'RPA 正在上传中，完成后自动进入已上传' : bound ? '' : '视频未通过绑定审核，不能上传'}>
+          primary.push(
+            <Tooltip key="upload" title={queued ? '已提交上传、排队等待 RPA 处理' : running ? 'RPA 正在上传中，完成后自动进入已上传' : bound ? '' : '成片尚未绑定到产品（自动绑定失败），点「上传」会先重试绑定'}>
               <Button
                 size="small" type="primary" icon={<CloudUploadOutlined />}
-                disabled={!bound || queued || running} onClick={() => doUpload(r.id)}
+                disabled={queued || running} onClick={() => doUpload(r.id)}
               >
                 {queued ? '排队中…' : running ? '上传中…' : r.upload_status === '上传失败' ? '重新上传' : '上传'}
               </Button>
             </Tooltip>,
           )
         }
-        btns.push(<Button key="log" size="small" icon={<EyeOutlined />} onClick={() => openLog(r.id)}>日志</Button>)
-        btns.push(<Button key="detail" size="small" onClick={() => openDetail(r.id)}>详情</Button>)
-        if (stage !== '待提交') {
+
+        // 「更多」：日志 / 详情 / 取消或删除
+        more.push(
+          { key: 'log', label: '日志', onClick: () => openLog(r.id) },
+          { key: 'detail', label: '详情', onClick: () => openDetail(r.id) },
+        )
+        if (stage === '待提交' && canReport) {
+          more.push(
+            { type: 'divider' },
+            {
+              key: 'cancel', danger: true, label: '取消',
+              onClick: () => {
+                Modal.confirm({
+                  title: '取消这条提报？',
+                  content: '取消后单据将被删除，不可恢复',
+                  okText: '取消单据',
+                  cancelText: '返回',
+                  okButtonProps: { danger: true },
+                  onOk: () => doCancel(r.id),
+                })
+              },
+            },
+          )
+        } else if (stage !== '待提交') {
           // 待提交已有「取消」（同为软删）；其余页签统一提供「删除」
-          btns.push(
-            <Popconfirm key="del" title="删除这条单据？" description="删除后单据不可恢复" okText="删除" cancelText="返回"
-              okButtonProps={{ danger: true }} onConfirm={() => doDelete(r.id)}>
-              <Button size="small" danger>删除</Button>
-            </Popconfirm>,
+          more.push(
+            { type: 'divider' },
+            {
+              key: 'delete', danger: true, label: '删除',
+              onClick: () => {
+                Modal.confirm({
+                  title: '删除这条单据？',
+                  content: '删除后单据不可恢复',
+                  okText: '删除',
+                  cancelText: '返回',
+                  okButtonProps: { danger: true },
+                  onOk: () => doDelete(r.id),
+                })
+              },
+            },
           )
         }
-        return <Space size={4}>{btns}</Space>
+
+        return (
+          <div style={{ display: 'flex', gap: 4, justifyContent: 'center', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            {primary}
+            {more.length > 0 && (
+              <Dropdown menu={{ items: more }} trigger={['click']} placement="bottomRight">
+                <Button size="small" icon={<MoreOutlined />} />
+              </Dropdown>
+            )}
+          </div>
+        )
       },
     })
 
@@ -1360,13 +1374,6 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
     if (!selectedRowKeys.length) return list
     if (stage === '待提交' && canReport) {
       list.push({ label: '批量提交', type: 'primary', onClick: () => runBatch('批量提交', async (id) => { await mediaRequestApi.submit(id) }) })
-    }
-    if (stage === '待审核' && canReview) {
-      list.push({ label: '批量通过', type: 'primary', onClick: () => runBatch('批量审核通过', async (id) => { await mediaRequestApi.review(id, { passed: true }) }) })
-      list.push({
-        label: '批量驳回', danger: true,
-        onClick: () => askReason('批量驳回（退回待提交）', (reason) => runBatch('批量驳回', async (id) => { await mediaRequestApi.review(id, { passed: false, reason }) })),
-      })
     }
     if (stage === '待生成' && canWork) {
       list.push({
@@ -1410,27 +1417,6 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
         ),
       })
     }
-    if (stage === '待绑定' && canWork) {
-      list.push({ label: '批量提交绑定', type: 'primary', onClick: () => runBatch('批量提交绑定', async (id) => { await mediaRequestApi.bind(id) }) })
-    }
-    if (stage === '待绑定' && canReview) {
-      list.push({
-        label: '批量通过', type: 'primary',
-        onClick: () => runBatch('批量绑定审核通过', async (id) => {
-          const it = items.find((i) => i.id === id)
-          if (!it?.binding_request_id) throw new Error('缺少绑定申请')
-          await videoBindingApi.approve(it.binding_request_id)
-        }),
-      })
-      list.push({
-        label: '批量拒绝', danger: true,
-        onClick: () => askReason('批量拒绝绑定申请', (reason) => runBatch('批量拒绝绑定申请', async (id) => {
-          const it = items.find((i) => i.id === id)
-          if (!it?.binding_request_id) throw new Error('缺少绑定申请')
-          await videoBindingApi.reject(it.binding_request_id, reason)
-        })),
-      })
-    }
     if (stage === '待上传' && canUpload) {
       list.push({ label: '批量上传', type: 'primary', onClick: () => runBatchUpload() })
     }
@@ -1459,7 +1445,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
         size="small"
         style={{ flexShrink: 0 }}
         title={<Space><VideoCameraOutlined /> 媒体任务中心</Space>}
-        extra={<span style={{ color: '#8c8c8c', fontSize: 12 }}>运营提报 → 主管审核 → 美工生成 → 成片审核 → 运营二次审核 → 高清 → 绑定产品 → 平台上传</span>}
+        extra={<span style={{ color: '#8c8c8c', fontSize: 12 }}>运营提报 → 美工生成 → 成片审核 → 运营二次审核 → 高清 → 自动绑定产品 → 平台上传</span>}
       >
         <Alert type="info" showIcon message={STAGE_HINT[stage]} />
       </Card>
@@ -1492,16 +1478,9 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12, flexShrink: 0 }}>
           {stage === '待提交' && canReport && (
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => openCreate('normal')}>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => openCreate()}>
               新增提报
             </Button>
-          )}
-          {stage === '待绑定' && canReport && (
-            <Tooltip title="上传已有的视频/图片素材，跳过生成与高清，直接提交绑定审核">
-              <Button type="primary" icon={<PlusOutlined />} onClick={() => openCreate('media')}>
-                新增提报（已有素材）
-              </Button>
-            </Tooltip>
           )}
           {batchActions.map((b) => (
             <Button key={b.label} type={b.type} danger={b.danger} loading={batchLoading} onClick={b.onClick}>{b.label}</Button>
@@ -1567,16 +1546,10 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
         </div>
       </Card>
 
-      {stage === '待绑定' && (
-        <div style={{ color: '#8c8c8c', fontSize: 12, flexShrink: 0 }}>
-          提示：绑定申请审核通过后视频将写入产品详情；提交后可直接在本页任务行上「通过 / 拒绝」。
-        </div>
-      )}
-
       {/* ===== 新增提报（按产品分组，展开勾选店铺/SKU；需求添加后逐条填写） ===== */}
       <Modal
         open={createOpen}
-        title={<span>{createMode === 'media' ? '新增提报（已有素材）' : '添加商品'}<span style={{ color: '#8c8c8c', fontSize: 12, fontWeight: 400, marginLeft: 10 }}>{createMode === 'media' ? '上传已有视频/图片，勾选产品与店铺/SKU 后直接进入「待绑定」' : '展开产品勾选店铺/SKU 加入「待提交」；需求在添加后逐条填写'}</span></span>}
+        title={<span>新增提报<span style={{ color: '#8c8c8c', fontSize: 12, fontWeight: 400, marginLeft: 10 }}>展开产品勾选店铺/SKU；已有素材选填——上传后自动绑定产品直接进「待上传」，不上传则加入「待提交」走生成流程</span></span>}
         width={1000} centered bodyStyle={MODAL_BODY_STYLE}
         okText="确认添加"
         cancelText="取消"
@@ -1713,36 +1686,36 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
           />
         </div>
 
-        {createMode === 'media' && (
-          <div style={{ marginTop: 16, border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px' }}>
-            <div style={{ fontWeight: 600, marginBottom: 8 }}>已有素材（必传）</div>
-            <Space align="center" style={{ marginBottom: 8 }} wrap>
-              <Radio.Group
-                size="small" value={extKind}
-                onChange={(e) => { setExtKind(e.target.value); setExtUrl(undefined) }}
-              >
-                <Radio.Button value="video">视频</Radio.Button>
-                <Radio.Button value="image">图片</Radio.Button>
-              </Radio.Group>
-              {extKind === 'image' && (
-                <Radio.Group
-                  size="small" value={extStyle}
-                  onChange={(e) => setExtStyle(e.target.value)}
-                  options={[
-                    { value: '主图', label: '主图' },
-                    { value: '附图', label: '附图' },
-                    { value: 'A+', label: 'A+' },
-                  ]}
-                  optionType="button"
-                />
-              )}
-              <span style={{ color: '#8c8c8c', fontSize: 12 }}>
-                创建后直接进入「待绑定」，提交绑定申请审核通过后进入「待上传」
-              </span>
-            </Space>
-            <TosUpload type={extKind} value={extUrl} onChange={(v) => setExtUrl(v)} />
+        <div style={{ marginTop: 16, border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px' }}>
+          <div style={{ fontWeight: 600, marginBottom: 8 }}>
+            已有素材<span style={{ color: '#8c8c8c', fontSize: 12, fontWeight: 400, marginLeft: 8 }}>选填，多个产品共用同一素材会各建一条单据</span>
           </div>
-        )}
+          <Space align="center" style={{ marginBottom: 8 }} wrap>
+            <Radio.Group
+              size="small" value={extKind}
+              onChange={(e) => { setExtKind(e.target.value); setExtUrl(undefined) }}
+            >
+              <Radio.Button value="video">视频</Radio.Button>
+              <Radio.Button value="image">图片</Radio.Button>
+            </Radio.Group>
+            {extKind === 'image' && (
+              <Radio.Group
+                size="small" value={extStyle}
+                onChange={(e) => setExtStyle(e.target.value)}
+                options={[
+                  { value: '主图', label: '主图' },
+                  { value: '附图', label: '附图' },
+                  { value: 'A+', label: 'A+' },
+                ]}
+                optionType="button"
+              />
+            )}
+            <span style={{ color: '#8c8c8c', fontSize: 12 }}>
+              上传后跳过生成/高清，自动绑定产品直接进入「待上传」
+            </span>
+          </Space>
+          <TosUpload type={extKind} value={extUrl} onChange={(v) => setExtUrl(v)} />
+        </div>
       </Modal>
 
       {/* ===== 日志 ===== */}
@@ -1798,7 +1771,7 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
                     : detailItem.media_type === 'video'
                       ? '已有视频素材'
                       : detailItem.demand_type && !isImageDemand(detailItem.demand_type)
-                        ? `${detailItem.ratio} · ${detailItem.duration}s · ${RESOLUTIONS.find((o) => o.value === detailItem.resolution)?.label || detailItem.resolution}`
+                        ? `${detailItem.ratio} · ${detailItem.duration}s`
                         : '—'}
                 </Descriptions.Item>
                 <Descriptions.Item label="生成时间" contentStyle={NW}>{detailItem.gen_time || '-'}</Descriptions.Item>
@@ -1862,12 +1835,35 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
               </div>
             )}
 
-            {detailItem.media_url && (
-              <div>
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>成片</div>
-                <video src={detailItem.media_url} controls style={{ width: 360, maxWidth: '100%', borderRadius: 8, background: '#000' }} />
-              </div>
-            )}
+            {(() => {
+              const urls = mediaUrlsOf(detailItem)
+              if (!urls.length) return null
+              const isImage = detailItem.media_type === 'image' || isImageDemand(detailItem.demand_type)
+              return (
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    成片{isImage && urls.length > 1 ? `（${urls.length} 张）` : ''}
+                  </div>
+                  {isImage ? (
+                    <Image.PreviewGroup>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {urls.map((u) => (
+                          <Image
+                            key={u}
+                            src={u}
+                            width={160}
+                            height={120}
+                            style={{ objectFit: 'cover', borderRadius: 6, cursor: 'pointer' }}
+                          />
+                        ))}
+                      </div>
+                    </Image.PreviewGroup>
+                  ) : (
+                    <video src={urls[0]} controls style={{ width: 360, maxWidth: '100%', borderRadius: 8, background: '#000' }} />
+                  )}
+                </div>
+              )
+            })()}
 
             {detailItem.hd_url && (
               <div>
@@ -1960,7 +1956,6 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
         {hdModal && (() => {
           const row = hdModal.ids.length === 1 ? items.find((i) => i.id === hdModal.ids[0]) : null
           const res = row ? hdSourceRes(row.ratio, row.resolution) : null
-          const maxCard = res ? hdMaxCard(res.w, res.h) : 4
           return (
             <>
               <div style={{ marginBottom: 12 }}><Text strong>品名：</Text><Text>{hdModal.label}</Text></div>
@@ -1975,14 +1970,16 @@ const VideoUploadCenter: React.FC<{ initialTab?: 'tasks' | 'binding' }> = ({ ini
               <div style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px 8px' }}>
                 <div style={{ marginBottom: 2 }}>
                   <Text strong style={{ fontSize: 13 }}>放大倍数</Text>
-                  <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>最高不超过 2K 画质（自动限制）</Text>
                 </div>
-                <Slider
-                  min={1} max={maxCard} step={0.05} value={hdModal.scale}
-                  onChange={(v) => setHdModal({ ...hdModal, scale: v })}
-                  tooltip={{ formatter: (v) => `×${Number(v ?? 0).toFixed(2)}` }}
-                />
-                <div><Text type="secondary" style={{ fontSize: 12 }}>当前倍数：×{hdModal.scale.toFixed(2)}</Text></div>
+                <Radio.Group
+                  value={hdModal.scale}
+                  onChange={(e) => setHdModal({ ...hdModal, scale: e.target.value })}
+                >
+                  {HD_UPSCALE_SCALES.map((v) => (
+                    <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+                  ))}
+                </Radio.Group>
+                <div style={{ marginTop: 6 }}><Text type="secondary" style={{ fontSize: 12 }}>当前倍数：×{hdModal.scale}</Text></div>
                 {res && row && (
                   <div><Text type="secondary" style={{ fontSize: 12 }}>
                     预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, hdModal.scale, row.duration || 15)))} 分钟

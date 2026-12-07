@@ -867,7 +867,7 @@ def _select_response_format(schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-VALID_ASPECT_RATIOS = ("auto", "9:16", "16:9", "1:1", "4:3", "3:4", "21:9")
+VALID_ASPECT_RATIOS = ("9:16", "16:9", "1:1", "4:3", "3:4", "21:9")
 
 MARKET_LANGUAGE_MAP = {
     "US": "English",

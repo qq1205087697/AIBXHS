@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text, or_
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from database.database import SessionLocal, get_db
 from config import get_settings
@@ -693,23 +695,37 @@ def _is_demo_account(db: Session, user: User) -> bool:
 
 # ASIN→总评分映射缓存（asin_ratings.json 由 lingxing_low_star_stats.py 每天生成，
 # 同一 ASIN 跨店铺取评论数最多的那条；mtime 变化自动重载）
-_asin_ratings_cache: dict = {"mtime": 0.0, "data": {}}
+_asin_ratings_cache: dict = {"path": None, "mtime": 0.0, "data": {}}
+
+
+def _iter_asin_rating_files():
+    """ASIN 评分映射候选文件：LOW_STAR_DATA_DIR > 项目各级目录 > 系统临时目录。
+
+    统计脚本在生产环境可能因项目目录不可写而退到临时目录写入，这里保持同样的查找顺序。
+    """
+    env_dir = (os.getenv("LOW_STAR_DATA_DIR") or "").strip()
+    if env_dir:
+        yield Path(env_dir) / "asin_ratings.json"
+    for ancestor in Path(__file__).resolve().parents[:5]:
+        yield ancestor / "asin_ratings.json"
+    yield Path(tempfile.gettempdir()) / "bxhs_low_star" / "asin_ratings.json"
 
 
 def _get_asin_ratings() -> dict:
     """读取全量 ASIN→评分映射文件，形如 {"B0XXXX": {"star": 4.3, "review_num": 123, ...}}"""
-    for ancestor in Path(__file__).resolve().parents[:5]:
-        p = ancestor / "asin_ratings.json"
-        if p.exists():
-            try:
-                mtime = p.stat().st_mtime
-                if _asin_ratings_cache["mtime"] != mtime:
-                    with open(p, "r", encoding="utf-8") as f:
-                        _asin_ratings_cache["data"] = json.load(f)
-                    _asin_ratings_cache["mtime"] = mtime
-            except (OSError, json.JSONDecodeError):
-                pass  # 文件读取失败时沿用旧缓存
-            break
+    for p in _iter_asin_rating_files():
+        try:
+            if not p.exists() or p.stat().st_size == 0:
+                continue
+            mtime = p.stat().st_mtime
+            if _asin_ratings_cache["path"] != str(p) or _asin_ratings_cache["mtime"] != mtime:
+                with open(p, "r", encoding="utf-8") as f:
+                    _asin_ratings_cache["data"] = json.load(f)
+                _asin_ratings_cache["path"] = str(p)
+                _asin_ratings_cache["mtime"] = mtime
+        except (OSError, json.JSONDecodeError):
+            continue  # 该位置不可用，尝试下一个
+        break
     return _asin_ratings_cache["data"]
 
 
