@@ -131,6 +131,7 @@ def init_db():
         from models import group_message
         from models import memo
         from models import task
+        from models import forbidden_word
 
         # 导入所有模型类
         from models.tenant import Tenant

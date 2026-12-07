@@ -279,6 +279,8 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "编辑盘点", "code": "inventory_count:edit", "type": "function", "module": "盘点管理", "sort_order": 78},
         {"name": "审批盘点", "code": "inventory_count:confirm", "type": "function", "module": "盘点管理", "sort_order": 79},
         {"name": "删除盘点", "code": "inventory_count:delete", "type": "function", "module": "盘点管理", "sort_order": 80},
+        # 知识库
+        {"name": "违禁词库-新建词条", "code": "forbidden_word:create", "type": "function", "module": "知识库", "sort_order": 81},
     ]
 
     permission_ids = []

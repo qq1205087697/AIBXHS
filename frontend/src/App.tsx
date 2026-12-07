@@ -10,6 +10,7 @@ import InventoryBot from "./pages/InventoryBot";
 import BusinessSettings from "./pages/BusinessSettings";
 import ReviewBot from "./pages/ReviewBot";
 import EmailBot from "./pages/EmailBot";
+import ForbiddenWords from "./pages/ForbiddenWords";
 import AdBotPage from "./pages/AdBot";
 import DataAlertBot from "./pages/DataAlertBot";
 import FinanceBot from "./pages/FinanceBot";
@@ -186,6 +187,16 @@ function AppRoutes() {
           <ProtectedRoute>
             <MainLayout>
               <StoreManagement />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/knowledge/forbidden-words"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <ForbiddenWords />
             </MainLayout>
           </ProtectedRoute>
         }

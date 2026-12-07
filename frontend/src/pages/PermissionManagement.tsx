@@ -49,6 +49,7 @@ import {
     TableOutlined,
     ContactsOutlined,
     VideoCameraOutlined,
+    BookOutlined,
 } from "@ant-design/icons";
 import { permissionsApi } from "../api";
 import { useResponsive } from "../hooks/useResponsive";
@@ -404,6 +405,7 @@ const PermissionManagement: React.FC = () => {
         '供应商管理': { icon: <ContactsOutlined />, color: '#fa8c16' },
         '媒体创作中心': { icon: <VideoCameraOutlined />, color: '#722ed1' },
         '开发机器人': { icon: <RobotOutlined />, color: '#1677ff' },
+        '知识库': { icon: <BookOutlined />, color: '#13c2c2' },
     };
 
   // 计算权限总数
