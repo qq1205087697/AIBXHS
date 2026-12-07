@@ -186,6 +186,8 @@ def _overwrite_if_same_prompt(task_id: int, prompt_id: str, video_url: str) -> b
         logger.warning(
             f"[超分] 任务 {task_id} 检测到并发收片，已用本进程校正后成片覆盖旧结果: {old_url} → {video_url}"
         )
+        # 被替换的旧对象若无任何业务引用，顺手清理，避免 TOS 堆积
+        _delete_if_unreferenced(old_url, "被覆盖的旧成片")
         return True
     except Exception as e:
         logger.error(f"[超分] 任务 {task_id} 并发收片冲突处理失败: {e}")
@@ -193,6 +195,94 @@ def _overwrite_if_same_prompt(task_id: int, prompt_id: str, video_url: str) -> b
         return False
     finally:
         db.close()
+
+
+def _get_task_video_url(task_id: int) -> str:
+    """读取任务当前的成片 URL（用于判断本进程上传对象是否最终被引用）"""
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        row = db.query(VideoUpscaleTask.video_url).filter(VideoUpscaleTask.id == task_id).first()
+        return (row[0] if row else "") or ""
+    except Exception:
+        return ""
+    finally:
+        db.close()
+
+
+def _delete_if_unreferenced(url: str, reason: str) -> None:
+    """删除没有任何业务表引用的 TOS 成片对象
+
+    多机同库并发收片时，每个进程都会各自上传一份，只有最终写入 DB 的那份被引用，
+    其余成为孤儿。用引用检查后删除，避免 TOS 桶里堆积重复的高清视频。
+    """
+    if not url or not url.startswith("http"):
+        return
+    from database.database import SessionLocal
+    from sqlalchemy import text
+
+    db = SessionLocal()
+    try:
+        hit = db.execute(text(
+            "SELECT 1 FROM video_upscale_tasks WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM media_requests WHERE hd_url = :u "
+            "UNION ALL SELECT 1 FROM video_binding_requests WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM ai_video_tasks WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM products WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM products WHERE videos LIKE :like "
+            "LIMIT 1"
+        ), {"u": url, "like": f"%{url}%"}).first()
+    except Exception as e:
+        logger.warning(f"[超分] 对象引用检查失败，保守保留 {url}: {e}")
+        return
+    finally:
+        db.close()
+    if hit:
+        logger.info(f"[超分] 对象仍被引用，保留（{reason}）: {url}")
+        return
+    from services import tos_service
+
+    if tos_service.delete_file(url):
+        logger.info(f"[超分] 已删除无引用对象（{reason}）: {url}")
+
+
+def _heal_completed_result(task_id: int, prompt_id: str) -> None:
+    """早退自愈：任务被其他进程（可能是旧代码）抢先完成时，检查其成片是否已校正/带标记，
+    若未处理则下载 → 校正 → 重新上传并覆盖，保证多机同库场景下最终成片质量一致。
+    """
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(VideoUpscaleTask).filter(VideoUpscaleTask.id == task_id).first()
+        if not task or task.status != "已完成" or not task.video_url:
+            return
+        if (task.comfy_prompt_id or "") != prompt_id:
+            return
+        url = task.video_url
+    finally:
+        db.close()
+    try:
+        logger.info(f"[超分] 任务 {task_id} 被他进程完成，检查成片是否需要补处理: {url}")
+        content = _download(url)
+        normalized = normalize_video_aspect(content)
+        if normalized is None:
+            logger.info(f"[超分] 任务 {task_id} 成片已符合要求，无需补处理")
+            return
+        from services import tos_service
+
+        new_url = tos_service.upload_file(
+            normalized, f"heal-{task_id}.mp4", content_type="video/mp4", subdir="upscale-video",
+        )
+        if _overwrite_if_same_prompt(task_id, prompt_id, new_url):
+            logger.warning(f"[超分] 任务 {task_id} 早退自愈完成：成片已替换为校正后版本 {new_url}")
+        else:
+            _delete_if_unreferenced(new_url, "自愈上传未被引用")
+    except Exception as e:
+        logger.warning(f"[超分] 任务 {task_id} 早退自愈失败（保留现有成片）: {e}")
 
 
 _lock = threading.Lock()
@@ -267,6 +357,9 @@ def _run_task(task_id: int) -> None:
             # 取消/状态变更检查：任务已不在进行中（如被用户取消）时退出轮询
             status_now, latest_prompt_id = _get_upscale_task_state(task_id)
             if status_now not in ("排队中", "处理中"):
+                # 他进程（可能跑旧代码）抢先完成时，检查其成片是否未经校正/无标记，若是则补处理并覆盖
+                if status_now == "已完成" and latest_prompt_id == prompt_id:
+                    _heal_completed_result(task_id, prompt_id)
                 logger.info(f"[超分] 任务 {task_id} 状态已变更，轮询退出")
                 return
             # 插队会删除旧队列条目并以新 ID 重新提交：每轮跟随 DB 中最新的 ComfyUI 任务 ID
@@ -364,6 +457,9 @@ def _run_task(task_id: int) -> None:
                     logger.warning(
                         f"[超分] 任务 {task_id} 完成写入被跳过（他进程已完成），本进程成片未入库: {video_url}"
                     )
+                # 本进程上传的对象若最终未被任务引用（他进程结果胜出），删除避免 TOS 堆积
+                if _get_task_video_url(task_id) != video_url:
+                    _delete_if_unreferenced(video_url, "本次上传未被任务引用")
                 return
 
             if status_str in ("error", "failed"):
@@ -401,11 +497,22 @@ def _get_scale(task_id: int) -> float:
         db.close()
 
 
+def _worker_enabled() -> bool:
+    """本进程是否启用超分后台 worker（轮询 ComfyUI / 下载成片 / 上传 TOS）
+
+    未启用的进程只提供 API；任务由启用 worker 的实例（云服务器）通过扫描器接管。
+    """
+    return bool(getattr(settings, "ENABLE_UPSCALE_WORKER", False))
+
+
 def _ensure_worker(task_id: int) -> None:
     """确保某任务有后台线程在跑（避免重复启动）
 
     登记与启动在同一把锁内完成，避免两次并发调用同时通过检查、启动两个 worker。
+    未启用 worker 的进程直接忽略，等启用 worker 的实例扫描接管。
     """
+    if not _worker_enabled():
+        return
     with _lock:
         if task_id in _running:
             return
@@ -422,6 +529,69 @@ def _ensure_worker(task_id: int) -> None:
         target=_runner, daemon=True,
         name=f"upscale-task-{task_id}",
     ).start()
+
+
+_SCAN_INTERVAL = 10  # 扫描数据库进行中任务的间隔（秒）
+_scanner_started = False
+_scanner_lock = threading.Lock()
+
+
+def start_worker_scanner() -> None:
+    """启动超分任务扫描器（仅启用 worker 的进程）
+
+    多进程共库场景下，未启用 worker 的实例（开发机）只负责创建任务，
+    启用 worker 的实例（云服务器）周期性扫描「排队中/处理中」任务并接管处理。
+    """
+    global _scanner_started
+    if not _worker_enabled():
+        logger.info(
+            "[超分] 本进程未启用超分 worker（ENABLE_UPSCALE_WORKER=false），"
+            "不轮询/不下载/不收片，仅提供 API"
+        )
+        return
+    with _scanner_lock:
+        if _scanner_started:
+            return
+        _scanner_started = True
+    if not settings.H3_BASE_URL:
+        logger.error("[超分] H3_BASE_URL 未配置，超分 worker 扫描器不启动")
+        return
+    threading.Thread(target=_scan_loop, daemon=True, name="upscale-worker-scanner").start()
+    logger.info(f"[超分] 超分 worker 扫描器已启动（每 {_SCAN_INTERVAL} 秒接管排队中/处理中任务）")
+
+
+def _scan_loop() -> None:
+    while True:
+        try:
+            _adopt_active_tasks()
+        except Exception as e:
+            logger.warning(f"[超分] worker 扫描异常: {e}")
+        threading.Event().wait(_SCAN_INTERVAL)
+
+
+def _adopt_active_tasks() -> None:
+    """扫描库中排队中/处理中的超分任务，补充本进程尚未接管的 worker"""
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(VideoUpscaleTask.id)
+            .filter(
+                VideoUpscaleTask.status.in_(["排队中", "处理中"]),
+                VideoUpscaleTask.deleted_at.is_(None),
+            )
+            .limit(50)
+            .all()
+        )
+    finally:
+        db.close()
+    for (task_id,) in rows:
+        with _lock:
+            if task_id in _running:
+                continue
+        _ensure_worker(task_id)
 
 
 def submit_upscale_task(
@@ -1040,6 +1210,12 @@ def resume_pending_tasks() -> Optional[int]:
     返回值：恢复的任务数；H3_BASE_URL 未配置时返回 None（跳过恢复）。
     配置为空的进程接手任务会因无法查询 ComfyUI 而把任务误标失败。
     """
+    if not _worker_enabled():
+        logger.info(
+            "[超分] 本进程未启用超分 worker（ENABLE_UPSCALE_WORKER=false），"
+            "跳过启动恢复：进行中的任务由启用 worker 的实例接管"
+        )
+        return 0
     if not settings.H3_BASE_URL:
         logger.error(
             "[超分] H3_BASE_URL 未配置，跳过未完成任务恢复："
