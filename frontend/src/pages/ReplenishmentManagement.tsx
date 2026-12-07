@@ -238,8 +238,6 @@ const ReplenishmentManagement: React.FC = () => {
   // 转换结果弹窗
   const [convertResultOpen, setConvertResultOpen] = useState(false)
   const [convertResult, setConvertResult] = useState<any>(null)
-  // 产品利润率数据 { productId: [{ account, country, gross_margin, sku }] }
-  const [profitMargins, setProfitMargins] = useState<Record<number, { account: string; country: string; gross_margin: number; sku: string }[]>>({})
   // 产品店铺分组 SKU 数据 { productId: { sku, asin, store_group_id, store_group_name } }
   const [productSkuMap, setProductSkuMap] = useState<Record<number, { sku: string; asin: string; store_group_id: number | null; store_group_name: string }>>({})
   // 导入缺失信息处理（新品创建 + 平台SKU补建）
@@ -422,7 +420,6 @@ const ReplenishmentManagement: React.FC = () => {
     })
     setFormItems([createEmptyFormItem()])
     setExpandedAccessories(new Set())
-    setProfitMargins({})
     setProductSkuMap({})
 
     // 重置产品搜索状态
@@ -457,9 +454,8 @@ const ReplenishmentManagement: React.FC = () => {
           setProductList(orderProducts)
           const items = buildLoadedFormItems(detail.items)
           setFormItems(items)
-          // 批量加载已有产品的利润率和店铺分组SKU
+          // 批量加载已有产品的店铺分组SKU
           const productIds = items.map((i: any) => i.product_id).filter(Boolean) as number[]
-          fetchProfitMarginsBatch(productIds)
           fetchStoreGroupSkusBatch(productIds, true)
         } else {
           setProductList([])
@@ -502,9 +498,8 @@ const ReplenishmentManagement: React.FC = () => {
           setProductList(orderProducts)
           const items = buildLoadedFormItems(detail.items)
           setFormItems(items)
-          // 批量加载已有产品的利润率和店铺分组SKU
+          // 批量加载已有产品的店铺分组SKU
           const productIds = items.map((i: any) => i.product_id).filter(Boolean) as number[]
-          fetchProfitMarginsBatch(productIds)
           fetchStoreGroupSkusBatch(productIds, true)
         } else {
           setFormItems([createEmptyFormItem()])
@@ -679,37 +674,10 @@ const ReplenishmentManagement: React.FC = () => {
       return updated
     })
 
-    // 选择产品时自动带出配件、利润率和店铺分组SKU
+    // 选择产品时自动带出配件和店铺分组SKU
     if (field === 'product_id' && value) {
       fetchAccessoriesAndAdd(key, value)
-      fetchProfitMargins(value)
       fetchStoreGroupSku(value)
-    }
-  }
-
-  const fetchProfitMargins = async (productId: number) => {
-    // 已获取过则不再重复请求
-    if (profitMargins[productId]) return
-    try {
-      const res = await productsApi.getProfitMargins(productId)
-      if (res.data.success && res.data.data) {
-        setProfitMargins(prev => ({ ...prev, [productId]: res.data.data }))
-      }
-    } catch (e) {
-      console.error('获取利润率失败', e)
-    }
-  }
-
-  const fetchProfitMarginsBatch = async (productIds: number[]) => {
-    const uniqueIds = Array.from(new Set(productIds)).filter(id => id && !profitMargins[id])
-    if (uniqueIds.length === 0) return
-    try {
-      const res = await productsApi.getProfitMarginsBatch(uniqueIds)
-      if (res.data.success && res.data.data) {
-        setProfitMargins(prev => ({ ...prev, ...res.data.data }))
-      }
-    } catch (e) {
-      console.error('批量获取利润率失败', e)
     }
   }
 
@@ -1824,53 +1792,6 @@ const ReplenishmentManagement: React.FC = () => {
                       />
                     )}
                   </div>
-
-                  {/* 利润率小标签：去重并在卡片整行横向排列 */}
-                  {item.product_id && profitMargins[item.product_id] && profitMargins[item.product_id].length > 0 && (
-                    <div style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                      {(() => {
-                        const seen = new Set<string>()
-                        return profitMargins[item.product_id]!.map((m, idx) => {
-                          // 用 account+country+sku 去重，避免相同店铺不同SKU但利润率相同的记录被误去重
-                          const key = `${m.account}|${m.country}|${m.sku}`
-                          if (seen.has(key)) return null
-                          seen.add(key)
-                          // gross_margin 是小数，如 0.25 表示 25%，需要乘以 100
-                          const marginValue = m.gross_margin * 100
-                          const displayValue = marginValue.toFixed(1) // 保留一位小数
-                          let color = '#87d068' // 绿色 - 利润率高
-                          if (marginValue < 0) color = '#ff4d4f' // 红色 - 亏损
-                          else if (marginValue < 10) color = '#faad14' // 黄色 - 利润率低
-                          else if (marginValue < 30) color = '#1677ff' // 蓝色 - 利润率中等
-                          const label = `${m.account}${m.country ? `(${m.country})` : ''}`
-                          return (
-                            <Tag key={idx} color={color} style={{
-                              fontSize: 11,
-                              lineHeight: '18px',
-                              padding: '0 6px',
-                              margin: 0,
-                              maxWidth: 140,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              overflow: 'hidden',
-                              whiteSpace: 'nowrap',
-                            }}>
-                              <span style={{
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                                flex: 1,
-                                minWidth: 0,
-                              }} title={label}>
-                                {label}
-                              </span>
-                              <span style={{ flexShrink: 0, marginLeft: 4 }}>: {displayValue}%</span>
-                            </Tag>
-                          )
-                        }).filter(Boolean)
-                      })()}
-                    </div>
-                  )}
 
                   {/* 表单字段区域 */}
                   <div style={{ display: 'grid', gridTemplateColumns: '2fr 1.2fr 1fr 1.5fr', gap: 12, alignItems: 'end' }}>

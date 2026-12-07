@@ -20,6 +20,12 @@ const sourceMeta: Record<string, { label: string; color: string }> = {
   ai_image: { label: 'AI生图', color: 'green' },
 }
 
+/** 绑定申请的全部图片地址（多版式图片为 首图 + media_urls） */
+const bindingMediaUrls = (record: VideoBindingRequest): string[] => {
+  const list = [record.media_url || record.video_url, ...(record.media_urls || [])]
+  return Array.from(new Set(list.filter(Boolean)))
+}
+
 /** 媒体绑定审核：AI视频/高清处理/AI生图「绑定至产品」申请的审核列表 */
 const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const { hasPermission } = useAuth()
@@ -255,13 +261,21 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
           objectFit: 'cover' as const,
         }
         if (record.media_type === 'image') {
+          const urls = bindingMediaUrls(record)
           return (
-            <img
-              src={src}
-              alt={record.task_title || '生成图片'}
-              onClick={() => setPreviewItem(record)}
-              style={{ ...style, objectFit: 'contain', background: '#f5f5f5' }}
-            />
+            <div style={{ position: 'relative', width: 176 }}>
+              <img
+                src={src}
+                alt={record.task_title || '生成图片'}
+                onClick={() => setPreviewItem(record)}
+                style={{ ...style, objectFit: 'contain', background: '#f5f5f5' }}
+              />
+              {urls.length > 1 && (
+                <Tag color="blue" style={{ position: 'absolute', right: 6, bottom: 6, margin: 0 }}>
+                  共 {urls.length} 张
+                </Tag>
+              )}
+            </div>
           )
         }
         return (
@@ -461,11 +475,16 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
         title={previewItem?.product_name || (previewItem?.media_type === 'image' ? '图片预览' : '视频预览')}
       >
         {previewItem && previewItem.media_type === 'image' && (
-          <img
-            src={previewItem.media_url || previewItem.video_url}
-            alt={previewItem.task_title || '生成图片'}
-            style={{ width: '100%', height: '78vh', objectFit: 'contain', display: 'block', background: '#111' }}
-          />
+          <div style={{ maxHeight: '78vh', overflowY: 'auto', background: '#111' }}>
+            {bindingMediaUrls(previewItem).map((u) => (
+              <img
+                key={u}
+                src={u}
+                alt={previewItem.task_title || '生成图片'}
+                style={{ width: '100%', maxHeight: '78vh', objectFit: 'contain', display: 'block' }}
+              />
+            ))}
+          </div>
         )}
         {previewItem && previewItem.media_type !== 'image' && (
           <video

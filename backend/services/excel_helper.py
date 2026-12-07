@@ -46,12 +46,29 @@ def set_auto_column_width(worksheet):
         worksheet.column_dimensions[column].width = adjusted_width
 
 
+def _can_use_rich_text() -> bool:
+    """判断当前 openpyxl 是否支持安全写入 CellRichText。
+
+    openpyxl 3.1.2 在未安装 lxml 时使用 etree 写入器，无法序列化 CellRichText，
+    保存工作簿时会报 'TextBlock' object has no attribute 'name'。
+    """
+    try:
+        from openpyxl.cell._writer import LXML
+        return bool(LXML)
+    except Exception:
+        return False
+
+
 def set_required_header_style(worksheet):
     """设置表头样式 - 所有表头非粗体，必填项*号为红色"""
     # 设置所有表头为非粗体
     for col in worksheet.columns:
         header_cell = col[0]
         header_cell.font = Font(bold=False)
+
+    # 当前环境无法写入富文本时，保留普通文本表头（*号仍保留，仅不显示红色）
+    if not _can_use_rich_text():
+        return
     
     # 尝试使用富文本仅将*号设为红色
     try:
@@ -902,61 +919,41 @@ def parse_outbound_excel(file_bytes: bytes, db: Session, tenant_id: int) -> List
 
 
 def create_inventory_count_template(db: Session, tenant_id: int) -> io.BytesIO:
-    """创建仓库盘存Excel模板"""
-    products = db.execute(text("""
-        SELECT product_code, name, local_warehouse, local_quantity
-        FROM products 
-        WHERE tenant_id = :tid AND deleted_at IS NULL
-        ORDER BY product_code
-    """), {"tid": tenant_id}).fetchall()
-    
+    """创建仓库盘存Excel模板（清点对象为配件，示例数据为假数据，上传时以产品编码匹配系统库存）"""
     data = {
-        "产品编码": [],
-        "产品名称": [],
-        "仓库": [],
-        "系统库存": [],
-        "盘点数量": [],
-        "备注": [],
+        "产品编码": ["BXHS-PJ-00001", "BXHS-PJ-00002", "BXHS-PJ-00003"],
+        "产品名称": ["示例配件-硅胶垫片", "示例配件-挂钩", "示例配件-扎带"],
+        "仓库": ["主仓库", "主仓库", ""],
+        "盘点数量": [100, 50, 0],
+        "备注": ["", "示例数据，请替换为实际盘点数据", ""],
     }
-    
-    if products:
-        for p in products[:5]:
-            data["产品编码"].append(p[0])
-            data["产品名称"].append(p[1])
-            data["仓库"].append(p[2] or "")
-            data["系统库存"].append(p[3] or 0)
-            data["盘点数量"].append(p[3] or 0)
-            data["备注"].append("")
-    else:
-        data["产品编码"].append("")
-        data["产品名称"].append("")
-        data["仓库"].append("")
-        data["系统库存"].append(0)
-        data["盘点数量"].append(0)
-        data["备注"].append("")
-    
+
     df = pd.DataFrame(data)
-    
+
     required_cols = ["产品编码", "盘点数量"]
-    
+
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         df.to_excel(writer, index=False, sheet_name='仓库盘存')
         worksheet = writer.sheets['仓库盘存']
-        
+
         for cell in worksheet[1]:
             if cell.value in required_cols:
                 cell.value = f"*{cell.value}"
-        
+
         set_auto_column_width(worksheet)
         set_required_header_style(worksheet)
-    
+
     output.seek(0)
     return output
 
 
-def parse_inventory_count_excel(file_bytes: bytes, db: Session, tenant_id: int) -> List[Dict[str, Any]]:
-    """解析仓库盘存Excel，对比系统库存并返回差异"""
+def parse_inventory_count_excel(file_bytes: bytes, db: Session, tenant_id: int) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """解析仓库盘存Excel，对比系统库存并返回差异。
+
+    产品编码为空或无法匹配、但填写了产品名称的行，会作为「待分配呆滞库存」返回，
+    由运营在盘存弹窗中手工分配给同名/相似名称的配件产品。
+    """
     df = pd.read_excel(io.BytesIO(file_bytes))
     df.columns = df.columns.str.strip()
     
@@ -989,23 +986,51 @@ def parse_inventory_count_excel(file_bytes: bytes, db: Session, tenant_id: int) 
     product_code_map = {p[0]: (p[1], p[2], p[3] or 0, p[4] or "") for p in all_products}
     
     items = []
+    unallocated_items = []
     for idx, row in df.iterrows():
         product_code = str(row["product_code"]).strip() if pd.notna(row["product_code"]) else ""
+        if product_code == "nan":
+            product_code = ""
+        product_name = str(row.get("product_name", "")).strip() if pd.notna(row.get("product_name")) else ""
+        if product_name == "nan":
+            product_name = ""
         count_quantity = int(row["count_quantity"]) if pd.notna(row["count_quantity"]) else 0
         warehouse = str(row.get("warehouse", "")).strip() if pd.notna(row.get("warehouse")) else ""
+        if warehouse == "nan":
+            warehouse = ""
         notes = str(row.get("notes", "")).strip() if pd.notna(row.get("notes")) else ""
         
-        if not product_code or product_code == "nan":
-            raise ValueError(f"第 {idx + 2} 行: 产品编码不能为空")
-        
+        # 跳过完全空白的行（无编码、无名称且数量为 0）
+        if not product_code and not product_name and count_quantity == 0:
+            continue
+
+        # 跳过模板自带的示例行（避免直接上传未修改的模板产生垃圾数据）
+        if product_name.startswith("示例配件"):
+            continue
+
         if count_quantity < 0:
             raise ValueError(f"第 {idx + 2} 行: 盘点数量不能为负数")
         
-        if product_code not in product_code_map:
-            raise ValueError(f"第 {idx + 2} 行: 产品编码 '{product_code}' 不存在")
+        # 产品编码为空或不存在：若填写了产品名称，则进入待分配呆滞库存
+        if not product_code or product_code not in product_code_map:
+            if not product_name:
+                if not product_code:
+                    raise ValueError(f"第 {idx + 2} 行: 产品编码不能为空")
+                raise ValueError(f"第 {idx + 2} 行: 产品编码 '{product_code}' 不存在，且未填写产品名称")
+            if count_quantity > 0:
+                code_note = (
+                    f"盘存编码 {product_code} 未匹配" if product_code else "盘存未填写产品编码"
+                )
+                unallocated_items.append({
+                    "product_name": product_name,
+                    "quantity": count_quantity,
+                    "warehouse": warehouse,
+                    "notes": f"{code_note}；{notes}" if notes else code_note,
+                })
+            continue
         
         product_name, product_id, sys_qty, sys_warehouse = product_code_map[product_code]
-        actual_warehouse = warehouse if warehouse and warehouse != "nan" else sys_warehouse
+        actual_warehouse = warehouse if warehouse else sys_warehouse
         
         difference = count_quantity - sys_qty
         
@@ -1021,4 +1046,4 @@ def parse_inventory_count_excel(file_bytes: bytes, db: Session, tenant_id: int) 
             "notes": notes,
         })
     
-    return items
+    return items, unallocated_items

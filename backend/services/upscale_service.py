@@ -6,6 +6,7 @@
 import io
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -14,11 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from config import get_settings
+from services.video_aspect import normalize_video_aspect
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-MAX_SCALE = 4.0  # 与工作流模板 TopazStarlight 放大倍数上限一致
+# 仅允许整数倍放大：×2 / ×3（整数倍才能保证成片宽高比严格不变）
+ALLOWED_SCALES = (2.0, 3.0)
 
 
 class UpscaleError(Exception):
@@ -300,6 +303,12 @@ def _run_task(task_id: int) -> None:
 
                 result, filename = _download_comfy_file(finfo)
                 logger.info(f"[超分] 任务 {task_id} 成片已下载，{len(result) // 1024}KB")
+                # 超分输出会受 Topaz 内部对齐影响（如 736×414 ×2 → 1472×832），
+                # 上传前按自身比例就近归一到严格标准比例
+                normalized = normalize_video_aspect(result)
+                if normalized is not None:
+                    result = normalized
+                    filename = os.path.splitext(filename)[0] + ".mp4"
                 video_url = tos_service.upload_file(
                     result, filename, content_type="video/mp4", subdir="upscale-video",
                 )
@@ -374,8 +383,8 @@ def submit_upscale_task(
 
     if not source_video_url:
         raise UpscaleError("缺少源视频地址")
-    if not 1.0 <= float(scale) <= MAX_SCALE:
-        raise UpscaleError(f"放大倍数需在 1.0 ~ {MAX_SCALE} 之间")
+    if float(scale) not in ALLOWED_SCALES:
+        raise UpscaleError("放大倍数仅支持 ×2 / ×3")
 
     db = SessionLocal()
     try:

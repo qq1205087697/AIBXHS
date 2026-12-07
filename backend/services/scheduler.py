@@ -337,6 +337,12 @@ def init_scheduler():
     scheduler.start()
     logger.info("定时任务调度器已启动")
 
+    # 应用「系统设置-定时任务设置」保存的配置（开关 / 执行时间 / 内容参数）
+    try:
+        apply_all_job_configs()
+    except Exception as e:
+        logger.warning(f"应用定时任务配置失败（沿用默认配置）: {e}")
+
     # 启动补跑：服务在 8:00 之后才启动（或当天重启过）时，最近一次同步若早于「最近一个 8:00」，
     # 延迟 60 秒补跑一次，避免用户上午打开页面看到的是昨天的海外仓数据。
     try:
@@ -2028,3 +2034,132 @@ def cleanup_expired_ad_data_job():
     finally:
         db.close()
         logger.info("========== 广告数据清理任务执行结束 ==========")
+
+
+# ==================== 媒体缺失检测（每周） ====================
+
+def media_gap_scan_job():
+    """每周媒体缺失检测：扫描在售产品 ASIN 的图片/视频/A+，按配置自动建「待提交」任务。"""
+    from database.database import SessionLocal
+    from services import media_gap_service as gap
+    from config import get_settings
+
+    LOCK_KEY = "media_gap_scan"
+    tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
+    db = SessionLocal()
+    try:
+        cfg = gap.get_config(db, tenant_id)
+        if not cfg.get("enabled"):
+            logger.info("媒体缺失检测已关闭（系统设置-定时任务设置），跳过")
+            return
+        if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=2880):
+            logger.info("其他进程正在执行媒体缺失检测，跳过")
+            return
+        targets = gap.build_targets(db, tenant_id, cfg.get("scope", "active"))
+        if not targets:
+            logger.info("媒体缺失检测：没有可检测的目标")
+            return
+        run_id = gap.create_run(db, tenant_id, "schedule", total_targets=len(targets))
+        logger.info(f"========== 开始每周媒体缺失检测 run={run_id}，目标 {len(targets)} ==========")
+        gap.start_scan(tenant_id, run_id, targets,
+                       workers=int(cfg.get("workers") or 6),
+                       auto_create=bool(cfg.get("auto_create")), wait=True)
+        logger.info(f"========== 媒体缺失检测结束 run={run_id} ==========")
+    except Exception as e:
+        logger.error(f"媒体缺失检测任务失败: {e}", exc_info=True)
+    finally:
+        release_distributed_lock(db, LOCK_KEY)
+        db.close()
+
+
+# ==================== 定时任务配置应用（系统设置页） ====================
+
+_JOB_FUNCS = {
+    "inventory_check": check_inventory_job,
+    "reviews_check": check_reviews_job,
+    "daily_report": send_daily_report_job,
+    "daily_review_translation": translate_untranslated_reviews_job,
+    "daily_review_analysis": analyze_unanalyzed_reviews_job,
+    "daily_review_notifications": push_daily_review_notifications_job,
+    "product_selection_recalc_polling": recalc_product_selection_scores_job,
+    "product_selection_fees_rescrape": product_selection_fees_rescrape_job,
+    "overdue_purchase_check": check_overdue_purchase_orders_job,
+    "fba_infill_notify": fba_infill_notify_job,
+    "grade_refresh": grade_refresh_job,
+    "grade_refresh_fallback": grade_refresh_fallback_job,
+    "ad_data_cleanup": cleanup_expired_ad_data_job,
+    "low_star_stats_daily": low_star_stats_job,
+    "startop_word_pull": startop_pull_job,
+    "product_sales_name_backfill": backfill_product_sales_name_job,
+    "overseas_inventory_sync": overseas_inventory_sync_job,
+    "overseas_inventory_backfill": overseas_backfill_job,
+    "product_selection_group_expire": product_selection_group_expire_job,
+    "media_gap_scan": media_gap_scan_job,
+}
+
+
+def _build_trigger(trigger_cfg: dict):
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    t = trigger_cfg or {}
+    if (t.get("type") or "cron") == "interval":
+        return IntervalTrigger(
+            hours=int(t.get("hours") or 0),
+            minutes=int(t.get("minutes") or 0),
+            seconds=int(t.get("seconds") or 0),
+        )
+    kwargs = {k: t[k] for k in ("year", "month", "day", "day_of_week", "hour", "minute", "second")
+              if t.get(k) not in (None, "")}
+    return CronTrigger(**kwargs)
+
+
+def apply_job_schedule(job_id: str) -> bool:
+    """按系统设置页配置重排单个定时任务（关闭则移除）。"""
+    from database.database import SessionLocal
+    from services import scheduler_config_service as sc
+    from config import get_settings
+
+    func = _JOB_FUNCS.get(job_id)
+    if not func:
+        return False
+    tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
+    db = SessionLocal()
+    try:
+        cfg = sc.get_job_config(db, tenant_id, job_id)
+    finally:
+        db.close()
+    if not cfg:
+        return False
+
+    if not cfg.get("enabled", True):
+        try:
+            scheduler.remove_job(job_id)
+            logger.info(f"定时任务已关闭: {job_id}")
+        except Exception:
+            pass
+        return True
+
+    try:
+        scheduler.add_job(
+            func,
+            trigger=_build_trigger(cfg.get("trigger") or {}),
+            id=job_id,
+            name=cfg.get("name") or job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=7200 if job_id == "media_gap_scan" else 3600,
+        )
+        logger.info(f"定时任务已应用配置: {job_id} -> {cfg.get('trigger')}")
+        return True
+    except Exception as e:
+        logger.error(f"应用定时任务配置失败 {job_id}: {e}")
+        return False
+
+
+def apply_all_job_configs() -> None:
+    """启动时批量应用全部定时任务配置。"""
+    from services import scheduler_config_service as sc
+    for meta in sc.get_registry():
+        apply_job_schedule(meta["id"])
