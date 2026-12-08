@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { Card, Table, Select, DatePicker, Input, Space, Tag, Modal, Button, Descriptions, Typography, Pagination } from 'antd'
-import { SearchOutlined } from '@ant-design/icons'
+import { Card, Table, Select, DatePicker, Input, Space, Tag, Modal, Button, Descriptions, Typography, Pagination, message } from 'antd'
+import { DownloadOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { operationLogsApi } from '../api'
+import { useAuth } from '../contexts/AuthContext'
 import { useTheme } from '../contexts/ThemeContext'
 import { useResponsive } from '../hooks/useResponsive'
 import dayjs from 'dayjs'
@@ -23,7 +24,14 @@ interface OperationLog {
   before_data: any
   after_data: any
   summary: string
+  ip_address: string
   created_at: string
+}
+
+interface LogUser {
+  id: number
+  username: string
+  nickname: string
 }
 
 const moduleLabels: Record<string, string> = {
@@ -34,6 +42,8 @@ const moduleLabels: Record<string, string> = {
   stock_transfer: '挪货管理',
   replenishment: '补货管理',
   shipment: '发货管理',
+  system: '系统管理',
+  page_optimization: '页面优化',
 }
 
 const actionLabels: Record<string, string> = {
@@ -44,6 +54,7 @@ const actionLabels: Record<string, string> = {
   cancel: '取消',
   batch_import: '批量导入',
   export: '导出',
+  login: '登录',
 }
 
 const moduleColorMap: Record<string, string> = {
@@ -54,6 +65,8 @@ const moduleColorMap: Record<string, string> = {
   stock_transfer: 'magenta',
   replenishment: 'volcano',
   shipment: 'cyan',
+  system: 'gold',
+  page_optimization: 'geekblue',
 }
 
 const actionColorMap: Record<string, string> = {
@@ -64,6 +77,7 @@ const actionColorMap: Record<string, string> = {
   cancel: 'default',
   batch_import: 'purple',
   export: 'geekblue',
+  login: 'green',
 }
 
 const fieldLabels: Record<string, Record<string, string>> = {
@@ -200,6 +214,8 @@ const fieldLabels: Record<string, Record<string, string>> = {
     time: '时间',
     created_at: '创建时间',
     updated_at: '更新时间',
+    ip_address: 'IP地址',
+    user_agent: '浏览器信息',
     type: '类型',
     remark: '备注',
     warehouse: '仓库',
@@ -225,6 +241,8 @@ const moduleOptions = [
   { label: '挪货管理', value: 'stock_transfer' },
   { label: '补货管理', value: 'replenishment' },
   { label: '发货管理', value: 'shipment' },
+  { label: '系统管理', value: 'system' },
+  { label: '页面优化', value: 'page_optimization' },
 ]
 
 const actionOptions = [
@@ -234,16 +252,21 @@ const actionOptions = [
   { label: '删除', value: 'delete' },
   { label: '审批', value: 'confirm' },
   { label: '取消', value: 'cancel' },
+  { label: '登录', value: 'login' },
 ]
 
 const OperationLogs: React.FC = () => {
   const { currentTheme } = useTheme()
+  const { hasPermission } = useAuth()
   const resp = useResponsive()
   const [logs, setLogs] = useState<OperationLog[]>([])
   const [loading, setLoading] = useState(false)
+  const [exporting, setExporting] = useState(false)
   const [pagination, setPagination] = useState({ current: 1, pageSize: 20, total: 0 })
   const [filters, setFilters] = useState<Record<string, any>>({})
 
+  const [users, setUsers] = useState<LogUser[]>([])
+  const [userFilter, setUserFilter] = useState<number | undefined>(undefined)
   const [moduleFilter, setModuleFilter] = useState<string | undefined>(undefined)
   const [actionFilter, setActionFilter] = useState<string | undefined>(undefined)
   const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
@@ -256,6 +279,21 @@ const OperationLogs: React.FC = () => {
   useEffect(() => {
     fetchLogs()
   }, [pagination.current, pagination.pageSize, filters])
+
+  useEffect(() => {
+    fetchUsers()
+  }, [])
+
+  const fetchUsers = async () => {
+    try {
+      const res = await operationLogsApi.getUsers()
+      if (res.data.success) {
+        setUsers(res.data.data || [])
+      }
+    } catch (e) {
+      console.error('获取日志用户列表失败:', e)
+    }
+  }
 
   const fetchLogs = async () => {
     setLoading(true)
@@ -274,6 +312,20 @@ const OperationLogs: React.FC = () => {
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleUserFilter = (value: number | undefined) => {
+    setUserFilter(value)
+    setFilters((prev) => {
+      const next: Record<string, any> = { ...prev }
+      if (value) {
+        next.user_id = value
+      } else {
+        delete next.user_id
+      }
+      return next
+    })
+    setPagination((prev) => ({ ...prev, current: 1 }))
   }
 
   const handleModuleFilter = (value: string | undefined) => {
@@ -348,12 +400,38 @@ const OperationLogs: React.FC = () => {
   }, [])
 
   const handleReset = () => {
+    setUserFilter(undefined)
     setModuleFilter(undefined)
     setActionFilter(undefined)
     setDateRange(null)
     setSearchText('')
     setFilters({})
     setPagination((prev) => ({ ...prev, current: 1 }))
+  }
+
+  const handleExport = async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const res = await operationLogsApi.exportLogs({ ...filters })
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      })
+      const url = window.URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `操作日志_${dayjs().format('YYYYMMDD_HHmmss')}.xlsx`
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      window.URL.revokeObjectURL(url)
+      message.success('导出成功')
+    } catch (e) {
+      console.error('导出操作日志失败:', e)
+      message.error('导出失败，请稍后重试')
+    } finally {
+      setExporting(false)
+    }
   }
 
   const showDetail = (record: OperationLog) => {
@@ -436,12 +514,6 @@ const OperationLogs: React.FC = () => {
   }
 
   const columns: ColumnsType<OperationLog> = [
-    {
-      title: 'ID',
-      dataIndex: 'id',
-      key: 'id',
-      width: 70,
-    },
     {
       title: '操作时间',
       dataIndex: 'created_at',
@@ -529,6 +601,19 @@ const OperationLogs: React.FC = () => {
         title={
           <Space wrap size="middle">
             <Select
+              placeholder="选择用户"
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              style={{ width: 160 }}
+              value={userFilter}
+              onChange={handleUserFilter}
+              options={users.map((u) => ({
+                value: u.id,
+                label: u.nickname ? `${u.nickname}（${u.username}）` : u.username,
+              }))}
+            />
+            <Select
               placeholder="选择模块"
               allowClear
               style={{ width: 140 }}
@@ -561,7 +646,18 @@ const OperationLogs: React.FC = () => {
           </Space>
         }
         extra={
-          <Button onClick={handleReset}>重置</Button>
+          <Space>
+            {hasPermission('log:export') && (
+              <Button
+                icon={<DownloadOutlined />}
+                loading={exporting}
+                onClick={handleExport}
+              >
+                导出
+              </Button>
+            )}
+            <Button onClick={handleReset}>重置</Button>
+          </Space>
         }
         style={{ flex: 1, display: 'flex', flexDirection: 'column', marginBottom: 16, minHeight: 0 }}
         styles={{ body: { flex: 1, padding: 16, display: 'flex', flexDirection: 'column', overflow: 'hidden', minHeight: 0 } }}
@@ -599,12 +695,18 @@ const OperationLogs: React.FC = () => {
         open={detailOpen}
         onCancel={() => setDetailOpen(false)}
         footer={null}
-        width={resp.isMobile ? '95vw' : 720}
+        width={resp.isMobile ? '95vw' : 960}
         destroyOnClose
+        styles={{
+          body: {
+            maxHeight: 'calc(100vh - 220px)',
+            overflowY: 'auto',
+            paddingRight: 4,
+          },
+        }}
       >
         {selectedLog && (
           <Descriptions bordered column={2} size="small" style={{ marginBottom: 24 }}>
-            <Descriptions.Item label="ID">{selectedLog.id}</Descriptions.Item>
             <Descriptions.Item label="操作时间">
               {dayjs(selectedLog.created_at).format('YYYY-MM-DD HH:mm:ss')}
             </Descriptions.Item>
@@ -622,6 +724,7 @@ const OperationLogs: React.FC = () => {
             </Descriptions.Item>
             <Descriptions.Item label="目标类型">{selectedLog.target_type || '-'}</Descriptions.Item>
             <Descriptions.Item label="目标ID">{selectedLog.target_id ?? '-'}</Descriptions.Item>
+            <Descriptions.Item label="IP地址">{selectedLog.ip_address || '-'}</Descriptions.Item>
             <Descriptions.Item label="目标名称" span={2}>
               {selectedLog.target_name || '-'}
             </Descriptions.Item>

@@ -285,7 +285,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   ];
   // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级
   const imagePaths = ["/ai-image", "/ai-image-aplus", "/ai-image-main"];
-  const mediaPaths = ["/ai-creation", "/media-check", "/video-upload", ...imagePaths];
+  const mediaPaths = ["/ai-creation", "/upscale-center", "/media-check", "/video-upload", ...imagePaths];
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
@@ -390,7 +390,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
-    ...(hasPermission('ai_video:use') || hasPermission('ai_image:use')
+    ...(hasPermission('ai_video:use') || hasPermission('ai_image:use') || hasPermission('upscale:use')
       ? [{
           key: 'media-creation',
           icon: <Sparkles size={20} />,
@@ -425,7 +425,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   ],
                 }]
               : []),
-            ...(hasPermission('ai_video:use')
+            ...(hasPermission('ai_video:use') || hasPermission('upscale:use')
               ? [{
                   key: '/upscale-center',
                   icon: <Film size={18} />,

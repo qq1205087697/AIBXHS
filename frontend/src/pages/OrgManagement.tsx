@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { Card, Table, Button, Modal, Input, Form, Select, message, Space, Tag, Tabs, Typography, Dropdown, MenuProps, Popconfirm, Pagination } from 'antd'
-import { PlusOutlined, DeleteOutlined, EditOutlined, TeamOutlined, UserOutlined, LockOutlined, MoreOutlined, DownOutlined } from '@ant-design/icons'
-import { departmentsApi, permissionsApi } from '../api'
+import { PlusOutlined, DeleteOutlined, EditOutlined, TeamOutlined, UserOutlined, LockOutlined, MoreOutlined, DownOutlined, ShopOutlined } from '@ant-design/icons'
+import { departmentsApi, storesApi, permissionsApi } from '../api'
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { useResponsive } from '../hooks/useResponsive'
@@ -25,8 +25,13 @@ interface UserItem {
   role: string
   status: string
   role_id?: number
-  department_names: string
-  department_ids: string
+  store_names: string
+  store_ids: string
+}
+
+interface StoreOption {
+  id: number
+  name: string
 }
 
 interface Role {
@@ -58,7 +63,8 @@ const OrgManagement: React.FC = () => {
   const [deptMembers, setDeptMembers] = useState<any[]>([])
   const [assignModalOpen, setAssignModalOpen] = useState(false)
   const [selectedUser, setSelectedUser] = useState<UserItem | null>(null)
-  const [selectedDeptIds, setSelectedDeptIds] = useState<number[]>([])
+  const [selectedStoreIds, setSelectedStoreIds] = useState<number[]>([])
+  const [stores, setStores] = useState<StoreOption[]>([])
   const [userModalOpen, setUserModalOpen] = useState(false)
   const [userForm] = Form.useForm()
   const [editingUser, setEditingUser] = useState<UserItem | null>(null)
@@ -66,7 +72,7 @@ const OrgManagement: React.FC = () => {
   const [successModalOpen, setSuccessModalOpen] = useState(false)
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
   const [batchAssignModalOpen, setBatchAssignModalOpen] = useState(false)
-  const [batchSelectedDeptIds, setBatchSelectedDeptIds] = useState<number[]>([])
+  const [batchSelectedStoreIds, setBatchSelectedStoreIds] = useState<number[]>([])
   const [passwordModalOpen, setPasswordModalOpen] = useState(false)
   const [passwordForm] = Form.useForm()
   const [batchPasswordModalOpen, setBatchPasswordModalOpen] = useState(false)
@@ -79,10 +85,11 @@ const OrgManagement: React.FC = () => {
   const fetchData = async () => {
     setLoading(true)
     try {
-      const [deptRes, usersRes, rolesRes] = await Promise.all([
+      const [deptRes, usersRes, rolesRes, storesRes] = await Promise.all([
         departmentsApi.getList(),
         departmentsApi.getAllUsers(),
-        permissionsApi.getRoles()
+        permissionsApi.getRoles(),
+        storesApi.getList()
       ])
       if (deptRes.data.success) {
         setDepartments(deptRes.data.data)
@@ -93,6 +100,9 @@ const OrgManagement: React.FC = () => {
         setUserPagination(prev => ({ ...prev, total: usersRes.data.data.length }))
       }
       if (rolesRes.data.success) setRoles(rolesRes.data.data)
+      if (storesRes.data.success) {
+        setStores((storesRes.data.data || []).map((s: any) => ({ id: s.id, name: s.name })))
+      }
     } catch (e) {
       console.error('获取数据失败:', e)
     } finally {
@@ -151,20 +161,20 @@ const OrgManagement: React.FC = () => {
     setDeptUserModalOpen(true)
   }
 
-  const handleAssignDepts = (user: UserItem) => {
+  const handleAssignStores = (user: UserItem) => {
     setSelectedUser(user)
-    const ids = user.department_ids
-      ? user.department_ids.split(',').map(Number).filter(Boolean)
+    const ids = user.store_ids
+      ? user.store_ids.split(',').map(Number).filter(Boolean)
       : []
-    setSelectedDeptIds(ids)
+    setSelectedStoreIds(ids)
     setAssignModalOpen(true)
   }
 
   const handleAssignSubmit = async () => {
     if (!selectedUser) return
     try {
-      await departmentsApi.updateUserDepartments(selectedUser.id, selectedDeptIds)
-      message.success('部门分配成功')
+      await departmentsApi.updateUserStores(selectedUser.id, selectedStoreIds)
+      message.success('所属店铺分配成功')
       setAssignModalOpen(false)
       fetchData()
     } catch (e) {
@@ -259,17 +269,17 @@ const OrgManagement: React.FC = () => {
       message.warning('请先选择用户')
       return
     }
-    setBatchSelectedDeptIds([])
+    setBatchSelectedStoreIds([])
     setBatchAssignModalOpen(true)
   }
 
   const handleBatchAssignSubmit = async () => {
     try {
-      await departmentsApi.batchAssignDepartments({
+      await departmentsApi.batchAssignStores({
         user_ids: selectedRowKeys.map(Number),
-        department_ids: batchSelectedDeptIds
+        store_ids: batchSelectedStoreIds
       })
-      message.success('批量分配部门成功')
+      message.success('批量分配店铺成功')
       setBatchAssignModalOpen(false)
       setSelectedRowKeys([])
       fetchData()
@@ -338,9 +348,9 @@ const OrgManagement: React.FC = () => {
   const getUserActionsMenu = (user: UserItem): MenuProps['items'] => [
     {
       key: 'assign',
-      label: '分配部门',
-      icon: <TeamOutlined />,
-      onClick: () => handleAssignDepts(user)
+      label: '分配店铺',
+      icon: <ShopOutlined />,
+      onClick: () => handleAssignStores(user)
     },
     {
       key: 'toggle',
@@ -369,8 +379,8 @@ const OrgManagement: React.FC = () => {
   const batchActionsMenu: MenuProps['items'] = [
     {
       key: 'assign',
-      label: '批量分配部门',
-      icon: <TeamOutlined />,
+      label: '批量分配店铺',
+      icon: <ShopOutlined />,
       onClick: () => handleBatchAssign()
     },
     {
@@ -475,7 +485,7 @@ const OrgManagement: React.FC = () => {
       )
     },
     {
-      title: '所属部门', dataIndex: 'department_names', key: 'department_names',
+      title: '所属店铺', dataIndex: 'store_names', key: 'store_names',
       render: (v: string) => v ? <Tag color="green">{v}</Tag> : <Tag color="default">未分配</Tag>
     },
     {
@@ -654,20 +664,22 @@ const OrgManagement: React.FC = () => {
       </Modal>
 
       <Modal
-        title={`分配部门 - ${selectedUser?.nickname || selectedUser?.username}`}
+        title={`分配店铺 - ${selectedUser?.nickname || selectedUser?.username}`}
         open={assignModalOpen}
         onOk={handleAssignSubmit}
         onCancel={() => setAssignModalOpen(false)}
         width={resp.isMobile ? '95vw' : 520}
       >
-        <p style={{ marginBottom: 12, color: '#666' }}>选择该用户所属的部门（可多选）：</p>
+        <p style={{ marginBottom: 12, color: '#666' }}>选择该用户所属的店铺（可多选，决定其可见数据范围）：</p>
         <Select
           mode="multiple"
           style={{ width: '100%' }}
-          value={selectedDeptIds}
-          onChange={setSelectedDeptIds}
-          options={departments.map(d => ({ label: d.name, value: d.id }))}
-          placeholder="请选择部门"
+          value={selectedStoreIds}
+          onChange={setSelectedStoreIds}
+          options={stores.map(s => ({ label: s.name, value: s.id }))}
+          placeholder="请选择店铺"
+          showSearch
+          optionFilterProp="label"
         />
       </Modal>
 
@@ -759,20 +771,22 @@ const OrgManagement: React.FC = () => {
       </Modal>
 
       <Modal
-        title={`批量分配部门 (已选 ${selectedRowKeys.length} 个用户)`}
+        title={`批量分配店铺 (已选 ${selectedRowKeys.length} 个用户)`}
         open={batchAssignModalOpen}
         onOk={handleBatchAssignSubmit}
         onCancel={() => setBatchAssignModalOpen(false)}
         width={resp.isMobile ? '95vw' : 500}
       >
-        <p style={{ marginBottom: 16, color: '#666' }}>选择要分配的部门（可多选）：</p>
+        <p style={{ marginBottom: 16, color: '#666' }}>选择要分配的店铺（可多选，将替换所选用户的全部所属店铺）：</p>
         <Select
           mode="multiple"
           style={{ width: '100%' }}
-          value={batchSelectedDeptIds}
-          onChange={setBatchSelectedDeptIds}
-          options={departments.map(d => ({ label: d.name, value: d.id }))}
-          placeholder="请选择部门"
+          value={batchSelectedStoreIds}
+          onChange={setBatchSelectedStoreIds}
+          options={stores.map(s => ({ label: s.name, value: s.id }))}
+          placeholder="请选择店铺"
+          showSearch
+          optionFilterProp="label"
         />
       </Modal>
 

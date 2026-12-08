@@ -495,6 +495,12 @@ export const departmentsApi = {
     user_ids: number[];
     department_ids: number[];
   }) => apiClient.post("/departments/users/batch-assign", data),
+  updateUserStores: (userId: number, storeIds: number[]) =>
+    apiClient.put(`/departments/users/${userId}/stores`, { store_ids: storeIds }),
+  batchAssignStores: (data: {
+    user_ids: number[];
+    store_ids: number[];
+  }) => apiClient.post("/departments/users/batch-assign-stores", data),
   batchEnableUsers: (userIds: number[]) =>
     apiClient.post("/departments/users/batch-enable", { user_ids: userIds }),
   batchDisableUsers: (userIds: number[]) =>
@@ -1239,6 +1245,17 @@ export const operationLogsApi = {
     end_date?: string;
     search?: string;
   }) => apiClient.get("/operation-logs/", { params }),
+  getUsers: () => apiClient.get("/operation-logs/users"),
+  exportLogs: (params?: {
+    module?: string;
+    action?: string;
+    user_id?: number;
+    target_id?: number;
+    target_type?: string;
+    start_date?: string;
+    end_date?: string;
+    search?: string;
+  }) => apiClient.get("/operation-logs/export", { params, responseType: "blob" }),
   getModules: () => apiClient.get("/operation-logs/modules"),
   getActions: () => apiClient.get("/operation-logs/actions"),
 };
