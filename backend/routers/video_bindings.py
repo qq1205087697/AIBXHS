@@ -627,17 +627,8 @@ class SkuVideoUploadBody(BaseModel):
     video_type: Optional[str] = None
 
 
-@router.post("/sku-video-upload")
-async def upload_sku_video_unified(
-    body: SkuVideoUploadBody,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
-):
-    """视频统一上传：按勾选 SKU 的平台自动路由
-
-    - Amazon SKU → 写飞书多维表（外部 RPA 消费），记录数 = 视频数 × SKU 数
-    - Ozon SKU   → 按 store 调 /v1/product/attributes/update（覆盖语义），再写 Ozon 留痕表
-    """
+def _prepare_sku_video_upload(body: SkuVideoUploadBody, db: Session, tenant_id: int):
+    """视频上传基础校验 + 加载 SKU 条目，返回 (product, entries, video_urls)。"""
     video_urls = [u.strip() for u in (body.video_urls or []) if u and u.strip()]
     if not video_urls and body.video_url and body.video_url.strip():
         video_urls = [body.video_url.strip()]
@@ -648,14 +639,19 @@ async def upload_sku_video_unified(
 
     # 服务端按 (pp_id, store_id) 重查条目，不信任前端回传的 ASIN/凭证信息
     product, entries = _load_platform_sku_entries(
-        db, current_user.tenant_id, body.product_id, ["amazon", "ozon"],
+        db, tenant_id, body.product_id, ["amazon", "ozon"],
         id_filter=[{"pp_id": it.pp_id, "store_id": it.store_id} for it in body.items],
     )
     if not entries:
         raise HTTPException(status_code=400, detail="所选 SKU 不存在或已删除")
+    return product, entries, video_urls
 
-    # 语言门禁（警告式）：视频语言与目标 SKU/ASIN 所属站点语言不一致时，
-    # 先返回 409 让前端弹窗确认；用户确认后带 confirm_language_mismatch=true 重试。
+
+def _check_sku_video_language_gate(
+    db: Session, tenant_id: int, body: SkuVideoUploadBody,
+    entries: List[Dict], video_urls: List[str],
+) -> None:
+    """语言门禁（警告式）：不匹配/无法识别且未确认时抛 409，前端确认后带标记重试。"""
     from utils.media_language import (
         find_site_language_mismatches,
         language_mismatch_detail,
@@ -665,7 +661,7 @@ async def upload_sku_video_unified(
 
     sites = [e.get("site") for e in entries]
     video_language, has_voiceover = resolve_video_language(
-        db, current_user.tenant_id, video_urls,
+        db, tenant_id, video_urls,
         explicit_language=body.video_language, video_type=body.video_type,
         product_id=body.product_id,
     )
@@ -677,6 +673,37 @@ async def upload_sku_video_unified(
         elif not body.confirm_language_unknown:
             # 无法识别视频语言：提醒人员核对视频与目标站点的语言是否匹配
             raise HTTPException(status_code=409, detail=language_unknown_detail(sites))
+
+
+def precheck_sku_video_upload(body: SkuVideoUploadBody, db: Session, tenant_id: int):
+    """媒体任务中心上传前的同步校验：基础校验 + 语言门禁（耗时的写表/调 API 不在此步）。"""
+    product, entries, video_urls = _prepare_sku_video_upload(body, db, tenant_id)
+    _check_sku_video_language_gate(db, tenant_id, body, entries, video_urls)
+    return product, entries, video_urls
+
+
+@router.post("/sku-video-upload")
+async def upload_sku_video_unified(
+    body: SkuVideoUploadBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
+):
+    """视频统一上传：按勾选 SKU 的平台自动路由
+
+    - Amazon SKU → 写飞书多维表（外部 RPA 消费），记录数 = 视频数 × SKU 数
+    - Ozon SKU   → 按 store 调 /v1/product/attributes/update（覆盖语义），再写 Ozon 留痕表
+    """
+    return await _execute_sku_video_upload(body, db, current_user)
+
+
+async def _execute_sku_video_upload(
+    body: SkuVideoUploadBody, db: Session, current_user: User,
+    skip_language_gate: bool = False,
+):
+    """执行视频统一上传；后台任务调用时传 skip_language_gate=True（调用方已同步完成门禁）。"""
+    product, entries, video_urls = _prepare_sku_video_upload(body, db, current_user.tenant_id)
+    if not skip_language_gate:
+        _check_sku_video_language_gate(db, current_user.tenant_id, body, entries, video_urls)
 
     product_code = product[1] or ""
     product_name = product[2] or ""

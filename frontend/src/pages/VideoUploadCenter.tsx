@@ -240,7 +240,7 @@ const VideoUploadCenter: React.FC = () => {
   useEffect(() => {
     const busy = items.some((i) => i.gen_status === '排队中' || i.gen_status === '生成中' || i.hd_status === '高清中' || i.upload_status === '上传排队中' || i.upload_status === '上传中')
     if (!busy) return
-    const timer = setInterval(() => load(true), 600000)
+    const timer = setInterval(() => load(true), 10000)
     return () => clearInterval(timer)
   }, [items, load])
 
@@ -494,7 +494,7 @@ const VideoUploadCenter: React.FC = () => {
     Modal.confirm({
       title: '确认上传至所属平台？',
       content: isImage
-        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（SKU / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
+        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
         : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已上传。',
       okText: '开始上传',
       cancelText: '取消',
@@ -1597,6 +1597,7 @@ const VideoUploadCenter: React.FC = () => {
                     render: (_, e) => <Checkbox checked={!!skuSelected[skuKeyOf(e)]} onChange={() => toggleSku(e)} />,
                   },
                   { title: 'SKU', dataIndex: 'sku', width: 190, render: (v) => <span style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{v}</span> },
+                  { title: 'ASIN', dataIndex: 'asin', width: 130, render: (v) => v ? <span style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{v}</span> : '-' },
                   { title: '店铺', dataIndex: 'store_name', width: 150, ellipsis: true },
                   { title: '站点', dataIndex: 'site', width: 110, render: (v) => v ? <Tag>{v}</Tag> : '-' },
                   { title: '平台', dataIndex: 'platform', width: 100, render: (v) => <Tag color={platformMeta(v).color}>{platformMeta(v).label}</Tag> },

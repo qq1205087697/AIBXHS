@@ -9,7 +9,7 @@
 上传复用 video_bindings 的统一上传通道（Amazon 写飞书 RPA / Ozon Seller API）。
 """
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from datetime import datetime
@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
-from database.database import get_db
+from database.database import get_db, SessionLocal
 from dependencies import PermissionChecker
 from models.user import User
 from routers.products import _parse_json_images
@@ -29,7 +29,8 @@ from routers.video_bindings import (
     _load_platform_sku_entries,
     SkuVideoUploadBody,
     SkuVideoUploadItem,
-    upload_sku_video_unified,
+    _execute_sku_video_upload,
+    precheck_sku_video_upload,
 )
 
 logger = logging.getLogger(__name__)
@@ -1557,6 +1558,7 @@ class UploadConfirmBody(BaseModel):
 @router.post("/{request_id}/upload")
 async def upload_media_request(
     request_id: int,
+    background_tasks: BackgroundTasks,
     body: Optional[UploadConfirmBody] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(UPLOAD_PERM),
@@ -1590,9 +1592,11 @@ async def upload_media_request(
     # 图片类：已有素材标记 media_type=image；AI 生成的图片需求 media_type 为空，按需求类型判定
     is_image = (row.media_type or "").strip() == "image" or ((row.demand_type or "") in IMAGE_TYPES)
     if is_image:
-        # 图片：写入 Amazon 图片上传多维表（SKU/紫鸟账号/店铺/站点/图片/类型），RPA 消费。
+        # 图片：写入 Amazon 图片上传多维表（ASIN/紫鸟账号/店铺/站点/图片/类型），RPA 消费。
         # Ozon 图片上传暂未接入，只取 Amazon SKU。多版式/多张生成时逐张写入。
-        from services.feishu_image_sku_service import create_sku_image_records, feishu_image_configured
+        # 飞书写入耗时较长（下载图片 + 分片上传附件 + 逐 SKU 建记录/绑附件），
+        # 放到后台执行，接口先返回并置「上传排队中」，避免前端上传按钮长时间转圈。
+        from services.feishu_image_sku_service import feishu_image_configured
 
         if not feishu_image_configured():
             raise HTTPException(status_code=400,
@@ -1605,28 +1609,33 @@ async def upload_media_request(
             raise HTTPException(status_code=400, detail="图片上传暂仅支持 Amazon 平台 SKU（Ozon 图片上传未接入）")
         image_style = _image_upload_style(row)
         image_urls = [u for u in (_json(row.media_urls, []) or []) if u] or [media_url]
-        stats: Dict[str, Any] = {"success": 0, "failed": 0, "errors": []}
-        for idx, url in enumerate(image_urls, 1):
-            try:
-                part = await create_sku_image_records(
-                    url, product[1] or "", amazon_entries, image_style, request_id=request_id
-                )
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.exception("媒体单据 %s 第 %s 张图片上传失败", request_id, idx)
-                raise HTTPException(status_code=500, detail=f"第 {idx} 张图片上传失败：{str(e)[:200]}")
-            stats["success"] += int(part.get("success") or 0)
-            stats["failed"] += int(part.get("failed") or 0)
-            stats["errors"].extend(f"第{idx}张：{err}" for err in (part.get("errors") or []))
-        ok = bool(stats["success"]) and stats["failed"] == 0
-        message = (f"{len(image_urls)} 张图片已写入 {stats['success']} 条 Amazon 图片表记录（类型：{image_style}）"
-                   + (f"，失败 {stats['failed']} 条：{'；'.join(stats['errors'][:3])}" if stats["failed"] else ""))
-        result = {"success": ok, "message": message, "data": stats}
+        message = f"已提交 {len(image_urls)} 张图片上传任务，正在写入 Amazon 图片表（类型：{image_style}）"
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '待上传', upload_status = '上传排队中', upload_time = NULL,
+                upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {
+            "result": _dumps({"success": True, "message": message,
+                              "data": {"queued": len(image_urls)}}),
+            "id": request_id,
+            "tid": current_user.tenant_id,
+        })
+        _add_log(db, current_user.tenant_id, request_id, current_user, "提交上传", message)
+        db.commit()
+        background_tasks.add_task(
+            _write_image_records_background,
+            current_user.tenant_id, request_id,
+            current_user.id, current_user.username,
+            image_urls, product[1] or "", amazon_entries, image_style,
+        )
+        return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
+                "data": {"queued": len(image_urls)},
+                "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
     else:
-        # 视频：走统一上传通道（Amazon 写视频多维表由 RPA 上传 / Ozon Seller API 直传）
-        # 语言门禁：方案语言（或 AI 生成任务口播语言）与目标 SKU 站点语言不一致时，
-        # 统一上传通道会返回 409，前端确认后带 confirm_language_mismatch=true 重试。
+        # 视频：语言门禁仍同步校验（不匹配/无法识别时 409，前端确认后重试）；
+        # 真正耗时的是下载视频、上传飞书附件、逐 SKU 建记录以及 Ozon 提交 + 留痕，
+        # 全部放后台执行，接口先返回并置「上传排队中」，避免上传按钮长时间转圈。
         plan = _json(row.plan, {}) or {}
         sku_body = SkuVideoUploadBody(
             product_id=row.product_id,
@@ -1637,36 +1646,151 @@ async def upload_media_request(
             video_language=(plan.get("language") or None),
             video_type=(row.video_type or plan.get("video_type") or None),
         )
-        try:
-            result = await upload_sku_video_unified(body=sku_body, db=db, current_user=current_user)
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("媒体单据 %s 上传失败", request_id)
-            raise HTTPException(status_code=500, detail=f"上传失败：{str(e)[:200]}")
+        precheck_sku_video_upload(sku_body, db, current_user.tenant_id)
+        message = "已提交上传任务，正在写入平台通道（Amazon 飞书视频表 / Ozon）"
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '待上传', upload_status = '上传排队中', upload_time = NULL,
+                upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {
+            "result": _dumps({"success": True, "message": message, "data": {"queued": True}}),
+            "id": request_id,
+            "tid": current_user.tenant_id,
+        })
+        _add_log(db, current_user.tenant_id, request_id, current_user, "提交上传", message)
+        db.commit()
+        background_tasks.add_task(
+            _upload_video_background,
+            current_user.tenant_id, request_id,
+            current_user.id, current_user.username, sku_body,
+        )
+        return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
+                "data": {"queued": True},
+                "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
 
-    ok = bool(result.get("success"))
-    message = result.get("message") or ("提交成功" if ok else "提交失败")
-    # 点击上传只负责把素材写入平台通道（Amazon 视频表/图片表 → 影刀 RPA 消费；
-    # Ozon Seller API 直传），单据置「上传排队中」并留在待上传页签。
-    # RPA/外部流程完成实际上传后直接改库即可进入已上传：
-    #   UPDATE media_requests SET stage='已上传', upload_status='已完成', upload_time=NOW()
-    #   WHERE id=... AND deleted_at IS NULL
-    # 失败时只写 upload_status='上传失败'（留在待上传，前端出现「重新上传」）。
-    db.execute(text("""
-        UPDATE media_requests
-        SET stage = '待上传', upload_status = :status, upload_time = NULL,
-            upload_result = :result, updated_at = NOW()
-        WHERE id = :id AND tenant_id = :tid
-    """), {
-        "status": "上传排队中" if ok else "上传失败",
-        "result": _dumps(result),
-        "id": request_id,
-        "tid": current_user.tenant_id,
-    })
-    _add_log(db, current_user.tenant_id, request_id, current_user,
-             "提交上传" if ok else "上传失败", message[:1000])
-    db.commit()
-    return {"success": ok, "message": message if not ok else f"{message}，已进入上传队列（上传排队中）",
-            "data": result,
-            "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
+async def _write_image_records_background(
+    tenant_id: int, request_id: int, actor_id: Optional[int], actor_name: str,
+    image_urls: List[str], product_code: str,
+    entries: List[Dict[str, Any]], image_style: str,
+) -> None:
+    """后台把图片写入飞书 Amazon 图片上传表，完成后回写单据上传状态。
+
+    飞书接口耗时较长（下载图片 + 分片上传附件 + 逐 SKU 建记录/绑附件），
+    放到后台执行让「上传」接口立即返回；失败时置「上传失败」并记录原因，便于重新上传。
+    """
+    from services.feishu_image_sku_service import create_sku_image_records
+
+    stats: Dict[str, Any] = {"success": 0, "failed": 0, "errors": []}
+    for idx, url in enumerate(image_urls, 1):
+        try:
+            part = await create_sku_image_records(
+                url, product_code, entries, image_style, request_id=request_id
+            )
+        except Exception as e:
+            logger.exception("媒体单据 %s 第 %s 张图片写入飞书失败", request_id, idx)
+            stats["failed"] += len(entries)
+            stats["errors"].append(f"第{idx}张：{str(e)[:160]}")
+            continue
+        stats["success"] += int(part.get("success") or 0)
+        stats["failed"] += int(part.get("failed") or 0)
+        stats["errors"].extend(f"第{idx}张：{err}" for err in (part.get("errors") or []))
+
+    ok = bool(stats["success"]) and stats["failed"] == 0
+    message = (f"{len(image_urls)} 张图片已写入 {stats['success']} 条 Amazon 图片表记录（类型：{image_style}）"
+               + (f"，失败 {stats['failed']} 条：{'；'.join(stats['errors'][:3])}" if stats["failed"] else ""))
+    db = SessionLocal()
+    try:
+        db.execute(text("""
+            UPDATE media_requests
+            SET upload_status = :status, upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+              AND upload_status = '上传排队中'
+        """), {
+            "status": "上传排队中" if ok else "上传失败",
+            "result": _dumps({"success": ok, "message": message, "data": stats}),
+            "id": request_id,
+            "tid": tenant_id,
+        })
+        db.execute(text("""
+            INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+            VALUES (:tid, :rid, :uid, :uname, :action, :note)
+        """), {
+            "tid": tenant_id, "rid": request_id, "uid": actor_id,
+            "uname": actor_name or "系统",
+            "action": "写入图片上传表" if ok else "上传失败",
+            "note": message[:1000],
+        })
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("媒体单据 %s 图片上传结果回写失败", request_id)
+    finally:
+        db.close()
+
+
+async def _upload_video_background(
+    tenant_id: int, request_id: int, actor_id: Optional[int], actor_name: str,
+    body: SkuVideoUploadBody,
+) -> None:
+    """后台执行视频统一上传（Amazon 飞书视频表 / Ozon API + 留痕），完成后回写单据状态。"""
+    from types import SimpleNamespace
+
+    db = SessionLocal()
+    try:
+        # 已在前台完成语言门禁，后台用轻量用户对象跳过门禁直接执行
+        user = SimpleNamespace(id=actor_id, username=actor_name or "系统", tenant_id=tenant_id)
+        result = await _execute_sku_video_upload(body, db, user, skip_language_gate=True)
+        ok = bool(result.get("success"))
+        message = result.get("message") or ("提交成功" if ok else "提交失败")
+        db.execute(text("""
+            UPDATE media_requests
+            SET upload_status = :status, upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+              AND upload_status = '上传排队中'
+        """), {
+            "status": "上传排队中" if ok else "上传失败",
+            "result": _dumps(result),
+            "id": request_id,
+            "tid": tenant_id,
+        })
+        db.execute(text("""
+            INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+            VALUES (:tid, :rid, :uid, :uname, :action, :note)
+        """), {
+            "tid": tenant_id, "rid": request_id, "uid": actor_id,
+            "uname": actor_name or "系统",
+            "action": "写入视频上传通道" if ok else "上传失败",
+            "note": message[:1000],
+        })
+        db.commit()
+    except Exception as e:
+        detail = getattr(e, "detail", None) or str(e)
+        logger.exception("媒体单据 %s 视频上传失败", request_id)
+        db.rollback()
+        try:
+            db.execute(text("""
+                UPDATE media_requests
+                SET upload_status = '上传失败', upload_result = :result, updated_at = NOW()
+                WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+                  AND upload_status = '上传排队中'
+            """), {
+                "result": _dumps({"success": False, "message": f"上传失败：{str(detail)[:200]}"}),
+                "id": request_id,
+                "tid": tenant_id,
+            })
+            db.execute(text("""
+                INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+                VALUES (:tid, :rid, :uid, :uname, '上传失败', :note)
+            """), {
+                "tid": tenant_id, "rid": request_id, "uid": actor_id,
+                "uname": actor_name or "系统",
+                "note": str(detail)[:1000],
+            })
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("媒体单据 %s 视频上传失败结果回写失败", request_id)
+    finally:
+        db.close()
