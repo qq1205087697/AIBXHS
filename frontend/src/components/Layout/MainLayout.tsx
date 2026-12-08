@@ -183,7 +183,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     if (user) {
       fetchNotifications();
       fetchUnreadCount();
-      pollRef.current = setInterval(fetchUnreadCount, 60000);
+      pollRef.current = setInterval(fetchUnreadCount, 15000);
     }
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);

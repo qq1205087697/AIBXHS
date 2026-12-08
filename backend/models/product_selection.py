@@ -50,6 +50,10 @@ class ProductSelection(BaseModel):
     applicant_id = Column(Integer, nullable=True, comment="选品申请人ID")
     store_group_id = Column(Integer, nullable=True, comment="申请店铺分组ID(第一个)")
     store_group_ids = Column(Text, nullable=True, comment="申请店铺分组ID列表(JSON数组)")
+    store_group_quantities = Column(
+        Text, nullable=True,
+        comment="申请店铺分组与数量明细(JSON数组[{store_group_id,quantity}])"
+    )
 
     tenant = relationship("Tenant", back_populates="product_selections")
 

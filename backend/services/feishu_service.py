@@ -1,4 +1,5 @@
 import httpx
+import json
 import time
 from typing import List, Dict, Any, Optional
 from config import get_settings
@@ -177,6 +178,203 @@ async def update_feishu_record(
     except Exception as e:
         print(f"更新飞书记录失败: {e}")
         raise
+
+
+async def send_text_to_user_by_open_id(open_id: str, text_content: str) -> bool:
+    """以应用机器人身份给指定飞书用户（open_id）发送私聊文本消息"""
+    if not open_id:
+        raise ValueError("飞书用户 open_id 为空")
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.post(
+            f"{FEISHU_API_BASE}/im/v1/messages",
+            params={"receive_id_type": "open_id"},
+            json={
+                "receive_id": open_id,
+                "msg_type": "text",
+                "content": json.dumps({"text": text_content}, ensure_ascii=False),
+            },
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
+        data = response.json()
+        if data.get("code") == 0:
+            return True
+        raise Exception(f"飞书私聊消息发送失败: code={data.get('code')} msg={data.get('msg')}")
+
+
+# 通讯录姓名 -> open_id 缓存（避免每次提醒都全量拉取）
+_CONTACT_CACHE: Dict[str, Any] = {"expires_at": 0.0, "by_name": {}, "error": "", "error_at": 0.0}
+_CONTACT_CACHE_TTL = 300
+_CONTACT_ERROR_TTL = 60
+_MAX_CONTACT_USERS = 3000
+_MAX_CONTACT_DEPARTMENTS = 200
+
+
+async def _fetch_department_users(client: httpx.AsyncClient, token: str, department_id: str) -> List[Dict[str, Any]]:
+    users: List[Dict[str, Any]] = []
+    page_token = ""
+    while True:
+        params = {
+            "department_id": department_id,
+            "department_id_type": "open_department_id",
+            "user_id_type": "open_id",
+            "page_size": 50,
+        }
+        if page_token:
+            params["page_token"] = page_token
+        response = await client.get(
+            f"{FEISHU_API_BASE}/contact/v3/users/find_by_department",
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+        if data.get("code") != 0:
+            raise Exception(f"获取飞书通讯录用户失败: code={data.get('code')} msg={data.get('msg')}")
+        payload = data.get("data") or {}
+        users.extend(payload.get("items") or [])
+        page_token = payload.get("page_token") or ""
+        if not payload.get("has_more") or not page_token:
+            break
+    return users
+
+
+async def _fetch_child_departments(client: httpx.AsyncClient, token: str, department_id: str) -> List[str]:
+    children: List[str] = []
+    page_token = ""
+    while True:
+        params = {
+            "department_id_type": "open_department_id",
+            "page_size": 50,
+        }
+        if page_token:
+            params["page_token"] = page_token
+        response = await client.get(
+            f"{FEISHU_API_BASE}/contact/v3/departments/{department_id}/children",
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+        if data.get("code") != 0:
+            raise Exception(f"获取飞书部门列表失败: code={data.get('code')} msg={data.get('msg')}")
+        payload = data.get("data") or {}
+        for item in payload.get("items") or []:
+            dept_id = item.get("open_department_id") or item.get("department_id")
+            if dept_id:
+                children.append(str(dept_id))
+        page_token = payload.get("page_token") or ""
+        if not payload.get("has_more") or not page_token:
+            break
+    return children
+
+
+async def _load_contact_users() -> List[Dict[str, Any]]:
+    """遍历部门树拉取全部飞书用户（用于按姓名查找）"""
+    token = await get_access_token()
+    all_users: List[Dict[str, Any]] = []
+    visited = set()
+    queue = ["0"]
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        while queue and len(visited) < _MAX_CONTACT_DEPARTMENTS and len(all_users) < _MAX_CONTACT_USERS:
+            department_id = queue.pop(0)
+            if department_id in visited:
+                continue
+            visited.add(department_id)
+            all_users.extend(await _fetch_department_users(client, token, department_id))
+            queue.extend(await _fetch_child_departments(client, token, department_id))
+    return all_users
+
+
+async def _load_bot_chat_members() -> List[Dict[str, Any]]:
+    """兜底：从机器人所在群的成员中收集 姓名->open_id（无通讯录权限时使用）"""
+    token = await get_access_token()
+    members: List[Dict[str, Any]] = []
+    chats = await list_bot_chats()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for chat in chats:
+            page_token = ""
+            while True:
+                params = {"member_id_type": "open_id", "page_size": 50}
+                if page_token:
+                    params["page_token"] = page_token
+                response = await client.get(
+                    f"{FEISHU_API_BASE}/im/v1/chats/{chat['chat_id']}/members",
+                    params=params,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                data = response.json()
+                if data.get("code") != 0:
+                    break
+                payload = data.get("data") or {}
+                for item in payload.get("items") or []:
+                    if item.get("name") and item.get("member_id"):
+                        members.append({"name": item.get("name"), "open_id": item.get("member_id")})
+                page_token = payload.get("page_token") or ""
+                if not payload.get("has_more") or not page_token:
+                    break
+    return members
+
+
+async def find_feishu_open_id_by_name(name: str) -> Optional[str]:
+    """按飞书通讯录姓名查找 open_id（带 5 分钟缓存）
+
+    优先走通讯录接口（需 contact:contact.base:readonly 等权限）；
+    未授权时兜底从机器人所在群成员中按姓名匹配。
+    """
+    key = (name or "").strip()
+    if not key:
+        return None
+
+    now_ts = time.time()
+    if _CONTACT_CACHE["expires_at"] > now_ts:
+        return _CONTACT_CACHE["by_name"].get(key)
+    if _CONTACT_CACHE["error"] and now_ts - _CONTACT_CACHE["error_at"] < _CONTACT_ERROR_TTL:
+        raise Exception(_CONTACT_CACHE["error"])
+
+    try:
+        users = await _load_contact_users()
+    except Exception as contact_error:  # noqa: BLE001 无通讯录权限时用群成员兜底
+        try:
+            users = await _load_bot_chat_members()
+        except Exception:
+            _CONTACT_CACHE["error"] = str(contact_error)
+            _CONTACT_CACHE["error_at"] = now_ts
+            raise Exception(str(contact_error))
+
+    by_name: Dict[str, str] = {}
+    for item in users:
+        for n in (item.get("name"), item.get("en_name")):
+            n = (n or "").strip() if isinstance(n, str) else ""
+            if n and item.get("open_id"):
+                by_name.setdefault(n, item["open_id"])
+    _CONTACT_CACHE.update(expires_at=now_ts + _CONTACT_CACHE_TTL, by_name=by_name, error="")
+    return by_name.get(key)
+
+
+async def list_bot_chats(page_size: int = 50) -> List[Dict[str, Any]]:
+    """获取机器人当前所在/可用的飞书群列表"""
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.get(
+            f"{FEISHU_API_BASE}/im/v1/chats",
+            params={"page_size": page_size},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+        if data.get("code") != 0:
+            raise Exception(f"获取飞书群列表失败: code={data.get('code')} msg={data.get('msg')}")
+        items = (data.get("data") or {}).get("items") or []
+        return [
+            {
+                "chat_id": item.get("chat_id"),
+                "name": item.get("name") or item.get("chat_id"),
+                "chat_mode": item.get("chat_mode"),
+            }
+            for item in items
+            if item.get("chat_id")
+        ]
 
 
 def get_mock_inventory_data() -> List[Dict[str, Any]]:
