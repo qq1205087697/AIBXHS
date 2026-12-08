@@ -1529,6 +1529,7 @@ export const productSelectionApi = {
     purchase_quantity?: number;
     store_group_id?: number;
     store_group_ids?: number[];
+    store_group_quantities?: { store_group_id: number; quantity: number }[];
     apply_remark?: string;
     apply_images?: string[];
     moq?: number;
@@ -1619,6 +1620,43 @@ export const productSelectionApi = {
       { use_realtime: useRealtime },
       { timeout: 60000 },
     ),
+  // ===== 个人收藏夹 =====
+  getFavorites: (params?: {
+    page?: number;
+    page_size?: number;
+    search?: string;
+  }) => apiClient.get("/product-selection/favorites/", { params }),
+  getFavoriteIds: () => apiClient.get("/product-selection/favorites/ids"),
+  addFavorites: (selectionIds: number[]) =>
+    apiClient.post("/product-selection/favorites/", {
+      selection_ids: selectionIds,
+    }),
+  removeFavorite: (selectionId: number) =>
+    apiClient.delete(`/product-selection/favorites/${selectionId}`),
+  removeFavorites: (selectionIds: number[]) =>
+    apiClient.post("/product-selection/favorites/batch-remove", {
+      selection_ids: selectionIds,
+    }),
+  updateFavorite: (
+    selectionId: number,
+    data: {
+      note?: string;
+      notify_enabled?: boolean;
+      notify_frequency?: "daily" | "weekly" | "once";
+      notify_time?: string;
+      notify_weekday?: number;
+      notify_once_at?: string;
+    },
+  ) => apiClient.put(`/product-selection/favorites/${selectionId}`, data),
+  batchUpdateFavoriteSettings: (data: {
+    selection_ids: number[];
+    note?: string;
+    notify_enabled?: boolean;
+    notify_frequency?: "daily" | "weekly" | "once";
+    notify_time?: string;
+    notify_weekday?: number;
+    notify_once_at?: string;
+  }) => apiClient.post("/product-selection/favorites/batch-settings", data),
 };
 // ========== Ads API ==========
 export const adsApi = {
