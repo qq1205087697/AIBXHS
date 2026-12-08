@@ -1810,7 +1810,7 @@ async def save_ai_suggest_log(
         db,
         current_user.tenant_id,
         current_user.id,
-        current_user.username,
+        current_user.nickname or current_user.username,
         module="page_optimization",
         action="create",
         target_type="ai_suggest",

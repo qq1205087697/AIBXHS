@@ -469,7 +469,7 @@ export const departmentsApi = {
     apiClient.put(`/departments/users/${userId}/departments`, departmentIds),
   createUser: (data: {
     username: string;
-    email: string;
+    email?: string;
     role?: string;
     role_id?: number;
   }) => apiClient.post("/departments/users", data),
@@ -495,6 +495,12 @@ export const departmentsApi = {
     user_ids: number[];
     department_ids: number[];
   }) => apiClient.post("/departments/users/batch-assign", data),
+  updateUserStores: (userId: number, storeIds: number[]) =>
+    apiClient.put(`/departments/users/${userId}/stores`, { store_ids: storeIds }),
+  batchAssignStores: (data: {
+    user_ids: number[];
+    store_ids: number[];
+  }) => apiClient.post("/departments/users/batch-assign-stores", data),
   batchEnableUsers: (userIds: number[]) =>
     apiClient.post("/departments/users/batch-enable", { user_ids: userIds }),
   batchDisableUsers: (userIds: number[]) =>
@@ -905,8 +911,23 @@ export const productsApi = {
 };
 
 // ========== Upload API (火山引擎 TOS) ==========
+type OnUploadProgress = (percent: number) => void;
+
+const progressHandler =
+  (onProgress?: OnUploadProgress) =>
+  (e: { loaded: number; total?: number }): void => {
+    if (onProgress && e.total) {
+      onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));
+    }
+  };
+
 export const uploadApi = {
-  uploadImage: (file: File, customName?: string, subdir?: string) => {
+  uploadImage: (
+    file: File,
+    customName?: string,
+    subdir?: string,
+    onProgress?: OnUploadProgress,
+  ) => {
     const formData = new FormData();
     formData.append("file", file);
     if (customName) formData.append("custom_name", customName);
@@ -914,15 +935,17 @@ export const uploadApi = {
     return apiClient.post("/upload/image", formData, {
       headers: { "Content-Type": "multipart/form-data" },
       timeout: 60000,
+      onUploadProgress: progressHandler(onProgress),
     });
   },
-  uploadVideo: (file: File, customName?: string) => {
+  uploadVideo: (file: File, customName?: string, onProgress?: OnUploadProgress) => {
     const formData = new FormData();
     formData.append("file", file);
     if (customName) formData.append("custom_name", customName);
     return apiClient.post("/upload/video", formData, {
       headers: { "Content-Type": "multipart/form-data" },
       timeout: 300000,
+      onUploadProgress: progressHandler(onProgress),
     });
   },
   deleteFile: (fileUrl: string) =>
@@ -1239,6 +1262,17 @@ export const operationLogsApi = {
     end_date?: string;
     search?: string;
   }) => apiClient.get("/operation-logs/", { params }),
+  getUsers: () => apiClient.get("/operation-logs/users"),
+  exportLogs: (params?: {
+    module?: string;
+    action?: string;
+    user_id?: number;
+    target_id?: number;
+    target_type?: string;
+    start_date?: string;
+    end_date?: string;
+    search?: string;
+  }) => apiClient.get("/operation-logs/export", { params, responseType: "blob" }),
   getModules: () => apiClient.get("/operation-logs/modules"),
   getActions: () => apiClient.get("/operation-logs/actions"),
 };
@@ -2617,7 +2651,7 @@ export const videoBindingApi = {
     task_title?: string;
   }) =>
     apiClient.post<{ success: boolean; message: string }>("/video-bindings", data),
-  /** 申请列表（ai_video:approve），status 不传查全部；status_counts 为各状态计数（页签括号展示） */
+  /** 申请列表（media_task:center 媒体任务中心），status 不传查全部；status_counts 为各状态计数（页签括号展示） */
   getList: (params: { status?: string; search?: string; page?: number; page_size?: number }) =>
     apiClient.get<{
       success: boolean;
@@ -2630,7 +2664,7 @@ export const videoBindingApi = {
       "/video-bindings",
       { params },
     ),
-  /** 待审核数量（首页视频机器人KPI卡片，ai_video:approve） */
+  /** 待审核数量（首页视频机器人KPI卡片，media_task:center） */
   getPendingCount: () =>
     apiClient.get<{ success: boolean; pending_count: number }>("/video-bindings/pending-count"),
   /** 通过申请并真正绑定视频；data.is_first_video=true 表示该产品首条视频且飞书视频表已配置 */
