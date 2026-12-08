@@ -49,10 +49,15 @@ RESOLUTIONS = ["0.3", "0.5", "0.9"]
 DURATIONS = [5, 10, 15]
 SITE_MARKET = {"英国UK": "UK", "德国DE": "DE", "俄罗斯RU": "RU"}
 
-READ_PERM = PermissionChecker("ai_video:use", "ai_video:approve", "product:edit")
-REVIEW_PERM = PermissionChecker("ai_video:approve")
-WORK_PERM = PermissionChecker("ai_video:use", "product:edit")
-UPLOAD_PERM = PermissionChecker("ai_video:approve", "product:edit")
+# 任务中心细分权限：页面查看 / 提报 / 生成 / 审批（成片审核+确认+绑定审核）/ 上传 / 删除
+READ_PERM = PermissionChecker("media_task:center", "media_task:report", "media_task:generate",
+                              "media_task:approve", "media_task:upload", "media_task:delete",
+                              "ai_video:use", "product:edit")
+REPORT_PERM = PermissionChecker("media_task:report", "product:edit")
+GEN_PERM = PermissionChecker("media_task:generate", "product:edit")
+APPROVE_PERM = PermissionChecker("media_task:approve", "product:edit")
+UPLOAD_PERM = PermissionChecker("media_task:upload", "product:edit")
+DELETE_PERM = PermissionChecker("media_task:delete", "product:edit")
 
 
 # ==================== 工具 ====================
@@ -747,7 +752,7 @@ async def get_media_request(
 async def create_media_request(
     body: MediaRequestCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     """运营提报：选产品 + 目标平台 SKU；需求类型/描述可在添加后逐条填写（提交前必填）。"""
     demand_types = [t for t in dict.fromkeys(body.demand_types or []) if t in DEMAND_TYPES]
@@ -868,7 +873,7 @@ async def update_media_request(
     request_id: int,
     body: MediaRequestUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     """待提交页可改需求描述/类型；待生成页可改提示词/参考图/视频参数。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -946,7 +951,7 @@ async def update_media_request(
 async def submit_media_request(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待提交":
@@ -1020,7 +1025,7 @@ async def submit_media_request(
 async def delete_media_request(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(DELETE_PERM),
 ):
     """删除单据（软删，不可恢复）。任何阶段均可删除，拆单子单亦可。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1041,7 +1046,7 @@ async def delete_media_request(
 async def generate_media_request(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待生成":
@@ -1163,7 +1168,7 @@ def _image_upload_style(row) -> str:
 async def generate_media_image(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     """图片类需求：待生成页直接调用 AI 生图（复用 AI生图 服务，Qwen Image 2.1）。
 
@@ -1262,7 +1267,7 @@ async def generate_media_image(
 async def generate_media_plan(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     """待生成页「AI 生成方案」：按参考图 + 需求描述只生成 1 套方案，并回填提示词。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1362,7 +1367,7 @@ async def upload_media_for_request(
     request_id: int,
     body: UploadMediaBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     """图片类需求：美工在 AI生图 完成后，把成片地址上传到单据，直接进入「已生成」审核。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1395,7 +1400,7 @@ async def review_generated_media(
     request_id: int,
     body: ReviewBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(APPROVE_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "已生成":
@@ -1434,7 +1439,7 @@ async def confirm_media_request(
     request_id: int,
     body: ReviewBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(REVIEW_PERM),
+    current_user: User = Depends(APPROVE_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待确认":
@@ -1494,7 +1499,7 @@ async def upscale_media_request(
     request_id: int,
     body: UpscaleBody = UpscaleBody(),
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     """待高清页提交超分任务（Topaz 星光 2.6，档位 ×2 / ×3）：完成后自动绑定产品并进入「待上传」。"""
     row = _load_row(db, current_user.tenant_id, request_id)

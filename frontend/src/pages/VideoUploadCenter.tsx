@@ -120,10 +120,11 @@ const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
 
 const VideoUploadCenter: React.FC = () => {
   const { hasPermission } = useAuth()
-  const canReport = hasPermission('ai_video:use') || hasPermission('product:edit')
-  const canReview = hasPermission('ai_video:approve')
-  const canWork = hasPermission('ai_video:use') || hasPermission('product:edit')
-  const canUpload = hasPermission('ai_video:approve') || hasPermission('product:edit')
+  const canReport = hasPermission('media_task:report') || hasPermission('product:edit')
+  const canGenerate = hasPermission('media_task:generate') || hasPermission('product:edit')
+  const canReview = hasPermission('media_task:approve') || hasPermission('product:edit')
+  const canUpload = hasPermission('media_task:upload') || hasPermission('product:edit')
+  const canDelete = hasPermission('media_task:delete') || hasPermission('product:edit')
 
   // ===== 列表 =====
   const [stage, setStage] = useState<MediaStage>('待提交')
@@ -1242,7 +1243,7 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="submit" size="small" type="primary" icon={<SendOutlined />} onClick={() => doSubmit(r.id)}>提交</Button>,
           )
         }
-        if (stage === '待生成' && canWork) {
+        if (stage === '待生成' && canGenerate) {
           // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
           const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
           const isImg = isImageDemand(r.demand_type)
@@ -1260,7 +1261,7 @@ const VideoUploadCenter: React.FC = () => {
             </Tooltip>,
           )
         }
-        if (stage === '已生成' && canWork) {
+        if (stage === '已生成' && canReview) {
           primary.push(
             <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doGenReview(r.id, true)}>通过</Button>,
             <Button key="reject" size="small" danger onClick={() => askReason('成片审核不通过（退回待生成）', (reason) => doGenReview(r.id, false, reason))}>不通过</Button>,
@@ -1272,7 +1273,7 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
           )
         }
-        if (stage === '待高清' && canWork) {
+        if (stage === '待高清' && canGenerate) {
           const hdBusy = r.hd_status === '高清中'
           primary.push(
             <Tooltip key="hd" title={r.media_url ? '' : '缺少成片地址，无法提交高清'}>
@@ -1324,7 +1325,7 @@ const VideoUploadCenter: React.FC = () => {
               },
             },
           )
-        } else if (stage !== '待提交') {
+        } else if (stage !== '待提交' && canDelete) {
           // 待提交已有「取消」（同为软删）；其余页签统一提供「删除」
           more.push(
             { type: 'divider' },
@@ -1375,7 +1376,7 @@ const VideoUploadCenter: React.FC = () => {
     if (stage === '待提交' && canReport) {
       list.push({ label: '批量提交', type: 'primary', onClick: () => runBatch('批量提交', async (id) => { await mediaRequestApi.submit(id) }) })
     }
-    if (stage === '待生成' && canWork) {
+    if (stage === '待生成' && canGenerate) {
       list.push({
         label: '批量生成', type: 'primary',
         onClick: () => {
@@ -1394,7 +1395,7 @@ const VideoUploadCenter: React.FC = () => {
         },
       })
     }
-    if (stage === '已生成' && canWork) {
+    if (stage === '已生成' && canReview) {
       list.push({ label: '批量通过', type: 'primary', onClick: () => runBatch('批量成片审核通过', async (id) => { await mediaRequestApi.genReview(id, { passed: true }) }) })
       list.push({
         label: '批量不通过', danger: true,
@@ -1408,7 +1409,7 @@ const VideoUploadCenter: React.FC = () => {
         onClick: () => askReason('批量运营驳回（退回待生成）', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
       })
     }
-    if (stage === '待高清' && canWork) {
+    if (stage === '待高清' && canGenerate) {
       list.push({
         label: '批量高清', type: 'primary',
         onClick: () => openHdModal(
@@ -1421,12 +1422,12 @@ const VideoUploadCenter: React.FC = () => {
       list.push({ label: '批量上传', type: 'primary', onClick: () => runBatchUpload() })
     }
     return list
-  }, [stage, selectedRowKeys, canReport, canReview, canWork, canUpload, load, items])
+  }, [stage, selectedRowKeys, canReport, canReview, canGenerate, canUpload, load, items])
 
-  if (!canReport && !canReview && !canWork) {
+  if (!canReport && !canReview && !canGenerate && !canUpload && !canDelete) {
     return (
       <div style={{ padding: 24 }}>
-        <Alert type="warning" showIcon message="无权限" description="需要「AI视频使用」「AI视频审核」或「产品编辑」权限才能使用视频需求流转。" />
+        <Alert type="warning" showIcon message="无权限" description="需要「媒体任务中心」相关权限（提报/生成/审批/上传/删除）或「产品编辑」权限才能使用媒体任务流转。" />
       </div>
     )
   }

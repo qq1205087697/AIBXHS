@@ -27,7 +27,7 @@ class AssignUserRequest(BaseModel):
 
 class CreateUserRequest(BaseModel):
     username: str
-    email: EmailStr
+    email: Optional[EmailStr] = None
     role_id: Optional[int] = None
 
 
@@ -454,10 +454,11 @@ async def create_user_for_tenant(
         if db.execute(existing, {"username": user_data.username}).fetchone():
             raise HTTPException(status_code=400, detail="用户名已存在")
         
-        # 检查邮箱是否已存在
-        existing_email = text("SELECT id FROM users WHERE email = :email")
-        if db.execute(existing_email, {"email": user_data.email}).fetchone():
-            raise HTTPException(status_code=400, detail="邮箱已存在")
+        # 检查邮箱是否已存在（未填写邮箱时跳过）
+        if user_data.email:
+            existing_email = text("SELECT id FROM users WHERE email = :email")
+            if db.execute(existing_email, {"email": user_data.email}).fetchone():
+                raise HTTPException(status_code=400, detail="邮箱已存在")
         
         # 获取角色信息
         role_id = user_data.role_id

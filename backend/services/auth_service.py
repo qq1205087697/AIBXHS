@@ -244,12 +244,26 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "查看页面优化", "code": "robot:rating:view", "type": "function", "module": "页面优化机器人", "sort_order": 70},
         {"name": "刷新库存", "code": "robot:rating:import", "type": "function", "module": "页面优化机器人", "sort_order": 71},
         {"name": "开广告", "code": "robot:rating:ad", "type": "function", "module": "页面优化机器人", "sort_order": 72},
-        # 媒体创作中心
-        {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "媒体创作中心", "sort_order": 71},
-        {"name": "审批视频绑定", "code": "ai_video:approve", "type": "function", "module": "媒体创作中心", "sort_order": 72},
-        {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "媒体创作中心", "sort_order": 73},
-        {"name": "删除媒体", "code": "media:delete", "type": "function", "module": "媒体创作中心", "sort_order": 74},
-        {"name": "高清处理", "code": "upscale:use", "type": "function", "module": "媒体创作中心", "sort_order": 75},
+        # AI视频
+        {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
+        {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
+        # AI生图
+        {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
+        {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
+        # 高清处理
+        {"name": "高清处理", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 1},
+        # 媒体任务中心
+        {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
+        {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
+        {"name": "生成", "code": "media_task:generate", "type": "function", "module": "媒体任务中心", "sort_order": 3},
+        {"name": "审批", "code": "media_task:approve", "type": "function", "module": "媒体任务中心", "sort_order": 4},
+        {"name": "上传", "code": "media_task:upload", "type": "function", "module": "媒体任务中心", "sort_order": 5},
+        {"name": "删除任务", "code": "media_task:delete", "type": "function", "module": "媒体任务中心", "sort_order": 6},
+        # 媒体检测中心
+        {"name": "媒体检测中心", "code": "media_check:center", "type": "function", "module": "媒体检测中心", "sort_order": 1},
+        {"name": "检测申请", "code": "media_check:apply", "type": "function", "module": "媒体检测中心", "sort_order": 2},
+        # 产品管理
+        {"name": "删除产品媒体", "code": "media:delete", "type": "function", "module": "产品管理", "sort_order": 90},
         # 挪货管理
         {"name": "查看挪货", "code": "stock_transfer:view", "type": "function", "module": "挪货管理", "sort_order": 55},
         {"name": "新增挪货", "code": "stock_transfer:create", "type": "function", "module": "挪货管理", "sort_order": 56},

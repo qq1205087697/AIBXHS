@@ -432,13 +432,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   label: '高清处理',
                 }]
               : []),
-            ...(hasPermission('product:edit') || hasPermission('ai_video:approve')
+            ...(hasPermission('media_task:center') || hasPermission('media_task:report') || hasPermission('media_task:generate')
+              || hasPermission('media_task:approve') || hasPermission('media_task:upload') || hasPermission('media_task:delete')
+              || hasPermission('product:edit')
               ? [{
                   key: '/video-upload',
                   icon: <UploadCloud size={18} />,
                   label: '媒体任务中心',
-                },
-                {
+                }]
+              : []),
+            ...(hasPermission('media_check:center') || hasPermission('media_check:apply') || hasPermission('product:edit')
+              ? [{
                   key: '/media-check',
                   icon: <Zap size={18} />,
                   label: '媒体检测中心',

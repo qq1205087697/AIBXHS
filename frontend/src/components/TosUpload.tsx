@@ -39,6 +39,8 @@ const TosUpload: React.FC<TosUploadProps> = ({
 }) => {
   const inputRef = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
+  // 第一跳（浏览器→后端）进度；到 100% 后是后端转存 TOS 阶段（视频分片并发上传）
+  const [progress, setProgress] = useState(0)
 
   // 默认大小限制
   const defaultMaxSize = type === 'image' ? 10 * 1024 * 1024 : 200 * 1024 * 1024
@@ -85,11 +87,12 @@ const TosUpload: React.FC<TosUploadProps> = ({
     if (!validateFile(file)) return
 
     setUploading(true)
+    setProgress(0)
     try {
       const res =
         type === 'image'
-          ? await uploadApi.uploadImage(file, customName)
-          : await uploadApi.uploadVideo(file, customName)
+          ? await uploadApi.uploadImage(file, customName, undefined, setProgress)
+          : await uploadApi.uploadVideo(file, customName, setProgress)
 
       // 兼容两种后端返回格式：{ data: { url } } 或 { url }
       const payload = res?.data
@@ -186,9 +189,11 @@ const TosUpload: React.FC<TosUploadProps> = ({
           disabled={disabled || uploading}
           onClick={handleClick}
         >
-          {uploading
-            ? '上传中...'
-            : placeholder || (type === 'image' ? '上传图片' : '上传视频')}
+      {uploading
+        ? progress >= 100
+          ? '转存中...'
+          : `上传中 ${progress}%`
+        : placeholder || (type === 'image' ? '上传图片' : '上传视频')}
         </Button>
       )}
       <input
@@ -218,6 +223,7 @@ export const VideosUpload: React.FC<{
 }> = ({ value, onChange, disabled, canDelete = true, placeholder }) => {
   const inputRef = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
+  const [progress, setProgress] = useState(0)
   const videos = value || []
 
   const handleClick = () => {
@@ -246,8 +252,9 @@ export const VideosUpload: React.FC<{
     }
 
     setUploading(true)
+    setProgress(0)
     try {
-      const res = await uploadApi.uploadVideo(file)
+      const res = await uploadApi.uploadVideo(file, undefined, setProgress)
       const payload = res?.data
       const url = payload?.data?.url || payload?.url
       if (url) {
@@ -301,7 +308,9 @@ export const VideosUpload: React.FC<{
             onClick={handleClick}
           >
             {uploading
-              ? '上传中...'
+              ? progress >= 100
+                ? '转存中...'
+                : `上传中 ${progress}%`
               : placeholder || (videos.length ? '继续添加视频' : '上传产品视频')}
           </Button>
           {videos.length > 0 && (

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { Card, Table, Button, Modal, Input, Form, Select, message, Space, Tag, Tabs, Typography, Dropdown, MenuProps, Popconfirm, Pagination } from 'antd'
-import { PlusOutlined, DeleteOutlined, EditOutlined, TeamOutlined, UserOutlined, LockOutlined, MoreOutlined, DownOutlined, ShopOutlined } from '@ant-design/icons'
-import { departmentsApi, storesApi, permissionsApi } from '../api'
+import { PlusOutlined, DeleteOutlined, EditOutlined, TeamOutlined, UserOutlined, LockOutlined, MoreOutlined, DownOutlined } from '@ant-design/icons'
+import { departmentsApi, permissionsApi, storeGroupsApi } from '../api'
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { useResponsive } from '../hooks/useResponsive'
@@ -27,11 +27,6 @@ interface UserItem {
   role_id?: number
   store_names: string
   store_ids: string
-}
-
-interface StoreOption {
-  id: number
-  name: string
 }
 
 interface Role {
@@ -61,20 +56,17 @@ const OrgManagement: React.FC = () => {
   const [deptUserModalOpen, setDeptUserModalOpen] = useState(false)
   const [selectedDept, setSelectedDept] = useState<Department | null>(null)
   const [deptMembers, setDeptMembers] = useState<any[]>([])
-  const [assignModalOpen, setAssignModalOpen] = useState(false)
   const [selectedUser, setSelectedUser] = useState<UserItem | null>(null)
-  const [selectedStoreIds, setSelectedStoreIds] = useState<number[]>([])
-  const [stores, setStores] = useState<StoreOption[]>([])
+  // 店铺ID → 所属店铺分组名（来自 店铺分组 → 店铺 关联）
+  const [storeGroupMap, setStoreGroupMap] = useState<Record<number, string>>({})
   const [userModalOpen, setUserModalOpen] = useState(false)
   const [userForm] = Form.useForm()
   const [editingUser, setEditingUser] = useState<UserItem | null>(null)
   const [createdUserInfo, setCreatedUserInfo] = useState<any>(null)
   const [successModalOpen, setSuccessModalOpen] = useState(false)
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
-  const [batchAssignModalOpen, setBatchAssignModalOpen] = useState(false)
-  const [batchSelectedStoreIds, setBatchSelectedStoreIds] = useState<number[]>([])
-  const [passwordModalOpen, setPasswordModalOpen] = useState(false)
-  const [passwordForm] = Form.useForm()
+  const [profileModalOpen, setProfileModalOpen] = useState(false)
+  const [profileForm] = Form.useForm()
   const [batchPasswordModalOpen, setBatchPasswordModalOpen] = useState(false)
   const [batchPasswordForm] = Form.useForm()
 
@@ -85,11 +77,11 @@ const OrgManagement: React.FC = () => {
   const fetchData = async () => {
     setLoading(true)
     try {
-      const [deptRes, usersRes, rolesRes, storesRes] = await Promise.all([
+      const [deptRes, usersRes, rolesRes, groupTreeRes] = await Promise.all([
         departmentsApi.getList(),
         departmentsApi.getAllUsers(),
         permissionsApi.getRoles(),
-        storesApi.getList()
+        storeGroupsApi.getTree().catch(() => null)
       ])
       if (deptRes.data.success) {
         setDepartments(deptRes.data.data)
@@ -100,8 +92,14 @@ const OrgManagement: React.FC = () => {
         setUserPagination(prev => ({ ...prev, total: usersRes.data.data.length }))
       }
       if (rolesRes.data.success) setRoles(rolesRes.data.data)
-      if (storesRes.data.success) {
-        setStores((storesRes.data.data || []).map((s: any) => ({ id: s.id, name: s.name })))
+      // 构建店铺ID → 店铺分组名映射（分组接口失败时保持空映射，列降级显示未分组）
+      if (groupTreeRes?.data?.success) {
+        const map: Record<number, string> = {}
+        const groups = groupTreeRes.data.data?.groups || []
+        groups.forEach((g: any) => {
+          (g.stores || []).forEach((s: any) => { map[s.id] = g.name })
+        })
+        setStoreGroupMap(map)
       }
     } catch (e) {
       console.error('获取数据失败:', e)
@@ -161,27 +159,6 @@ const OrgManagement: React.FC = () => {
     setDeptUserModalOpen(true)
   }
 
-  const handleAssignStores = (user: UserItem) => {
-    setSelectedUser(user)
-    const ids = user.store_ids
-      ? user.store_ids.split(',').map(Number).filter(Boolean)
-      : []
-    setSelectedStoreIds(ids)
-    setAssignModalOpen(true)
-  }
-
-  const handleAssignSubmit = async () => {
-    if (!selectedUser) return
-    try {
-      await departmentsApi.updateUserStores(selectedUser.id, selectedStoreIds)
-      message.success('所属店铺分配成功')
-      setAssignModalOpen(false)
-      fetchData()
-    } catch (e) {
-      message.error('分配失败')
-    }
-  }
-
   const handleCreateUser = () => {
     setEditingUser(null)
     userForm.resetFields()
@@ -202,8 +179,10 @@ const OrgManagement: React.FC = () => {
   const handleUserSubmit = async () => {
     try {
       const values = await userForm.validateFields()
+      // 邮箱选填：留空时不提交该字段（后端 EmailStr 不接受空字符串）
+      const payload = { ...values, email: values.email || undefined }
       if (editingUser) {
-        await departmentsApi.updateUser(editingUser.id, values)
+        await departmentsApi.updateUser(editingUser.id, payload)
         message.success('用户更新成功')
       } else {
         const res = await departmentsApi.createUser(values)
@@ -246,51 +225,50 @@ const OrgManagement: React.FC = () => {
     })
   }
 
-  const handleOpenPasswordModal = (user: UserItem) => {
+  const handleOpenProfileModal = (user: UserItem) => {
     setSelectedUser(user)
-    passwordForm.resetFields()
-    setPasswordModalOpen(true)
+    profileForm.resetFields()
+    profileForm.setFieldsValue({
+      username: user.username,
+      email: user.email,
+      nickname: user.nickname
+    })
+    setProfileModalOpen(true)
   }
 
-  const handleChangePassword = async () => {
+  const handleProfileSubmit = async () => {
     if (!selectedUser) return
     try {
-      const values = await passwordForm.validateFields()
-      await departmentsApi.changeUserPassword(selectedUser.id, values.new_password)
-      message.success('密码修改成功')
-      setPasswordModalOpen(false)
-    } catch (e: any) {
-      message.error(e.response?.data?.detail || '修改密码失败')
-    }
-  }
-
-  const handleBatchAssign = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择用户')
-      return
-    }
-    setBatchSelectedStoreIds([])
-    setBatchAssignModalOpen(true)
-  }
-
-  const handleBatchAssignSubmit = async () => {
-    try {
-      await departmentsApi.batchAssignStores({
-        user_ids: selectedRowKeys.map(Number),
-        store_ids: batchSelectedStoreIds
+      const values = await profileForm.validateFields()
+      await departmentsApi.updateUser(selectedUser.id, {
+        username: values.username,
+        // 邮箱选填：留空时不提交该字段（后端 EmailStr 不接受空字符串）
+        email: values.email || undefined,
+        nickname: values.nickname
       })
-      message.success('批量分配店铺成功')
-      setBatchAssignModalOpen(false)
-      setSelectedRowKeys([])
+      if (values.new_password) {
+        await departmentsApi.changeUserPassword(selectedUser.id, values.new_password)
+      }
+      message.success(values.new_password ? '个人信息及密码更新成功' : '个人信息更新成功')
+      setProfileModalOpen(false)
       fetchData()
-    } catch (e) {
-      message.error('批量分配失败')
+    } catch (e: any) {
+      if (e.errorFields) return
+      message.error(e.response?.data?.detail || '更新失败')
     }
   }
+
+  // 从选中行提取用户 id（普通列表，行 key 即用户 id）
+  const getBatchUserIds = () =>
+    Array.from(new Set(
+      selectedRowKeys
+        .map((k) => Number(k))
+        .filter((n) => Number.isFinite(n) && n > 0),
+    )) as number[]
 
   const handleBatchEnable = async () => {
     try {
-      await departmentsApi.batchEnableUsers(selectedRowKeys.map(Number))
+      await departmentsApi.batchEnableUsers(getBatchUserIds())
       message.success('批量启用成功')
       setSelectedRowKeys([])
       fetchData()
@@ -301,7 +279,7 @@ const OrgManagement: React.FC = () => {
 
   const handleBatchDisable = async () => {
     try {
-      await departmentsApi.batchDisableUsers(selectedRowKeys.map(Number))
+      await departmentsApi.batchDisableUsers(getBatchUserIds())
       message.success('批量禁用成功')
       setSelectedRowKeys([])
       fetchData()
@@ -313,7 +291,7 @@ const OrgManagement: React.FC = () => {
   const handleBatchPasswordSubmit = async () => {
     try {
       const values = await batchPasswordForm.validateFields()
-      await departmentsApi.batchChangePassword(selectedRowKeys.map(Number), values.new_password)
+      await departmentsApi.batchChangePassword(getBatchUserIds(), values.new_password)
       message.success('批量修改密码成功')
       setBatchPasswordModalOpen(false)
       setSelectedRowKeys([])
@@ -326,7 +304,7 @@ const OrgManagement: React.FC = () => {
 
   const handleBatchDelete = async () => {
     try {
-      await departmentsApi.batchDeleteUsers(selectedRowKeys.map(Number))
+      await departmentsApi.batchDeleteUsers(getBatchUserIds())
       message.success('批量删除成功')
       setSelectedRowKeys([])
       fetchData()
@@ -345,13 +323,18 @@ const OrgManagement: React.FC = () => {
     return roleCode === 'admin' ? '管理员' : roleCode
   }
 
+  // 用户的所属店铺分组：通过 用户→店铺→店铺分组 关联推导，去重并保持出现顺序
+  const getUserGroupNames = (u: Partial<UserItem>): string[] => {
+    const ids = String(u.store_ids || '').split(',').map(Number).filter(Boolean)
+    const names: string[] = []
+    ids.forEach(sid => {
+      const gname = storeGroupMap[sid]
+      if (gname && !names.includes(gname)) names.push(gname)
+    })
+    return names
+  }
+
   const getUserActionsMenu = (user: UserItem): MenuProps['items'] => [
-    {
-      key: 'assign',
-      label: '分配店铺',
-      icon: <ShopOutlined />,
-      onClick: () => handleAssignStores(user)
-    },
     {
       key: 'toggle',
       label: user.status === 'active' ? '禁用' : '启用',
@@ -359,10 +342,10 @@ const OrgManagement: React.FC = () => {
       onClick: () => handleToggleUserStatus(user)
     },
     {
-      key: 'password',
-      label: '更改密码',
+      key: 'profile',
+      label: '更改个人信息',
       icon: <LockOutlined />,
-      onClick: () => handleOpenPasswordModal(user)
+      onClick: () => handleOpenProfileModal(user)
     },
     {
       type: 'divider'
@@ -377,12 +360,6 @@ const OrgManagement: React.FC = () => {
   ]
 
   const batchActionsMenu: MenuProps['items'] = [
-    {
-      key: 'assign',
-      label: '批量分配店铺',
-      icon: <ShopOutlined />,
-      onClick: () => handleBatchAssign()
-    },
     {
       key: 'enable',
       label: '批量启用',
@@ -412,6 +389,7 @@ const OrgManagement: React.FC = () => {
       label: '批量修改密码',
       icon: <LockOutlined />,
       onClick: () => {
+        batchPasswordForm.resetFields()
         setBatchPasswordModalOpen(true)
       }
     },
@@ -461,7 +439,7 @@ const OrgManagement: React.FC = () => {
     setSelectedRowKeys(newSelectedRowKeys)
   }
 
-  const rowSelection: TableProps<UserItem>['rowSelection'] = {
+  const rowSelection: TableProps['rowSelection'] = {
     selectedRowKeys,
     onChange: onSelectChange,
   }
@@ -472,7 +450,7 @@ const OrgManagement: React.FC = () => {
     { title: '邮箱', dataIndex: 'email', key: 'email', ellipsis: true },
     {
       title: '角色', dataIndex: 'role', key: 'role',
-      render: (v: string, record: UserItem) => (
+      render: (v: string, record: any) => (
         <Tag color={v === 'admin' ? 'red' : 'blue'}>{getRoleName(v, record.role_id)}</Tag>
       )
     },
@@ -485,12 +463,19 @@ const OrgManagement: React.FC = () => {
       )
     },
     {
-      title: '所属店铺', dataIndex: 'store_names', key: 'store_names',
-      render: (v: string) => v ? <Tag color="green">{v}</Tag> : <Tag color="default">未分配</Tag>
+      title: '所属店铺分组', dataIndex: 'store_names', key: 'store_groups',
+      render: (_: any, record: any) => {
+        const groupNames = getUserGroupNames(record)
+        return groupNames.length ? (
+          <Space size={4} wrap>
+            {groupNames.map(n => <Tag key={n} color="green">{n}</Tag>)}
+          </Space>
+        ) : <Tag color="default">未分组</Tag>
+      }
     },
     {
       title: '操作', key: 'actions',
-      render: (_: any, record: UserItem) => (
+      render: (_: any, record: any) => (
         <Space>
           {hasPermission('org:edit') && (
             <>
@@ -556,14 +541,14 @@ const OrgManagement: React.FC = () => {
                   style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}
                   styles={{ body: { flex: 1, padding: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' } }}
                 >
-                  <Table 
+                  <Table
                     rowSelection={hasPermission('org:edit') ? {
                       ...rowSelection,
                       columnWidth: 60
                     } : undefined}
-                    dataSource={getCurrentPageUsers()} 
-                    columns={userColumns} 
-                    rowKey="id" 
+                    dataSource={getCurrentPageUsers()}
+                    columns={userColumns}
+                    rowKey="id"
                     pagination={false}
                     scroll={{ x: 'max-content', y: 'calc(100vh - 380px)' }}
                   />
@@ -572,10 +557,10 @@ const OrgManagement: React.FC = () => {
                   <Pagination
                     current={userPagination.current}
                     pageSize={userPagination.pageSize}
-                    total={userPagination.total}
+                    total={users.length}
                     showSizeChanger
                     showQuickJumper
-                    showTotal={(total) => `共 ${total} 条`}
+                    showTotal={(total) => `共 ${total} 人`}
                     pageSizeOptions={['10', '20', '50', '100']}
                     onChange={(page, pageSize) =>
                       setUserPagination(prev => ({ ...prev, current: page, pageSize: pageSize || 20 }))
@@ -664,26 +649,6 @@ const OrgManagement: React.FC = () => {
       </Modal>
 
       <Modal
-        title={`分配店铺 - ${selectedUser?.nickname || selectedUser?.username}`}
-        open={assignModalOpen}
-        onOk={handleAssignSubmit}
-        onCancel={() => setAssignModalOpen(false)}
-        width={resp.isMobile ? '95vw' : 520}
-      >
-        <p style={{ marginBottom: 12, color: '#666' }}>选择该用户所属的店铺（可多选，决定其可见数据范围）：</p>
-        <Select
-          mode="multiple"
-          style={{ width: '100%' }}
-          value={selectedStoreIds}
-          onChange={setSelectedStoreIds}
-          options={stores.map(s => ({ label: s.name, value: s.id }))}
-          placeholder="请选择店铺"
-          showSearch
-          optionFilterProp="label"
-        />
-      </Modal>
-
-      <Modal
         title={editingUser ? '编辑用户' : '新建用户'}
         open={userModalOpen}
         onOk={handleUserSubmit}
@@ -700,13 +665,12 @@ const OrgManagement: React.FC = () => {
           </Form.Item>
           <Form.Item
             name="email"
-            label="邮箱"
+            label="邮箱（选填）"
             rules={[
-              { required: true, message: '请输入邮箱' },
               { type: 'email', message: '请输入有效的邮箱地址' }
             ]}
           >
-            <Input placeholder="请输入邮箱" />
+            <Input placeholder="请输入邮箱（选填）" />
           </Form.Item>
           <Form.Item
             name="nickname"
@@ -753,41 +717,58 @@ const OrgManagement: React.FC = () => {
       </Modal>
 
       <Modal
-        title="更改密码"
-        open={passwordModalOpen}
-        onOk={handleChangePassword}
-        onCancel={() => setPasswordModalOpen(false)}
+        title={`更改个人信息 - ${selectedUser?.nickname || selectedUser?.username || ''}`}
+        open={profileModalOpen}
+        onOk={handleProfileSubmit}
+        onCancel={() => setProfileModalOpen(false)}
         width={resp.isMobile ? '95vw' : 520}
       >
-        <Form form={passwordForm} layout="vertical">
+        <Form form={profileForm} layout="vertical">
+          <Form.Item
+            name="username"
+            label="用户名（登录账号）"
+            rules={[{ required: true, message: '请输入用户名' }]}
+          >
+            <Input placeholder="请输入用户名（登录账号）" />
+          </Form.Item>
+          <Form.Item
+            name="nickname"
+            label="姓名"
+          >
+            <Input placeholder="请输入姓名（可选）" />
+          </Form.Item>
+          <Form.Item
+            name="email"
+            label="邮箱（选填）"
+            rules={[
+              { type: 'email', message: '请输入有效的邮箱地址' }
+            ]}
+          >
+            <Input placeholder="请输入邮箱（选填）" />
+          </Form.Item>
           <Form.Item
             name="new_password"
-            label="新密码"
-            rules={[{ required: true, message: '请输入新密码' }, { min: 6, message: '密码至少6位' }]}
+            label="新密码（不修改请留空）"
+            rules={[{ min: 6, message: '密码至少6位' }]}
           >
-            <Input.Password placeholder="请输入新密码" />
+            <Input.Password placeholder="请输入新密码（选填）" />
+          </Form.Item>
+          <Form.Item
+            name="confirm_password"
+            label="确认新密码"
+            dependencies={['new_password']}
+            rules={[
+              ({ getFieldValue }) => ({
+                validator: (_, value) =>
+                  !value || value === getFieldValue('new_password')
+                    ? Promise.resolve()
+                    : Promise.reject(new Error('两次输入的密码不一致'))
+              })
+            ]}
+          >
+            <Input.Password placeholder="请再次输入新密码" />
           </Form.Item>
         </Form>
-      </Modal>
-
-      <Modal
-        title={`批量分配店铺 (已选 ${selectedRowKeys.length} 个用户)`}
-        open={batchAssignModalOpen}
-        onOk={handleBatchAssignSubmit}
-        onCancel={() => setBatchAssignModalOpen(false)}
-        width={resp.isMobile ? '95vw' : 500}
-      >
-        <p style={{ marginBottom: 16, color: '#666' }}>选择要分配的店铺（可多选，将替换所选用户的全部所属店铺）：</p>
-        <Select
-          mode="multiple"
-          style={{ width: '100%' }}
-          value={batchSelectedStoreIds}
-          onChange={setBatchSelectedStoreIds}
-          options={stores.map(s => ({ label: s.name, value: s.id }))}
-          placeholder="请选择店铺"
-          showSearch
-          optionFilterProp="label"
-        />
       </Modal>
 
       <Modal
@@ -807,6 +788,22 @@ const OrgManagement: React.FC = () => {
             ]}
           >
             <Input.Password placeholder="请输入所有选中用户的新密码" />
+          </Form.Item>
+          <Form.Item
+            name="confirm_password"
+            label="确认新密码"
+            dependencies={['new_password']}
+            rules={[
+              { required: true, message: '请再次输入新密码' },
+              ({ getFieldValue }) => ({
+                validator: (_, value) =>
+                  !value || value === getFieldValue('new_password')
+                    ? Promise.resolve()
+                    : Promise.reject(new Error('两次输入的密码不一致'))
+              })
+            ]}
+          >
+            <Input.Password placeholder="请再次输入新密码" />
           </Form.Item>
         </Form>
       </Modal>

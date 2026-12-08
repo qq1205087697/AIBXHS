@@ -7,6 +7,7 @@ import { DownOutlined, DownloadOutlined, InboxOutlined, ReloadOutlined, SearchOu
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { mediaCheckApi, MediaCheckResultItem, MediaCheckRun, storesApi } from '../api'
+import { useAuth } from '../contexts/AuthContext'
 
 /**
  * 媒体检测中心
@@ -69,6 +70,9 @@ const STATUS_OPTIONS = [
 ]
 
 const MediaCheckCenter: React.FC = () => {
+  const { hasPermission } = useAuth()
+  // 「申请」= 按缺失项一键生成任务单；「检测」= 页面基础能力（media_check:center）
+  const canApply = hasPermission('media_check:apply') || hasPermission('product:edit')
   const [items, setItems] = useState<MediaCheckResultItem[]>([])
   const [run, setRun] = useState<MediaCheckRun | null>(null)
   const [total, setTotal] = useState(0)
@@ -390,7 +394,8 @@ const MediaCheckCenter: React.FC = () => {
           <Button
             size="small"
             type="link"
-            disabled={row.status !== 'ok' || missingKinds(row).length === 0}
+            disabled={!canApply || row.status !== 'ok' || missingKinds(row).length === 0}
+            title={canApply ? undefined : '需要「检测申请」权限'}
             onClick={() => openApply(row)}
           >
             申请
@@ -474,7 +479,8 @@ const MediaCheckCenter: React.FC = () => {
               <Button
                 type="primary"
                 icon={<ThunderboltOutlined />}
-                disabled={!selectedKeys.length}
+                disabled={!canApply || !selectedKeys.length}
+                title={canApply ? undefined : '需要「检测申请」权限'}
                 loading={batchApplying}
                 onClick={batchApply}
               >
