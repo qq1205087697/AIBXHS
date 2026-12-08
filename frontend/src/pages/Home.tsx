@@ -361,7 +361,7 @@ const Home: React.FC = () => {
     {
       id: 'video_binding',
       title: '视频机器人',
-      requiredPermission: 'ai_video:approve',
+      requiredPermission: 'media_task:approve',
       icon: <ClipboardCheck size={32} />,
       color: '#eb2f96',
       description: 'AI视频/高清处理绑定至产品的待审核申请',

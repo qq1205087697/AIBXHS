@@ -27,7 +27,7 @@ class AssignUserRequest(BaseModel):
 
 class CreateUserRequest(BaseModel):
     username: str
-    email: EmailStr
+    email: Optional[EmailStr] = None
     role_id: Optional[int] = None
 
 
@@ -273,13 +273,22 @@ async def get_all_users(
     try:
         query = text("""
             SELECT u.id, u.username, u.nickname, u.email, u.status, u.role_id,
-                   GROUP_CONCAT(d.name SEPARATOR ', ') as department_names,
-                   GROUP_CONCAT(d.id SEPARATOR ',') as department_ids
+                   (SELECT GROUP_CONCAT(d.name SEPARATOR ', ')
+                    FROM user_departments ud
+                    LEFT JOIN departments d ON ud.department_id = d.id AND d.deleted_at IS NULL
+                    WHERE ud.user_id = u.id) as department_names,
+                   (SELECT GROUP_CONCAT(ud.department_id)
+                    FROM user_departments ud
+                    WHERE ud.user_id = u.id) as department_ids,
+                   (SELECT GROUP_CONCAT(DISTINCT s.name SEPARATOR ', ')
+                    FROM user_stores us
+                    LEFT JOIN stores s ON us.store_id = s.id AND s.deleted_at IS NULL
+                    WHERE us.user_id = u.id) as store_names,
+                   (SELECT GROUP_CONCAT(DISTINCT us.store_id)
+                    FROM user_stores us
+                    WHERE us.user_id = u.id) as store_ids
             FROM users u
-            LEFT JOIN user_departments ud ON u.id = ud.user_id
-            LEFT JOIN departments d ON ud.department_id = d.id AND d.deleted_at IS NULL
             WHERE u.tenant_id = :tid AND u.deleted_at IS NULL
-            GROUP BY u.id
             ORDER BY u.id
         """)
         result = db.execute(query, {"tid": current_user.tenant_id})
@@ -302,11 +311,107 @@ async def get_all_users(
                 "status": row[4] or "active",
                 "role_id": row[5],
                 "department_names": row[6] or "",
-                "department_ids": row[7] or ""
+                "department_ids": row[7] or "",
+                "store_names": row[8] or "",
+                "store_ids": row[9] or ""
             })
         return {"success": True, "data": users}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取用户列表失败: {str(e)}")
+
+
+class UpdateUserStoresRequest(BaseModel):
+    store_ids: List[int]
+
+
+@router.put("/users/{user_id}/stores")
+async def update_user_stores(
+    user_id: int,
+    req: UpdateUserStoresRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin_user)
+):
+    """更新用户所属店铺（可见范围口径：用户→user_stores→店铺所在分组）"""
+    try:
+        check = text("SELECT id FROM users WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL")
+        if not db.execute(check, {"id": user_id, "tid": current_user.tenant_id}).fetchone():
+            raise HTTPException(status_code=404, detail="用户不存在")
+
+        # 校验店铺属于当前租户
+        valid_ids = []
+        for sid in req.store_ids:
+            row = db.execute(text(
+                "SELECT id FROM stores WHERE id = :sid AND tenant_id = :tid AND deleted_at IS NULL"
+            ), {"sid": sid, "tid": current_user.tenant_id}).fetchone()
+            if row:
+                valid_ids.append(sid)
+
+        db.execute(text(
+            "DELETE FROM user_stores WHERE user_id = :uid AND tenant_id = :tid"
+        ), {"uid": user_id, "tid": current_user.tenant_id})
+        for sid in valid_ids:
+            existing = db.execute(text(
+                "SELECT id FROM user_stores WHERE user_id = :uid AND store_id = :sid"
+            ), {"uid": user_id, "sid": sid}).fetchone()
+            if not existing:
+                db.execute(text(
+                    "INSERT INTO user_stores (tenant_id, user_id, store_id) VALUES (:tid, :uid, :sid)"
+                ), {"tid": current_user.tenant_id, "uid": user_id, "sid": sid})
+        db.commit()
+        return {"success": True, "message": "用户所属店铺更新成功"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新用户所属店铺失败: {str(e)}")
+
+
+class BatchAssignStoresRequest(BaseModel):
+    user_ids: List[int]
+    store_ids: List[int]
+
+
+@router.post("/users/batch-assign-stores")
+async def batch_assign_stores(
+    req: BatchAssignStoresRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin_user)
+):
+    """批量给用户分配店铺（替换这些用户的全部所属店铺）"""
+    try:
+        # 校验店铺属于当前租户
+        valid_store_ids = []
+        for sid in req.store_ids:
+            row = db.execute(text(
+                "SELECT id FROM stores WHERE id = :sid AND tenant_id = :tid AND deleted_at IS NULL"
+            ), {"sid": sid, "tid": current_user.tenant_id}).fetchone()
+            if row:
+                valid_store_ids.append(sid)
+
+        for user_id in req.user_ids:
+            if user_id == current_user.id:
+                continue
+            exists = db.execute(text(
+                "SELECT id FROM users WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+            ), {"id": user_id, "tid": current_user.tenant_id}).fetchone()
+            if not exists:
+                continue
+            db.execute(text(
+                "DELETE FROM user_stores WHERE user_id = :uid AND tenant_id = :tid"
+            ), {"uid": user_id, "tid": current_user.tenant_id})
+            for sid in valid_store_ids:
+                existing = db.execute(text(
+                    "SELECT id FROM user_stores WHERE user_id = :uid AND store_id = :sid"
+                ), {"uid": user_id, "sid": sid}).fetchone()
+                if not existing:
+                    db.execute(text(
+                        "INSERT INTO user_stores (tenant_id, user_id, store_id) VALUES (:tid, :uid, :sid)"
+                    ), {"tid": current_user.tenant_id, "uid": user_id, "sid": sid})
+        db.commit()
+        return {"success": True, "message": "批量分配店铺成功"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"批量分配店铺失败: {str(e)}")
 
 
 @router.put("/users/{user_id}/departments")
@@ -349,10 +454,11 @@ async def create_user_for_tenant(
         if db.execute(existing, {"username": user_data.username}).fetchone():
             raise HTTPException(status_code=400, detail="用户名已存在")
         
-        # 检查邮箱是否已存在
-        existing_email = text("SELECT id FROM users WHERE email = :email")
-        if db.execute(existing_email, {"email": user_data.email}).fetchone():
-            raise HTTPException(status_code=400, detail="邮箱已存在")
+        # 检查邮箱是否已存在（未填写邮箱时跳过）
+        if user_data.email:
+            existing_email = text("SELECT id FROM users WHERE email = :email")
+            if db.execute(existing_email, {"email": user_data.email}).fetchone():
+                raise HTTPException(status_code=400, detail="邮箱已存在")
         
         # 获取角色信息
         role_id = user_data.role_id

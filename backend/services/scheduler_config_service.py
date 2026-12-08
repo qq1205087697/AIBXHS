@@ -73,6 +73,7 @@ def get_registry() -> List[Dict[str, Any]]:
         cron("overseas_inventory_sync", "库存", hour=overseas_hour, desc="海外仓库存每日同步"),
         interval("overseas_inventory_backfill", "库存", minutes=60, desc="海外仓库存快照补写"),
         interval("product_selection_group_expire", "选品", hours=1, desc="选品拼团超期处理"),
+        interval("product_selection_favorite_notify", "选品", minutes=1, desc="选品收藏夹定时提醒"),
         cron("media_gap_scan", "媒体", day_of_week="sun", hour=2, minute=0,
              desc="每周媒体缺失检测", params=_MEDIA_PARAMS),
     ]
@@ -98,6 +99,7 @@ def get_registry() -> List[Dict[str, Any]]:
         "overseas_inventory_sync": "每日定时同步海外仓库存到本地库存表",
         "overseas_inventory_backfill": "补写缺失时段的海外仓库存快照，保证曲线完整",
         "product_selection_group_expire": "处理超期未完成的选品拼团任务并释放资源",
+        "product_selection_favorite_notify": "扫描选品收藏夹的定时提醒，推送站内铃铛与飞书消息",
         "media_gap_scan": "每周日凌晨实时爬取 Amazon，检测产品视频/图片/A+ 缺失情况，可自动生成媒体任务",
     }
     for item in registry:

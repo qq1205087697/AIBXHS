@@ -120,10 +120,11 @@ const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
 
 const VideoUploadCenter: React.FC = () => {
   const { hasPermission } = useAuth()
-  const canReport = hasPermission('ai_video:use') || hasPermission('product:edit')
-  const canReview = hasPermission('ai_video:approve')
-  const canWork = hasPermission('ai_video:use') || hasPermission('product:edit')
-  const canUpload = hasPermission('ai_video:approve') || hasPermission('product:edit')
+  const canReport = hasPermission('media_task:report') || hasPermission('product:edit')
+  const canGenerate = hasPermission('media_task:generate') || hasPermission('product:edit')
+  const canReview = hasPermission('media_task:approve') || hasPermission('product:edit')
+  const canUpload = hasPermission('media_task:upload') || hasPermission('product:edit')
+  const canDelete = hasPermission('media_task:delete') || hasPermission('product:edit')
 
   // ===== 列表 =====
   const [stage, setStage] = useState<MediaStage>('待提交')
@@ -239,7 +240,7 @@ const VideoUploadCenter: React.FC = () => {
   useEffect(() => {
     const busy = items.some((i) => i.gen_status === '排队中' || i.gen_status === '生成中' || i.hd_status === '高清中' || i.upload_status === '上传排队中' || i.upload_status === '上传中')
     if (!busy) return
-    const timer = setInterval(() => load(true), 600000)
+    const timer = setInterval(() => load(true), 10000)
     return () => clearInterval(timer)
   }, [items, load])
 
@@ -493,7 +494,7 @@ const VideoUploadCenter: React.FC = () => {
     Modal.confirm({
       title: '确认上传至所属平台？',
       content: isImage
-        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（SKU / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
+        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
         : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已上传。',
       okText: '开始上传',
       cancelText: '取消',
@@ -1242,7 +1243,7 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="submit" size="small" type="primary" icon={<SendOutlined />} onClick={() => doSubmit(r.id)}>提交</Button>,
           )
         }
-        if (stage === '待生成' && canWork) {
+        if (stage === '待生成' && canGenerate) {
           // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
           const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
           const isImg = isImageDemand(r.demand_type)
@@ -1260,7 +1261,7 @@ const VideoUploadCenter: React.FC = () => {
             </Tooltip>,
           )
         }
-        if (stage === '已生成' && canWork) {
+        if (stage === '已生成' && canReview) {
           primary.push(
             <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doGenReview(r.id, true)}>通过</Button>,
             <Button key="reject" size="small" danger onClick={() => askReason('成片审核不通过（退回待生成）', (reason) => doGenReview(r.id, false, reason))}>不通过</Button>,
@@ -1272,7 +1273,7 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
           )
         }
-        if (stage === '待高清' && canWork) {
+        if (stage === '待高清' && canGenerate) {
           const hdBusy = r.hd_status === '高清中'
           primary.push(
             <Tooltip key="hd" title={r.media_url ? '' : '缺少成片地址，无法提交高清'}>
@@ -1324,7 +1325,7 @@ const VideoUploadCenter: React.FC = () => {
               },
             },
           )
-        } else if (stage !== '待提交') {
+        } else if (stage !== '待提交' && canDelete) {
           // 待提交已有「取消」（同为软删）；其余页签统一提供「删除」
           more.push(
             { type: 'divider' },
@@ -1375,7 +1376,7 @@ const VideoUploadCenter: React.FC = () => {
     if (stage === '待提交' && canReport) {
       list.push({ label: '批量提交', type: 'primary', onClick: () => runBatch('批量提交', async (id) => { await mediaRequestApi.submit(id) }) })
     }
-    if (stage === '待生成' && canWork) {
+    if (stage === '待生成' && canGenerate) {
       list.push({
         label: '批量生成', type: 'primary',
         onClick: () => {
@@ -1394,7 +1395,7 @@ const VideoUploadCenter: React.FC = () => {
         },
       })
     }
-    if (stage === '已生成' && canWork) {
+    if (stage === '已生成' && canReview) {
       list.push({ label: '批量通过', type: 'primary', onClick: () => runBatch('批量成片审核通过', async (id) => { await mediaRequestApi.genReview(id, { passed: true }) }) })
       list.push({
         label: '批量不通过', danger: true,
@@ -1408,7 +1409,7 @@ const VideoUploadCenter: React.FC = () => {
         onClick: () => askReason('批量运营驳回（退回待生成）', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
       })
     }
-    if (stage === '待高清' && canWork) {
+    if (stage === '待高清' && canGenerate) {
       list.push({
         label: '批量高清', type: 'primary',
         onClick: () => openHdModal(
@@ -1421,12 +1422,12 @@ const VideoUploadCenter: React.FC = () => {
       list.push({ label: '批量上传', type: 'primary', onClick: () => runBatchUpload() })
     }
     return list
-  }, [stage, selectedRowKeys, canReport, canReview, canWork, canUpload, load, items])
+  }, [stage, selectedRowKeys, canReport, canReview, canGenerate, canUpload, load, items])
 
-  if (!canReport && !canReview && !canWork) {
+  if (!canReport && !canReview && !canGenerate && !canUpload && !canDelete) {
     return (
       <div style={{ padding: 24 }}>
-        <Alert type="warning" showIcon message="无权限" description="需要「AI视频使用」「AI视频审核」或「产品编辑」权限才能使用视频需求流转。" />
+        <Alert type="warning" showIcon message="无权限" description="需要「媒体任务中心」相关权限（提报/生成/审批/上传/删除）或「产品编辑」权限才能使用媒体任务流转。" />
       </div>
     )
   }
@@ -1596,6 +1597,7 @@ const VideoUploadCenter: React.FC = () => {
                     render: (_, e) => <Checkbox checked={!!skuSelected[skuKeyOf(e)]} onChange={() => toggleSku(e)} />,
                   },
                   { title: 'SKU', dataIndex: 'sku', width: 190, render: (v) => <span style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{v}</span> },
+                  { title: 'ASIN', dataIndex: 'asin', width: 130, render: (v) => v ? <span style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{v}</span> : '-' },
                   { title: '店铺', dataIndex: 'store_name', width: 150, ellipsis: true },
                   { title: '站点', dataIndex: 'site', width: 110, render: (v) => v ? <Tag>{v}</Tag> : '-' },
                   { title: '平台', dataIndex: 'platform', width: 100, render: (v) => <Tag color={platformMeta(v).color}>{platformMeta(v).label}</Tag> },
