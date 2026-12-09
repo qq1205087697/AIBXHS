@@ -192,6 +192,22 @@
   - `frontend/src/pages/AIImageStudio.tsx`（上传文案）
   - `docs/plans/2026-11-30_APlus图像编辑路线_coding文档.md`（新增）
 
+## 2026-12-09
+
+### [前端] 退出登录：清理全部用户级缓存（页签/筛选项/上传图片等）
+- **操作**：修复「退出登录后换账号，仍看到上一个账号打开过的页签」的缓存残留问题
+- **原因**：`AuthContext.logout()` 原先只清了 `token`、`auth_user_cache`、`auth_permissions_cache` 与商品管理筛选；`MainLayout` 的页签持久化键 `app-page-tabs` 存在 sessionStorage，登出后不随登录态失效，换账号登录会被 `loadStoredTabs()` 原样恢复
+- **改动**：
+  - 新增 `frontend/src/utils/userCache.ts`：`clearUserScopedCache()` 统一清理用户级缓存
+    - localStorage：`auth_user_cache`、`auth_permissions_cache`、`auth_401_log`、`custom_platforms`、`feishuSyncStatus`、`overseasSyncStatus`、`calcStatus`，以及前缀键 `briefing_seen_*`（首页简报已读）
+    - sessionStorage：`app-page-tabs`（页签）、`product_management_session_filters_v1`、`ai_creation_plan_cache`、`briefing_weather_longgang`
+    - IndexedDB：删除 `ai_creation_img_cache`（媒体创作中心上传图片缓存，含 File 对象）
+    - 主题等纯偏好设置不在清理范围内；所有清理吞异常，隐私模式不影响登出
+  - `AuthContext.tsx`：`logout()` 改为调用该函数（显式退出）
+  - `api.ts`：401 复核确认失效的分支同样调用该函数（过期自动登出也清缓存）
+- **涉及文件**：`frontend/src/utils/userCache.ts`（新增）、`frontend/src/contexts/AuthContext.tsx`、`frontend/src/api.ts`
+- **验证**：`npx tsc --noEmit` 无新增报错（MainLayout 的 3 条 unused 报错为既有问题）；`npm run build` 通过
+
 ## 2026-12-08
 
 ### [前端+后端] 选品机器人：申请选品弹窗防误关 + 申请店铺分组表格化（分组/数量两列）

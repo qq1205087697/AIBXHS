@@ -292,7 +292,7 @@ async def generate_video_endpoint(
         task = submit_video_task(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=title,
             prompt=prompt,
             images=images,
@@ -388,7 +388,7 @@ class UpscaleTaskCreate(BaseModel):
 @router.post("/upscale-tasks")
 async def create_upscale_task(
     body: UpscaleTaskCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("upscale:use")),
 ):
     """提交视频超分任务：源视频（TOS 地址）+ 放大倍数，后台下载/上传/入队/轮询"""
     from services.upscale_service import submit_upscale_task, UpscaleError
@@ -403,7 +403,7 @@ async def create_upscale_task(
         task = submit_upscale_task(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=body.title or "超分任务",
             source_video_url=body.source_video_url.strip(),
             source_width=body.source_width,
@@ -421,7 +421,7 @@ async def list_upscale_tasks_endpoint(
     page_size: int = 20,
     keyword: str = "",
     bind_status: str = "all",
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("upscale:view")),
 ):
     """超分任务列表（分页 + 标题搜索 + 绑定状态筛选），用于高清处理页面与进度轮询"""
     from services.upscale_service import list_upscale_tasks
@@ -457,7 +457,7 @@ async def cancel_upscale_task_endpoint(
 async def prioritize_upscale_task_endpoint(
     task_id: int,
     body: PrioritizeTaskRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("upscale:prioritize")),
 ):
     """超分排队任务插队（mode: interrupt=取消当前执行中任务立即执行 / wait=当前任务完成后立即执行）。
 
@@ -574,7 +574,7 @@ async def cancel_video_task_endpoint(
 async def prioritize_video_task_endpoint(
     task_id: int,
     body: PrioritizeTaskRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("ai_video:prioritize")),
 ):
     """排队任务插队。
 

@@ -1,4 +1,5 @@
 import axios from "axios";
+import { clearUserScopedCache } from "./utils/userCache";
 
 const API_BASE = "/api";
 
@@ -101,8 +102,8 @@ apiClient.interceptors.response.use(
             authRedirecting = true;
             console.warn("认证过期（复核确认），跳转到登录页");
             localStorage.removeItem("token");
-            localStorage.removeItem("auth_user_cache");
-            localStorage.removeItem("auth_permissions_cache");
+            // 除 token 外还要清页签等用户级缓存，避免换账号后残留上一个账号的痕迹
+            clearUserScopedCache();
             window.location.assign("/login?expired=1");
           }
           // 复核失败但非 401（网络抖动/5xx）：保留登录态，原错误交由调用方兜底

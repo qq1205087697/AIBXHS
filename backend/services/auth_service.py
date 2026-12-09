@@ -247,11 +247,14 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         # AI视频
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
+        {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
         # AI生图
         {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
         {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
         # 高清处理
-        {"name": "高清处理", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
+        {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
