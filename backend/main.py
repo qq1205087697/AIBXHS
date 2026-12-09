@@ -65,7 +65,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, image_workbench, ai_studio
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, notify_bot, performance, leave_extra, image_workbench, ai_studio
 from routers import ai_image_provider_config
 from routers import ai_studio_settings
 from config import get_settings
@@ -123,8 +123,6 @@ app.include_router(inventory_batch.router)
 app.include_router(operation_logs.router)
 app.include_router(permissions.router)
 app.include_router(admin_robot.router, prefix="/api")
-app.include_router(oa.router, prefix="/api")
-app.include_router(oa_ext.router, prefix="/api")
 app.include_router(notify_bot.router, prefix="/api")
 app.include_router(performance.router, prefix="/api")
 app.include_router(leave_extra.router, prefix="/api")
