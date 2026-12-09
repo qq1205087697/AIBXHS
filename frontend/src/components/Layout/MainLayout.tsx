@@ -183,7 +183,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     if (user) {
       fetchNotifications();
       fetchUnreadCount();
-      pollRef.current = setInterval(fetchUnreadCount, 60000);
+      pollRef.current = setInterval(fetchUnreadCount, 15000);
     }
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
@@ -285,7 +285,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   ];
   // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级
   const imagePaths = ["/ai-image", "/ai-image-aplus", "/ai-image-main"];
-  const mediaPaths = ["/ai-creation", "/media-check", "/video-upload", ...imagePaths];
+  const mediaPaths = ["/ai-creation", "/upscale-center", "/media-check", "/video-upload", ...imagePaths];
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
@@ -390,7 +390,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
-    ...(hasPermission('ai_video:use') || hasPermission('ai_image:use')
+    ...(hasPermission('ai_video:use') || hasPermission('ai_image:use') || hasPermission('upscale:view')
       ? [{
           key: 'media-creation',
           icon: <Sparkles size={20} />,
@@ -425,20 +425,24 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   ],
                 }]
               : []),
-            ...(hasPermission('ai_video:use')
+            ...(hasPermission('upscale:view')
               ? [{
                   key: '/upscale-center',
                   icon: <Film size={18} />,
                   label: '高清处理',
                 }]
               : []),
-            ...(hasPermission('product:edit') || hasPermission('ai_video:approve')
+            ...(hasPermission('media_task:center') || hasPermission('media_task:report') || hasPermission('media_task:generate')
+              || hasPermission('media_task:approve') || hasPermission('media_task:upload') || hasPermission('media_task:delete')
+              || hasPermission('product:edit')
               ? [{
                   key: '/video-upload',
                   icon: <UploadCloud size={18} />,
                   label: '媒体任务中心',
-                },
-                {
+                }]
+              : []),
+            ...(hasPermission('media_check:center') || hasPermission('media_check:apply') || hasPermission('product:edit')
+              ? [{
                   key: '/media-check',
                   icon: <Zap size={18} />,
                   label: '媒体检测中心',
@@ -455,6 +459,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    {
+      key: "/oa",
+      icon: <ClipboardList size={20} />,
+      label: "行政OA系统",
+      shortLabel: "行政",
+    },
     ...(hasPermission("product:view")
       ? [
           {
@@ -668,6 +678,8 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/tenants": "公司设置",
       "/product-selection": "选品机器人",
       "/development": "开发机器人",
+      "/admin-robot": "行政机器人",
+      "/oa": "行政OA系统",
       "/development/new": "添加新品",
       '/ai-creation': 'AI视频',
       '/ai-image-aplus': 'A+套图',
@@ -937,7 +949,13 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   },
             ),
             selectedKeys: [location.pathname],
-            onClick: ({ key }) => navigate(key),
+            onClick: ({ key }) => {
+              if (key === "/oa") {
+                window.open("/oa", "_blank");
+                return;
+              }
+              navigate(key);
+            },
             style: { minWidth: 160 },
           }}
           placement="bottomLeft"
@@ -976,7 +994,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             label={item.label}
             shortLabel={item.shortLabel}
             active={location.pathname.startsWith("/development") ? item.key === "/development" : location.pathname === item.key}
-            onClick={() => navigate(item.key as string)}
+            onClick={() => (item.key === "/oa" ? window.open("/oa", "_blank") : navigate(item.key as string))}
           />
         );
       })}
@@ -1085,7 +1103,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 items={filteredMenuItems.map(
                   ({ shortLabel, ...rest }: any) => rest,
                 )}
-                onClick={({ key }) => navigate(key)}
+                onClick={({ key }) => (key === "/oa" ? window.open("/oa", "_blank") : navigate(key))}
                 style={
                   {
                     flex: 1,

@@ -97,6 +97,15 @@ async def get_current_user(
         user._tenant_code = tenant_row[1]
         user._is_personal = bool(tenant_row[2])
 
+    # 兼容直接访问 user.role 的旧代码（如 routers/oa），附加角色 code
+    user.role = None
+    if user.role_id:
+        role_row = db.execute(text(
+            "SELECT code FROM roles WHERE id = :rid AND deleted_at IS NULL"
+        ), {"rid": user.role_id}).fetchone()
+        if role_row:
+            user.role = role_row[0]
+
     return user
 
 
@@ -150,15 +159,6 @@ async def get_user_permission_codes(current_user: User = Depends(get_current_use
         permission_codes = [row[0] for row in all_perms]
     
     return permission_codes
-
-
-async def get_current_user_department_ids(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> List[int]:
-    """获取当前用户的部门ID列表"""
-    rows = db.execute(text("""
-        SELECT department_id FROM user_departments
-        WHERE user_id = :user_id AND deleted_at IS NULL
-    """), {"user_id": current_user.id}).fetchall()
-    return [row[0] for row in rows]
 
 
 class PermissionChecker:

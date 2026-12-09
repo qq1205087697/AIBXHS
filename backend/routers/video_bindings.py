@@ -174,8 +174,8 @@ async def submit_video_binding(
     body: VideoBindingSubmit,
     db: Session = Depends(get_db),
     # 任一媒体权限即可提交：生图权限的人也要能把生成的图绑到产品上，
-    # 否则「有生图权限但没视频权限」的角色（美工）生成完无法落地。审核仍走 ai_video:approve。
-    current_user: User = Depends(PermissionChecker("ai_video:use", "ai_image:use")),
+    # 否则「有生图权限但没视频权限」的角色（美工）生成完无法落地。审核走 media_task:approve（审批）。
+    current_user: User = Depends(PermissionChecker("ai_video:use", "ai_image:use", "upscale:use")),
 ):
     """提交「绑定至产品」审核申请（AI视频 / 高清处理 / AI生图），审核通过后才真正绑定"""
     media_url = body.video_url.strip()
@@ -245,7 +245,7 @@ async def submit_video_binding(
         "source": body.source,
         "title": (body.task_title or "").strip()[:200] or None,
         "uid": current_user.id,
-        "uname": current_user.username,
+        "uname": current_user.nickname or current_user.username,
     })
     db.commit()
     return {"success": True, "message": "绑定申请已提交，等待审核"}
@@ -254,7 +254,7 @@ async def submit_video_binding(
 @router.get("/pending-count")
 async def get_pending_count(
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve")),
+    current_user: User = Depends(PermissionChecker("media_task:approve")),
 ):
     """待审核绑定申请数量（首页视频机器人KPI卡片）"""
     count = db.execute(text("""
@@ -271,7 +271,7 @@ async def list_video_bindings(
     page: int = 1,
     page_size: int = 20,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve")),
+    current_user: User = Depends(PermissionChecker("media_task:approve")),
 ):
     """绑定申请列表（审核页），按状态筛选 + 编码/品名/提交人搜索"""
     where = ["r.tenant_id = :tid", "r.deleted_at IS NULL"]
@@ -412,7 +412,7 @@ def _do_bind_media(db: Session, tenant_id: int, product_id: int, media_url: str,
 async def approve_video_binding(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve")),
+    current_user: User = Depends(PermissionChecker("media_task:approve")),
 ):
     """通过绑定申请：视频写入产品 videos 列表，图片写入产品 images 列表"""
     req = db.execute(text("""
@@ -440,7 +440,7 @@ async def approve_video_binding(
         SET status = 'approved', reviewer_id = :uid, reviewer_name = :uname,
             reviewed_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     # 媒体任务中心联动：绑定申请审核通过后，对应媒体任务进入「待上传」
     media_row = db.execute(text("""
@@ -458,7 +458,7 @@ async def approve_video_binding(
             INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
             VALUES (:tid, :rid, :uid, :uname, '绑定审核通过', '视频已绑定至产品，进入「待上传」')
         """), {"tid": current_user.tenant_id, "rid": media_row[0],
-               "uid": current_user.id, "uname": current_user.username})
+               "uid": current_user.id, "uname": current_user.nickname or current_user.username})
     db.commit()
     # 首条视频标记（len==1 即绑定前产品无任何视频）；飞书视频表未配置时不出弹窗
     return {
@@ -473,7 +473,7 @@ async def reject_video_binding(
     request_id: int,
     body: VideoBindingReject,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve")),
+    current_user: User = Depends(PermissionChecker("media_task:approve")),
 ):
     """拒绝绑定申请，可填写拒绝原因"""
     req = db.execute(text("""
@@ -491,7 +491,7 @@ async def reject_video_binding(
         SET status = 'rejected', reject_reason = :reason, reviewer_id = :uid, reviewer_name = :uname,
             reviewed_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"reason": reason, "uid": current_user.id, "uname": current_user.username,
+    """), {"reason": reason, "uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     # 媒体任务中心联动：绑定申请被拒绝，任务留在「待绑定」，可修改后重新提交
     media_row = db.execute(text("""
@@ -509,7 +509,7 @@ async def reject_video_binding(
             INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
             VALUES (:tid, :rid, :uid, :uname, '绑定审核拒绝', :note)
         """), {"tid": current_user.tenant_id, "rid": media_row[0],
-               "uid": current_user.id, "uname": current_user.username,
+               "uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "note": (reason or "绑定申请被拒绝，可修改后重新提交")[:1000]})
     db.commit()
     return {"success": True, "message": "已拒绝该绑定申请"}
@@ -526,7 +526,7 @@ class FeishuSkuUploadItem(BaseModel):
 async def list_amazon_skus(
     product_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve", "product:edit")),
+    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
 ):
     """产品 AMAZON 平台 SKU×店铺组合列表（首条视频/详情页视频上传弹窗数据源）"""
     if not feishu_video_configured():
@@ -547,7 +547,7 @@ class FeishuSkuUploadBody(BaseModel):
 async def upload_sku_video_to_feishu(
     body: FeishuSkuUploadBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve", "product:edit")),
+    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
 ):
     """把视频写入飞书多维表 SKU 记录（ASIN/紫鸟登录账号/紫鸟启动名/站点/视频附件/填报人/填报日期）
 
@@ -593,7 +593,7 @@ async def upload_sku_video_to_feishu(
 async def list_platform_skus(
     product_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve", "product:edit")),
+    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
 ):
     """产品 AMAZON+OZON 平台 SKU×店铺组合列表（视频统一上传数据源，分平台返回）"""
     _, entries = _load_platform_sku_entries(db, current_user.tenant_id, product_id, ["amazon", "ozon"])
@@ -627,17 +627,8 @@ class SkuVideoUploadBody(BaseModel):
     video_type: Optional[str] = None
 
 
-@router.post("/sku-video-upload")
-async def upload_sku_video_unified(
-    body: SkuVideoUploadBody,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve", "product:edit")),
-):
-    """视频统一上传：按勾选 SKU 的平台自动路由
-
-    - Amazon SKU → 写飞书多维表（外部 RPA 消费），记录数 = 视频数 × SKU 数
-    - Ozon SKU   → 按 store 调 /v1/product/attributes/update（覆盖语义），再写 Ozon 留痕表
-    """
+def _prepare_sku_video_upload(body: SkuVideoUploadBody, db: Session, tenant_id: int):
+    """视频上传基础校验 + 加载 SKU 条目，返回 (product, entries, video_urls)。"""
     video_urls = [u.strip() for u in (body.video_urls or []) if u and u.strip()]
     if not video_urls and body.video_url and body.video_url.strip():
         video_urls = [body.video_url.strip()]
@@ -648,14 +639,19 @@ async def upload_sku_video_unified(
 
     # 服务端按 (pp_id, store_id) 重查条目，不信任前端回传的 ASIN/凭证信息
     product, entries = _load_platform_sku_entries(
-        db, current_user.tenant_id, body.product_id, ["amazon", "ozon"],
+        db, tenant_id, body.product_id, ["amazon", "ozon"],
         id_filter=[{"pp_id": it.pp_id, "store_id": it.store_id} for it in body.items],
     )
     if not entries:
         raise HTTPException(status_code=400, detail="所选 SKU 不存在或已删除")
+    return product, entries, video_urls
 
-    # 语言门禁（警告式）：视频语言与目标 SKU/ASIN 所属站点语言不一致时，
-    # 先返回 409 让前端弹窗确认；用户确认后带 confirm_language_mismatch=true 重试。
+
+def _check_sku_video_language_gate(
+    db: Session, tenant_id: int, body: SkuVideoUploadBody,
+    entries: List[Dict], video_urls: List[str],
+) -> None:
+    """语言门禁（警告式）：不匹配/无法识别且未确认时抛 409，前端确认后带标记重试。"""
     from utils.media_language import (
         find_site_language_mismatches,
         language_mismatch_detail,
@@ -665,7 +661,7 @@ async def upload_sku_video_unified(
 
     sites = [e.get("site") for e in entries]
     video_language, has_voiceover = resolve_video_language(
-        db, current_user.tenant_id, video_urls,
+        db, tenant_id, video_urls,
         explicit_language=body.video_language, video_type=body.video_type,
         product_id=body.product_id,
     )
@@ -677,6 +673,37 @@ async def upload_sku_video_unified(
         elif not body.confirm_language_unknown:
             # 无法识别视频语言：提醒人员核对视频与目标站点的语言是否匹配
             raise HTTPException(status_code=409, detail=language_unknown_detail(sites))
+
+
+def precheck_sku_video_upload(body: SkuVideoUploadBody, db: Session, tenant_id: int):
+    """媒体任务中心上传前的同步校验：基础校验 + 语言门禁（耗时的写表/调 API 不在此步）。"""
+    product, entries, video_urls = _prepare_sku_video_upload(body, db, tenant_id)
+    _check_sku_video_language_gate(db, tenant_id, body, entries, video_urls)
+    return product, entries, video_urls
+
+
+@router.post("/sku-video-upload")
+async def upload_sku_video_unified(
+    body: SkuVideoUploadBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
+):
+    """视频统一上传：按勾选 SKU 的平台自动路由
+
+    - Amazon SKU → 写飞书多维表（外部 RPA 消费），记录数 = 视频数 × SKU 数
+    - Ozon SKU   → 按 store 调 /v1/product/attributes/update（覆盖语义），再写 Ozon 留痕表
+    """
+    return await _execute_sku_video_upload(body, db, current_user)
+
+
+async def _execute_sku_video_upload(
+    body: SkuVideoUploadBody, db: Session, current_user: User,
+    skip_language_gate: bool = False,
+):
+    """执行视频统一上传；后台任务调用时传 skip_language_gate=True（调用方已同步完成门禁）。"""
+    product, entries, video_urls = _prepare_sku_video_upload(body, db, current_user.tenant_id)
+    if not skip_language_gate:
+        _check_sku_video_language_gate(db, current_user.tenant_id, body, entries, video_urls)
 
     product_code = product[1] or ""
     product_name = product[2] or ""
@@ -803,7 +830,7 @@ class OzonTaskStatusBody(BaseModel):
 async def ozon_upload_status(
     body: OzonTaskStatusBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("ai_video:approve", "product:edit")),
+    current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
 ):
     """查询 Ozon 视频更新任务处理结果（/v1/product/import/info），终态时回写留痕表"""
     from services.ozon_video_service import get_import_status, summarize_import_items

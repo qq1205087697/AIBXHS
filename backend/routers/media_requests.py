@@ -9,7 +9,7 @@
 上传复用 video_bindings 的统一上传通道（Amazon 写飞书 RPA / Ozon Seller API）。
 """
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from datetime import datetime
@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
-from database.database import get_db
+from database.database import get_db, SessionLocal
 from dependencies import PermissionChecker
 from models.user import User
 from routers.products import _parse_json_images
@@ -29,7 +29,8 @@ from routers.video_bindings import (
     _load_platform_sku_entries,
     SkuVideoUploadBody,
     SkuVideoUploadItem,
-    upload_sku_video_unified,
+    _execute_sku_video_upload,
+    precheck_sku_video_upload,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,10 +50,15 @@ RESOLUTIONS = ["0.3", "0.5", "0.9"]
 DURATIONS = [5, 10, 15]
 SITE_MARKET = {"英国UK": "UK", "德国DE": "DE", "俄罗斯RU": "RU"}
 
-READ_PERM = PermissionChecker("ai_video:use", "ai_video:approve", "product:edit")
-REVIEW_PERM = PermissionChecker("ai_video:approve")
-WORK_PERM = PermissionChecker("ai_video:use", "product:edit")
-UPLOAD_PERM = PermissionChecker("ai_video:approve", "product:edit")
+# 任务中心细分权限：页面查看 / 提报 / 生成 / 审批（成片审核+确认+绑定审核）/ 上传 / 删除
+READ_PERM = PermissionChecker("media_task:center", "media_task:report", "media_task:generate",
+                              "media_task:approve", "media_task:upload", "media_task:delete",
+                              "ai_video:use", "product:edit")
+REPORT_PERM = PermissionChecker("media_task:report", "product:edit")
+GEN_PERM = PermissionChecker("media_task:generate", "product:edit")
+APPROVE_PERM = PermissionChecker("media_task:approve", "product:edit")
+UPLOAD_PERM = PermissionChecker("media_task:upload", "product:edit")
+DELETE_PERM = PermissionChecker("media_task:delete", "product:edit")
 
 
 # ==================== 工具 ====================
@@ -89,7 +95,7 @@ def _add_log(db: Session, tenant_id: int, request_id: int, user: Optional[User],
         "tid": tenant_id,
         "rid": request_id,
         "uid": user.id if user else None,
-        "uname": user.username if user else "系统",
+        "uname": (user.nickname or user.username) if user else "系统",
         "action": action,
         "note": (note or "")[:1000],
     })
@@ -221,7 +227,7 @@ def _promote_queued_image_rows(db: Session, tenant_id: int) -> None:
             _add_log(db, tenant_id, r[0], None, "生成失败", f"需求类型 {demand_type} 不支持自动生图，请人工处理")
             continue
 
-        uname = db.execute(text("SELECT username FROM users WHERE id = :uid"), {"uid": uid}).scalar() or ""
+        uname = db.execute(text("SELECT COALESCE(NULLIF(nickname, ''), username) FROM users WHERE id = :uid"), {"uid": uid}).scalar() or ""
         try:
             images = _download_ref_images([u for u in _json(r[5], []) if u], 8, 30)
         except ValueError as e:
@@ -747,7 +753,7 @@ async def get_media_request(
 async def create_media_request(
     body: MediaRequestCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     """运营提报：选产品 + 目标平台 SKU；需求类型/描述可在添加后逐条填写（提交前必填）。"""
     demand_types = [t for t in dict.fromkeys(body.demand_types or []) if t in DEMAND_TYPES]
@@ -841,7 +847,7 @@ async def create_media_request(
         "media_style": media_style_val,
         "hd_url": media_url_val if (external and media_kind == "video") else None,
         "uid": current_user.id,
-        "uname": current_user.username,
+        "uname": current_user.nickname or current_user.username,
     })
     request_id = result.lastrowid
     if external:
@@ -868,7 +874,7 @@ async def update_media_request(
     request_id: int,
     body: MediaRequestUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     """待提交页可改需求描述/类型；待生成页可改提示词/参考图/视频参数。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -946,7 +952,7 @@ async def update_media_request(
 async def submit_media_request(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待提交":
@@ -963,7 +969,7 @@ async def submit_media_request(
         SET submit_time = NOW(), submitter_id = :uid,
             submitter_name = :uname, updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
 
     if len(types) > 1:
@@ -1020,7 +1026,7 @@ async def submit_media_request(
 async def delete_media_request(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(READ_PERM),
+    current_user: User = Depends(DELETE_PERM),
 ):
     """删除单据（软删，不可恢复）。任何阶段均可删除，拆单子单亦可。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1030,7 +1036,7 @@ async def delete_media_request(
         WHERE id = :id AND tenant_id = :tid
     """), {"id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "删除单据",
-             f"{current_user.username} 删除了「{row.stage}」阶段的单据")
+             f"{current_user.nickname or current_user.username} 删除了「{row.stage}」阶段的单据")
     db.commit()
     return {"success": True, "message": "已删除"}
 
@@ -1041,7 +1047,7 @@ async def delete_media_request(
 async def generate_media_request(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待生成":
@@ -1081,7 +1087,7 @@ async def generate_media_request(
             submit_video_task,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=f"{row.product_code or ''} {row.demand_type or ''}".strip()[:200] or "视频生成任务",
             prompt=prompt,
             images=images,
@@ -1163,7 +1169,7 @@ def _image_upload_style(row) -> str:
 async def generate_media_image(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     """图片类需求：待生成页直接调用 AI 生图（复用 AI生图 服务，Qwen Image 2.1）。
 
@@ -1219,7 +1225,7 @@ async def generate_media_image(
                 submit_image_task,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
-                creator_name=current_user.username or "",
+                creator_name=(current_user.nickname or current_user.username) or "",
                 title=f"{row.product_code or ''} {demand_type}".strip()[:200] or "商品套图",
                 product_info=(row.description or "").strip()[:5000],
                 prompt=(row.prompt or "").strip()[:2000],
@@ -1262,7 +1268,7 @@ async def generate_media_image(
 async def generate_media_plan(
     request_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     """待生成页「AI 生成方案」：按参考图 + 需求描述只生成 1 套方案，并回填提示词。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1362,7 +1368,7 @@ async def upload_media_for_request(
     request_id: int,
     body: UploadMediaBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(REPORT_PERM),
 ):
     """图片类需求：美工在 AI生图 完成后，把成片地址上传到单据，直接进入「已生成」审核。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1395,7 +1401,7 @@ async def review_generated_media(
     request_id: int,
     body: ReviewBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(APPROVE_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "已生成":
@@ -1407,7 +1413,7 @@ async def review_generated_media(
             SET stage = '待确认', reviewer_id = :uid, reviewer_name = :uname,
                 reviewer_at = NOW(), updated_at = NOW()
             WHERE id = :id AND tenant_id = :tid
-        """), {"uid": current_user.id, "uname": current_user.username,
+        """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "id": request_id, "tid": current_user.tenant_id})
         _add_log(db, current_user.tenant_id, request_id, current_user, "成片审核通过",
                  "成片内容符合要求，转运营二次审核")
@@ -1421,7 +1427,7 @@ async def review_generated_media(
             gen_time = NULL, upload_status = NULL, upload_result = NULL,
             reviewer_id = :uid, reviewer_name = :uname, reviewer_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "成片审核不通过",
              (body.reason or "成片不符合要求，退回重新生成")[:1000])
@@ -1434,7 +1440,7 @@ async def confirm_media_request(
     request_id: int,
     body: ReviewBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(REVIEW_PERM),
+    current_user: User = Depends(APPROVE_PERM),
 ):
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待确认":
@@ -1448,7 +1454,7 @@ async def confirm_media_request(
                 SET reviewer_id = :uid, reviewer_name = :uname,
                     reviewer_at = NOW(), updated_at = NOW()
                 WHERE id = :id AND tenant_id = :tid
-            """), {"uid": current_user.id, "uname": current_user.username,
+            """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                    "id": request_id, "tid": current_user.tenant_id})
             _add_log(db, current_user.tenant_id, request_id, current_user, "运营确认通过",
                      "二次审核通过；图片需求免高清")
@@ -1461,7 +1467,7 @@ async def confirm_media_request(
             SET stage = '待高清', reviewer_id = :uid, reviewer_name = :uname,
                 reviewer_at = NOW(), updated_at = NOW()
             WHERE id = :id AND tenant_id = :tid
-        """), {"uid": current_user.id, "uname": current_user.username,
+        """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "id": request_id, "tid": current_user.tenant_id})
         _add_log(db, current_user.tenant_id, request_id, current_user, "运营确认通过",
                  "二次审核通过，进入「待高清」（高清为绑定前强制环节）")
@@ -1475,7 +1481,7 @@ async def confirm_media_request(
             gen_time = NULL, upload_status = NULL, upload_result = NULL,
             reviewer_id = :uid, reviewer_name = :uname, reviewer_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "运营驳回",
              (body.reason or "二次审核未通过，退回重新生成")[:1000])
@@ -1494,7 +1500,7 @@ async def upscale_media_request(
     request_id: int,
     body: UpscaleBody = UpscaleBody(),
     db: Session = Depends(get_db),
-    current_user: User = Depends(WORK_PERM),
+    current_user: User = Depends(GEN_PERM),
 ):
     """待高清页提交超分任务（Topaz 星光 2.6，档位 ×2 / ×3）：完成后自动绑定产品并进入「待上传」。"""
     row = _load_row(db, current_user.tenant_id, request_id)
@@ -1516,7 +1522,7 @@ async def upscale_media_request(
             submit_upscale_task,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=f"{row.product_code or ''} 高清处理".strip()[:200] or "高清处理任务",
             source_video_url=media_url,
             scale=scale,
@@ -1552,6 +1558,7 @@ class UploadConfirmBody(BaseModel):
 @router.post("/{request_id}/upload")
 async def upload_media_request(
     request_id: int,
+    background_tasks: BackgroundTasks,
     body: Optional[UploadConfirmBody] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(UPLOAD_PERM),
@@ -1585,9 +1592,11 @@ async def upload_media_request(
     # 图片类：已有素材标记 media_type=image；AI 生成的图片需求 media_type 为空，按需求类型判定
     is_image = (row.media_type or "").strip() == "image" or ((row.demand_type or "") in IMAGE_TYPES)
     if is_image:
-        # 图片：写入 Amazon 图片上传多维表（SKU/紫鸟账号/店铺/站点/图片/类型），RPA 消费。
+        # 图片：写入 Amazon 图片上传多维表（ASIN/紫鸟账号/店铺/站点/图片/类型），RPA 消费。
         # Ozon 图片上传暂未接入，只取 Amazon SKU。多版式/多张生成时逐张写入。
-        from services.feishu_image_sku_service import create_sku_image_records, feishu_image_configured
+        # 飞书写入耗时较长（下载图片 + 分片上传附件 + 逐 SKU 建记录/绑附件），
+        # 放到后台执行，接口先返回并置「上传排队中」，避免前端上传按钮长时间转圈。
+        from services.feishu_image_sku_service import feishu_image_configured
 
         if not feishu_image_configured():
             raise HTTPException(status_code=400,
@@ -1600,28 +1609,33 @@ async def upload_media_request(
             raise HTTPException(status_code=400, detail="图片上传暂仅支持 Amazon 平台 SKU（Ozon 图片上传未接入）")
         image_style = _image_upload_style(row)
         image_urls = [u for u in (_json(row.media_urls, []) or []) if u] or [media_url]
-        stats: Dict[str, Any] = {"success": 0, "failed": 0, "errors": []}
-        for idx, url in enumerate(image_urls, 1):
-            try:
-                part = await create_sku_image_records(
-                    url, product[1] or "", amazon_entries, image_style, request_id=request_id
-                )
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.exception("媒体单据 %s 第 %s 张图片上传失败", request_id, idx)
-                raise HTTPException(status_code=500, detail=f"第 {idx} 张图片上传失败：{str(e)[:200]}")
-            stats["success"] += int(part.get("success") or 0)
-            stats["failed"] += int(part.get("failed") or 0)
-            stats["errors"].extend(f"第{idx}张：{err}" for err in (part.get("errors") or []))
-        ok = bool(stats["success"]) and stats["failed"] == 0
-        message = (f"{len(image_urls)} 张图片已写入 {stats['success']} 条 Amazon 图片表记录（类型：{image_style}）"
-                   + (f"，失败 {stats['failed']} 条：{'；'.join(stats['errors'][:3])}" if stats["failed"] else ""))
-        result = {"success": ok, "message": message, "data": stats}
+        message = f"已提交 {len(image_urls)} 张图片上传任务，正在写入 Amazon 图片表（类型：{image_style}）"
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '待上传', upload_status = '上传排队中', upload_time = NULL,
+                upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {
+            "result": _dumps({"success": True, "message": message,
+                              "data": {"queued": len(image_urls)}}),
+            "id": request_id,
+            "tid": current_user.tenant_id,
+        })
+        _add_log(db, current_user.tenant_id, request_id, current_user, "提交上传", message)
+        db.commit()
+        background_tasks.add_task(
+            _write_image_records_background,
+            current_user.tenant_id, request_id,
+            current_user.id, current_user.nickname or current_user.username,
+            image_urls, product[1] or "", amazon_entries, image_style,
+        )
+        return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
+                "data": {"queued": len(image_urls)},
+                "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
     else:
-        # 视频：走统一上传通道（Amazon 写视频多维表由 RPA 上传 / Ozon Seller API 直传）
-        # 语言门禁：方案语言（或 AI 生成任务口播语言）与目标 SKU 站点语言不一致时，
-        # 统一上传通道会返回 409，前端确认后带 confirm_language_mismatch=true 重试。
+        # 视频：语言门禁仍同步校验（不匹配/无法识别时 409，前端确认后重试）；
+        # 真正耗时的是下载视频、上传飞书附件、逐 SKU 建记录以及 Ozon 提交 + 留痕，
+        # 全部放后台执行，接口先返回并置「上传排队中」，避免上传按钮长时间转圈。
         plan = _json(row.plan, {}) or {}
         sku_body = SkuVideoUploadBody(
             product_id=row.product_id,
@@ -1632,36 +1646,151 @@ async def upload_media_request(
             video_language=(plan.get("language") or None),
             video_type=(row.video_type or plan.get("video_type") or None),
         )
-        try:
-            result = await upload_sku_video_unified(body=sku_body, db=db, current_user=current_user)
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("媒体单据 %s 上传失败", request_id)
-            raise HTTPException(status_code=500, detail=f"上传失败：{str(e)[:200]}")
+        precheck_sku_video_upload(sku_body, db, current_user.tenant_id)
+        message = "已提交上传任务，正在写入平台通道（Amazon 飞书视频表 / Ozon）"
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '待上传', upload_status = '上传排队中', upload_time = NULL,
+                upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {
+            "result": _dumps({"success": True, "message": message, "data": {"queued": True}}),
+            "id": request_id,
+            "tid": current_user.tenant_id,
+        })
+        _add_log(db, current_user.tenant_id, request_id, current_user, "提交上传", message)
+        db.commit()
+        background_tasks.add_task(
+            _upload_video_background,
+            current_user.tenant_id, request_id,
+            current_user.id, current_user.nickname or current_user.username, sku_body,
+        )
+        return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
+                "data": {"queued": True},
+                "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
 
-    ok = bool(result.get("success"))
-    message = result.get("message") or ("提交成功" if ok else "提交失败")
-    # 点击上传只负责把素材写入平台通道（Amazon 视频表/图片表 → 影刀 RPA 消费；
-    # Ozon Seller API 直传），单据置「上传排队中」并留在待上传页签。
-    # RPA/外部流程完成实际上传后直接改库即可进入已上传：
-    #   UPDATE media_requests SET stage='已上传', upload_status='已完成', upload_time=NOW()
-    #   WHERE id=... AND deleted_at IS NULL
-    # 失败时只写 upload_status='上传失败'（留在待上传，前端出现「重新上传」）。
-    db.execute(text("""
-        UPDATE media_requests
-        SET stage = '待上传', upload_status = :status, upload_time = NULL,
-            upload_result = :result, updated_at = NOW()
-        WHERE id = :id AND tenant_id = :tid
-    """), {
-        "status": "上传排队中" if ok else "上传失败",
-        "result": _dumps(result),
-        "id": request_id,
-        "tid": current_user.tenant_id,
-    })
-    _add_log(db, current_user.tenant_id, request_id, current_user,
-             "提交上传" if ok else "上传失败", message[:1000])
-    db.commit()
-    return {"success": ok, "message": message if not ok else f"{message}，已进入上传队列（上传排队中）",
-            "data": result,
-            "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
+async def _write_image_records_background(
+    tenant_id: int, request_id: int, actor_id: Optional[int], actor_name: str,
+    image_urls: List[str], product_code: str,
+    entries: List[Dict[str, Any]], image_style: str,
+) -> None:
+    """后台把图片写入飞书 Amazon 图片上传表，完成后回写单据上传状态。
+
+    飞书接口耗时较长（下载图片 + 分片上传附件 + 逐 SKU 建记录/绑附件），
+    放到后台执行让「上传」接口立即返回；失败时置「上传失败」并记录原因，便于重新上传。
+    """
+    from services.feishu_image_sku_service import create_sku_image_records
+
+    stats: Dict[str, Any] = {"success": 0, "failed": 0, "errors": []}
+    for idx, url in enumerate(image_urls, 1):
+        try:
+            part = await create_sku_image_records(
+                url, product_code, entries, image_style, request_id=request_id
+            )
+        except Exception as e:
+            logger.exception("媒体单据 %s 第 %s 张图片写入飞书失败", request_id, idx)
+            stats["failed"] += len(entries)
+            stats["errors"].append(f"第{idx}张：{str(e)[:160]}")
+            continue
+        stats["success"] += int(part.get("success") or 0)
+        stats["failed"] += int(part.get("failed") or 0)
+        stats["errors"].extend(f"第{idx}张：{err}" for err in (part.get("errors") or []))
+
+    ok = bool(stats["success"]) and stats["failed"] == 0
+    message = (f"{len(image_urls)} 张图片已写入 {stats['success']} 条 Amazon 图片表记录（类型：{image_style}）"
+               + (f"，失败 {stats['failed']} 条：{'；'.join(stats['errors'][:3])}" if stats["failed"] else ""))
+    db = SessionLocal()
+    try:
+        db.execute(text("""
+            UPDATE media_requests
+            SET upload_status = :status, upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+              AND upload_status = '上传排队中'
+        """), {
+            "status": "上传排队中" if ok else "上传失败",
+            "result": _dumps({"success": ok, "message": message, "data": stats}),
+            "id": request_id,
+            "tid": tenant_id,
+        })
+        db.execute(text("""
+            INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+            VALUES (:tid, :rid, :uid, :uname, :action, :note)
+        """), {
+            "tid": tenant_id, "rid": request_id, "uid": actor_id,
+            "uname": actor_name or "系统",
+            "action": "写入图片上传表" if ok else "上传失败",
+            "note": message[:1000],
+        })
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("媒体单据 %s 图片上传结果回写失败", request_id)
+    finally:
+        db.close()
+
+
+async def _upload_video_background(
+    tenant_id: int, request_id: int, actor_id: Optional[int], actor_name: str,
+    body: SkuVideoUploadBody,
+) -> None:
+    """后台执行视频统一上传（Amazon 飞书视频表 / Ozon API + 留痕），完成后回写单据状态。"""
+    from types import SimpleNamespace
+
+    db = SessionLocal()
+    try:
+        # 已在前台完成语言门禁，后台用轻量用户对象跳过门禁直接执行
+        user = SimpleNamespace(id=actor_id, username=actor_name or "系统", tenant_id=tenant_id)
+        result = await _execute_sku_video_upload(body, db, user, skip_language_gate=True)
+        ok = bool(result.get("success"))
+        message = result.get("message") or ("提交成功" if ok else "提交失败")
+        db.execute(text("""
+            UPDATE media_requests
+            SET upload_status = :status, upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+              AND upload_status = '上传排队中'
+        """), {
+            "status": "上传排队中" if ok else "上传失败",
+            "result": _dumps(result),
+            "id": request_id,
+            "tid": tenant_id,
+        })
+        db.execute(text("""
+            INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+            VALUES (:tid, :rid, :uid, :uname, :action, :note)
+        """), {
+            "tid": tenant_id, "rid": request_id, "uid": actor_id,
+            "uname": actor_name or "系统",
+            "action": "写入视频上传通道" if ok else "上传失败",
+            "note": message[:1000],
+        })
+        db.commit()
+    except Exception as e:
+        detail = getattr(e, "detail", None) or str(e)
+        logger.exception("媒体单据 %s 视频上传失败", request_id)
+        db.rollback()
+        try:
+            db.execute(text("""
+                UPDATE media_requests
+                SET upload_status = '上传失败', upload_result = :result, updated_at = NOW()
+                WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+                  AND upload_status = '上传排队中'
+            """), {
+                "result": _dumps({"success": False, "message": f"上传失败：{str(detail)[:200]}"}),
+                "id": request_id,
+                "tid": tenant_id,
+            })
+            db.execute(text("""
+                INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+                VALUES (:tid, :rid, :uid, :uname, '上传失败', :note)
+            """), {
+                "tid": tenant_id, "rid": request_id, "uid": actor_id,
+                "uname": actor_name or "系统",
+                "note": str(detail)[:1000],
+            })
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("媒体单据 %s 视频上传失败结果回写失败", request_id)
+    finally:
+        db.close()

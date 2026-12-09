@@ -1,16 +1,28 @@
 from __future__ import annotations
+import logging
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from database.database import get_db
 from services.auth_service import authenticate_user, create_user, create_access_token, get_password_hash, verify_password
+from services.operation_log import write_log
 from dependencies import get_current_user
 from models.user import User
 from typing import Optional
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def _get_client_ip(request: Request) -> str:
+    """获取客户端 IP（优先反向代理下发的 X-Forwarded-For 首个地址）"""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:50]
+    return (request.client.host if request.client else "")[:50]
 
 
 class UserRegister(BaseModel):
@@ -94,7 +106,7 @@ async def register(user_data: UserRegister, db: Session = Depends(get_db)):
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(user_data: UserLogin, db: Session = Depends(get_db)):
+async def login(user_data: UserLogin, request: Request, db: Session = Depends(get_db)):
     """登录（支持用户名或邮箱）"""
     user = authenticate_user(db, user_data.username, user_data.password)
     if not user:
@@ -102,7 +114,33 @@ async def login(user_data: UserLogin, db: Session = Depends(get_db)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="用户名/邮箱或密码错误"
         )
-    
+
+    # 记录登录操作日志（日志写入失败不能影响正常登录）
+    try:
+        ip = _get_client_ip(request)
+        display_name = user.nickname or user.username
+        write_log(
+            db,
+            user.tenant_id,
+            user.id,
+            display_name,
+            module="system",
+            action="login",
+            target_type="user",
+            target_id=user.id,
+            target_name=display_name,
+            after_data={
+                "ip_address": ip,
+                "user_agent": (request.headers.get("user-agent") or "")[:200],
+            },
+            summary=f"{display_name}登录了系统" + (f"，IP：{ip}" if ip else ""),
+            ip_address=ip,
+            commit=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        logger.warning("写入登录日志失败: %s", e)
+
     access_token = create_access_token(data={"sub": user.username, "uid": user.id, "tid": user.tenant_id})
     return TokenResponse(access_token=access_token)
 

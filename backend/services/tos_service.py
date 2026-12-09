@@ -5,6 +5,7 @@
 import hashlib
 import logging
 import os
+import threading
 import uuid
 from collections import OrderedDict
 from datetime import datetime
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 # 全局缓存 TOS 客户端实例（按需懒加载）
 _tos_client = None
+_tos_client_lock = threading.Lock()  # 懒加载可能被多个线程并发触发（上传已改为线程池执行）
 
 # 内容寻址去重：sha256(digest) -> 公网 URL（进程内缓存，省掉重复 HEAD 探测）
 _DEDUP_CACHE: "OrderedDict[str, str]" = OrderedDict()
@@ -25,37 +27,42 @@ DEDUP_NAME_PREFIX = "sha256-"
 
 
 def _get_tos_client():
-    """获取 TOS 客户端实例（懒加载，全局复用）"""
+    """获取 TOS 客户端实例（懒加载，全局复用，线程安全）"""
     global _tos_client
     if _tos_client is not None:
         return _tos_client
 
-    settings = get_settings()
-    if not all([settings.TOS_ACCESS_KEY, settings.TOS_SECRET_KEY,
-                settings.TOS_ENDPOINT, settings.TOS_REGION, settings.TOS_BUCKET]):
-        raise RuntimeError(
-            "TOS 配置不完整，请在 backend/.env 中填写 TOS_ACCESS_KEY、TOS_SECRET_KEY、"
-            "TOS_ENDPOINT、TOS_REGION、TOS_BUCKET"
-        )
+    with _tos_client_lock:
+        if _tos_client is not None:
+            return _tos_client
 
-    try:
-        import tos
-    except ImportError:
-        raise RuntimeError(
-            "未安装 tos SDK，请运行: pip install tos==2.9.2"
-        )
+        settings = get_settings()
+        if not all([settings.TOS_ACCESS_KEY, settings.TOS_SECRET_KEY,
+                    settings.TOS_ENDPOINT, settings.TOS_REGION, settings.TOS_BUCKET]):
+            raise RuntimeError(
+                "TOS 配置不完整，请在 backend/.env 中填写 TOS_ACCESS_KEY、TOS_SECRET_KEY、"
+                "TOS_ENDPOINT、TOS_REGION、TOS_BUCKET"
+            )
 
-    _tos_client = tos.TosClientV2(
-        settings.TOS_ACCESS_KEY,
-        settings.TOS_SECRET_KEY,
-        settings.TOS_ENDPOINT,
-        settings.TOS_REGION,
-        dns_cache_time=0,  # 关闭 SDK 的全局 DNS 缓存 hook：默认会替换 urllib3 的 create_connection，
-                           # 导致进程内所有 requests 连接（如 H3 轮询）每 15 秒打一行 tos INFO 日志
-    )
-    logger.info("TOS 客户端已初始化: bucket=%s, endpoint=%s",
-                settings.TOS_BUCKET, settings.TOS_ENDPOINT)
-    return _tos_client
+        try:
+            import tos
+        except ImportError:
+            raise RuntimeError(
+                "未安装 tos SDK，请运行: pip install tos==2.9.2"
+            )
+
+        client = tos.TosClientV2(
+            settings.TOS_ACCESS_KEY,
+            settings.TOS_SECRET_KEY,
+            settings.TOS_ENDPOINT,
+            settings.TOS_REGION,
+            dns_cache_time=0,  # 关闭 SDK 的全局 DNS 缓存 hook：默认会替换 urllib3 的 create_connection，
+                               # 导致进程内所有 requests 连接（如 H3 轮询）每 15 秒打一行 tos INFO 日志
+        )
+        logger.info("TOS 客户端已初始化: bucket=%s, endpoint=%s",
+                    settings.TOS_BUCKET, settings.TOS_ENDPOINT)
+        _tos_client = client
+        return client
 
 
 def _build_object_key(file_name: str, subdir: str = "", custom_name: str = "") -> str:
@@ -332,6 +339,60 @@ def upload_video(file_bytes: bytes, file_name: str, custom_name: str = "") -> st
     }
     content_type = ct_map.get(ext, "video/mp4")
     return upload_file(file_bytes, file_name, content_type=content_type, subdir="videos", custom_name=custom_name)
+
+
+_VIDEO_CONTENT_TYPES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".wmv": "video/x-ms-wmv",
+    ".flv": "video/x-flv",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+}
+
+
+def upload_video_from_path(file_path: str, file_name: str, custom_name: str = "") -> str:
+    """从本地文件路径上传视频到 TOS（videos 子目录，分片并发上传）。
+
+    与 upload_video（整块读入内存 + 单次 PUT）相比：
+    - 不需要先把整个文件读进内存，直接按 10MB 分片流式读取
+    - task_num=3 并发传分片，明显缩短后端→TOS 的传输耗时
+    （单请求总耗时受前置网关读超时约束，见 upload.py 的说明）
+
+    本函数为同步阻塞实现，调用方必须放到线程池（asyncio.to_thread）中执行。
+    """
+    _, ext = os.path.splitext(file_name)
+    ext = ext.lower()
+    content_type = _VIDEO_CONTENT_TYPES.get(ext, "video/mp4")
+
+    client = _get_tos_client()
+    settings = get_settings()
+    object_key = _build_object_key(file_name, "videos", custom_name=custom_name)
+
+    try:
+        import tos
+    except ImportError:
+        raise RuntimeError("未安装 tos SDK，请运行: pip install tos==2.9.2")
+
+    try:
+        client.upload_file(
+            bucket=settings.TOS_BUCKET,
+            key=object_key,
+            file_path=file_path,
+            content_type=content_type,
+            acl=tos.ACLType.ACL_Public_Read,
+            part_size=10 * 1024 * 1024,
+            task_num=3,
+            enable_checkpoint=False,  # 单请求内上传，不落断点文件
+        )
+        url = _build_public_url(object_key)
+        logger.info("TOS 视频上传成功(分片): %s -> %s", file_name, url)
+        return url
+    except Exception as e:
+        logger.error("TOS 视频上传失败(分片): %s, file=%s, err=%s",
+                     object_key, file_name, e)
+        raise RuntimeError(f"视频上传到 TOS 失败: {e}")
 
 
 def bound_video_target_name(product_code: str, seq: int) -> str:

@@ -1954,16 +1954,20 @@ const AICreationCenter: React.FC = () => {
                               icon: <LinkOutlined />,
                               onClick: () => openBindModal(item),
                             },
-                            {
-                              key: 'upscale',
-                              label: '变高清',
-                              icon: <ThunderboltOutlined />,
-                              disabled: !!item.upscale_video_url,
-                              onClick: () => openUpscaleModal(item),
-                            },
+                            ...(hasPermission('upscale:use')
+                              ? [
+                                  {
+                                    key: 'upscale',
+                                    label: '变高清',
+                                    icon: <ThunderboltOutlined />,
+                                    disabled: !!item.upscale_video_url,
+                                    onClick: () => openUpscaleModal(item),
+                                  },
+                                ]
+                              : []),
                           ]
                         : []),
-                      ...(item.status === '排队中'
+                      ...(item.status === '排队中' && hasPermission('ai_video:prioritize')
                         ? [
                             {
                               key: 'prioritize',
@@ -1986,7 +1990,7 @@ const AICreationCenter: React.FC = () => {
                             },
                           ]
                         : []),
-                      ...(hasPermission('media:delete')
+                      ...(hasPermission('media:delete_video')
                         ? [
                             {
                               key: 'delete',

@@ -13,6 +13,7 @@ import dayjs from 'dayjs'
 import { productSelectionApi, storeGroupsApi, uploadApi, developmentBotApi } from '../api'
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
+import SelectionFavoritesPanel from '../components/SelectionFavoritesPanel'
 
 const { Text, Title } = Typography
 
@@ -59,6 +60,7 @@ interface ProductSelectionItem {
   applicant_name?: string
   store_group_name?: string
   store_group_ids?: number[] | null
+  store_group_quantities?: { store_group_id: number; quantity: number }[] | null
   store_group_names?: string[] | null
   ali_1688_urls?: string[] | null
   apply_remark?: string | null
@@ -110,6 +112,30 @@ const calcActualProfit = (
     - p * setting.return_rate
   const margin = p > 0 ? (profit / p) * 100 : 0
   return { profit, margin }
+}
+
+// 申请店铺分组表格 -> 提交字段（分组 id 列表 / 逐组数量明细 / 总数量）
+// 同分组重复行合并数量，空分组或数量<=0 的行忽略
+const buildStoreGroupPayload = (rows: any[] | undefined) => {
+  const list: { store_group_id: number; quantity: number }[] = []
+  const indexOf: Record<number, number> = {}
+  ;(rows || []).forEach(r => {
+    const gid = Number(r?.store_group_id) || 0
+    const qty = Number(r?.quantity) || 0
+    if (!gid || qty <= 0) return
+    if (indexOf[gid] !== undefined) {
+      list[indexOf[gid]].quantity += qty
+      return
+    }
+    indexOf[gid] = list.length
+    list.push({ store_group_id: gid, quantity: qty })
+  })
+  return {
+    store_group_ids: list.map(r => r.store_group_id),
+    store_group_quantities: list,
+    total_quantity: list.reduce((sum, r) => sum + r.quantity, 0),
+    row_count: list.length,
+  }
 }
 
 const getScoreColor = (score: number | null, max: number = 100): string => {
@@ -335,7 +361,10 @@ const ProductSelection: React.FC = () => {
     field: null, order: null,
   })
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
-  const [activeTab, setActiveTab] = useState<'all' | 'pending' | 'grouping' | 'approved' | 'rejected' | 'empty'>('all')
+  const [activeTab, setActiveTab] = useState<'all' | 'pending' | 'grouping' | 'approved' | 'rejected' | 'empty' | 'favorites'>('all')
+  // 收藏夹：当前用户已收藏的选品ID集合 + 变更版本号（驱动收藏面板刷新）
+  const [favoriteIds, setFavoriteIds] = useState<Set<number>>(new Set())
+  const [favoriteVersion, setFavoriteVersion] = useState(0)
   const [statusFilter, setStatusFilter] = useState<string[]>([])
   // 创建日期区间筛选（null = 不按日期过滤）
   const [dateFilter, setDateFilter] = useState<[dayjs.Dayjs, dayjs.Dayjs] | null>(null)
@@ -347,6 +376,10 @@ const ProductSelection: React.FC = () => {
   }>({ open: false, ids: [] })
   const [applySubmitting, setApplySubmitting] = useState(false)
   const [applyForm] = Form.useForm()
+  // 申请店铺分组表格实时值（用于同一分组不被重复选择）
+  const applyStoreRowsWatch = Form.useWatch('store_rows', applyForm) as
+    | { store_group_id?: number; quantity?: number }[]
+    | undefined
   // 申请弹窗已上传图片列表（antd Upload fileList）
   const [applyImgFiles, setApplyImgFiles] = useState<any[]>([])
   // 申请图片页内预览（替代默认新开页签）
@@ -397,7 +430,79 @@ const ProductSelection: React.FC = () => {
     fetchSites()
     fetchProfitSettings()
     fetchStoreGroups()
+    fetchFavoriteIds()
   }, [])
+
+  const fetchFavoriteIds = async () => {
+    try {
+      const res = await productSelectionApi.getFavoriteIds()
+      if (res.data.success) setFavoriteIds(new Set(res.data.data || []))
+    } catch {}
+  }
+
+  // 收藏夹：加入/取消收藏（列表星标）
+  const handleToggleFavorite = async (id: number) => {
+    const isFav = favoriteIds.has(id)
+    try {
+      if (isFav) {
+        await productSelectionApi.removeFavorite(id)
+        message.success('已移出收藏夹')
+      } else {
+        await productSelectionApi.addFavorites([id])
+        message.success('已加入收藏夹')
+      }
+      const next = new Set(favoriteIds)
+      if (isFav) next.delete(id)
+      else next.add(id)
+      setFavoriteIds(next)
+      setFavoriteVersion(v => v + 1)
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || '收藏操作失败')
+    }
+  }
+
+  // 收藏夹：批量加入
+  const handleBatchAddFavorite = async () => {
+    if (selectedRowKeys.length === 0) return
+    const ids = selectedRowKeys as number[]
+    try {
+      const res = await productSelectionApi.addFavorites(ids)
+      message.success(`已加入收藏夹 ${res.data.added ?? ids.length} 个商品`)
+      await fetchFavoriteIds()
+      setFavoriteVersion(v => v + 1)
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || '加入收藏夹失败')
+    }
+  }
+
+  // 收藏夹：批量移出
+  const handleBatchRemoveFavorite = async () => {
+    if (selectedRowKeys.length === 0) return
+    const ids = selectedRowKeys as number[]
+    try {
+      const res = await productSelectionApi.removeFavorites(ids)
+      message.success(`已移出收藏夹 ${res.data.removed ?? 0} 个商品`)
+      await fetchFavoriteIds()
+      setFavoriteVersion(v => v + 1)
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || '移出收藏夹失败')
+    }
+  }
+
+  // 收藏夹中查看详情：按ID拉取完整选品数据后复用详情抽屉
+  const handleViewFavoriteDetail = async (id: number) => {
+    try {
+      const res = await productSelectionApi.getById(id)
+      if (res.data?.success && res.data.data) {
+        setDetailItem(res.data.data)
+        setDetailOpen(true)
+      } else {
+        message.error('获取选品详情失败')
+      }
+    } catch {
+      message.error('获取选品详情失败')
+    }
+  }
 
   const fetchProfitSettings = async () => {
     try {
@@ -458,6 +563,7 @@ const ProductSelection: React.FC = () => {
   }
 
   const fetchData = async () => {
+    if (activeTab === 'favorites') return
     setLoading(true)
     try {
       const statusParams: string[] = [
@@ -759,6 +865,20 @@ const ProductSelection: React.FC = () => {
     }
   }
 
+  // 申请店铺分组表格回填：优先按已保存的「分组+数量」明细；无明细时按分组列表 + 申请总数兜底；
+  // 完全没有分组时给出一个空行（至少填写一行）
+  const applyStoreRows = (item?: ProductSelectionItem | null) => {
+    const saved = (item?.store_group_quantities || []).filter(r => r && r.store_group_id)
+    if (saved.length > 0) {
+      return saved.map(r => ({ store_group_id: r.store_group_id, quantity: r.quantity ?? undefined }))
+    }
+    const ids = (item?.store_group_ids && item.store_group_ids.length > 0)
+      ? item.store_group_ids
+      : (item?.store_group_id ? [item.store_group_id] : (myStoreGroup ? [myStoreGroup.id] : []))
+    if (ids.length === 0) return [{ store_group_id: undefined, quantity: undefined }]
+    return ids.map(gid => ({ store_group_id: gid, quantity: item?.purchase_quantity ?? undefined }))
+  }
+
   // 申请表单默认值（单条/批量向导共用）：优先回填记录已有信息
   const defaultApplyValues = (item?: ProductSelectionItem | null) => {
     const urls = Array.isArray(item?.ali_1688_urls) && item.ali_1688_urls && item.ali_1688_urls.length > 0
@@ -767,13 +887,9 @@ const ProductSelection: React.FC = () => {
     return {
       ali_1688_urls: urls,
       purchase_price: item?.purchase_price ?? undefined,
-      purchase_quantity: item?.purchase_quantity ?? undefined,
-      moq: item?.moq ?? undefined,
+      moq: item?.moq ?? 1,  // 起订量最低为 1，新申请默认填 1
       apply_remark: item?.apply_remark || undefined,
-      // 优先回填该记录已有的分组（多分组申请回填全部），否则自动带出当前用户所属店铺分组
-      store_group_ids: (item?.store_group_ids && item.store_group_ids.length > 0)
-        ? item.store_group_ids
-        : (item?.store_group_id ? [item.store_group_id] : (myStoreGroup ? [myStoreGroup.id] : [])),
+      store_rows: applyStoreRows(item),
     }
   }
   // 记录已有图片 → Upload fileList
@@ -812,14 +928,15 @@ const ProductSelection: React.FC = () => {
         .filter((f: any) => f.status === 'done' && (f.url || f.response?.url))
         .map((f: any) => f.url || f.response.url)
       setApplySubmitting(true)
+      const storePayload = buildStoreGroupPayload(values.store_rows)
       const payload = {
         ali_1688_url: urls[0],
         ali_1688_urls: urls,
         purchase_price: values.purchase_price ?? undefined,
-        purchase_quantity: values.purchase_quantity ?? undefined,
-        store_group_ids: Array.isArray(values.store_group_ids) && values.store_group_ids.length > 0
-          ? values.store_group_ids
-          : undefined,
+        // 数量改为表格逐行填写：总数 = 各行数量之和，逐组明细一并提交（审批按组生成补货单）
+        purchase_quantity: storePayload.total_quantity || undefined,
+        store_group_ids: storePayload.store_group_ids.length > 0 ? storePayload.store_group_ids : undefined,
+        store_group_quantities: storePayload.store_group_quantities.length > 0 ? storePayload.store_group_quantities : undefined,
         apply_remark: values.apply_remark?.trim() || undefined,
         apply_images: imgUrls,
         moq: values.moq ?? undefined,
@@ -850,13 +967,13 @@ const ProductSelection: React.FC = () => {
       setApplySubmitting(false)
     }
     }
-    // 数量不足起订量：提醒后进入待拼团（期限7天）
-    const qty = (applyForm.getFieldValue('purchase_quantity') as number | undefined) ?? undefined
+    // 数量不足起订量：提醒后进入待拼团（期限7天）——数量为表格各行数量之和
+    const qtyTotal = buildStoreGroupPayload(applyForm.getFieldValue('store_rows')).total_quantity
     const moq = (applyForm.getFieldValue('moq') as number | undefined) ?? undefined
-    if (moq && qty && qty < moq) {
+    if (moq && qtyTotal && qtyTotal < moq) {
       Modal.confirm({
         title: '数量达不到起订量',
-        content: `当前申请数量 ${qty} 低于起订量 ${moq}，确定后状态将变更为「待拼团」，期限 7 天，其他用户可在待拼团列表参与拼团。`,
+        content: `当前申请数量合计 ${qtyTotal} 低于起订量 ${moq}，确定后状态将变更为「待拼团」，期限 7 天，其他用户可在待拼团列表参与拼团。`,
         okText: '确定',
         cancelText: '取消',
         onOk: doSingleSubmit,
@@ -908,12 +1025,13 @@ const ProductSelection: React.FC = () => {
     // 保存当前页快照
     const pageData: Record<number, any> = { ...batchPageData, [batchStep]: applyForm.getFieldsValue() }
     const pageImgs: Record<number, any[]> = { ...batchImgs, [batchStep]: applyImgFiles }
-    // 逐条校验完整性
+    // 逐条校验完整性（数量改为店铺分组表格逐行填写）
     for (let i = 0; i < batchWizardItems.length; i++) {
       const v = pageData[i] || {}
       const urls: string[] = (v.ali_1688_urls || []).map((u: string) => (u || '').trim()).filter((u: string) => u)
-      if (urls.length === 0 || v.purchase_price == null || v.purchase_quantity == null) {
-        message.error(`第 ${i + 1} 条（${batchWizardItems[i].asin}）信息不完整：需至少一个1688链接、采购价格和数量`)
+      const storePayload = buildStoreGroupPayload(v.store_rows)
+      if (urls.length === 0 || v.purchase_price == null || storePayload.row_count === 0) {
+        message.error(`第 ${i + 1} 条（${batchWizardItems[i].asin}）信息不完整：需至少一个1688链接、采购价格，以及至少一行申请店铺分组（分组+数量）`)
         if (i !== batchStep) goBatchStep(i)
         return
       }
@@ -931,14 +1049,14 @@ const ProductSelection: React.FC = () => {
         const urls: string[] = (v.ali_1688_urls || []).map((u: string) => (u || '').trim()).filter((u: string) => u)
         const files: any[] = pageImgs[i] || []
         const imgUrls = files.filter(f => f.status === 'done' && (f.url || f.response?.url)).map(f => f.url || f.response.url)
+        const storePayload = buildStoreGroupPayload(v.store_rows)
         return productSelectionApi.submitForApproval(item.id, {
           ali_1688_url: urls[0],
           ali_1688_urls: urls,
           purchase_price: v.purchase_price ?? undefined,
-          purchase_quantity: v.purchase_quantity ?? undefined,
-          store_group_ids: Array.isArray(v.store_group_ids) && v.store_group_ids.length > 0
-            ? v.store_group_ids
-            : undefined,
+          purchase_quantity: storePayload.total_quantity || undefined,
+          store_group_ids: storePayload.store_group_ids.length > 0 ? storePayload.store_group_ids : undefined,
+          store_group_quantities: storePayload.store_group_quantities.length > 0 ? storePayload.store_group_quantities : undefined,
           apply_remark: v.apply_remark?.trim() || undefined,
           apply_images: imgUrls,
           moq: v.moq ?? undefined,
@@ -959,10 +1077,13 @@ const ProductSelection: React.FC = () => {
       setApplySubmitting(false)
     }
     }
-    // 数量不足起订量的记录：提醒后将进入待拼团（期限7天）
+    // 数量不足起订量的记录：提醒后将进入待拼团（期限7天）——数量为表格各行数量之和
     const groupingAsins = batchWizardItems
       .map((item, i) => ({ item, v: pageData[i] || {} }))
-      .filter(({ v }) => v.moq && v.purchase_quantity != null && v.purchase_quantity < v.moq)
+      .filter(({ v }) => {
+        const total = buildStoreGroupPayload(v.store_rows).total_quantity
+        return v.moq && total > 0 && total < v.moq
+      })
       .map(({ item }) => item.asin)
     if (groupingAsins.length > 0) {
       Modal.confirm({
@@ -1019,16 +1140,32 @@ const ProductSelection: React.FC = () => {
 
   // 选品详情 -> 新品表单默认值（单条审批与批量审批共用同一份口径，保证带出信息完全一致）
   const buildDevApproveValues = (d: any) => {
-    // 数量按拼团成员分组汇总，与补货单口径一致
+    // 数量按分组汇总：有拼团成员时按成员分组（与补货单口径一致），
+    // 否则用申请时表格填写的逐组数量，最后才用申请分组 + 申请总数兜底
+    const qtyById: Record<number, number> = {}
     const qtyByName: Record<string, number> = {}
     ;(d.group_members || []).forEach((m: any) => {
-      const n = m.store_group_name
-      if (!n) return
-      qtyByName[n] = (qtyByName[n] || 0) + (m.quantity || 0)
+      const gid = Number(m.store_group_id) || 0
+      const q = Number(m.quantity) || 0
+      if (gid) qtyById[gid] = (qtyById[gid] || 0) + q
+      else if (m.store_group_name) qtyByName[m.store_group_name] = (qtyByName[m.store_group_name] || 0) + q
     })
-    const storeRows: { group: string; quantity?: number }[] = Object.keys(qtyByName).length > 0
-      ? Object.entries(qtyByName).map(([n, q]) => ({ group: n, quantity: q }))
-      : ((d.store_group_names || []) as string[]).map(n => ({ group: n, quantity: d.purchase_quantity ?? undefined }))
+    let storeRows: { group: any; quantity?: number }[] = [
+      ...Object.entries(qtyById).map(([gid, q]) => ({ group: Number(gid), quantity: q })),
+      ...Object.entries(qtyByName).map(([n, q]) => ({
+        group: storeGroupOptions.find(o => o.label === n)?.value ?? n,
+        quantity: q,
+      })),
+    ]
+    if (storeRows.length === 0) {
+      storeRows = ((d.store_group_quantities || []) as { store_group_id: number; quantity: number }[])
+        .filter(q => q?.store_group_id)
+        .map(q => ({ group: q.store_group_id, quantity: q.quantity ?? undefined }))
+    }
+    if (storeRows.length === 0) {
+      const ids: number[] = (d.store_group_ids?.length ? d.store_group_ids : (d.store_group_id ? [d.store_group_id] : []))
+      storeRows = ids.map(gid => ({ group: gid, quantity: d.purchase_quantity ?? undefined }))
+    }
     return {
       title: d.product_title || '',
       product_title: (Array.isArray(d.keywords) && d.keywords.length ? d.keywords.join('，') : d.product_title) || '',
@@ -1185,7 +1322,16 @@ const ProductSelection: React.FC = () => {
 
   // 新品 payload 组装（单条审批弹窗与批量逐条提交共用）
   const buildDevProductPayload = (v: any, selectionId: number) => {
-    const rows = (v.store_rows || []).filter((r: any) => r && r.group)
+    // 店铺分组下拉的值为分组 id，提交给开发机器人时统一转为分组名称
+    const groupName = (g: any): string => {
+      if (g == null || g === '') return ''
+      const gid = Number(g)
+      if (Number.isFinite(gid)) {
+        return storeGroupOptions.find(o => o.value === gid)?.label || String(g)
+      }
+      return String(g)
+    }
+    const rows = (v.store_rows || []).filter((r: any) => r && r.group != null && r.group !== '')
     return {
       title: v.title?.trim(),
       product_title: v.product_title?.trim(),
@@ -1202,8 +1348,8 @@ const ProductSelection: React.FC = () => {
         images: [],
         info: v.purchase_info?.trim() || undefined,
       }] : undefined,
-      related_store: rows.map((r: any) => r.group).join('，') || undefined,
-      store_quantities: rows.map((r: any) => ({ store: r.group, quantity: r.quantity ?? 0 })),
+      related_store: rows.map((r: any) => groupName(r.group)).filter(Boolean).join('，') || undefined,
+      store_quantities: rows.map((r: any) => ({ store: groupName(r.group), quantity: r.quantity ?? 0 })),
       selection_id: selectionId,
     }
   }
@@ -2059,7 +2205,7 @@ const ProductSelection: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 160,
+      width: 208,
       fixed: 'right',
       align: 'center',
       render: (_: any, record: ProductSelectionItem) => {
@@ -2146,6 +2292,18 @@ const ProductSelection: React.FC = () => {
         })
         return (
           <Space size="small" style={{ justifyContent: 'center' }}>
+            <Tooltip title={favoriteIds.has(record.id) ? '取消收藏' : '加入收藏夹'}>
+              <Button
+                size="small"
+                type="text"
+                icon={
+                  favoriteIds.has(record.id)
+                    ? <StarFilled style={{ color: '#faad14' }} />
+                    : <StarOutlined />
+                }
+                onClick={() => handleToggleFavorite(record.id)}
+              />
+            </Tooltip>
             <Button
               size="small"
               icon={<EyeOutlined />}
@@ -2168,7 +2326,7 @@ const ProductSelection: React.FC = () => {
     ...col,
     sortDirections: col.sorter ? ['descend', 'ascend'] : undefined,
     sortOrder: col.sorter && col.key === localSort.field ? localSort.order : col.sortOrder,
-  })), [localSort, productTypeMaxWidth, useRealtimeRate, profitSettings])
+  })), [localSort, productTypeMaxWidth, useRealtimeRate, profitSettings, favoriteIds])
 
   // 跨页保留勾选：preserveSelectedRowKeys 让翻页/数据刷新不清除已选 keys；
   // 勾选缓存记录已选项的完整数据（含非当前页），供批量操作按状态过滤。
@@ -2233,12 +2391,13 @@ const ProductSelection: React.FC = () => {
       <Tabs
         activeKey={activeTab}
         onChange={(key) => {
-          setActiveTab(key as 'all' | 'pending' | 'approved' | 'empty')
+          setActiveTab(key as 'all' | 'pending' | 'approved' | 'empty' | 'favorites')
           setPagination(prev => ({ ...prev, current: 1 }))
           setSelectedRowKeys([])
         }}
         items={[
           { key: 'all', label: '全部' },
+          { key: 'favorites', label: '收藏夹' },
           { key: 'empty', label: '未申请' },
           { key: 'grouping', label: '待拼团' },
           { key: 'pending', label: '待审批' },
@@ -2253,6 +2412,8 @@ const ProductSelection: React.FC = () => {
         styles={{ body: { flex: 1, padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
         className="ps-card"
       >
+        {activeTab !== 'favorites' && (
+          <>
         {/* 筛选工具栏：筛选与操作分区，避免挤在卡片标题里错乱换行 */}
         <div
           style={{
@@ -2379,6 +2540,20 @@ const ProductSelection: React.FC = () => {
                       onClick: handleBatchAnalyze,
                     },
                     {
+                      key: 'batch-add-favorite',
+                      icon: <StarOutlined />,
+                      label: '加入收藏夹',
+                      disabled: selectedRowKeys.length === 0,
+                      onClick: handleBatchAddFavorite,
+                    },
+                    {
+                      key: 'batch-remove-favorite',
+                      icon: <StarFilled />,
+                      label: '移出收藏夹',
+                      disabled: selectedRowKeys.length === 0 || !selectedItems.some(i => favoriteIds.has(i.id)),
+                      onClick: handleBatchRemoveFavorite,
+                    },
+                    {
                       key: 'batch-delete',
                       icon: <DeleteOutlined />,
                       label: '删除',
@@ -2401,6 +2576,16 @@ const ProductSelection: React.FC = () => {
                   </Space>
                 </Button>
               </Dropdown>
+              <Button
+                icon={<StarFilled style={{ color: '#faad14' }} />}
+                onClick={() => {
+                  setActiveTab('favorites')
+                  setPagination(prev => ({ ...prev, current: 1 }))
+                  setSelectedRowKeys([])
+                }}
+              >
+                收藏夹
+              </Button>
               {hasPermission('product_selection:settings') && (
                 <Button onClick={() => setSettingsOpen(true)}>
                   利润计算逻辑
@@ -2462,7 +2647,7 @@ const ProductSelection: React.FC = () => {
             dataSource={items}
             columns={columns}
             rowKey="id"
-            scroll={{ x: 3545, y: tableScrollY }}
+            scroll={{ x: 3593, y: tableScrollY }}
             onChange={(pg, _, sorter) => {
               setPagination(prev => ({ ...prev, current: pg.current, pageSize: pg.pageSize || 20 }))
               if (sorter && !Array.isArray(sorter) && sorter.columnKey) {
@@ -2490,6 +2675,18 @@ const ProductSelection: React.FC = () => {
             sticky={{ offsetHeader: 0 }}
           />
         </div>
+          </>
+        )}
+        {activeTab === 'favorites' && (
+          <SelectionFavoritesPanel
+            refreshKey={favoriteVersion}
+            onViewDetail={handleViewFavoriteDetail}
+            onChanged={() => {
+              fetchFavoriteIds()
+              setFavoriteVersion(v => v + 1)
+            }}
+          />
+        )}
       </Card>
 
       <Modal
@@ -2744,8 +2941,9 @@ const ProductSelection: React.FC = () => {
         onOk={handleApplySubmit}
         onCancel={() => setApplyModal({ open: false, ids: [] })}
         confirmLoading={applySubmitting}
-        width={520}
+        width={560}
         destroyOnClose
+        maskClosable={false}
         afterOpenChange={(open) => {
           // 打开动画结束后（Form 已挂载）再回填，否则 setFieldsValue 丢失
           if (open) {
@@ -2819,7 +3017,7 @@ const ProductSelection: React.FC = () => {
             </Form.List>
           </Form.Item>
           <Row gutter={16}>
-            <Col span={8}>
+            <Col span={12}>
               <Form.Item
                 name="purchase_price"
                 label="采购价格（¥）"
@@ -2828,27 +3026,106 @@ const ProductSelection: React.FC = () => {
                 <InputNumber style={{ width: '100%' }} min={0} precision={2} placeholder="人民币" />
               </Form.Item>
             </Col>
-            <Col span={8}>
-              <Form.Item
-                name="purchase_quantity"
-                label="数量"
-                rules={[{ required: true, message: '请输入数量' }]}
-              >
-                <InputNumber style={{ width: '100%' }} min={1} precision={0} placeholder="采购数量" />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
+            <Col span={12}>
               <Form.Item
                 name="moq"
-                label="起订量"
+                label={
+                  <Space size={4}>
+                    <span>起订量</span>
+                    <Tooltip title="起订量最低为 1">
+                      <QuestionCircleOutlined style={{ color: 'rgba(0,0,0,0.45)', cursor: 'help' }} />
+                    </Tooltip>
+                  </Space>
+                }
                 rules={[{ required: true, message: '请输入起订量' }]}
               >
                 <InputNumber style={{ width: '100%' }} min={1} precision={0} placeholder="MOQ" />
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="store_group_ids" label="申请店铺分组（可多选，合并为一条申请）">
-            <Select mode="multiple" placeholder="选择店铺分组（可多选）" options={storeGroupOptions} allowClear />
+          {/* 申请店铺分组：表格形式（店铺分组 | 数量），数量在此逐行填写，至少填写一行 */}
+          <Form.Item label="申请店铺分组" required style={{ marginBottom: 8 }}>
+            <Form.List
+              name="store_rows"
+              initialValue={[{ store_group_id: undefined, quantity: undefined }]}
+              rules={[
+                {
+                  validator: async (_, rows) => {
+                    if (!Array.isArray(rows) || rows.length === 0) {
+                      throw new Error('请至少填写一行申请店铺分组')
+                    }
+                  },
+                },
+              ]}
+            >
+              {(fields, { add, remove }, { errors }) => (
+                <div>
+                  <div style={{ border: '1px solid #f0f0f0', borderRadius: 6, overflow: 'hidden' }}>
+                    <div style={{ display: 'flex', background: '#fafafa', padding: '6px 8px', fontSize: 13, color: 'rgba(0,0,0,0.65)' }}>
+                      <div style={{ flex: '1 1 auto', minWidth: 0, boxSizing: 'border-box' }}>店铺分组</div>
+                      <div style={{ width: 120, paddingLeft: 8, boxSizing: 'border-box' }}>数量</div>
+                      <div style={{ width: 32, boxSizing: 'border-box' }} />
+                    </div>
+                    {fields.map((field, index) => {
+                      const selectedIds = (applyStoreRowsWatch || [])
+                        .map((r: any) => r?.store_group_id)
+                        .filter((v: any) => v != null)
+                      const currentGid = (applyStoreRowsWatch || [])[index]?.store_group_id
+                      return (
+                        <div
+                          key={field.key}
+                          style={{ display: 'flex', alignItems: 'flex-start', padding: '8px 8px 0', borderTop: index === 0 ? 'none' : '1px solid #f0f0f0' }}
+                        >
+                          <div style={{ flex: '1 1 auto', minWidth: 0 }}>
+                            <Form.Item
+                              name={[field.name, 'store_group_id']}
+                              rules={[{ required: true, message: '请选择店铺分组' }]}
+                              style={{ marginBottom: 8 }}
+                            >
+                              <Select
+                                placeholder="选择店铺分组"
+                                showSearch
+                                allowClear
+                                optionFilterProp="label"
+                                options={storeGroupOptions.filter(o => o.value === currentGid || !selectedIds.includes(o.value))}
+                              />
+                            </Form.Item>
+                          </div>
+                          <div style={{ width: 120, paddingLeft: 8, boxSizing: 'border-box' }}>
+                            <Form.Item
+                              name={[field.name, 'quantity']}
+                              rules={[{ required: true, message: '请输入数量' }]}
+                              style={{ marginBottom: 8 }}
+                            >
+                              <InputNumber style={{ width: '100%' }} min={1} precision={0} placeholder="数量" />
+                            </Form.Item>
+                          </div>
+                          <div style={{ width: 32, paddingTop: 4, boxSizing: 'border-box' }}>
+                            <Button
+                              type="text"
+                              danger
+                              icon={<MinusCircleOutlined />}
+                              disabled={fields.length <= 1}
+                              onClick={() => remove(field.name)}
+                            />
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                  <Button
+                    type="dashed"
+                    block
+                    icon={<PlusOutlined />}
+                    style={{ marginTop: 8 }}
+                    onClick={() => add({ store_group_id: undefined, quantity: undefined })}
+                  >
+                    添加一行
+                  </Button>
+                  <Form.ErrorList errors={errors} />
+                </div>
+              )}
+            </Form.List>
           </Form.Item>
           <Form.Item name="apply_remark" label="备注">
             <Input.TextArea rows={2} maxLength={500} showCount placeholder="选品备注说明（选填）" />
@@ -3349,11 +3626,30 @@ const ProductSelection: React.FC = () => {
               <Descriptions.Item label="数量">{detailItem.purchase_quantity ?? '-'}</Descriptions.Item>
               <Descriptions.Item label="申请人">{detailItem.applicant_name || '-'}</Descriptions.Item>
               <Descriptions.Item label="申请店铺分组" labelStyle={{ whiteSpace: 'nowrap' }}>
-                {(detailItem.store_group_names?.length
-                  ? detailItem.store_group_names
-                  : (detailItem.store_group_name ? [detailItem.store_group_name] : [])
-                ).map((n, i) => <Tag key={i} color="blue">{n}</Tag>)}
-                {!(detailItem.store_group_names?.length || detailItem.store_group_name) && '-'}
+                {(() => {
+                  // 逐组数量明细（表格填写）：标签显示「分组 × 数量」
+                  const qtyMap: Record<number, number> = {}
+                  ;(detailItem.store_group_quantities || []).forEach(q => {
+                    if (q?.store_group_id) qtyMap[q.store_group_id] = q.quantity
+                  })
+                  const ids = detailItem.store_group_ids?.length
+                    ? detailItem.store_group_ids
+                    : (detailItem.store_group_id ? [detailItem.store_group_id] : [])
+                  if (ids.length > 0) {
+                    return ids.map((gid, i) => {
+                      const name = storeGroupOptions.find(o => o.value === gid)?.label
+                        || detailItem.store_group_names?.[i]
+                        || String(gid)
+                      const qty = qtyMap[gid]
+                      return <Tag key={gid} color="blue">{qty != null ? `${name} × ${qty}` : name}</Tag>
+                    })
+                  }
+                  const names = detailItem.store_group_names?.length
+                    ? detailItem.store_group_names
+                    : (detailItem.store_group_name ? [detailItem.store_group_name] : [])
+                  if (names.length === 0) return '-'
+                  return names.map((n, i) => <Tag key={i} color="blue">{n}</Tag>)
+                })()}
               </Descriptions.Item>
               <Descriptions.Item label="实际毛利润">
                 {(() => {

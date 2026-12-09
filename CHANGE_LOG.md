@@ -4,6 +4,57 @@
 
 ---
 
+## 2026-12-09
+
+### [前端] 退出登录：清理全部用户级缓存（页签/筛选项/上传图片等）
+- **操作**：修复「退出登录后换账号，仍看到上一个账号打开过的页签」的缓存残留问题
+- **原因**：`AuthContext.logout()` 原先只清了 `token`、`auth_user_cache`、`auth_permissions_cache` 与商品管理筛选；`MainLayout` 的页签持久化键 `app-page-tabs` 存在 sessionStorage，登出后不随登录态失效，换账号登录会被 `loadStoredTabs()` 原样恢复
+- **改动**：
+  - 新增 `frontend/src/utils/userCache.ts`：`clearUserScopedCache()` 统一清理用户级缓存
+    - localStorage：`auth_user_cache`、`auth_permissions_cache`、`auth_401_log`、`custom_platforms`、`feishuSyncStatus`、`overseasSyncStatus`、`calcStatus`，以及前缀键 `briefing_seen_*`（首页简报已读）
+    - sessionStorage：`app-page-tabs`（页签）、`product_management_session_filters_v1`、`ai_creation_plan_cache`、`briefing_weather_longgang`
+    - IndexedDB：删除 `ai_creation_img_cache`（媒体创作中心上传图片缓存，含 File 对象）
+    - 主题等纯偏好设置不在清理范围内；所有清理吞异常，隐私模式不影响登出
+  - `AuthContext.tsx`：`logout()` 改为调用该函数（显式退出）
+  - `api.ts`：401 复核确认失效的分支同样调用该函数（过期自动登出也清缓存）
+- **涉及文件**：`frontend/src/utils/userCache.ts`（新增）、`frontend/src/contexts/AuthContext.tsx`、`frontend/src/api.ts`
+- **验证**：`npx tsc --noEmit` 无新增报错（MainLayout 的 3 条 unused 报错为既有问题）；`npm run build` 通过
+
+## 2026-12-08
+
+### [前端+后端] 选品机器人：申请选品弹窗防误关 + 申请店铺分组表格化（分组/数量两列）
+- **操作**：按需求调整申请选品弹窗交互与申请店铺分组填写方式，并把「逐组数量」真正落库、贯通审批生成补货单
+- **交互**：
+  - 申请选品弹窗加 `maskClosable={false}`，点击遮罩空白处不再关闭（取消/关闭按钮仍可用），弹窗宽度 520 → 560
+  - 「申请店铺分组（可多选）」多选下拉改为**表格**：两列「店铺分组 / 数量」，逐行选择分组并填数量
+  - 取消原独立「数量」输入框（采购价格、起订量各占半行）；数量只在表格里填
+  - 表格至少一行：`Form.List` 校验器拦截 0 行并提示「请至少填写一行申请店铺分组」；末行下方「添加一行」按钮；仅剩一行时删除按钮禁用
+  - 同一分组不会重复出现：已选分组在其它行的下拉选项中被过滤
+- **数据与口径**：
+  - 新增列 `product_selections.store_group_quantities`（TEXT，JSON `[{store_group_id,quantity}]`），`init_db` 的 `_ensure_columns` 幂等补列；取消申请 / 批量取消时一并置 NULL
+  - 提交时 `purchase_quantity` = 各行数量之和（未显式传时后端兜底求和），逐组明细单独存储
+  - 审批 / 批量审批 / 开发机器人联动审批：`_resolve_group_quantities(members,sg_ids,fallback,sq_raw)` 优先按逐组明细生成补货单（有拼团成员时仍按成员分组汇总；旧数据无明细时保持「每组=申请总数」旧口径）
+  - 详情页「申请店铺分组」标签显示「分组 × 数量」
+  - 审批弹窗预填改为按拼团成员分组 / 逐组数量带出；并把下拉值（分组 id）在提交前转为分组名称，修掉原先 id 与名称错配导致 `related_store`、`store_quantities` 写入分组名的隐患
+- **涉及文件**：
+  - `frontend/src/pages/ProductSelection.tsx`（弹窗 maskClosable、分组表格、`buildStoreGroupPayload`、`applyStoreRows` 回填、单条与批量向导提交、详情标签、审批预填）
+  - `frontend/src/api.ts`（`submitForApproval` 增 `store_group_quantities`）
+  - `backend/routers/product_selection.py`（新增 `_parse_group_quantities`/`_normalize_group_quantities`、提交入参校验与落库、数量兜底求和、`_row_to_dict` 增字段、列表/详情 SELECT、单条与批量审批、取消申请清空）
+  - `backend/routers/product_development.py`（联动审批读取并传入逐组明细；修复批量审批里 `row` 解包数量不匹配的潜在 ValueError）
+  - `backend/models/product_selection.py`、`backend/database/database.py`（新增列与幂等补列）
+- **验证**：
+  - 接口自测：7613 号提交 `store_group_quantities=[{77,100},{76,50}]` → 详情返回逐组明细、`purchase_quantity=150`、`store_group_ids=[77,76]`；随后「取消申请」把状态/申请人/分组/数量/备注全部还原为 NULL
+  - `npm run build` 通过；后端已重启（`python main.py`，`reload=False`，改动需手动重启才生效）
+
+### [前端] 选品机器人：起订量默认 1 + 标题右侧问号提示
+- **操作**：申请选品弹窗（单条 / 批量向导共用表单）起订量默认值与提示语调整
+- **改动**：
+  - `defaultApplyValues` 中 `moq` 由 `item?.moq ?? undefined` 改为 `item?.moq ?? 1`：新申请打开弹窗即预填 1，已有记录仍回填原值；批量向导每页未填过时同样默认 1
+  - 「起订量」标题改为 `Space` 组合，右侧加 `QuestionCircleOutlined`，`Tooltip` 悬停提示「起订量最低为 1」（灰色 `rgba(0,0,0,0.45)`、`cursor: help`）
+  - 输入框 `min={1}` 保留，`required` 校验不变（清空仍会提示「请输入起订量」）
+- **涉及文件**：`frontend/src/pages/ProductSelection.tsx`
+- **验证**：`npm run build` 通过
+
 ## 2026-11-13
 
 ### [后端+前端] 库存机器人新增「有销量但产品库无此产品」视图

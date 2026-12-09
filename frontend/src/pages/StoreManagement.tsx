@@ -486,6 +486,8 @@ const StoreManagement: React.FC = () => {
       }
       message.success('保存成功')
       setMemberModalOpen(false)
+      // 保存成功后立即刷新分组列表（分组表格的「人员」列数据来自分组列表接口）
+      fetchGroups()
     } catch (e) {
       message.error('保存失败')
     } finally {

@@ -300,6 +300,50 @@ def init_scheduler():
         replace_existing=True
     )
 
+    # 选品收藏夹定时提醒：每分钟的第 0 秒检查一次到期提醒，确保按设定时间准点推送
+    from apscheduler.triggers.cron import CronTrigger
+    scheduler.add_job(
+        product_selection_favorite_notify_job,
+        trigger=CronTrigger(second=0),
+        id="product_selection_favorite_notify",
+        name="选品收藏夹定时提醒",
+        replace_existing=True
+    )
+
+    # 通知中心：休假通知发送调度（常规周五 18:00 / 改动确认后发送日 18:00 / 每 28 天推送管理员）
+    from routers.notify_bot import (
+        notify_holiday_friday_send_job,
+        notify_holiday_confirmed_send_job,
+        notify_holiday_push_admin_job,
+    )
+    scheduler.add_job(
+        notify_holiday_friday_send_job,
+        trigger="cron",
+        day_of_week="fri",
+        hour=18,
+        minute=0,
+        id="notify_holiday_friday_send",
+        name="休假通知周五常规发送",
+        replace_existing=True
+    )
+    scheduler.add_job(
+        notify_holiday_confirmed_send_job,
+        trigger="cron",
+        hour=18,
+        minute=0,
+        id="notify_holiday_confirmed_send",
+        name="休假通知确认后发送日发送",
+        replace_existing=True
+    )
+    scheduler.add_job(
+        notify_holiday_push_admin_job,
+        trigger="interval",
+        days=28,
+        id="notify_holiday_push_admin",
+        name="休假通知每28天推送管理员未来四周安排",
+        replace_existing=True
+    )
+
     scheduler.start()
     logger.info("定时任务调度器已启动")
 
@@ -376,6 +420,15 @@ def product_selection_group_expire_job():
         logger.error(f"拼团超期处理失败: {e}")
     finally:
         db.close()
+
+
+def product_selection_favorite_notify_job():
+    """选品收藏夹定时提醒：每分钟检查到期收藏，写站内通知并推送飞书"""
+    try:
+        from services.selection_favorite_service import run_due_favorite_notifications
+        run_due_favorite_notifications()
+    except Exception as e:
+        logger.error(f"选品收藏提醒任务失败: {e}", exc_info=True)
 
 
 def backfill_product_sales_name_job():
@@ -2060,6 +2113,7 @@ _JOB_FUNCS = {
     "overseas_inventory_sync": overseas_inventory_sync_job,
     "overseas_inventory_backfill": overseas_backfill_job,
     "product_selection_group_expire": product_selection_group_expire_job,
+    "product_selection_favorite_notify": product_selection_favorite_notify_job,
     "media_gap_scan": media_gap_scan_job,
 }
 
@@ -2107,9 +2161,14 @@ def apply_job_schedule(job_id: str) -> bool:
         return True
 
     try:
+        trigger = _build_trigger(cfg.get("trigger") or {})
+        # 收藏提醒按分钟整点触发，避免固定间隔带来的最多 1 分钟延迟
+        if job_id == "product_selection_favorite_notify":
+            from apscheduler.triggers.cron import CronTrigger
+            trigger = CronTrigger(second=0)
         scheduler.add_job(
             func,
-            trigger=_build_trigger(cfg.get("trigger") or {}),
+            trigger=trigger,
             id=job_id,
             name=cfg.get("name") or job_id,
             replace_existing=True,

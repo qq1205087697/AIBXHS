@@ -13,7 +13,7 @@ class AIVideoTask(BaseModel):
     id = Column(Integer, primary_key=True, index=True, comment="任务ID")
     tenant_id = Column(Integer, nullable=False, default=0, index=True, comment="租户ID（历史按租户隔离）")
     user_id = Column(Integer, nullable=False, index=True, comment="提交用户ID")
-    creator_name = Column(String(100), nullable=True, comment="生成者用户名")
+    creator_name = Column(String(100), nullable=True, comment="生成者姓名")
     title = Column(String(200), nullable=True, comment="任务标题（产品名）")
     product_code = Column(String(50), nullable=True, index=True, comment="产品编码（从产品管理选图时记录）")
     product_name = Column(String(200), nullable=True, comment="产品品名（从产品管理选图时记录）")

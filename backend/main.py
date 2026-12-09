@@ -52,7 +52,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra
 from config import get_settings
 
 settings = get_settings()
@@ -89,6 +89,8 @@ app.include_router(stores.router)
 app.include_router(store_groups.router)
 app.include_router(products.router)
 app.include_router(tenants.router)
+# 收藏夹子路由必须在选品主路由之前注册，避免 /{selection_id} 吞掉 /favorites 路径
+app.include_router(product_selection_favorites.router)
 app.include_router(product_selection.router)
 app.include_router(emails.router, prefix="/api")
 app.include_router(data_warnings.router, prefix="/api")
@@ -105,6 +107,12 @@ app.include_router(purchase.router)
 app.include_router(inventory_batch.router)
 app.include_router(operation_logs.router)
 app.include_router(permissions.router)
+app.include_router(admin_robot.router, prefix="/api")
+app.include_router(oa.router, prefix="/api")
+app.include_router(oa_ext.router, prefix="/api")
+app.include_router(notify_bot.router, prefix="/api")
+app.include_router(performance.router, prefix="/api")
+app.include_router(leave_extra.router, prefix="/api")
 app.include_router(stock_transfer.router)
 app.include_router(warehouses.router)
 app.include_router(product_page_info.router)
@@ -259,6 +267,7 @@ async def startup_event():
     except Exception as e:
         logger.error(f"超分任务恢复失败: {e}")
 
+    # 美工图片 TOS 自动迁移任务已于 2026-10-23 移除（存量迁移已完成）
     try:
         from services.ai_image_service import resume_pending_tasks as resume_image_tasks
         resume_image_tasks()
@@ -269,6 +278,13 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     """应用关闭事件"""
+    try:
+        from services.scheduler import scheduler
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+            logger.info("定时任务调度器已停止")
+    except Exception as e:
+        logger.warning(f"停止定时任务调度器失败: {e}")
     logger.info("服务已关闭")
 
 static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -345,8 +361,8 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    # 健康检查与同步任务进度轮询不记录，避免后台任务期间控制台被轮询日志刷屏
-    if path == "/api/health" or path.endswith("/status") and (
+    # 健康检查、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
+    if path in ("/api/health", "/api/notifications/unread-count") or path.endswith("/status") and (
         path.startswith("/api/products/sync-platform-info/")
         or path.startswith("/api/products/sync-product-images")
     ):

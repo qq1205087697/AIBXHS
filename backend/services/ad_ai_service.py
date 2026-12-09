@@ -20,7 +20,6 @@ settings = get_settings()
 def generate_ad_suggestions(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     account: Optional[List[str]] = None,
     country: Optional[List[str]] = None,
     date_from: Optional[str] = None,
@@ -36,9 +35,9 @@ def generate_ad_suggestions(
     }
 
     # 收集数据
-    overview = get_ad_overview(db, tenant_id, department_ids, **filters)
-    keyword_data = get_keyword_analysis(db, tenant_id, department_ids, **filters)
-    search_term_data = get_search_term_analysis(db, tenant_id, department_ids, **filters)
+    overview = get_ad_overview(db, tenant_id, **filters)
+    keyword_data = get_keyword_analysis(db, tenant_id, **filters)
+    search_term_data = get_search_term_analysis(db, tenant_id, **filters)
 
     suggestions = {
         "overview": overview,

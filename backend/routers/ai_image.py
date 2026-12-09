@@ -389,7 +389,7 @@ async def create_image_task(
         task = submit_image_task(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username or "",
+            creator_name=(current_user.nickname or current_user.username) or "",
             title=title or product_name or "商品套图",
             generation_types=types,
             aspect_ratio=aspect_ratio,
@@ -457,8 +457,8 @@ async def get_task(
 
 
 @router.delete("/tasks/{task_id}")
-async def remove_task(task_id: int, current_user: User = Depends(PermissionChecker("media:delete"))):
-    """删除任务记录，并清理该任务在 TOS 的参考图/生成图（仅管理员/已授予删除媒体权限的角色）"""
+async def remove_task(task_id: int, current_user: User = Depends(PermissionChecker("media:delete_image"))):
+    """删除任务记录，并清理该任务在 TOS 的参考图/生成图（仅管理员/已授予删除生图任务权限的角色）"""
     try:
         delete_image_task(current_user.tenant_id, task_id)
     except AIImageError as e:
