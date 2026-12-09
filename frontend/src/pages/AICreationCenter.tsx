@@ -1967,7 +1967,7 @@ const AICreationCenter: React.FC = () => {
                               : []),
                           ]
                         : []),
-                      ...(item.status === '排队中'
+                      ...(item.status === '排队中' && hasPermission('ai_video:prioritize')
                         ? [
                             {
                               key: 'prioritize',

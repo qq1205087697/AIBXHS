@@ -245,7 +245,7 @@ async def submit_video_binding(
         "source": body.source,
         "title": (body.task_title or "").strip()[:200] or None,
         "uid": current_user.id,
-        "uname": current_user.username,
+        "uname": current_user.nickname or current_user.username,
     })
     db.commit()
     return {"success": True, "message": "绑定申请已提交，等待审核"}
@@ -440,7 +440,7 @@ async def approve_video_binding(
         SET status = 'approved', reviewer_id = :uid, reviewer_name = :uname,
             reviewed_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     # 媒体任务中心联动：绑定申请审核通过后，对应媒体任务进入「待上传」
     media_row = db.execute(text("""
@@ -458,7 +458,7 @@ async def approve_video_binding(
             INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
             VALUES (:tid, :rid, :uid, :uname, '绑定审核通过', '视频已绑定至产品，进入「待上传」')
         """), {"tid": current_user.tenant_id, "rid": media_row[0],
-               "uid": current_user.id, "uname": current_user.username})
+               "uid": current_user.id, "uname": current_user.nickname or current_user.username})
     db.commit()
     # 首条视频标记（len==1 即绑定前产品无任何视频）；飞书视频表未配置时不出弹窗
     return {
@@ -491,7 +491,7 @@ async def reject_video_binding(
         SET status = 'rejected', reject_reason = :reason, reviewer_id = :uid, reviewer_name = :uname,
             reviewed_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"reason": reason, "uid": current_user.id, "uname": current_user.username,
+    """), {"reason": reason, "uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     # 媒体任务中心联动：绑定申请被拒绝，任务留在「待绑定」，可修改后重新提交
     media_row = db.execute(text("""
@@ -509,7 +509,7 @@ async def reject_video_binding(
             INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
             VALUES (:tid, :rid, :uid, :uname, '绑定审核拒绝', :note)
         """), {"tid": current_user.tenant_id, "rid": media_row[0],
-               "uid": current_user.id, "uname": current_user.username,
+               "uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "note": (reason or "绑定申请被拒绝，可修改后重新提交")[:1000]})
     db.commit()
     return {"success": True, "message": "已拒绝该绑定申请"}
