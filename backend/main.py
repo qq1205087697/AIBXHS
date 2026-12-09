@@ -349,7 +349,19 @@ _STATIC_EXTS = {
 @app.middleware("http")
 async def serve_static_middleware(request: Request, call_next):
     path = request.url.path
-    
+
+    # 图片工作台裸路径统一跳到子应用真实入口 /image-workbench/index.html。
+    # 不处理会两种坏结果：本地 backend/static 有 ERP 的 index.html → SPA fallback
+    # 返回 ERP 外壳（iframe 里空白）；服务器 backend/static 只有 image-workbench/
+    # 目录 → 走到 call_next 后无路由匹配，返回 {"detail":"Not Found"}。
+    # 用 302 + no-store，避免浏览器把重定向缓存住影响后续发版。
+    if path in ("/image-workbench", "/image-workbench/"):
+        return RedirectResponse(
+            url="/image-workbench/index.html",
+            status_code=302,
+            headers={"Cache-Control": "no-store"},
+        )
+
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），
     # Swagger UI 解析失败并报 “does not specify a valid version field”。
