@@ -235,12 +235,16 @@ async def startup_event():
         logger.error(f"定时任务调度器启动失败: {e}")
 
     try:
-        from services.h3_video_service import resume_pending_tasks
+        from services.h3_video_service import (
+            resume_pending_tasks,
+            start_worker_scanner as start_video_scanner,
+        )
         resumed = resume_pending_tasks()
         if resumed is None:
             logger.error("H3 视频未完成任务恢复已跳过（H3_BASE_URL 未配置）")
         else:
             logger.info(f"H3 视频未完成任务已恢复监听（{resumed} 条）")
+        start_video_scanner()
     except Exception as e:
         logger.error(f"H3 视频任务恢复失败: {e}")
 

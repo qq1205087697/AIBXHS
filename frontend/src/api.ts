@@ -2244,6 +2244,8 @@ export interface GenerateVideoParams {
 export interface VideoUpscaleTask {
   id: number;
   title: string;
+  /** 申请备注（申请人填写的满足月销量门槛的 SKU 等说明） */
+  remark?: string;
   creator_name: string;
   source_video_url: string;
   source_width?: number | null;
@@ -2252,6 +2254,13 @@ export interface VideoUpscaleTask {
   status: string;
   error_message?: string;
   video_url?: string;
+  /** 审批状态：pending=待审批 / approved=已通过 / rejected=已驳回（历史记录按已通过） */
+  approval_status?: "pending" | "approved" | "rejected";
+  approval_status_label?: string;
+  /** 驳回原因 */
+  reject_reason?: string;
+  reviewer_name?: string;
+  reviewed_at?: string;
   /** 绑定状态：成片或源视频已通过审核绑定至产品（后端附加） */
   bound?: boolean;
   created_at: string;
@@ -2282,6 +2291,299 @@ export interface VideoBindingRequest {
   reviewed_at?: string;
   created_at?: string;
 }
+
+/** AMAZON 平台 SKU×店铺组合（首条视频绑定弹窗数据源） */
+export interface AmazonSkuEntry {
+  pp_id: number;
+  store_id: number;
+  sku: string;
+  asin: string;
+  has_asin: boolean;
+  store_name: string;
+  site: string;
+  ziniao_account: string;
+  ziniao_start_name: string;
+}
+
+/** 统一上传用的平台 SKU 条目（Amazon 含 ASIN/紫鸟，Ozon 含凭证可用性标记） */
+export interface PlatformSkuEntry {
+  pp_id: number;
+  store_id: number;
+  platform: "amazon" | "ozon" | string;
+  sku: string;
+  store_name: string;
+  site: string;
+  // amazon 专属
+  asin?: string;
+  has_asin?: boolean;
+  ziniao_account?: string;
+  ziniao_start_name?: string;
+  // ozon 专属
+  has_offer_id?: boolean;
+  has_credentials?: boolean;
+  ozon_product_id?: string;
+}
+
+/** Ozon 上传结果（每个店铺一条） */
+export interface OzonUploadResult {
+  store_id: number;
+  store_name: string;
+  task_id?: number;
+  offer_ids: string[];
+  ok: boolean;
+  error?: string;
+}
+
+/** Ozon 任务状态查询结果（每店铺一条） */
+export interface OzonTaskStatusResult {
+  store_id: number;
+  task_id: number;
+  status?: string;
+  error_text?: string;
+  items?: { offer_id?: string; product_id?: number; status?: string; errors?: unknown[] }[];
+  error?: string;
+}
+
+/** ==================== 媒体创作中心 · 视频需求流转 ==================== */
+export type MediaStage =
+  | "待提交" | "待生成" | "已生成" | "待确认"
+  | "待高清" | "待上传" | "已上传";
+
+/** 提报时选中的目标平台 SKU（后端落库的展示字段） */
+export interface MediaPlatformItem {
+  pp_id: number;
+  store_id: number;
+  platform: string;
+  sku: string;
+  store_name: string;
+  site: string;
+  asin?: string;
+  offer_id?: string;
+  has_asin?: boolean;
+  has_credentials?: boolean;
+}
+
+export interface MediaPlanShot {
+  timestamp: string;
+  shot_purpose?: string;
+  description?: string;
+  voiceover?: string;
+}
+
+export interface MediaPlan {
+  concept_title: string;
+  marketing_goal?: string;
+  story?: string;
+  character?: string;
+  environment?: string;
+  music?: string;
+  storyboard: MediaPlanShot[];
+  video_type?: string;
+  duration?: number;
+  ratio?: string;
+  language?: string;
+  generated_at?: string;
+}
+
+export interface MediaRequestItem {
+  id: number;
+  no: number;
+  seq: string;
+  parent_id?: number | null;
+  product_id: number;
+  product_code: string;
+  product_name: string;
+  product_image?: string | null;
+  platform?: string | null;
+  platform_items: MediaPlatformItem[];
+  demand_types: string[];
+  demand_type?: string | null;
+  description?: string | null;
+  prompt?: string | null;
+  plan?: MediaPlan | null;
+  ref_images: string[];
+  ratio: string;
+  resolution: string;
+  duration: number;
+  video_type?: string | null;
+  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+  gen_options?: {
+    aplus_layout_ids?: string[];
+    aplus_image_count?: number;
+    aplus_text_mode?: string;
+  } | null;
+  stage: MediaStage;
+  gen_status?: string | null;
+  gen_task_id?: number | null;
+  gen_time?: string | null;
+  media_url?: string | null;
+  /** 成片地址列表（图片类多版式/多张生成时含全部图片） */
+  media_urls?: string[];
+  /** 成片类型：video=视频 / image=图片（已有素材提报时标记） */
+  media_type?: string | null;
+  /** 图片素材用途：主图 / 附图 / A+ */
+  media_style?: string | null;
+  hd_status?: string | null;
+  hd_task_id?: number | null;
+  hd_url?: string | null;
+  hd_time?: string | null;
+  bind_status?: string | null;
+  binding_request_id?: number | null;
+  upload_status?: string | null;
+  upload_time?: string | null;
+  upload_result?: Record<string, unknown> | null;
+  submitter_name?: string | null;
+  submit_time?: string | null;
+  reviewer_name?: string | null;
+  reviewer_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  logs?: MediaRequestLog[];
+}
+
+export interface MediaRequestLog {
+  id: number;
+  actor_name: string;
+  action: string;
+  note: string;
+  created_at: string;
+}
+
+/** 提报弹窗：跨产品的平台 SKU×店铺条目 */
+export interface ProductSkuEntry {
+  pp_id: number;
+  store_id: number;
+  product_id: number;
+  platform: string;
+  sku: string;
+  asin: string;
+  store_name: string;
+  site: string;
+  usable: boolean;
+  unusable_reason?: string | null;
+}
+
+/** 提报弹窗：按产品分组（可展开选择具体店铺/SKU） */
+export interface ProductSkuGroup {
+  product_id: number;
+  product_code: string;
+  product_name: string;
+  product_image?: string | null;
+  entries: ProductSkuEntry[];
+}
+
+export const mediaRequestApi = {
+  /** 按阶段查询单据（顺带同步 AI 生成状态） */
+  list: (params: {
+    stage: MediaStage;
+    op?: string;
+    platform?: string;
+    keyword?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiClient.get<{
+      success: boolean;
+      data: { items: MediaRequestItem[]; total: number; counts: Record<string, number> };
+    }>("/media-requests", { params }),
+  /** 单据详情（含操作日志时间线） */
+  get: (id: number) =>
+    apiClient.get<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`),
+  /** 各阶段数量 */
+  counts: () =>
+    apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
+  /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
+  listProductSkus: (params: { keyword?: string; platform?: string; page?: number; page_size?: number }) =>
+    apiClient.get<{ success: boolean; data: { items: ProductSkuGroup[]; total: number } }>(
+      "/media-requests/product-skus",
+      { params },
+    ),
+  /** 待生成页 A+ 参数：版式库（官方推荐 / 我的上传 / 收藏） */
+  getAplusLayouts: () =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        presets: AIImageLayout[];
+        mine: AIImageLayout[];
+        favorites: AIImageLayout[];
+        limit?: number;
+      };
+    }>("/media-requests/aplus-layouts"),
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传） */
+  create: (data: {
+    product_id: number;
+    demand_types: string[];
+    description?: string;
+    prompt?: string;
+    ref_images?: string[];
+    platform_items: { pp_id: number; store_id: number }[];
+    media_url?: string;
+    media_kind?: 'video' | 'image';
+    /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
+    media_style?: string;
+  }) => apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>("/media-requests", data),
+  /** 待提交改需求描述/类型；待生成改提示词/参考图/参数 */
+  update: (
+    id: number,
+    data: {
+      description?: string;
+      demand_types?: string[];
+      prompt?: string;
+      ref_images?: string[];
+      ratio?: string;
+      resolution?: string;
+      duration?: number;
+      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+      gen_options?: {
+        aplus_layout_ids?: string[];
+        aplus_image_count?: number;
+        aplus_text_mode?: string;
+      };
+    },
+  ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
+  /** 待提交提交生成：直接进入待生成，多需求类型自动拆单（主管审核已取消） */
+  submit: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/submit`),
+  /** 删除单据（软删，不可恢复）：待提交页签=「取消」，其余页签=「删除」，任意阶段可用 */
+  remove: (id: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}`),
+  /** 美工点击生成：提交真实 AI 视频任务 */
+  generate: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
+  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入已生成 */
+  generateImage: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate-image`),
+  /** 待生成页「AI 生成方案」：只生成 1 套方案并回填提示词（大模型耗时较长，单独放宽超时） */
+  generatePlan: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; data: { prompt: string; plan: MediaPlan } }>(
+      `/media-requests/${id}/generate-plan`,
+      undefined,
+      { timeout: 600000 },
+    ),
+  /** 美工审核成片 → 待确认 / 退回待生成 */
+  genReview: (id: number, data: { passed: boolean; reason?: string }) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
+  /** 运营二次审核 → 待高清 / 退回待生成 */
+  confirm: (id: number, data: { passed: boolean; reason?: string }) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
+  /** 待高清 → 提交超分任务（强制高清门禁；scale 按 0.3 档高清输出档换算，完成后自动绑定产品进入待上传） */
+  upscale: (id: number, scale?: number) =>
+    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
+      `/media-requests/${id}/upscale`,
+      scale ? { scale } : undefined,
+    ),
+  /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
+   * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
+   * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
+  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false) =>
+    apiClient.post<{ success: boolean; message: string; data?: Record<string, unknown>; item?: MediaRequestItem }>(
+      `/media-requests/${id}/upload`,
+      {
+        confirm_language_mismatch: confirmLanguageMismatch,
+        confirm_language_unknown: confirmLanguageUnknown,
+      },
+    ),
+};
 
 /** 媒体检测中心：检测结果 / 手动与文件检测 / 一键申请建单 */
 export interface MediaCheckResultItem {
@@ -2595,29 +2897,73 @@ export const aiCreationApi = {
     apiClient.post<{ success: boolean; action: "resumed" | "resubmit"; message: string }>(
       `/ai-creation/video-tasks/${taskId}/recover`,
     ),
-  /** 提交视频超分任务（Topaz 星光 2.6，倍数仅支持 ×2 / ×3，后台下载/上传/入队/轮询） */
+  /** 提交变高清申请（进入待审批，审批通过后才下载/上传/入队/轮询） */
   createUpscaleTask: (params: {
     title: string;
     source_video_url: string;
     source_width?: number;
     source_height?: number;
     scale: number;
+    /** 申请备注（选填）：满足月销量门槛的 SKU 或其他说明 */
+    remark?: string;
   }) =>
-    apiClient.post<{ success: boolean; data: VideoUpscaleTask }>(
+    apiClient.post<{ success: boolean; message?: string; data: VideoUpscaleTask }>(
       "/ai-creation/upscale-tasks",
       params,
       { timeout: 300000 },
     ),
-  /** 超分任务列表（分页 + 标题搜索 + 绑定状态筛选） */
+  /** 超分任务/申请列表（分页 + 标题搜索 + 绑定状态/审批状态筛选） */
   listUpscaleTasks: (
     page = 1,
     pageSize = 20,
     keyword = "",
     bindStatus: "all" | "bound" | "unbound" = "all",
+    approvalStatus: "all" | "pending" | "approved" | "rejected" = "all",
   ) =>
-    apiClient.get<{ success: boolean; data: { items: VideoUpscaleTask[]; total: number } }>(
-      "/ai-creation/upscale-tasks",
-      { params: { page, page_size: pageSize, keyword, bind_status: bindStatus } },
+    apiClient.get<{
+      success: boolean;
+      data: { items: VideoUpscaleTask[]; total: number; approval_counts?: Record<string, number> };
+    }>("/ai-creation/upscale-tasks", {
+      params: {
+        page,
+        page_size: pageSize,
+        keyword,
+        bind_status: bindStatus,
+        approval_status: approvalStatus,
+      },
+    }),
+  /** 审批通过变高清申请（通过后立即进入排队处理） */
+  approveUpscaleTask: (taskId: number) =>
+    apiClient.post<{ success: boolean; message: string; data: VideoUpscaleTask }>(
+      `/ai-creation/upscale-tasks/${taskId}/approve`,
+    ),
+  /** 批量通过变高清申请（勾选多条一次性审批） */
+  batchApproveUpscaleTasks: (ids: number[]) =>
+    apiClient.post<{ success: boolean; processed: number; skipped: number; message: string }>(
+      "/ai-creation/upscale-tasks/batch-approve",
+      { ids },
+    ),
+  /** 批量驳回变高清申请（统一驳回原因，选填） */
+  batchRejectUpscaleTasks: (ids: number[], reason = "") =>
+    apiClient.post<{ success: boolean; processed: number; skipped: number; message: string }>(
+      "/ai-creation/upscale-tasks/batch-reject",
+      { ids, reason },
+    ),
+  /** 驳回变高清申请 */
+  rejectUpscaleTask: (taskId: number, reason = "") =>
+    apiClient.post<{ success: boolean; message: string; data: VideoUpscaleTask }>(
+      `/ai-creation/upscale-tasks/${taskId}/reject`,
+      { reason },
+    ),
+  /** 申请人撤销待审批的高清申请 */
+  withdrawUpscaleTask: (taskId: number) =>
+    apiClient.post<{ success: boolean; message: string }>(
+      `/ai-creation/upscale-tasks/${taskId}/withdraw`,
+    ),
+  /** 待审批的高清申请数量 */
+  getUpscalePendingCount: () =>
+    apiClient.get<{ success: boolean; pending_count: number }>(
+      "/ai-creation/upscale-tasks/pending-count",
     ),
   /** 删除超分任务 */
   deleteUpscaleTask: (taskId: number) =>
@@ -2895,20 +3241,6 @@ export interface AIImageTask {
   } | null;
 }
 
-export interface AmazonSkuEntry {
-  pp_id: number;
-  store_id: number;
-  sku: string;
-  asin: string;
-  has_asin: boolean;
-  store_name: string;
-  site: string;
-  ziniao_account: string;
-  ziniao_start_name: string;
-}
-
-/** 统一上传用的平台 SKU 条目（Amazon 含 ASIN/紫鸟，Ozon 含凭证可用性标记） */
-
 export interface FinanceRecordItem {
   id: number;
   category: string;
@@ -2954,178 +3286,6 @@ export interface GradeSummary {
   total: number;
   fallback_ratio: number;
   integrity_warning?: string | null;
-}
-
-export interface MediaPlan {
-  concept_title: string;
-  marketing_goal?: string;
-  story?: string;
-  character?: string;
-  environment?: string;
-  music?: string;
-  storyboard: MediaPlanShot[];
-  video_type?: string;
-  duration?: number;
-  ratio?: string;
-  language?: string;
-  generated_at?: string;
-}
-
-export interface MediaPlanShot {
-  timestamp: string;
-  shot_purpose?: string;
-  description?: string;
-  voiceover?: string;
-}
-
-export interface MediaPlatformItem {
-  pp_id: number;
-  store_id: number;
-  platform: string;
-  sku: string;
-  store_name: string;
-  site: string;
-  asin?: string;
-  offer_id?: string;
-  has_asin?: boolean;
-  has_credentials?: boolean;
-}
-
-export interface MediaRequestItem {
-  id: number;
-  no: number;
-  seq: string;
-  parent_id?: number | null;
-  product_id: number;
-  product_code: string;
-  product_name: string;
-  product_image?: string | null;
-  platform?: string | null;
-  platform_items: MediaPlatformItem[];
-  demand_types: string[];
-  demand_type?: string | null;
-  description?: string | null;
-  prompt?: string | null;
-  plan?: MediaPlan | null;
-  ref_images: string[];
-  ratio: string;
-  resolution: string;
-  duration: number;
-  video_type?: string | null;
-  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
-  gen_options?: {
-    aplus_layout_ids?: string[];
-    aplus_image_count?: number;
-    aplus_text_mode?: string;
-  } | null;
-  stage: MediaStage;
-  gen_status?: string | null;
-  gen_task_id?: number | null;
-  gen_time?: string | null;
-  media_url?: string | null;
-  /** 成片地址列表（图片类多版式/多张生成时含全部图片） */
-  media_urls?: string[];
-  /** 成片类型：video=视频 / image=图片（已有素材提报时标记） */
-  media_type?: string | null;
-  /** 图片素材用途：主图 / 附图 / A+ */
-  media_style?: string | null;
-  hd_status?: string | null;
-  hd_task_id?: number | null;
-  hd_url?: string | null;
-  hd_time?: string | null;
-  bind_status?: string | null;
-  binding_request_id?: number | null;
-  upload_status?: string | null;
-  upload_time?: string | null;
-  upload_result?: Record<string, unknown> | null;
-  submitter_name?: string | null;
-  submit_time?: string | null;
-  reviewer_name?: string | null;
-  reviewer_at?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-  logs?: MediaRequestLog[];
-}
-
-export interface MediaRequestLog {
-  id: number;
-  actor_name: string;
-  action: string;
-  note: string;
-  created_at: string;
-}
-
-/** 提报弹窗：跨产品的平台 SKU×店铺条目 */
-
-export type MediaStage =
-  | "待提交" | "待生成" | "已生成" | "待确认"
-  | "待高清" | "待上传" | "已上传";
-
-/** 提报时选中的目标平台 SKU（后端落库的展示字段） */
-
-export interface OzonTaskStatusResult {
-  store_id: number;
-  task_id: number;
-  status?: string;
-  error_text?: string;
-  items?: { offer_id?: string; product_id?: number; status?: string; errors?: unknown[] }[];
-  error?: string;
-}
-
-/** ==================== 媒体创作中心 · 视频需求流转 ==================== */
-
-export interface OzonUploadResult {
-  store_id: number;
-  store_name: string;
-  task_id?: number;
-  offer_ids: string[];
-  ok: boolean;
-  error?: string;
-}
-
-/** Ozon 任务状态查询结果（每店铺一条） */
-
-export interface PlatformSkuEntry {
-  pp_id: number;
-  store_id: number;
-  platform: "amazon" | "ozon" | string;
-  sku: string;
-  store_name: string;
-  site: string;
-  // amazon 专属
-  asin?: string;
-  has_asin?: boolean;
-  ziniao_account?: string;
-  ziniao_start_name?: string;
-  // ozon 专属
-  has_offer_id?: boolean;
-  has_credentials?: boolean;
-  ozon_product_id?: string;
-}
-
-/** Ozon 上传结果（每个店铺一条） */
-
-export interface ProductSkuEntry {
-  pp_id: number;
-  store_id: number;
-  product_id: number;
-  platform: string;
-  sku: string;
-  asin: string;
-  store_name: string;
-  site: string;
-  usable: boolean;
-  unusable_reason?: string | null;
-}
-
-/** 提报弹窗：按产品分组（可展开选择具体店铺/SKU） */
-
-export interface ProductSkuGroup {
-  product_id: number;
-  product_code: string;
-  product_name: string;
-  product_image?: string | null;
-  entries: ProductSkuEntry[];
 }
 
 export const aiImageApi = {
@@ -3359,121 +3519,6 @@ export const groupPermissionsApi = {
   // 设置指定群的可见用户（全量覆盖）
   setMembers: (groupId: number, data: { user_ids: number[] }) =>
     apiClient.put(`/group-permissions/${groupId}/members`, data),
-};
-
-// ========== Tenants API ==========
-
-export const mediaRequestApi = {
-  /** 按阶段查询单据（顺带同步 AI 生成状态） */
-  list: (params: {
-    stage: MediaStage;
-    op?: string;
-    platform?: string;
-    keyword?: string;
-    page?: number;
-    page_size?: number;
-  }) =>
-    apiClient.get<{
-      success: boolean;
-      data: { items: MediaRequestItem[]; total: number; counts: Record<string, number> };
-    }>("/media-requests", { params }),
-  /** 单据详情（含操作日志时间线） */
-  get: (id: number) =>
-    apiClient.get<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`),
-  /** 各阶段数量 */
-  counts: () =>
-    apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
-  /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
-  listProductSkus: (params: { keyword?: string; platform?: string; page?: number; page_size?: number }) =>
-    apiClient.get<{ success: boolean; data: { items: ProductSkuGroup[]; total: number } }>(
-      "/media-requests/product-skus",
-      { params },
-    ),
-  /** 待生成页 A+ 参数：版式库（官方推荐 / 我的上传 / 收藏） */
-  getAplusLayouts: () =>
-    apiClient.get<{
-      success: boolean;
-      data: {
-        presets: AIImageLayout[];
-        mine: AIImageLayout[];
-        favorites: AIImageLayout[];
-        limit?: number;
-      };
-    }>("/media-requests/aplus-layouts"),
-  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传） */
-  create: (data: {
-    product_id: number;
-    demand_types: string[];
-    description?: string;
-    prompt?: string;
-    ref_images?: string[];
-    platform_items: { pp_id: number; store_id: number }[];
-    media_url?: string;
-    media_kind?: 'video' | 'image';
-    /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
-    media_style?: string;
-  }) => apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>("/media-requests", data),
-  /** 待提交改需求描述/类型；待生成改提示词/参考图/参数 */
-  update: (
-    id: number,
-    data: {
-      description?: string;
-      demand_types?: string[];
-      prompt?: string;
-      ref_images?: string[];
-      ratio?: string;
-      resolution?: string;
-      duration?: number;
-      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
-      gen_options?: {
-        aplus_layout_ids?: string[];
-        aplus_image_count?: number;
-        aplus_text_mode?: string;
-      };
-    },
-  ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
-  /** 待提交提交生成：直接进入待生成，多需求类型自动拆单（主管审核已取消） */
-  submit: (id: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/submit`),
-  /** 删除单据（软删，不可恢复）：待提交页签=「取消」，其余页签=「删除」，任意阶段可用 */
-  remove: (id: number) =>
-    apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}`),
-  /** 美工点击生成：提交真实 AI 视频任务 */
-  generate: (id: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
-  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入已生成 */
-  generateImage: (id: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate-image`),
-  /** 待生成页「AI 生成方案」：只生成 1 套方案并回填提示词（大模型耗时较长，单独放宽超时） */
-  generatePlan: (id: number) =>
-    apiClient.post<{ success: boolean; message: string; data: { prompt: string; plan: MediaPlan } }>(
-      `/media-requests/${id}/generate-plan`,
-      undefined,
-      { timeout: 600000 },
-    ),
-  /** 美工审核成片 → 待确认 / 退回待生成 */
-  genReview: (id: number, data: { passed: boolean; reason?: string }) =>
-    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
-  /** 运营二次审核 → 待高清 / 退回待生成 */
-  confirm: (id: number, data: { passed: boolean; reason?: string }) =>
-    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
-  /** 待高清 → 提交超分任务（强制高清门禁，scale 仅支持 ×2 / ×3），完成后自动绑定产品进入待上传 */
-  upscale: (id: number, scale?: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
-      `/media-requests/${id}/upscale`,
-      scale ? { scale } : undefined,
-    ),
-  /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
-   * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
-   * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
-  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false) =>
-    apiClient.post<{ success: boolean; message: string; data?: Record<string, unknown>; item?: MediaRequestItem }>(
-      `/media-requests/${id}/upload`,
-      {
-        confirm_language_mismatch: confirmLanguageMismatch,
-        confirm_language_unknown: confirmLanguageUnknown,
-      },
-    ),
 };
 
 export default apiClient;

@@ -90,9 +90,10 @@ const nwCell = () => ({ style: { whiteSpace: 'nowrap' as const } })
 const MODAL_BODY_STYLE = { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' as const }
 
 // ===== 高清放大弹窗（与 AI 创作中心「视频高清放大」同款逻辑） =====
-// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；仅支持 ×2 / ×3 整数倍
+// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；
+// 档位以输出长边定义：720P（1280）+ 原 0.3 高清 ×2 输出档（1472）+ 1080P（1920）
 const { Text } = Typography
-const HD_UPSCALE_SCALES = [2, 3] as const
+const HD_UPSCALE_OUTPUT_LONG_EDGES = [1280, 1472, 1920] as const
 const HD_H3_SIZE: Record<string, [number, number]> = {
   '0.3': [736, 416], '0.5': [960, 544], '0.9': [1280, 736],
 }
@@ -114,6 +115,17 @@ const hdSourceRes = (ratio?: string | null, resolution?: string | null): { w: nu
   return strictDims(res.w, res.h, r)
 }
 const hdFormatMp = (w: number, h: number) => `${((w * h) / 1000000).toFixed(1)}MP`
+// 各输出档对应的实际放大倍数与产出分辨率；目标长边小于源长边时按 1.0（只增强不缩小）
+type HdTierOption = { scale: number; w: number; h: number }
+const hdTierOptions = (ratio?: string | null, resolution?: string | null): HdTierOption[] => {
+  const source = hdSourceRes(ratio, resolution)
+  const longEdge = Math.max(source.w, source.h)
+  return HD_UPSCALE_OUTPUT_LONG_EDGES.map((target) => {
+    const scale = Number(Math.max(1, target / longEdge).toFixed(4))
+    return { scale, w: hdEven(source.w * scale), h: hdEven(source.h * scale) }
+  })
+}
+const hdEven = (v: number) => Math.max(2, Math.round(v / 2) * 2)
 // 耗时估算（分钟，实测拟合）：耗时 ≈ 4.05 × 输出MP × 时长秒/5
 const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
   (((w * h) / 1000000) * scale * scale * 4.05 * duration) / 5
@@ -166,8 +178,8 @@ const VideoUploadCenter: React.FC = () => {
   const [logItem, setLogItem] = useState<MediaRequestItem | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [planLoadingId, setPlanLoadingId] = useState<number | null>(null)
-  // 高清放大弹窗（单行 / 批量共用）
-  const [hdModal, setHdModal] = useState<{ ids: number[]; label: string; scale: number } | null>(null)
+  // 高清放大弹窗（单行 / 批量共用）；tierIdx 表示输出长边档位下标（1280/1472/1920）
+  const [hdModal, setHdModal] = useState<{ ids: number[]; label: string; tierIdx: number } | null>(null)
   const [planModal, setPlanModal] = useState<{ open: boolean; plan?: MediaPlan | null; item?: MediaRequestItem | null }>({ open: false })
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerLoading, setPickerLoading] = useState(false)
@@ -437,10 +449,18 @@ const VideoUploadCenter: React.FC = () => {
     } catch (e: any) { message.error(errText(e)) }
   }
 
-  // 打开高清放大弹窗（单行 / 批量共用），确认后在弹窗内选倍数提交
+  // 打开高清放大弹窗（单行 / 批量共用），确认后在弹窗内选输出档位提交
   const openHdModal = (ids: number[], label: string) => {
     if (!ids.length) { message.warning('请先勾选要提交高清的单据'); return }
-    setHdModal({ ids, label, scale: 2 })
+    // 默认选「原 0.3 高清 ×2」档（长边 1472），与历史默认一致
+    setHdModal({ ids, label, tierIdx: 1 })
+  }
+
+  // 单据对应的实际放大倍数：按该单据源分辨率换算，保证各档输出长边一致
+  const hdScaleForItem = (id: number, tierIdx: number) => {
+    const item = items.find((i) => i.id === id)
+    if (!item) return hdTierOptions('16:9', '0.5')[tierIdx]?.scale ?? 1
+    return hdTierOptions(item.ratio, item.resolution)[tierIdx]?.scale ?? 1
   }
 
   const submitHdModal = async () => {
@@ -448,13 +468,13 @@ const VideoUploadCenter: React.FC = () => {
     setBatchLoading(true)
     try {
       if (hdModal.ids.length === 1) {
-        const r = await mediaRequestApi.upscale(hdModal.ids[0], hdModal.scale)
+        const r = await mediaRequestApi.upscale(hdModal.ids[0], hdScaleForItem(hdModal.ids[0], hdModal.tierIdx))
         message.success(r.data?.message || '已提交高清处理，可随时查看进度')
       } else {
         let ok = 0
         let fail = 0
         for (const id of hdModal.ids) {
-          try { await mediaRequestApi.upscale(id, hdModal.scale); ok += 1 } catch { fail += 1 }
+          try { await mediaRequestApi.upscale(id, hdScaleForItem(id, hdModal.tierIdx)); ok += 1 } catch { fail += 1 }
         }
         message.info(`批量高清提交完成：成功 ${ok} 条${fail ? `，失败 ${fail} 条` : ''}`)
       }
@@ -1958,6 +1978,9 @@ const VideoUploadCenter: React.FC = () => {
         {hdModal && (() => {
           const row = hdModal.ids.length === 1 ? items.find((i) => i.id === hdModal.ids[0]) : null
           const res = row ? hdSourceRes(row.ratio, row.resolution) : null
+          const optionItem = row || items.find((i) => i.id === hdModal.ids[0])
+          const options = optionItem ? hdTierOptions(optionItem.ratio, optionItem.resolution) : []
+          const selOpt = options[hdModal.tierIdx]
           return (
             <>
               <div style={{ marginBottom: 12 }}><Text strong>品名：</Text><Text>{hdModal.label}</Text></div>
@@ -1971,20 +1994,26 @@ const VideoUploadCenter: React.FC = () => {
               )}
               <div style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px 8px' }}>
                 <div style={{ marginBottom: 2 }}>
-                  <Text strong style={{ fontSize: 13 }}>放大倍数</Text>
+                  <Text strong style={{ fontSize: 13 }}>高清档位</Text>
                 </div>
                 <Radio.Group
-                  value={hdModal.scale}
-                  onChange={(e) => setHdModal({ ...hdModal, scale: e.target.value })}
+                  value={hdModal.tierIdx}
+                  onChange={(e) => setHdModal({ ...hdModal, tierIdx: e.target.value })}
                 >
-                  {HD_UPSCALE_SCALES.map((v) => (
-                    <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+                  {options.map((o, idx) => (
+                    <Radio.Button key={`${o.w}x${o.h}`} value={idx}>{o.w}×{o.h}</Radio.Button>
                   ))}
                 </Radio.Group>
-                <div style={{ marginTop: 6 }}><Text type="secondary" style={{ fontSize: 12 }}>当前倍数：×{hdModal.scale}</Text></div>
-                {res && row && (
+                <div style={{ marginTop: 6 }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {row && selOpt
+                      ? `高清后分辨率：${selOpt.w}×${selOpt.h}（${hdFormatMp(selOpt.w, selOpt.h)}）`
+                      : `批量提交：各单据按自身源分辨率换算倍数，输出长边统一为 ${HD_UPSCALE_OUTPUT_LONG_EDGES[hdModal.tierIdx]}`}
+                  </Text>
+                </div>
+                {res && row && selOpt && (
                   <div><Text type="secondary" style={{ fontSize: 12 }}>
-                    预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, hdModal.scale, row.duration || 15)))} 分钟
+                    预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, selOpt.scale, row.duration || 15)))} 分钟
                   </Text></div>
                 )}
               </div>
