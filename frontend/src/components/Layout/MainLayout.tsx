@@ -390,6 +390,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
         ]
       : []),
     ...(hasPermission('ai_video:use') || hasPermission('image_workbench:use') || hasPermission('upscale:view')
+      || hasPermission('upscale:approve')
       ? [{
           key: 'media-creation',
           icon: <Sparkles size={20} />,
@@ -435,7 +436,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   label: '图片工作台',
                 }]
               : []),
-            ...(hasPermission('ai_video:use') || hasPermission('upscale:use')
+            ...(hasPermission('ai_video:use') || hasPermission('upscale:use') || hasPermission('upscale:view') || hasPermission('upscale:approve')
               ? [{
                   key: '/upscale-center',
                   icon: <Film size={18} />,

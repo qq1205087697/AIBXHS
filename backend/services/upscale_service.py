@@ -20,8 +20,9 @@ from services.video_aspect import normalize_video_aspect, has_synthetic_marker
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-# 仅允许整数倍放大：×2 / ×3（整数倍才能保证成片宽高比严格不变）
-ALLOWED_SCALES = (2.0, 3.0)
+# 放大倍数：按高清输出档位（输出长边 1280 / 1472 / 1920）反推得到，允许非整数倍
+# （0.5 源约 ×1.33/×1.53/×2；0.3 源约 ×1.74/×2/×2.61），成片最终由 video_aspect 严格裁剪保证宽高比
+ALLOWED_SCALE_RANGE = (1.0, 4.0)
 
 
 class UpscaleError(Exception):
@@ -604,21 +605,47 @@ def submit_upscale_task(
     source_width: int = 0,
     source_height: int = 0,
     scale: float = 2.0,
+    require_approval: bool = True,
+    remark: str = "",
 ) -> Dict[str, Any]:
-    """提交超分任务：落库 + 启动后台线程（下载/上传/入队/轮询均在后台）"""
+    """提交超分任务：落库 +（审批通过后）启动后台线程（下载/上传/入队/轮询）
+
+    require_approval=True（AI 视频页「变高清」）：只生成「待审批」申请，不入队；
+    审批通过（approve_upscale_task）后才变「排队中」并启动 worker。
+    require_approval=False（媒体任务中心内部流转，已有自身审批门禁）：直接入队。
+    remark：申请备注（申请人填写的满足月销量门槛的 SKU 等），随申请一起展示给审批人。
+    """
     from database.database import SessionLocal
     from models.video_upscale_task import VideoUpscaleTask
 
     if not source_video_url:
         raise UpscaleError("缺少源视频地址")
-    if float(scale) not in ALLOWED_SCALES:
-        raise UpscaleError("放大倍数仅支持 ×2 / ×3")
+    scale = float(scale)
+    if not (ALLOWED_SCALE_RANGE[0] <= scale <= ALLOWED_SCALE_RANGE[1]):
+        raise UpscaleError("放大倍数需在 ×1.0 ~ ×4.0 之间")
 
     db = SessionLocal()
     try:
+        # 同一源视频已有待审批申请时不允许重复提交，避免审批页出现重复单据
+        if require_approval:
+            dup = (
+                db.query(VideoUpscaleTask.id)
+                .filter(
+                    VideoUpscaleTask.tenant_id == tenant_id,
+                    VideoUpscaleTask.source_video_url == source_video_url,
+                    VideoUpscaleTask.approval_status == "pending",
+                    VideoUpscaleTask.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if dup:
+                raise UpscaleError("该视频已提交高清申请，请等待审批")
+
         task = VideoUpscaleTask(
             tenant_id=tenant_id, user_id=user_id, creator_name=creator_name,
-            title=title, status="排队中",
+            title=title, remark=(remark or "").strip()[:500] or None,
+            status="待审批" if require_approval else "排队中",
+            approval_status="pending" if require_approval else "approved",
             source_video_url=source_video_url,
             source_width=source_width or None, source_height=source_height or None,
             scale=float(scale),
@@ -632,9 +659,12 @@ def submit_upscale_task(
 
     logger.info(
         f"[超分] 用户 {user_id} 提交任务 {task_id}: 倍数={scale}, "
-        f"源={source_width}x{source_height}, {source_video_url}"
+        f"源={source_width}x{source_height}, {source_video_url}, "
+        f"{'待审批' if require_approval else '直接入队'}"
     )
-    _ensure_worker(task_id)
+    # 待审批任务不入队，等审批通过后再启动 worker
+    if not require_approval:
+        _ensure_worker(task_id)
 
     db = SessionLocal()
     try:
@@ -650,9 +680,12 @@ def _serialize(task) -> Dict[str, Any]:
     cost_seconds = None
     if task.started_at and task.finished_at:
         cost_seconds = int((task.finished_at - task.started_at).total_seconds())
+    # 审批功能上线前的历史记录 approval_status 为空，一律按「已通过」展示（那时提交即执行）
+    approval_status = getattr(task, "approval_status", None) or "approved"
     return {
         "id": task.id,
         "title": task.title or "",
+        "remark": getattr(task, "remark", None) or "",
         "creator_name": task.creator_name or "",
         "source_video_url": task.source_video_url or "",
         "source_width": task.source_width,
@@ -661,27 +694,39 @@ def _serialize(task) -> Dict[str, Any]:
         "status": task.status,
         "error_message": task.error_message or "",
         "video_url": task.video_url or "",
+        "approval_status": approval_status,
+        "approval_status_label": {
+            "pending": "待审批", "approved": "已通过", "rejected": "已驳回",
+        }.get(approval_status, approval_status),
+        "reject_reason": getattr(task, "reject_reason", None) or "",
+        "reviewer_name": getattr(task, "reviewer_name", None) or "",
+        "reviewed_at": task.reviewed_at.strftime("%Y-%m-%d %H:%M") if getattr(task, "reviewed_at", None) else "",
         "created_at": task.created_at.strftime("%Y-%m-%d %H:%M") if task.created_at else "",
         "cost_seconds": cost_seconds,
     }
 
 
 def list_upscale_tasks(
-    tenant_id: int, page: int = 1, page_size: int = 20, keyword: str = "", bind_status: str = "all"
+    tenant_id: int, page: int = 1, page_size: int = 20, keyword: str = "", bind_status: str = "all",
+    approval_status: str = "all",
 ) -> Dict[str, Any]:
     """租户的超分任务列表（按时间倒序），keyword 模糊匹配任务标题。
 
     bind_status: all=全部 / bound=已绑定 / unbound=未绑定（按审核通过的绑定申请判定，成片或源视频地址一致均可）。
+    approval_status: all=全部 / pending=待审批 / approved=已通过 / rejected=已驳回
+    （历史记录为空按 approved 处理）。
     """
     from database.database import SessionLocal
     from models.video_upscale_task import VideoUpscaleTask
     from models.video_binding_request import VideoBindingRequest
-    from sqlalchemy import or_, text, bindparam
+    from sqlalchemy import or_, text, bindparam, func
 
     page = max(1, page)
     page_size = min(max(1, page_size), 100)
     db = SessionLocal()
     try:
+        # 审批状态归一：空值（升级前历史数据）视为已通过
+        approval_expr = func.coalesce(VideoUpscaleTask.approval_status, "approved")
         query = db.query(VideoUpscaleTask).filter(
             VideoUpscaleTask.tenant_id == tenant_id,
             VideoUpscaleTask.deleted_at.is_(None),
@@ -689,7 +734,12 @@ def list_upscale_tasks(
         keyword = (keyword or "").strip()
         if keyword:
             like = f"%{keyword}%"
-            query = query.filter(or_(VideoUpscaleTask.title.ilike(like)))
+            query = query.filter(or_(
+                VideoUpscaleTask.title.ilike(like),
+                VideoUpscaleTask.remark.ilike(like),  # 备注里常写 SKU，支持按 SKU 搜
+            ))
+        if approval_status in ("pending", "approved", "rejected"):
+            query = query.filter(approval_expr == approval_status)
         # 绑定状态筛选：审核通过的绑定申请命中，或产品视频列表已包含成片/源视频地址（旧直绑数据无申请记录）
         # products 表无 ORM 模型映射，产品包含判定用 text SQL 相关子查询
         bind_exists = or_(
@@ -785,7 +835,25 @@ def list_upscale_tasks(
                         item["queue_ahead"] = ahead_map.get(r.id)
             except Exception as e:
                 logger.warning(f"超分列表附加排队位置失败: {e}")
-        return {"items": items, "total": total}
+        # 审批状态计数（页面页签括号展示，不受搜索/筛选影响）
+        status_counts = {"pending": 0, "approved": 0, "rejected": 0, "all": 0}
+        try:
+            count_rows = (
+                db.query(approval_expr, func.count(VideoUpscaleTask.id))
+                .filter(
+                    VideoUpscaleTask.tenant_id == tenant_id,
+                    VideoUpscaleTask.deleted_at.is_(None),
+                )
+                .group_by(approval_expr)
+                .all()
+            )
+            for status_key, cnt in count_rows:
+                if status_key in status_counts:
+                    status_counts[status_key] = int(cnt)
+                status_counts["all"] += int(cnt)
+        except Exception as e:
+            logger.warning(f"超分列表附加审批计数失败: {e}")
+        return {"items": items, "total": total, "approval_counts": status_counts}
     finally:
         db.close()
 
@@ -966,6 +1034,203 @@ def cancel_upscale_task(tenant_id: int, task_id: int) -> None:
     finally:
         db.close()
     logger.info(f"[超分] 任务 {task_id} 已取消: {cancelled_via}")
+
+
+def count_pending_approvals(tenant_id: int) -> int:
+    """待审批的高清处理申请数量（菜单/页面角标用）"""
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        return int(
+            db.query(VideoUpscaleTask.id)
+            .filter(
+                VideoUpscaleTask.tenant_id == tenant_id,
+                VideoUpscaleTask.approval_status == "pending",
+                VideoUpscaleTask.deleted_at.is_(None),
+            )
+            .count()
+        )
+    finally:
+        db.close()
+
+
+def approve_upscale_task(
+    tenant_id: int, task_id: int, reviewer_id: int, reviewer_name: str = "",
+) -> Tuple[Dict[str, Any], str]:
+    """审批通过变高清申请：状态置「排队中」并启动 worker 真正入队处理"""
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(VideoUpscaleTask).filter(
+            VideoUpscaleTask.id == task_id,
+            VideoUpscaleTask.tenant_id == tenant_id,
+            VideoUpscaleTask.deleted_at.is_(None),
+        ).first()
+        if not task:
+            raise UpscaleError("申请不存在或已删除")
+        if (task.approval_status or "approved") != "pending":
+            raise UpscaleError("该申请已处理，请刷新列表")
+
+        task.approval_status = "approved"
+        task.status = "排队中"
+        task.reject_reason = None
+        task.reviewer_id = reviewer_id
+        task.reviewer_name = reviewer_name
+        task.reviewed_at = datetime.now()
+        task.error_message = None
+        task.started_at = None
+        task.finished_at = None
+        db.commit()
+        db.refresh(task)
+        data = _serialize(task)
+    finally:
+        db.close()
+
+    logger.info(f"[超分] 申请 {task_id} 审批通过（{reviewer_name}），开始排队处理")
+    _ensure_worker(task_id)
+    return data, "已通过，任务开始排队处理"
+
+
+def reject_upscale_task(
+    tenant_id: int, task_id: int, reviewer_id: int, reviewer_name: str = "", reason: str = "",
+) -> Dict[str, Any]:
+    """驳回变高清申请：状态置「已驳回」，不占用 ComfyUI 队列"""
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(VideoUpscaleTask).filter(
+            VideoUpscaleTask.id == task_id,
+            VideoUpscaleTask.tenant_id == tenant_id,
+            VideoUpscaleTask.deleted_at.is_(None),
+        ).first()
+        if not task:
+            raise UpscaleError("申请不存在或已删除")
+        if (task.approval_status or "approved") != "pending":
+            raise UpscaleError("该申请已处理，请刷新列表")
+
+        task.approval_status = "rejected"
+        task.status = "已驳回"
+        task.reject_reason = (reason or "").strip()[:500] or None
+        task.reviewer_id = reviewer_id
+        task.reviewer_name = reviewer_name
+        task.reviewed_at = datetime.now()
+        task.finished_at = task.reviewed_at
+        db.commit()
+        db.refresh(task)
+        data = _serialize(task)
+    finally:
+        db.close()
+
+    logger.info(f"[超分] 申请 {task_id} 被驳回（{reviewer_name}）：{reason}")
+    return data
+
+
+def withdraw_upscale_task(tenant_id: int, task_id: int, user_id: int) -> None:
+    """申请人撤销待审批的高清申请（仅本人或同租户管理员在路由层判定）"""
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(VideoUpscaleTask).filter(
+            VideoUpscaleTask.id == task_id,
+            VideoUpscaleTask.tenant_id == tenant_id,
+            VideoUpscaleTask.deleted_at.is_(None),
+        ).first()
+        if not task:
+            raise UpscaleError("申请不存在或已删除")
+        if (task.approval_status or "approved") != "pending":
+            raise UpscaleError("该申请已处理，无法撤销")
+        task.approval_status = "rejected"
+        task.status = "已驳回"
+        task.reject_reason = "申请人主动撤销"
+        task.reviewed_at = datetime.now()
+        task.finished_at = task.reviewed_at
+        db.commit()
+    finally:
+        db.close()
+    logger.info(f"[超分] 用户 {user_id} 撤销了申请 {task_id}")
+
+
+def batch_review_upscale_tasks(
+    tenant_id: int,
+    task_ids: List[int],
+    reviewer_id: int,
+    reviewer_name: str = "",
+    *,
+    action: str,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """批量审批高清申请：action=approve 通过（随即排队）/ reject 驳回（可带统一原因）
+
+    返回 {"processed", "skipped", "message"}。skipped 为不存在/已删除/已被他人处理
+    （已不是待审批）而被跳过的条数，前端提示后自动刷新列表即可。
+    """
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+    from sqlalchemy import func
+
+    if action not in ("approve", "reject"):
+        raise UpscaleError("无效的审批动作")
+    ids = sorted({int(i) for i in (task_ids or []) if i})
+    if not ids:
+        raise UpscaleError("请先勾选要审批的申请")
+    if len(ids) > 100:
+        raise UpscaleError("单次最多批量处理 100 条申请")
+
+    now = datetime.now()
+    reason = (reason or "").strip()[:500]
+    processed_ids: List[int] = []
+    db = SessionLocal()
+    try:
+        tasks = (
+            db.query(VideoUpscaleTask)
+            .filter(
+                VideoUpscaleTask.id.in_(ids),
+                VideoUpscaleTask.tenant_id == tenant_id,
+                VideoUpscaleTask.deleted_at.is_(None),
+                func.coalesce(VideoUpscaleTask.approval_status, "approved") == "pending",
+            )
+            .all()
+        )
+        for task in tasks:
+            task.approval_status = "approved" if action == "approve" else "rejected"
+            task.reviewer_id = reviewer_id
+            task.reviewer_name = reviewer_name
+            task.reviewed_at = now
+            if action == "approve":
+                task.status = "排队中"
+                task.reject_reason = None
+                task.error_message = None
+                task.started_at = None
+                task.finished_at = None
+            else:
+                task.status = "已驳回"
+                task.reject_reason = reason or None
+                task.finished_at = now
+            processed_ids.append(task.id)
+        db.commit()
+    finally:
+        db.close()
+
+    skipped = len(ids) - len(processed_ids)
+    if action == "approve":
+        for tid in processed_ids:
+            _ensure_worker(tid)
+    verb = "通过" if action == "approve" else "驳回"
+    message = f"已{verb} {len(processed_ids)} 条申请"
+    if skipped:
+        message += f"，{skipped} 条已被处理或无权限，已跳过"
+    logger.info(
+        f"[超分] 批量审批（{reviewer_name}）：{verb} {processed_ids}，跳过 {skipped} 条"
+    )
+    return {"processed": len(processed_ids), "skipped": skipped, "message": message}
 
 
 def _jump_upscale_task_to_front(task_id: int, prompt_id: str, *, source_url: str, scale: float) -> str:

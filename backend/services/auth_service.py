@@ -257,6 +257,7 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
         {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
         {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
+        {"name": "高清处理审批", "code": "upscale:approve", "type": "function", "module": "高清处理", "sort_order": 4},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},

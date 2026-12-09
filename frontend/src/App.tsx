@@ -424,7 +424,7 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <MainLayout>
-              <ProtectedRoute permission="upscale:view">
+              <ProtectedRoute permission={["upscale:view", "upscale:approve"]}>
                 <UpscaleCenter />
               </ProtectedRoute>
             </MainLayout>

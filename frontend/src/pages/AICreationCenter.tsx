@@ -260,8 +260,11 @@ const touchImgCache = async () => {
   }
 }
 
-// ===== 变高清（Topaz 星光 2.6）：只提供 ×2 / ×3 整数倍，放大后宽高比保持不变 =====
-const UPSCALE_SCALES = [2, 3] as const
+// ===== 变高清（Topaz 星光 2.6）：档位以输出长边定义 =====
+// 720P（长边 1280）+ 当初 0.3 档高清的 ×2 输出档（长边 1472）+ 1080P（长边 1920），
+// 按源视频分辨率换算实际放大倍数，保证不同源档的高清成片尺寸一致；
+// 所有档位成片上传前都会按成片比例严格裁剪（video_aspect.normalize_video_aspect）
+const UPSCALE_OUTPUT_LONG_EDGES = [1280, 1472, 1920] as const
 const formatMp = (w?: number | null, h?: number | null): string => {
   if (!w || !h) return '-'
   return `${((w * h) / 1000000).toFixed(1)}MP`
@@ -320,18 +323,30 @@ const RATIO_VALUE: Record<string, number> = {
   '21:9': 21 / 9,
 }
 const round32 = (v: number) => Math.max(32, Math.round(v / 32) * 32)
-const estimateSourceRes = (task: AIVideoTask | null): { w: number; h: number } | null => {
-  if (!task) return null
-  const base = H3_SIZE_TABLE[task.resolution] || H3_SIZE_TABLE['0.5']
+const estimateRes = (resolution?: string | null, ratio?: string | null): { w: number; h: number } => {
+  const base = H3_SIZE_TABLE[resolution || '0.5'] || H3_SIZE_TABLE['0.5']
   // 16:9 / 9:16 直接用官方表（互为转置）
-  if (task.ratio === '16:9') return strictDims(base[0], base[1], task.ratio)
-  if (task.ratio === '9:16') return strictDims(base[1], base[0], task.ratio)
+  if (ratio === '16:9') return strictDims(base[0], base[1], ratio)
+  if (ratio === '9:16') return strictDims(base[1], base[0], ratio)
   // 其他比例按面积与宽高比推算，宽高取 32 的倍数；auto 按主流竖屏估算
-  const rv = RATIO_VALUE[task.ratio] ?? 9 / 16
+  const rv = RATIO_VALUE[ratio ?? ''] ?? 9 / 16
   const area = base[0] * base[1]
   const h = round32(Math.sqrt(area / rv))
   // 成片上传前已按严格比例裁剪，尺寸推算与超分提交统一使用裁剪后的尺寸
-  return strictDims(round32(h * rv), h, task.ratio)
+  return strictDims(round32(h * rv), h, ratio)
+}
+const estimateSourceRes = (task: AIVideoTask | null): { w: number; h: number } | null =>
+  task ? estimateRes(task.resolution, task.ratio) : null
+const evenDim = (v: number): number => Math.max(2, Math.round(v / 2) * 2)
+type UpscaleTierOption = { scale: number; w: number; h: number }
+// 按源分辨率换算每个输出档的实际倍数；目标长边小于源长边时按 1.0（只增强不缩小）
+const upscaleTierOptions = (source: { w: number; h: number } | null): UpscaleTierOption[] => {
+  if (!source || !source.w || !source.h) return []
+  const longEdge = Math.max(source.w, source.h)
+  return UPSCALE_OUTPUT_LONG_EDGES.map((target) => {
+    const scale = Number(Math.max(1, target / longEdge).toFixed(4))
+    return { scale, w: evenDim(source.w * scale), h: evenDim(source.h * scale) }
+  })
 }
 
 interface ProductOptionItem {
@@ -414,8 +429,8 @@ const MODEL_OPTIONS: { label: string; desc: string; value: VideoModel }[] = [
   { label: 'MiniMax H3', desc: '适合批量测款与日常上新', value: 'minimax-h3' },
 ]
 
-// 分辨率档位已从页面移除选择，统一固定草稿档（0.3，生成最快）
-const H3_FIXED_RESOLUTION: VideoResolution = '0.3'
+// 分辨率档位已从页面移除选择，统一固定 0.5 档
+const H3_FIXED_RESOLUTION: VideoResolution = '0.5'
 
 // MiniMax H3 仅支持 5 / 10 / 15 秒三档时长
 const DURATION_MARKS: Record<number, React.ReactNode> = {
@@ -477,6 +492,11 @@ const AICreationCenter: React.FC = () => {
   // ===== 绑定至产品 / 变高清（仅已完成任务）=====
   const [bindModalOpen, setBindModalOpen] = useState(false)
   const [bindTask, setBindTask] = useState<AIVideoTask | null>(null)
+  // 变高清前置确认：月销量门槛提示（取消 / 已满足），点「已满足」才进分辨率选择弹窗
+  const [upscaleConfirmOpen, setUpscaleConfirmOpen] = useState(false)
+  const [upscaleConfirmTask, setUpscaleConfirmTask] = useState<AIVideoTask | null>(null)
+  // 申请备注（选填）：如满足月销量 50 的 SKU，随申请一起给审批人看
+  const [upscaleConfirmRemark, setUpscaleConfirmRemark] = useState('')
   const [upscaleModalOpen, setUpscaleModalOpen] = useState(false)
   const [upscaleTask, setUpscaleTask] = useState<AIVideoTask | null>(null)
   const [upscaleRes, setUpscaleRes] = useState<{ w: number; h: number } | null>(null)
@@ -1156,11 +1176,27 @@ const AICreationCenter: React.FC = () => {
     setBindModalOpen(true)
   }
 
+  // 点「变高清」：先弹月销量门槛提示（不直接提交/不直接进分辨率选择）
+  const openUpscaleConfirm = (item: AIVideoTask) => {
+    setUpscaleConfirmTask(item)
+    setUpscaleConfirmRemark('')
+    setUpscaleConfirmOpen(true)
+  }
+
+  // 提示弹窗点「已满足」：关闭提示，再打开分辨率选择弹窗（提交后进入审批）
+  const handleUpscaleConfirmOk = () => {
+    const item = upscaleConfirmTask
+    setUpscaleConfirmOpen(false)
+    setUpscaleConfirmTask(null)
+    if (item) openUpscaleModal(item)
+  }
+
   const openUpscaleModal = (item: AIVideoTask) => {
     setUpscaleTask(item)
-    // 分辨率档位 + 画面比例直接换算，固定默认 ×2
-    setUpscaleRes(estimateSourceRes(item))
-    setUpscaleScale(2)
+    // 分辨率档位 + 画面比例直接换算；默认选「原 0.3 高清 ×2」档（长边 1472），与历史默认一致
+    const res = estimateSourceRes(item)
+    setUpscaleRes(res)
+    setUpscaleScale(upscaleTierOptions(res)[1]?.scale ?? upscaleTierOptions(res)[0]?.scale ?? null)
     setUpscaleModalOpen(true)
   }
 
@@ -1196,20 +1232,22 @@ const AICreationCenter: React.FC = () => {
     }
   }
 
-  // 提交超分任务（不跳转，提示去高清处理页面看进度）
+  // 提交变高清申请（进「待审批」，审批通过后才真正开始高清处理）
   const handleUpscaleSubmit = async () => {
     if (!upscaleTask?.video_url || !upscaleRes || !upscaleScale) return
     setUpscaleSubmitting(true)
     try {
-      await aiCreationApi.createUpscaleTask({
+      const resp = await aiCreationApi.createUpscaleTask({
         title: upscaleTask.title || '超分任务',
         source_video_url: upscaleTask.video_url,
         source_width: upscaleRes.w,
         source_height: upscaleRes.h,
         scale: upscaleScale,
+        remark: upscaleConfirmRemark.trim() || undefined,
       })
-      message.success('高清处理任务已提交，可在「媒体创作中心 → 高清处理」页面查看进度')
+      message.success(resp.data.message || '高清处理申请已提交，等待审批')
       setUpscaleModalOpen(false)
+      setUpscaleConfirmRemark('')
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '提交失败')
     } finally {
@@ -1961,7 +1999,7 @@ const AICreationCenter: React.FC = () => {
                                     label: '变高清',
                                     icon: <ThunderboltOutlined />,
                                     disabled: !!item.upscale_video_url,
-                                    onClick: () => openUpscaleModal(item),
+                                    onClick: () => openUpscaleConfirm(item),
                                   },
                                 ]
                               : []),
@@ -2474,11 +2512,45 @@ const renderHistoryModals = () => (
         onClose={() => setBindModalOpen(false)}
       />
 
-      {/* 视频高清放大：显示品名 + 倍数滑杆（0.05 卡位，自动按 2K 上限截断） */}
+      {/* 变高清前置提示：月销量门槛确认（取消 / 已满足），不直接提交任务；可选填 SKU 备注 */}
+      <Modal
+        open={upscaleConfirmOpen}
+        title="变高清申请"
+        okText="已满足"
+        cancelText="取消"
+        centered
+        width={480}
+        onOk={handleUpscaleConfirmOk}
+        onCancel={() => {
+          setUpscaleConfirmOpen(false)
+          setUpscaleConfirmTask(null)
+        }}
+      >
+        <div style={{ fontSize: 14, lineHeight: 1.8, padding: '4px 0 12px' }}>
+          产品月销量50以上可进行高清处理，未满足请勿发起申请
+        </div>
+        <div style={{ marginBottom: 6 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            备注（选填）：填写满足条件的 SKU 或其他说明，方便审批人核对
+          </Text>
+        </div>
+        <Input.TextArea
+          rows={3}
+          maxLength={200}
+          placeholder="如：SKU B0XXXXXXXX，近 30 天月销 120 单"
+          value={upscaleConfirmRemark}
+          onChange={(e) => setUpscaleConfirmRemark(e.target.value)}
+        />
+        <div style={{ textAlign: 'right', fontSize: 12, color: '#999', marginTop: 4 }}>
+          {upscaleConfirmRemark.length} / 200
+        </div>
+      </Modal>
+
+      {/* 视频高清放大：显示品名 + 两个高清档位（沿用 0.3 档高清输出尺寸，按源分辨率换算倍数） */}
       <Modal
         open={upscaleModalOpen}
-        title="视频高清放大"
-        okText="提交任务"
+        title="视频高清放大申请"
+        okText="提交申请"
         cancelText="取消"
         centered
         confirmLoading={upscaleSubmitting}
@@ -2509,24 +2581,19 @@ const renderHistoryModals = () => (
         >
           <div style={{ marginBottom: 2 }}>
             <Text strong style={{ fontSize: 13 }}>
-              放大倍数
+              高清档位
             </Text>
           </div>
           <Radio.Group
-            value={upscaleScale ?? 2}
+            value={upscaleScale ?? undefined}
             disabled={!upscaleRes}
             onChange={(e) => setUpscaleScale(e.target.value)}
           >
-            {UPSCALE_SCALES.map((v) => (
-              <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+            {upscaleTierOptions(upscaleRes).map((o) => (
+              <Radio.Button key={`${o.w}x${o.h}`} value={o.scale}>{o.w}×{o.h}</Radio.Button>
             ))}
           </Radio.Group>
           <div style={{ marginTop: 6 }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              当前倍数：×{upscaleScale ?? 2}
-            </Text>
-          </div>
-          <div>
             <Text type="secondary" style={{ fontSize: 12 }}>
               预计耗时：约{' '}
               {upscaleRes && upscaleScale
@@ -2539,15 +2606,18 @@ const renderHistoryModals = () => (
           </div>
           <div>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              处理后分辨率：
-              {upscaleRes
-                ? `${upscaleRes.w * (upscaleScale ?? 2)}×${upscaleRes.h * (upscaleScale ?? 2)}（${formatMp(
-                    upscaleRes.w * (upscaleScale ?? 2),
-                    upscaleRes.h * (upscaleScale ?? 2),
-                  )}）`
-                : '-'}
+              高清后分辨率：
+              {(() => {
+                const opt = upscaleTierOptions(upscaleRes).find((o) => o.scale === upscaleScale)
+                return opt ? `${opt.w}×${opt.h}（${formatMp(opt.w, opt.h)}）` : '-'
+              })()}
             </Text>
           </div>
+        </div>
+        <div style={{ marginTop: 10 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            提交后为「待审批」申请，需在「高清处理」页面审批通过才开始处理。
+          </Text>
         </div>
       </Modal>
 

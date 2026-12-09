@@ -194,6 +194,44 @@
 
 ## 2026-12-09
 
+### [前端+后端] 高清处理：批量审批 + 申请备注（SKU）；修复驳回弹窗字数与按钮重叠
+- **操作**：高清处理表格加勾选批量通过/驳回；变高清提示弹窗加「备注（选填）」；表格新增备注列；修正驳回弹窗 `showCount` 与底部按钮重叠
+- **交互（高清处理页 `UpscaleCenter`）**：
+  - 有 `upscale:approve` 时表格首列出现勾选框，仅「待审批」行可勾选；卡片右上角固定显示「批量 ⌄」下拉按钮（样式对齐产品管理页：默认按钮 + DownOutlined，不做置灰），菜单为「批量通过 / 批量驳回」，未勾选时点击提示「请先勾选待审批的申请」（原批量工具条已删除）
+  - 批量按当前页勾选提交，审批后清空勾选并刷新；轮询或翻页时自动剔除已失效（已被他人审批）的勾选项
+  - 新增「备注」列（品名/规格/视频之后、审批之前），超长省略 + 悬停显示全文
+  - 驳回弹窗统一支持单条/批量：单条显示品名、批量显示条数，批量时原因统一应用；字数提示 `N / 200` 改为输入框下方独立一行，不再与「取消 / 确认驳回」重叠
+- **交互（AI视频页）**：`更多 → 变高清` 第一个提示弹窗新增「备注（选填）」多行输入（最多 200 字，占位示例 SKU + 月销），内容随申请一起提交
+- **后端**：
+  - `video_upscale_tasks` 新增 `remark VARCHAR(500)`（`init_db` 幂等补列 `AFTER title`）
+  - `submit_upscale_task(remark=...)` 落库并在 `_serialize` 返回；列表 `keyword` 同时模糊匹配 `title` 与 `remark`（可按 SKU 搜）
+  - 新增 `batch_review_upscale_tasks(..., action=approve|reject)`：批量置审批状态，通过的同时置「排队中」并 `_ensure_worker`，返回 `processed/skipped/message`（已处理/已删除的自动跳过，单次上限 100 条）
+  - 接口：`POST /ai-creation/upscale-tasks/batch-approve`、`/batch-reject`（`upscale:approve` 权限）；`POST /upscale-tasks` 支持 `remark` 字段
+- **涉及文件**：`frontend/src/pages/UpscaleCenter.tsx`、`frontend/src/pages/AICreationCenter.tsx`、`frontend/src/api.ts`、`backend/models/video_upscale_task.py`、`backend/database/database.py`、`backend/services/upscale_service.py`、`backend/routers/ai_creation.py`
+- **验证**：`init_db` 实跑补出 `remark` 列；服务层自测（带备注提交 → 按备注关键词搜到 → 批量通过 3 条 → 重复批量通过全部 skipped → 已通过再驳回 skipped → 空 selection 拦截）通过；接口实测 `batch-approve`/`batch-reject` 返回 processed/skipped 正确；Playwright 截图确认勾选列、批量下拉、备注列、驳回弹窗字数无重叠、变高清备注输入框正常；同时把表格 `scroll.x` 由 1410 修正为 1450（补上勾选列 40px），避免操作列被挤压
+
+### [前端+后端] 变高清改为「提交申请 → 审批通过才执行」；高清处理页改表格 + 增审批
+- **操作**：AI视频页点「变高清」不再直接提交任务；先弹月销量门槛提示，确认后再选分辨率并提交申请；高清处理页由卡片流改为表格展示，并加入审批（通过/驳回/撤销）能力
+- **交互（AI视频页）**：
+  - 「更多 → 变高清」先弹提示窗：正文「产品月销量50以上可进行高清处理，未满足请勿发起申请」，按钮「取消」/「已满足」
+  - 点「已满足」才打开原来的分辨率选择弹窗；弹窗标题改「视频高清放大申请」、主按钮改「提交申请」，底部提示提交后为待审批、需审批通过才开始处理
+- **交互（高清处理页 `UpscaleCenter`）**：
+  - 卡片网格改为 antd `Table`（品名/提交人、规格、源/超分视频缩略、审批、处理状态、绑定、操作固定列），行内视频悬停即预览、点击进对比弹窗
+  - 页签：全部 / 待审批 / 已通过 / 已驳回（带数量，antd `Tabs` 下划线样式，对齐「媒体任务中心」）；是否绑定改为右上角「绑定状态」筛选下拉（未绑定/已绑定，可清空回到全部）
+  - 操作列：待审批且有 `upscale:approve` → 通过 / 驳回（驳回可填原因）；无审批权 → 撤销申请；已完成 → 绑定至产品；排队中 → 插队 / 取消；失败 → 重试；删除权限者保留删除
+- **后端**：
+  - `video_upscale_tasks` 新增 `approval_status`(pending/approved/rejected)、`reject_reason`、`reviewer_id`、`reviewer_name`、`reviewed_at`；`status` 增加「待审批」「已驳回」取值
+  - `init_db` 幂等补列：先以 NULL 加列 → 历史记录回填 `approved`（升级前的任务视为已通过）→ 再把默认值改为 `pending`
+  - `submit_upscale_task(require_approval=True)`：只落「待审批」记录、不入队；同一源视频已有待审批申请时拦截重复提交
+  - 新增 `approve_upscale_task`（置排队中并 `_ensure_worker` 真正入队）、`reject_upscale_task`、`withdraw_upscale_task`、`count_pending_approvals`
+  - 接口：`POST /ai-creation/upscale-tasks`（改为提交申请，返回提示文案）、`POST /upscale-tasks/{id}/approve`、`/reject`、`/withdraw`、`GET /upscale-tasks/pending-count`；列表新增 `approval_status` 参数与 `approval_counts`
+  - 媒体任务中心「待高清 → 提交高清」沿用原有单据审批链，`require_approval=False` 直接入队，不二次审批（避免单据卡在「高清中」）
+  - 新权限 `upscale:approve`（高清处理审批）：写入默认权限清单/补权限清单/规范映射，并有 `migrations/add_upscale_approve_permission.py` 为存量租户补权限并授予 admin；持审批权者自动补 `upscale:view`
+- **涉及文件**：
+  - `frontend/src/pages/UpscaleCenter.tsx`（重写为表格 + 审批）、`frontend/src/pages/AICreationCenter.tsx`（月销量提示弹窗、提交申请文案）、`frontend/src/api.ts`（类型与 4 个新接口）
+  - `backend/models/video_upscale_task.py`、`backend/database/database.py`、`backend/services/upscale_service.py`、`backend/routers/ai_creation.py`、`backend/routers/media_requests.py`、`backend/routers/permissions.py`、`backend/services/auth_service.py`、`backend/migrations/add_upscale_approve_permission.py`（新增）
+- **验证**：`npx tsc --noEmit` 改动文件无新增报错；`npm run build` 通过；服务层自测（提交→列表→通过→重复审批拦截→驳回→撤销→重复申请拦截→删除）全部符合预期；`init_db` 实跑补列并把 752 条历史任务回填为已通过；权限迁移在 6 个租户执行成功
+
 ### [前端] 退出登录：清理全部用户级缓存（页签/筛选项/上传图片等）
 - **操作**：修复「退出登录后换账号，仍看到上一个账号打开过的页签」的缓存残留问题
 - **原因**：`AuthContext.logout()` 原先只清了 `token`、`auth_user_cache`、`auth_permissions_cache` 与商品管理筛选；`MainLayout` 的页签持久化键 `app-page-tabs` 存在 sessionStorage，登出后不随登录态失效，换账号登录会被 `loadStoredTabs()` 原样恢复

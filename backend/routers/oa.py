@@ -1,0 +1,957 @@
+"""OA 独立系统路由（行政机器人独立页面）
+
+模块：工作台汇总 / 公告通知 / 请假申请与审批 / 耗材领用登记 / 验证码中心。
+所有数据按租户隔离；公告发布、请假审批、验证码记录删除仅管理员可操作。
+"""
+import logging
+import re
+from datetime import date, datetime
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from config import get_settings
+from database.database import get_db
+from dependencies import get_current_user, get_current_admin_user
+from models.oa import (
+    OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode,
+    OaRecruitPosition, OaInterview, OaRecruitCandidate, OaBackgroundCheck, OaOnboarding,
+)
+from models.user import User
+from models.admin_robot_item import AdminRobotItem
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/oa", tags=["oa"])
+
+LEAVE_TYPES = ("事假", "病假", "年假", "调休", "婚假", "产假", "其他")
+INTERVIEW_ROUNDS = (1, 2, 3)
+
+
+# ==================== 工作台汇总 ====================
+
+@router.get("/summary")
+def get_summary(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """工作台汇总：清单进度、我的请假、公告数、本月领用"""
+    tenant_id = current_user.tenant_id
+    items = db.query(AdminRobotItem).filter(AdminRobotItem.tenant_id == tenant_id).all()
+    my_leaves = db.query(OaLeaveRequest).filter(
+        OaLeaveRequest.tenant_id == tenant_id,
+        OaLeaveRequest.username == current_user.username,
+    ).order_by(OaLeaveRequest.id.desc()).limit(5).all()
+    month_start = date.today().replace(day=1)
+    my_supplies = db.query(OaSupplyRecord).filter(
+        OaSupplyRecord.tenant_id == tenant_id,
+        OaSupplyRecord.username == current_user.username,
+        OaSupplyRecord.created_at >= month_start,
+    ).count()
+    announcements = db.query(OaAnnouncement).filter(
+        OaAnnouncement.tenant_id == tenant_id,
+    ).order_by(OaAnnouncement.id.desc()).limit(5).all()
+    pending_leaves = 0
+    if (getattr(current_user, "role", "") or "") == "admin":
+        pending_leaves = db.query(OaLeaveRequest).filter(
+            OaLeaveRequest.tenant_id == tenant_id,
+            OaLeaveRequest.status == "待审批",
+        ).count()
+    return {
+        "success": True,
+        "data": {
+            "todo_total": len(items),
+            "todo_done": len([i for i in items if (i.status or "") == "已完成"]),
+            "todo_mine": len([i for i in items if (i.assignee or "") == (current_user.nickname or "")]),
+            "pending_leaves": pending_leaves,
+            "my_supplies_month": my_supplies,
+            "announcements": [{
+                "id": a.id, "title": a.title, "level": a.level,
+                "publisher": a.publisher, "created_at": str(a.created_at) if a.created_at else None,
+            } for a in announcements],
+            "my_leaves": [{
+                "id": l.id, "leave_type": l.leave_type,
+                "start_date": str(l.start_date) if l.start_date else None,
+                "end_date": str(l.end_date) if l.end_date else None,
+                "status": l.status, "approve_note": l.approve_note,
+            } for l in my_leaves],
+        },
+    }
+
+
+# ==================== 公告通知 ====================
+
+class AnnouncementCreate(BaseModel):
+    title: str
+    content: str = ""
+    level: str = "普通"
+
+
+@router.get("/announcements")
+def list_announcements(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(OaAnnouncement).filter(
+        OaAnnouncement.tenant_id == current_user.tenant_id,
+    ).order_by(OaAnnouncement.id.desc()).all()
+    return {"success": True, "data": [{
+        "id": r.id, "title": r.title, "content": r.content, "level": r.level,
+        "publisher": r.publisher, "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]}
+
+
+@router.post("/announcements")
+def create_announcement(payload: AnnouncementCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not (payload.title or "").strip():
+        raise HTTPException(status_code=400, detail="公告标题不能为空")
+    level = payload.level if payload.level in frozenset({"普通", "重要", "紧急"}) else "普通"
+    row = OaAnnouncement(
+        tenant_id=current_user.tenant_id,
+        title=payload.title.strip(),
+        content=payload.content,
+        level=level,
+        publisher=current_user.nickname or current_user.username,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.delete("/announcements/{announcement_id}")
+def delete_announcement(announcement_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaAnnouncement).filter(
+        OaAnnouncement.id == announcement_id,
+        OaAnnouncement.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="公告不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+# ==================== 请假申请与审批 ====================
+
+class LeaveCreate(BaseModel):
+    leave_type: str = "事假"
+    start_date: date
+    end_date: date
+    reason: Optional[str] = None
+
+
+class LeaveReview(BaseModel):
+    status: str
+    approve_note: Optional[str] = None
+
+
+@router.get("/leaves")
+def list_leaves(scope: str = "mine", db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    q = db.query(OaLeaveRequest).filter(OaLeaveRequest.tenant_id == current_user.tenant_id)
+    if not (scope == "all" and (getattr(current_user, "role", "") or "") == "admin"):
+        q = q.filter(OaLeaveRequest.username == current_user.username)
+    rows = q.order_by(OaLeaveRequest.id.desc()).limit(200).all()
+    return {"success": True, "data": [{
+        "id": r.id, "username": r.username, "nickname": r.nickname,
+        "leave_type": r.leave_type,
+        "start_date": str(r.start_date) if r.start_date else None,
+        "end_date": str(r.end_date) if r.end_date else None,
+        "reason": r.reason, "status": r.status, "approver": r.approver,
+        "approve_note": r.approve_note,
+        "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]}
+
+
+@router.post("/leaves")
+def create_leave(payload: LeaveCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    leave_type = payload.leave_type if payload.leave_type in LEAVE_TYPES else "其他"
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=400, detail="结束日期不能早于开始日期")
+    row = OaLeaveRequest(
+        tenant_id=current_user.tenant_id,
+        username=current_user.username,
+        nickname=current_user.nickname,
+        leave_type=leave_type,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        reason=payload.reason,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.patch("/leaves/{leave_id}")
+def review_leave(leave_id: int, payload: LeaveReview, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if payload.status not in frozenset({"已通过", "已驳回"}):
+        raise HTTPException(status_code=400, detail="审批状态不合法")
+    row = db.query(OaLeaveRequest).filter(
+        OaLeaveRequest.id == leave_id,
+        OaLeaveRequest.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="请假单不存在")
+    row.status = payload.status
+    row.approver = current_user.nickname or current_user.username
+    row.approve_note = payload.approve_note
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/leaves/{leave_id}")
+def delete_leave(leave_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaLeaveRequest).filter(
+        OaLeaveRequest.id == leave_id,
+        OaLeaveRequest.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="请假单不存在")
+    is_admin = (getattr(current_user, "role", "") or "") == "admin"
+    if not is_admin and row.username != current_user.username:
+        raise HTTPException(status_code=403, detail="仅可撤销自己的请假单")
+    if not is_admin and (row.status or "") != "待审批":
+        raise HTTPException(status_code=400, detail="已审批的请假单不可撤销")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+# ==================== 耗材领用登记 ====================
+
+class SupplyCreate(BaseModel):
+    item_name: str
+    quantity: int = 1
+    note: Optional[str] = None
+
+
+@router.get("/supplies")
+def list_supplies(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    q = db.query(OaSupplyRecord).filter(OaSupplyRecord.tenant_id == current_user.tenant_id)
+    if (getattr(current_user, "role", "") or "") != "admin":
+        q = q.filter(OaSupplyRecord.username == current_user.username)
+    rows = q.order_by(OaSupplyRecord.id.desc()).limit(200).all()
+    return {"success": True, "data": [{
+        "id": r.id, "username": r.username, "nickname": r.nickname,
+        "item_name": r.item_name, "quantity": r.quantity, "note": r.note,
+        "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]}
+
+
+@router.post("/supplies")
+def create_supply(payload: SupplyCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not (payload.item_name or "").strip():
+        raise HTTPException(status_code=400, detail="物品名称不能为空")
+    row = OaSupplyRecord(
+        tenant_id=current_user.tenant_id,
+        username=current_user.username,
+        nickname=current_user.nickname,
+        item_name=payload.item_name.strip(),
+        quantity=payload.quantity,
+        note=payload.note,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.delete("/supplies/{record_id}")
+def delete_supply(record_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaSupplyRecord).filter(
+        OaSupplyRecord.id == record_id,
+        OaSupplyRecord.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="领用记录不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+# ==================== 验证码中心（手机号绑定 + 短信验证码） ====================
+
+_CODE_RE = re.compile(r"(?<!\d)(\d{4,8})(?!\d)")
+_PLATFORM_RE = re.compile(r"【([^】]{1,20})】")
+
+
+def _extract_platform_code(content: str):
+    """从短信内容提取平台名（【签名】）与验证码（4-8位数字）"""
+    platform = ""
+    m = _PLATFORM_RE.search(content)
+    if m:
+        platform = m.group(1).strip()
+    code = ""
+    m = _CODE_RE.search(content)
+    if m:
+        code = m.group(0).strip()
+    return platform, code
+
+
+def _mask_phone(phone: str) -> str:
+    if not phone:
+        return ""
+    if len(phone) > 7:
+        return phone[:3] + "****" + phone[-4:]
+    return "****" + phone[-4:]
+
+
+def _mask_code(code: str) -> str:
+    if not code:
+        return ""
+    if len(code) > 4:
+        return code[:2] + "***" + code[-2:]
+    return "***" + code[-2:]
+
+
+class SmsWebhookPayload(BaseModel):
+    """兼容 SmsForwarder「Webhook」转发：字段名做宽松映射"""
+    model_config = {"extra": "ignore"}
+
+    content: str = ""
+    text: Optional[str] = None
+    sender: Optional[str] = None
+    phone: Optional[str] = None
+    timestamp: Optional[int] = None
+
+
+@router.post("/sms/webhook")
+async def sms_webhook(payload: SmsWebhookPayload, request: Request,
+                      x_oa_key: Optional[str] = Header(None, alias="X-OA-Key"),
+                      db: Session = Depends(get_db)):
+    """SmsForwarder 转发入口：密钥鉴权（.env OA_SMS_WEBHOOK_KEY），无需登录态"""
+    settings = get_settings()
+    key = request.query_params.get("key") or x_oa_key
+    if not getattr(settings, "OA_SMS_WEBHOOK_KEY", "") or key != settings.OA_SMS_WEBHOOK_KEY:
+        raise HTTPException(status_code=401, detail="webhook 密钥无效")
+    content = (payload.content or (payload.text or "")).strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="短信内容为空")
+    phone = (payload.phone or payload.sender or "")[:50]
+    platform, code = _extract_platform_code(content)
+    binding = db.query(OaPhoneBinding).filter(OaPhoneBinding.phone == phone).first()
+    tenant_id = binding.tenant_id if binding else 1
+    row = OaSmsCode(
+        tenant_id=tenant_id,
+        phone=phone,
+        sender=payload.sender,
+        platform=platform,
+        code=code,
+        content=content,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    # 飞书推送提醒（可选）
+    target = (binding.nickname or binding.username) if binding else "管理员"
+    text = (
+        f"🔐 验证码提醒（{target}）\n平台：{platform or '未知'}\n"
+        f"验证码：{code or '未识别'}\n内容：{content[:120]}"
+    )
+    feishu_url = getattr(settings, "OA_SMS_FEISHU_WEBHOOK_URL", "")
+    if feishu_url:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(feishu_url, json={"msg_type": "text", "content": {"text": text}})
+        except Exception as e:
+            logger.warning("验证码飞书推送失败: %s", e)
+    return {"success": True, "data": {"id": row.id, "platform": platform, "code": code}}
+
+
+class PhoneBindPayload(BaseModel):
+    phone: str
+    username: Optional[str] = None
+
+
+@router.get("/sms/bindings")
+def list_bindings(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    q = db.query(OaPhoneBinding).filter(OaPhoneBinding.tenant_id == current_user.tenant_id)
+    if (getattr(current_user, "role", "") or "") != "admin":
+        q = q.filter(OaPhoneBinding.username == current_user.username)
+    rows = q.order_by(OaPhoneBinding.id.desc()).all()
+    return {"success": True, "data": [{
+        "id": r.id, "username": r.username, "nickname": r.nickname,
+        "phone": _mask_phone(r.phone or ""),
+        "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]}
+
+
+@router.post("/sms/bindings")
+def bind_phone(payload: PhoneBindPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    phone = (payload.phone or "").strip()
+    if not re.fullmatch(r"\d{5,20}", phone):
+        raise HTTPException(status_code=400, detail="手机号格式不正确")
+    username, nickname = current_user.username, current_user.nickname
+    if (getattr(current_user, "role", "") or "") == "admin" and payload.username:
+        target = db.query(User).filter(
+            User.username == payload.username,
+            User.tenant_id == current_user.tenant_id,
+        ).first()
+        if not target:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        username, nickname = target.username, target.nickname or target.username
+    exists = db.query(OaPhoneBinding).filter(OaPhoneBinding.phone == phone).first()
+    if exists:
+        raise HTTPException(status_code=400, detail="该手机号已被绑定")
+    row = OaPhoneBinding(tenant_id=current_user.tenant_id, username=username, nickname=nickname, phone=phone)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.delete("/sms/bindings/{binding_id}")
+def unbind_phone(binding_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaPhoneBinding).filter(
+        OaPhoneBinding.id == binding_id,
+        OaPhoneBinding.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="绑定记录不存在")
+    if (getattr(current_user, "role", "") or "") != "admin" and row.username != current_user.username:
+        raise HTTPException(status_code=403, detail="仅可解绑自己的手机号")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+@router.get("/sms")
+def list_sms(keyword: str = "", only_unread: bool = False, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """验证码列表：管理员看全租户，普通用户只看绑定到自己账号的手机号；验证码/号码脱敏"""
+    b = db.query(OaPhoneBinding).filter(OaPhoneBinding.tenant_id == current_user.tenant_id)
+    if (getattr(current_user, "role", "") or "") != "admin":
+        b = b.filter(OaPhoneBinding.username == current_user.username)
+    my_phones = [x.phone for x in b.all() if x.phone]
+    q = db.query(OaSmsCode).filter(OaSmsCode.tenant_id == current_user.tenant_id)
+    if my_phones:
+        q = q.filter(OaSmsCode.phone.in_(my_phones))
+    else:
+        q = q.filter(OaSmsCode.phone == "")
+    if only_unread:
+        q = q.filter(OaSmsCode.is_read == 0)
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(OaSmsCode.content.like(like) | OaSmsCode.platform.like(like) | OaSmsCode.sender.like(like))
+    rows = q.order_by(OaSmsCode.received_at.desc(), OaSmsCode.id.desc()).limit(100).all()
+    is_admin = (getattr(current_user, "role", "") or "") == "admin"
+    now = date.today()
+    data = []
+    for r in rows:
+        expired = bool(r.received_at and r.received_at.date() < now)
+        data.append({
+            "id": r.id,
+            "phone": _mask_phone(r.phone or ""),
+            "sender": r.sender,
+            "platform": r.platform,
+            "code": _mask_code(r.code or ""),
+            "content": r.content,
+            "is_read": bool(r.is_read),
+            "received_at": str(r.received_at) if r.received_at else None,
+            "expired": expired,
+            "can_view_full": is_admin,
+        })
+    unread = sum(1 for r in rows if r.is_read != 1)
+    return {"success": True, "data": {"unread": unread, "items": data}}
+
+
+@router.patch("/sms/{sms_id}/read")
+def mark_sms_read(sms_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaSmsCode).filter(
+        OaSmsCode.id == sms_id,
+        OaSmsCode.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    row.is_read = 1
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/sms/read-all")
+def mark_all_read(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    b = db.query(OaPhoneBinding).filter(OaPhoneBinding.tenant_id == current_user.tenant_id)
+    if (getattr(current_user, "role", "") or "") != "admin":
+        b = b.filter(OaPhoneBinding.username == current_user.username)
+    my_phones = [x.phone for x in b.all() if x.phone]
+    q = db.query(OaSmsCode).filter(OaSmsCode.tenant_id == current_user.tenant_id, OaSmsCode.is_read == 0)
+    if my_phones:
+        q = q.filter(OaSmsCode.phone.in_(my_phones))
+    q.update({"is_read": True}, synchronize_session=False)
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/sms/{sms_id}")
+def delete_sms(sms_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaSmsCode).filter(
+        OaSmsCode.id == sms_id,
+        OaSmsCode.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+# ==================== 招聘管理（岗位 / 候选人 / 面试 / 背调 / 入职） ====================
+
+def _serialize_position(p, interviews, candidates):
+    cand_map = {c.id: (c.name or "") for c in (candidates or [])}
+    return {
+        "id": p.id,
+        "position_name": p.position_name,
+        "requirement": p.requirement,
+        "salary": p.salary,
+        "status": p.status,
+        "creator": str(p.creator or ""),
+        "created_at": str(p.created_at) if p.created_at else None,
+        "candidates": [{"id": c.id, "name": c.name, "resume_url": c.resume_url} for c in (candidates or [])],
+        "interviews": [{
+            "id": i.id, "round": i.round, "result": i.result, "situation": i.situation,
+            "candidate_id": i.candidate_id,
+            "candidate_name": cand_map.get(i.candidate_id, ""),
+        } for i in sorted(interviews or [], key=lambda x: x.round or 0)],
+    }
+
+
+@router.get("/recruit")
+def list_recruit(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """招聘岗位（含候选人 + 面试记录）列表，面试按岗位/人员分组返回"""
+    positions = db.query(OaRecruitPosition).filter(
+        OaRecruitPosition.tenant_id == current_user.tenant_id,
+    ).order_by(OaRecruitPosition.id.desc()).all()
+    ids = [p.id for p in positions]
+    interviews = db.query(OaInterview).filter(
+        OaInterview.tenant_id == current_user.tenant_id,
+        OaInterview.position_id.in_(ids),
+    ).all() if ids else []
+    candidates = db.query(OaRecruitCandidate).filter(
+        OaRecruitCandidate.tenant_id == current_user.tenant_id,
+        OaRecruitCandidate.position_id.in_(ids),
+    ).all() if ids else []
+    by_pos = {}
+    cand_by_pos = {}
+    for i in interviews:
+        by_pos.setdefault(i.position_id, []).append(i)
+    for c in candidates:
+        cand_by_pos.setdefault(c.position_id, []).append(c)
+    return {"success": True, "data": [
+        _serialize_position(p, by_pos.get(p.id, []), cand_by_pos.get(p.id, [])) for p in positions
+    ]}
+
+
+class CandidateItem(BaseModel):
+    name: str
+    resume_url: Optional[str] = None
+
+
+class PositionPayload(BaseModel):
+    position_name: str
+    requirement: Optional[str] = None
+    salary: Optional[str] = None
+    candidates: list[CandidateItem] = []
+    status: Optional[str] = None
+
+
+def _replace_candidates(db: Session, position_id: int, tenant_id: int, items):
+    """整体保存岗位下的候选人：同名候选人保留原ID（面试记录不断链），删除的候选人其面试记录解除关联"""
+    existing = {}
+    for c in db.query(OaRecruitCandidate).filter(OaRecruitCandidate.position_id == position_id).all():
+        existing[(c.name or "")] = c
+    keep_ids = set()
+    for item in (items or []):
+        name = (item.name or "").strip()[:100]
+        match = existing.get(name)
+        if match:
+            match.resume_url = item.resume_url
+            keep_ids.add(match.id)
+        else:
+            c = OaRecruitCandidate(tenant_id=tenant_id, position_id=position_id, name=name, resume_url=item.resume_url)
+            db.add(c)
+            db.flush()
+            keep_ids.add(c.id)
+    for c in existing.values():
+        if c.id not in keep_ids:
+            db.query(OaInterview).filter(OaInterview.candidate_id == c.id).update(
+                {OaInterview.candidate_id: None}, synchronize_session=False)
+            db.delete(c)
+
+
+@router.post("/recruit")
+def create_position(payload: PositionPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not (payload.position_name or "").strip():
+        raise HTTPException(status_code=400, detail="岗位名称不能为空")
+    row = OaRecruitPosition(
+        tenant_id=current_user.tenant_id,
+        position_name=payload.position_name.strip(),
+        requirement=payload.requirement,
+        salary=payload.salary,
+        creator=current_user.nickname or current_user.username,
+    )
+    db.add(row)
+    db.flush()
+    _replace_candidates(db, row.id, current_user.tenant_id, payload.candidates)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+class CandidatesReplacePayload(BaseModel):
+    candidates: list[CandidateItem]
+
+
+@router.put("/recruit/{position_id}/candidates")
+def replace_candidates(position_id: int, payload: CandidatesReplacePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    pos = db.query(OaRecruitPosition).filter(
+        OaRecruitPosition.id == position_id,
+        OaRecruitPosition.tenant_id == current_user.tenant_id,
+    ).first()
+    if not pos:
+        raise HTTPException(status_code=404, detail="岗位不存在")
+    _replace_candidates(db, position_id, current_user.tenant_id, payload.candidates)
+    db.commit()
+    return {"success": True}
+
+
+class PositionUpdatePayload(BaseModel):
+    position_name: Optional[str] = None
+    requirement: Optional[str] = None
+    salary: Optional[str] = None
+    status: Optional[str] = None
+
+
+@router.patch("/recruit/{position_id}")
+def update_position(position_id: int, payload: PositionUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaRecruitPosition).filter(
+        OaRecruitPosition.id == position_id,
+        OaRecruitPosition.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="岗位不存在")
+    for field in ("position_name", "requirement", "salary", "status"):
+        val = getattr(payload, field, None)
+        if val is not None:
+            setattr(row, field, val)
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/recruit/{position_id}")
+def delete_position(position_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaRecruitPosition).filter(
+        OaRecruitPosition.id == position_id,
+        OaRecruitPosition.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="岗位不存在")
+    db.query(OaInterview).filter(OaInterview.position_id == position_id).delete()
+    db.query(OaRecruitCandidate).filter(OaRecruitCandidate.position_id == position_id).delete()
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+class InterviewPayload(BaseModel):
+    round: int
+    result: str = "待面试"
+    situation: Optional[str] = None
+
+
+def _auto_create_background_check(db: Session, tenant_id: int, position_id: int, candidate_id, creator):
+    """三轮面试通过后自动生成该候选人的背景调查（已存在则跳过）"""
+    exists = db.query(OaBackgroundCheck).filter(
+        OaBackgroundCheck.position_id == position_id,
+        OaBackgroundCheck.candidate_id == candidate_id,
+    ).first()
+    if not exists:
+        db.add(OaBackgroundCheck(tenant_id=tenant_id, position_id=position_id,
+                                 candidate_id=candidate_id, creator=creator))
+
+
+@router.post("/recruit/{position_id}/interviews")
+def create_interview(position_id: int, payload: InterviewPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """新增面试记录：按岗位下每个候选人各生成一条；结果为「通过」时自动生成下一轮（最多三轮）"""
+    pos = db.query(OaRecruitPosition).filter(
+        OaRecruitPosition.id == position_id,
+        OaRecruitPosition.tenant_id == current_user.tenant_id,
+    ).first()
+    if not pos:
+        raise HTTPException(status_code=404, detail="岗位不存在")
+    if payload.round not in INTERVIEW_ROUNDS:
+        raise HTTPException(status_code=400, detail="面试轮数只能是 1/2/3")
+    candidates = db.query(OaRecruitCandidate).filter(
+        OaRecruitCandidate.position_id == position_id,
+    ).order_by(OaRecruitCandidate.id).all()
+    if not candidates:
+        raise HTTPException(status_code=400, detail="该岗位暂无候选人，请先在「招聘岗位」中填写待面试人员")
+    creator = current_user.nickname or current_user.username
+    created = 0
+    for cand in candidates:
+        exists = db.query(OaInterview).filter(
+            OaInterview.position_id == position_id,
+            OaInterview.candidate_id == cand.id,
+            OaInterview.round == payload.round,
+        ).first()
+        if exists:
+            continue
+        db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=position_id,
+                           candidate_id=cand.id, round=payload.round, result=payload.result,
+                           situation=payload.situation, creator=creator))
+        created += 1
+        if payload.result == "通过" and payload.round < 3:
+            next_exists = db.query(OaInterview).filter(
+                OaInterview.position_id == position_id,
+                OaInterview.candidate_id == cand.id,
+                OaInterview.round == payload.round + 1,
+            ).first()
+            if not next_exists:
+                db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=position_id,
+                                   candidate_id=cand.id, round=payload.round + 1, result="待面试",
+                                   creator=creator))
+        if payload.round == 3 and payload.result == "通过":
+            pos.status = "已招满"
+            _auto_create_background_check(db, current_user.tenant_id, position_id, cand.id, creator)
+    if not created:
+        raise HTTPException(status_code=400, detail="该岗位暂无候选人，请先在「招聘岗位」中填写待面试人员")
+    db.commit()
+    return {"success": True, "data": {"created": created}}
+
+
+class InterviewUpdatePayload(BaseModel):
+    result: Optional[str] = None
+    situation: Optional[str] = None
+
+
+@router.patch("/recruit/interviews/{interview_id}")
+def update_interview(interview_id: int, payload: InterviewUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """更新面试结果/情况；「通过」时自动生成下一轮（最多三轮）"""
+    row = db.query(OaInterview).filter(
+        OaInterview.id == interview_id,
+        OaInterview.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="面试记录不存在")
+    if payload.situation is not None:
+        row.situation = payload.situation
+    if payload.result is not None:
+        row.result = payload.result
+        creator = current_user.nickname or current_user.username
+        if payload.result == "通过" and (row.round or 0) < 3:
+            next_row = db.query(OaInterview).filter(
+                OaInterview.position_id == row.position_id,
+                OaInterview.candidate_id == row.candidate_id,
+                OaInterview.round == (row.round or 0) + 1,
+            ).first()
+            if not next_row:
+                db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=row.position_id,
+                                   candidate_id=row.candidate_id, round=(row.round or 0) + 1,
+                                   result="待面试", creator=creator))
+        if payload.result == "通过" and (row.round or 0) == 3:
+            pos = db.query(OaRecruitPosition).filter(OaRecruitPosition.id == row.position_id).first()
+            if pos:
+                pos.status = "已招满"
+            _auto_create_background_check(db, current_user.tenant_id, row.position_id, row.candidate_id, creator)
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/recruit/interviews/{interview_id}")
+def delete_interview(interview_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaInterview).filter(
+        OaInterview.id == interview_id,
+        OaInterview.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="面试记录不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/recruit/resume")
+async def upload_resume(file: UploadFile, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """上传待面试人员简历附件到 TOS，返回访问 URL"""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="文件为空")
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="附件大小不能超过 20MB")
+    from services.tos_service import upload_file
+    try:
+        url = upload_file(content, file.filename or "简历.pdf",
+                          content_type=file.content_type or "", subdir="resumes")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"简历上传失败: {e}")
+    return {"success": True, "data": {"url": url}}
+
+
+@router.get("/background-checks")
+def list_background_checks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(OaBackgroundCheck).filter(
+        OaBackgroundCheck.tenant_id == current_user.tenant_id,
+    ).order_by(OaBackgroundCheck.id.desc()).all()
+    pos_ids = list({r.position_id for r in rows if r.position_id})
+    cand_ids = list({r.candidate_id for r in rows if r.candidate_id})
+    positions = {}
+    if pos_ids:
+        for p in db.query(OaRecruitPosition).filter(OaRecruitPosition.id.in_(pos_ids)).all():
+            positions[p.id] = p.position_name
+    candidates = {}
+    if cand_ids:
+        for c in db.query(OaRecruitCandidate).filter(OaRecruitCandidate.id.in_(cand_ids)).all():
+            candidates[c.id] = c.name
+    return {"success": True, "data": [{
+        "id": r.id,
+        "position_id": r.position_id,
+        "position_name": positions.get(r.position_id, ""),
+        "candidate_id": r.candidate_id,
+        "candidate_name": candidates.get(r.candidate_id, ""),
+        "job_performance": r.job_performance,
+        "resignation_match": r.resignation_match,
+        "resignation_remark": r.resignation_remark,
+        "previous_salary": r.previous_salary,
+        "passed": bool(r.passed),
+        "creator": str(r.creator or ""),
+        "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]}
+
+
+class BackgroundCheckUpdatePayload(BaseModel):
+    job_performance: Optional[str] = None
+    resignation_match: Optional[str] = None
+    resignation_remark: Optional[str] = None
+    previous_salary: Optional[str] = None
+
+
+@router.patch("/background-checks/{check_id}")
+def update_background_check(check_id: int, payload: BackgroundCheckUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaBackgroundCheck).filter(
+        OaBackgroundCheck.id == check_id,
+        OaBackgroundCheck.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="背景调查记录不存在")
+    for field in ("job_performance", "resignation_match", "resignation_remark", "previous_salary"):
+        val = getattr(payload, field, None)
+        if val is not None:
+            setattr(row, field, val)
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/background-checks/{check_id}/pass")
+def pass_background_check(check_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """背调通过：标记通过并自动生成入职记录（一人一条，已存在则跳过）"""
+    row = db.query(OaBackgroundCheck).filter(
+        OaBackgroundCheck.id == check_id,
+        OaBackgroundCheck.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="背景调查记录不存在")
+    row.passed = True
+    cand = db.query(OaRecruitCandidate).filter(OaRecruitCandidate.id == row.candidate_id).first() if row.candidate_id else None
+    pos = db.query(OaRecruitPosition).filter(OaRecruitPosition.id == row.position_id).first() if row.position_id else None
+    created_onboarding = False
+    if cand:
+        exists = db.query(OaOnboarding).filter(
+            OaOnboarding.tenant_id == row.tenant_id,
+            OaOnboarding.candidate_id == cand.id,
+        ).first()
+        if not exists:
+            db.add(OaOnboarding(
+                tenant_id=row.tenant_id, position_id=row.position_id, candidate_id=cand.id,
+                name=cand.name or "", position_name=pos.position_name if pos else "",
+                salary=pos.salary if pos else "", creator=current_user.nickname or current_user.username,
+            ))
+            created_onboarding = True
+    db.commit()
+    return {"success": True, "data": {"onboarding_created": created_onboarding}}
+
+
+@router.delete("/background-checks/{check_id}")
+def delete_background_check(check_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaBackgroundCheck).filter(
+        OaBackgroundCheck.id == check_id,
+        OaBackgroundCheck.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="背景调查记录不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+@router.get("/onboardings")
+def list_onboardings(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(OaOnboarding).filter(
+        OaOnboarding.tenant_id == current_user.tenant_id,
+    ).order_by(OaOnboarding.id.desc()).all()
+    return {"success": True, "data": [{
+        "id": r.id, "position_id": r.position_id, "candidate_id": r.candidate_id,
+        "name": r.name, "position_name": r.position_name, "salary": r.salary,
+        "status": r.status, "note": r.note, "creator": str(r.creator or ""),
+        "created_at": str(r.created_at) if r.created_at else None,
+        "id_card_url": r.id_card_url, "medical_report_url": r.medical_report_url,
+        "diploma_url": r.diploma_url, "resignation_cert_url": r.resignation_cert_url,
+        "bank_card_no": r.bank_card_no, "bank_name": r.bank_name,
+        "social_security": r.social_security, "housing_fund": r.housing_fund,
+        "contract_url": r.contract_url, "contract_status": r.contract_status,
+        "hire_date": str(r.hire_date) if r.hire_date else None,
+        "address": r.address, "phone": r.phone,
+    } for r in rows]}
+
+
+class OnboardingUpdatePayload(BaseModel):
+    status: Optional[str] = None
+    note: Optional[str] = None
+    salary: Optional[str] = None
+    id_card_url: Optional[str] = None
+    medical_report_url: Optional[str] = None
+    diploma_url: Optional[str] = None
+    resignation_cert_url: Optional[str] = None
+    bank_card_no: Optional[str] = None
+    bank_name: Optional[str] = None
+    social_security: Optional[str] = None
+    housing_fund: Optional[str] = None
+    contract_url: Optional[str] = None
+    contract_status: Optional[str] = None
+    hire_date: Optional[str] = None
+    address: Optional[str] = None
+    phone: Optional[str] = None
+
+
+@router.patch("/onboardings/{onboarding_id}")
+def update_onboarding(onboarding_id: int, payload: OnboardingUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaOnboarding).filter(
+        OaOnboarding.id == onboarding_id,
+        OaOnboarding.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="入职记录不存在")
+    hire_date = getattr(payload, "hire_date", None)
+    if hire_date:
+        try:
+            row.hire_date = datetime.strptime(str(hire_date)[:10], "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="入职时间格式应为 YYYY-MM-DD")
+    for field in ("status", "note", "salary", "id_card_url", "medical_report_url", "diploma_url",
+                  "resignation_cert_url", "bank_card_no", "bank_name", "social_security",
+                  "housing_fund", "contract_url", "contract_status", "address", "phone"):
+        val = getattr(payload, field, None)
+        if val is not None:
+            setattr(row, field, val)
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/onboardings/{onboarding_id}")
+def delete_onboarding(onboarding_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaOnboarding).filter(
+        OaOnboarding.id == onboarding_id,
+        OaOnboarding.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="入职记录不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}

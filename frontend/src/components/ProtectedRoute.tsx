@@ -5,8 +5,9 @@ import { useAuth } from '../contexts/AuthContext';
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
-  /** 页面级权限码：非管理员且未授权时不渲染页面内容（admin 默认全部放行） */
-  permission?: string;
+  /** 页面级权限码：非管理员且未授权时不渲染页面内容（admin 默认全部放行）；
+   *  传数组时任一个命中即可（如高清处理页：查看权限 或 审批权限） */
+  permission?: string | string[];
 }
 
 const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, permission }) => {
@@ -31,7 +32,11 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, permission })
   }
 
   // 页面级权限：直接输入 URL 也无法绕过（菜单隐藏只是视觉层，这里兜底拦截）
-  if (permission && !hasPermission(permission)) {
+  const allowed = !permission
+    || (Array.isArray(permission)
+      ? permission.some((code) => hasPermission(code))
+      : hasPermission(permission));
+  if (!allowed) {
     return (
       <Result
         status="403"
