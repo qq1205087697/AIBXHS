@@ -9,6 +9,10 @@
 2. Qwen 生成无商品场景背景（front 插队）
 3. Pillow alpha 合成 + 接触阴影 + 裁到 1464×600 + 安全区检查
 """
+# ⚠️ 退役中（2026-12-09）：本服务只服务 AI生图 的 A+ 合成，无跨模块调用
+# （调用方仅 routers/ai_image.py:687/697/729 与 ai_image_service 内部）。
+# 页面下线后不再产生新合成任务；存量任务由 ai_image_service 的 resume 接续，故暂不删除。
+# 删除前置：确认无待续任务 + 清掉 routers/ai_image.py 的 3 个调用点 + 一并删除合成产物目录。
 from __future__ import annotations
 
 import glob

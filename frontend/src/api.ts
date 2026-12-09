@@ -3526,6 +3526,16 @@ export interface GradePoolItem {
   sales_source?: string | null;
   prev_grade?: string | null;
   computed_at?: string | null;
+  /** 新品（上架≤3个月，销量不参与评级，一律 D；合并行按四国最早首单） */
+  is_new?: boolean;
+  /** Listing 首单时间（合并行=四国最早） */
+  listing_first_order_at?: string | null;
+  /** 是否为德/法/意/西 共享库存合并行（销量与等级 = 四国合计） */
+  is_group?: boolean;
+  /** 合并行覆盖的国家列表（普通行 = 单元素） */
+  group_countries?: string[];
+  /** 合并行覆盖的店铺列表（普通行 = 单元素） */
+  group_accounts?: string[];
 }
 
 export interface GradePoolResult {
@@ -3535,6 +3545,13 @@ export interface GradePoolResult {
   page_size: number;
   period?: string | null;
   distribution: Record<string, number>;
+  /** 各档中「新品」的计数（用于把 D 的新品/普通分开着色） */
+  distribution_new?: Record<string, number>;
+  new_total?: number;
+  /** 筛选候选：当前池口径内真实存在的国家（已排除父行与 GRADE_EXCLUDED_COUNTRIES） */
+  countries?: string[];
+  /** 筛选候选：当前池口径内真实存在的店铺 */
+  accounts?: string[];
   /** 数据完整性提示（product_sales 覆盖率不足时后端下发） */
   integrity_warning?: string | null;
   grade_note?: string | null;

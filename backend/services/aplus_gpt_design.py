@@ -13,6 +13,11 @@
   禁止因复用而意外使用 OPENAI_MODEL（gpt-5.6-luna）
 - 校验失败允许有限次数纠错重试；禁止回退 PE / 回退旧 Prompt / 生成多方案伪装成功
 """
+# ⚠️ 退役中（2026-12-09）：本服务只服务 AI生图 的 A+ 设计，无跨模块调用
+# （调用方仅 routers/ai_image.py:580/641/655 与 ai_image_service 内部）。
+# 页面下线后不再产生新设计任务，故暂不删除。
+# 删除前置：与 services/aplus_page_planner.py 一并删除（两者互相懒加载 _validate_layout），
+#           并清理 routers/ai_image.py 的 3 个调用点。
 from __future__ import annotations
 
 import hashlib

@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { BrowserRouter as Router, Routes, Route, Navigate, Outlet, useLocation } from "react-router-dom";
 import { AuthProvider } from "./contexts/AuthContext";
 import ProtectedRoute from "./components/ProtectedRoute";
@@ -10,7 +11,6 @@ import InventoryBot from "./pages/InventoryBot";
 import BusinessSettings from "./pages/BusinessSettings";
 import ReviewBot from "./pages/ReviewBot";
 import EmailBot from "./pages/EmailBot";
-import AdBotPage from "./pages/AdBot";
 import DataAlertBot from "./pages/DataAlertBot";
 import FinanceBot from "./pages/FinanceBot";
 import OrgManagement from "./pages/OrgManagement";
@@ -40,10 +40,11 @@ import VideoUploadCenter from './pages/VideoUploadCenter';
 import MediaCheckCenter from './pages/MediaCheckCenter';
 import ScheduledTasks from './pages/ScheduledTasks';
 import GradePool from './pages/GradePool';
-import VideoBindingReview from './pages/VideoBindingReview';
 import PublishTask from './pages/PublishTask';
 import Login from "./pages/Login";
 import Register from "./pages/Register";
+import { AI_IMAGE_STUDIO_ENABLED } from "./config/featureFlags";
+import PermissionRoute from "./components/PermissionRoute";
 
 function AppRoutes() {
   return (
@@ -150,6 +151,21 @@ function AppRoutes() {
               {/* 页面优化机器人由 KeepAliveHost 常驻缓存渲染，切换路由不卸载 */}
               {null}
             </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      {/* 图片工作台：独立子应用（amazon-image-studio）iframe 内嵌，由 KeepAliveHost 常驻渲染，
+          切换页签不卸载，生图/策划的进行中状态不会被重载清掉。
+          权限：image_workbench:use（2026-12-09 从 ai_image:use 拆出），无权限直接回首页。 */}
+      <Route
+        path="/image-workbench"
+        element={
+          <ProtectedRoute>
+            <PermissionRoute code="image_workbench:use">
+              <MainLayout>
+                {null}
+              </MainLayout>
+            </PermissionRoute>
           </ProtectedRoute>
         }
       />
@@ -395,22 +411,34 @@ function AppRoutes() {
           </ProtectedRoute>
         }
       />
-      {/* AI生图两页共用同一个布局实例：切换 A+套图 ↔ 主副图 时侧边栏/通知不重挂载，
-          只换页面内容，配合页面进场动效避免生硬跳变 */}
-      <Route
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <Outlet />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      >
-        <Route path="/ai-image-aplus" element={<AIImageStudio mode="aplus" />} />
-        <Route path="/ai-image-main" element={<AIImageStudio mode="main" />} />
-      </Route>
+      {/* AI生图（A+套图 / 主副图）已由「图片工作台」替代，入口下线（AI_IMAGE_STUDIO_ENABLED=false）。
+          开关为 true 时恢复原「两页共用同一布局实例」的行为；为 false 时下面把老地址重定向到工作台。
+          后端 routers/ai_image.py 与 services/ai_image_service.py 未删除，仍在服务媒体任务中心与 AI视频。 */}
+      {AI_IMAGE_STUDIO_ENABLED && (
+        <Route
+          element={
+            <ProtectedRoute>
+              <MainLayout>
+                <Outlet />
+              </MainLayout>
+            </ProtectedRoute>
+          }
+        >
+          <Route path="/ai-image-aplus" element={<AIImageStudio mode="aplus" />} />
+          <Route path="/ai-image-main" element={<AIImageStudio mode="main" />} />
+        </Route>
+      )}
       {/* 旧路径兼容：书签/探针脚本仍指向 /ai-image */}
-      <Route path="/ai-image" element={<Navigate to="/ai-image-aplus" replace />} />
+      <Route
+        path="/ai-image"
+        element={<Navigate to={AI_IMAGE_STUDIO_ENABLED ? "/ai-image-aplus" : "/image-workbench"} replace />}
+      />
+      {!AI_IMAGE_STUDIO_ENABLED && (
+        <>
+          <Route path="/ai-image-aplus" element={<Navigate to="/image-workbench" replace />} />
+          <Route path="/ai-image-main" element={<Navigate to="/image-workbench" replace />} />
+        </>
+      )}
       <Route
         path="/video-binding-review"
         element={
@@ -472,9 +500,49 @@ function RootErrorBoundary({ children }: { children: React.ReactNode }) {
   return <ErrorBoundary resetKey={location.pathname}>{children}</ErrorBoundary>;
 }
 
+/**
+ * 前端版本看门狗：长驻 SPA 在服务端发布新版本后自动刷新。
+ * 背景（2026-12-07）：页面开一整天不刷新时，内存里一直是旧 bundle，
+ * 即便后端/静态资源已更新，用户也看不到新逻辑。每 60s 比对一次
+ * /api/system/frontend-version（index.html 的 mtime 指纹），变化即整页刷新。
+ * dev 模式（vite :3000）同样代理 /api → 指纹变化同样自动刷新（仅发布构建时触发）。
+ */
+function VersionWatchdog() {
+  useEffect(() => {
+    let base: string | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const check = async () => {
+      try {
+        const res = await fetch("/api/system/frontend-version", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const ver = data?.version as string | undefined;
+        if (!ver) return;
+        if (base === null) {
+          base = ver;
+          return;
+        }
+        if (ver !== base) {
+          base = ver;
+          window.location.reload();
+        }
+      } catch {
+        /* 网络抖动忽略，下一轮再试 */
+      }
+    };
+    check();
+    timer = setInterval(check, 60_000);
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, []);
+  return null;
+}
+
 function App() {
   return (
     <AuthProvider>
+      <VersionWatchdog />
       <Router>
         <RootErrorBoundary>
           <AppRoutes />

@@ -175,7 +175,7 @@ async def submit_video_binding(
     db: Session = Depends(get_db),
     # 任一媒体权限即可提交：生图权限的人也要能把生成的图绑到产品上，
     # 否则「有生图权限但没视频权限」的角色（美工）生成完无法落地。审核走 media_task:approve（审批）。
-    current_user: User = Depends(PermissionChecker("ai_video:use", "ai_image:use", "upscale:use")),
+    current_user: User = Depends(PermissionChecker("ai_video:use", "image_workbench:use", "upscale:use")),
 ):
     """提交「绑定至产品」审核申请（AI视频 / 高清处理 / AI生图），审核通过后才真正绑定"""
     media_url = body.video_url.strip()
@@ -549,7 +549,7 @@ async def upload_sku_video_to_feishu(
     db: Session = Depends(get_db),
     current_user: User = Depends(PermissionChecker("media_task:upload", "product:edit")),
 ):
-    """把视频写入飞书多维表 SKU 记录（ASIN/紫鸟登录账号/紫鸟启动名/站点/视频附件/填报人/填报日期）
+    """把视频写入飞书多维表 SKU 记录（日期/ASIN/紫鸟账号/店铺/站点/视频附件/状态/单据ID）
 
     记录数 = 视频数 × 勾选 SKU 数
     """
@@ -625,6 +625,8 @@ class SkuVideoUploadBody(BaseModel):
     # 媒体任务中心可显式传入方案语言（成片地址未必能回查到 AI 视频任务）
     video_language: Optional[str] = None
     video_type: Optional[str] = None
+    # 媒体任务单据 ID：写入飞书表「单据ID」字段，供影刀 RPA 回写数据库状态（产品页直传时不传）
+    request_id: Optional[int] = None
 
 
 def _prepare_sku_video_upload(body: SkuVideoUploadBody, db: Session, tenant_id: int):
@@ -724,7 +726,10 @@ async def _execute_sku_video_upload(
             else:
                 from services.feishu_video_sku_service import create_sku_video_records as _create
                 try:
-                    result = await _create(video_urls, product_code, amazon_entries)
+                    result = await _create(
+                        video_urls, product_code, amazon_entries,
+                        request_id=getattr(body, "request_id", None),
+                    )
                     data["amazon"] = result
                     msgs.append(f"Amazon 已写入 {result['success']} 条飞书记录")
                     if result["failed"]:

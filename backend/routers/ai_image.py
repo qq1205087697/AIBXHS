@@ -1,3 +1,9 @@
+# ⚠️ 退役中（2026-12-09）：AI生图页面已由「图片工作台」替代，前端入口与路由已下线，
+# /ai-image、/ai-image-aplus、/ai-image-main 一律重定向到 /image-workbench。
+# 本路由暂不注销，原因：
+#   1. 媒体任务中心的图片类需求与 AI视频 分析仍通过 services 层使用同一套能力；
+#   2. 保留灰度回滚能力（前端开关 AI_IMAGE_STUDIO_ENABLED 改回 true 即可恢复页面）。
+# 后续确认无外部调用（RPA / 探针脚本 / 书签）后，可与 services 层一并摘除。
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Body, Response, Query
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -81,7 +87,7 @@ def _idem_settle(key: str, task: Dict[str, Any] = None) -> None:
 
 
 @router.get("/options")
-async def get_options(current_user: User = Depends(PermissionChecker("ai_image:use"))) -> Dict[str, Any]:
+async def get_options(current_user: User = Depends(PermissionChecker("image_workbench:use"))) -> Dict[str, Any]:
     """生成类型与比例选项（供前端渲染）
 
     比例以 ComfyUI 实时能力为准：探测失败时回退静态表，避免因节点探测抖动禁用整页。
@@ -205,7 +211,7 @@ def _provider_options() -> List[Dict[str, Any]]:
 
 
 @router.get("/layouts")
-async def get_layouts(current_user: User = Depends(PermissionChecker("ai_image:use"))) -> Dict[str, Any]:
+async def get_layouts(current_user: User = Depends(PermissionChecker("image_workbench:use"))) -> Dict[str, Any]:
     """A+ 版式库：官方推荐（带收藏标记）/ 我的（上传）/ 收藏"""
     from services.ai_image_layout_service import LayoutError, list_layouts
 
@@ -222,7 +228,7 @@ async def get_layouts(current_user: User = Depends(PermissionChecker("ai_image:u
 async def upload_layout(
     file: UploadFile = File(..., description="版式参考图，<=10MB"),
     name: str = Form("", description="版式名称"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ) -> Dict[str, Any]:
     """上传自己的版式（「我的」标签页）"""
     from services.ai_image_layout_service import LayoutError, add_upload
@@ -251,7 +257,7 @@ class LayoutStructureIn(BaseModel):
 async def save_layout_structure(
     layout_id: int,
     payload: LayoutStructureIn = Body(...),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ) -> Dict[str, Any]:
     """保存版式结构描述（下一次生成即带上该文字约束；留空=只用参考图）"""
     from services.ai_image_layout_service import LayoutError, update_structure
@@ -269,7 +275,7 @@ async def save_layout_structure(
 @router.post("/layouts/{layout_id}/structure/suggest")
 async def suggest_layout_structure(
     layout_id: int,
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ) -> Dict[str, Any]:
     """AI 读版式图产出结构描述草稿（不落库，前端确认后再保存）"""
     from services.ai_image_layout_service import LayoutError, suggest_structure
@@ -286,7 +292,7 @@ async def suggest_layout_structure(
 @router.post("/layouts/favorite")
 async def favorite_layout(
     payload: LayoutFavoriteIn = Body(...),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ) -> Dict[str, Any]:
     """收藏/取消收藏（内置版式 key=preset:xxx，上传版式 key=db:id）"""
     from services.ai_image_layout_service import LayoutError, set_favorite
@@ -302,7 +308,7 @@ async def favorite_layout(
 
 
 @router.delete("/layouts/{layout_id}")
-async def delete_layout(layout_id: int, current_user: User = Depends(PermissionChecker("ai_image:use"))) -> Dict[str, Any]:
+async def delete_layout(layout_id: int, current_user: User = Depends(PermissionChecker("image_workbench:use"))) -> Dict[str, Any]:
     """删除自己上传的版式（软删，历史任务不受影响）"""
     from services.ai_image_layout_service import LayoutError, delete_layout as _delete
 
@@ -340,7 +346,7 @@ async def create_image_task(
     concept_id: str = Form("", description="gpt_direct 专用：引用的 A+ 设计方案 concept_id"),
     final_prompt_text: str = Form("", description="gpt_direct 专用：文本框当前提示词（方案回填后可编辑；非空时优先于方案原文，无方案时可手写直连）"),
     idempotency_key: str = Header("", alias="Idempotency-Key"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """提交商品套图生成任务：落库后立即返回，生成在后台进行"""
     # 幂等：前端同一份表单只带一个 key；重复点击/重试不会产生第二单
@@ -439,7 +445,7 @@ async def list_tasks(
     keyword: str = "",
     status: str = "",
     mode: str = Query("", description="生成模式：aplus=只看A+套图，main=只看主副图，空=全部"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """套图生成任务列表（分页，按时间倒序；status/mode 由服务端过滤，保证分页自洽）"""
     try:
@@ -455,7 +461,7 @@ async def list_tasks(
 async def get_task(
     task_id: int,
     mode: str = Query("", description="生成模式：aplus/main 非空时校验任务归属该模式"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """单任务详情（前端轮询用：只拉当前页仍在生成的单条，避免整页重复传输）"""
     try:
@@ -465,7 +471,7 @@ async def get_task(
 
 
 @router.delete("/tasks/{task_id}")
-async def remove_task(task_id: int, current_user: User = Depends(PermissionChecker("media:delete_image"))):
+async def remove_task(task_id: int, current_user: User = Depends(PermissionChecker("image_workbench:delete"))):
     """删除任务记录，并清理该任务在 TOS 的参考图/生成图（仅管理员/已授予删除生图任务权限的角色）"""
     try:
         delete_image_task(current_user.tenant_id, task_id)
@@ -475,7 +481,7 @@ async def remove_task(task_id: int, current_user: User = Depends(PermissionCheck
 
 
 @router.post("/tasks/{task_id}/cancel")
-async def cancel_task(task_id: int, current_user: User = Depends(PermissionChecker("ai_image:use"))):
+async def cancel_task(task_id: int, current_user: User = Depends(PermissionChecker("image_workbench:use"))):
     """取消排队中/生成中的任务（已执行的那一张会自然结束，不再回收）"""
     try:
         return cancel_image_task(current_user.tenant_id, task_id)
@@ -487,7 +493,7 @@ async def cancel_task(task_id: int, current_user: User = Depends(PermissionCheck
 async def prioritize_task(
     task_id: int,
     payload: Optional[Dict[str, Any]] = Body(default=None),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """排队任务插队：mode=interrupt（取消当前执行中的任务立即执行）/
     wait（当前任务完成后立即执行）。把本任务全部待执行子项顶到 ComfyUI 队首。"""
@@ -503,7 +509,7 @@ async def retry_task(
     task_id: int,
     payload: Optional[Dict[str, Any]] = Body(default=None),
     mode: str = Query("", description="生成模式：aplus/main 非空时校验任务归属该模式"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """重试失败子项：body 可带 {"indices": [0, 2]}，缺省重试全部失败项"""
     indices = (payload or {}).get("indices")
@@ -523,7 +529,7 @@ async def retry_task(
 async def download_zip(
     task_id: int,
     mode: str = Query("", description="生成模式：aplus/main 非空时校验任务归属该模式"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """打包下载该任务全部已生成的图片"""
     try:
@@ -541,7 +547,7 @@ async def download_zip(
 
 
 @router.get("/comfy-history/{prompt_id}")
-async def get_comfy_history(prompt_id: str, current_user: User = Depends(PermissionChecker("ai_image:use"))):
+async def get_comfy_history(prompt_id: str, current_user: User = Depends(PermissionChecker("image_workbench:use"))):
     """按 ComfyUI prompt_id 查执行历史：原始提示词 + PE 优化后提示词（生图详情弹窗用）"""
     # 归属校验：prompt_id 属于其他租户时一律 404（不泄露存在性）
     if not prompt_belongs_to_tenant(current_user.tenant_id, prompt_id):
@@ -569,7 +575,7 @@ async def design_aplus_endpoint(
     exclude_strategies: str = Form("[]", description="用户排除策略 JSON 数组（可选）"),
     layout_preference: str = Form("", description="布局偏好描述（可选）"),
     previous_concept_id: str = Form("", description="换一换：上一版 concept_id（可选）"),
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """A+ 智能设计（后台任务化，对标 AI 生视频）：
 
@@ -635,7 +641,7 @@ async def design_aplus_endpoint(
 @router.get("/aplus/design/status/{design_request_id}")
 async def design_status_endpoint(
     design_request_id: str,
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """A+ 设计后台任务状态轮询（切页/刷新后凭 design_request_id 恢复）。"""
     from services.aplus_gpt_design import get_design_status
@@ -649,7 +655,7 @@ async def design_status_endpoint(
 @router.get("/aplus/design/{concept_id}")
 async def get_aplus_design_endpoint(
     concept_id: str,
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """读取已保存的 A+ 设计方案（前端确认/重新展示用）。"""
     from services.aplus_gpt_design import get_design
@@ -681,7 +687,7 @@ async def create_asset_compose_task():
 
 @router.get("/asset-compose/tasks")
 async def list_asset_compose_tasks(
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """历史实验任务列表（只读，供旧记录回看）。"""
     from services import asset_compose_service as ACS
@@ -691,7 +697,7 @@ async def list_asset_compose_tasks(
 @router.get("/asset-compose/tasks/{task_id}")
 async def get_asset_compose_task(
     task_id: str,
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     """历史实验任务详情（只读）。"""
     from services import asset_compose_service as ACS
@@ -724,7 +730,7 @@ async def cancel_asset_compose_task(task_id: str):
 @router.get("/asset-compose/tasks/{task_id}/image")
 async def get_asset_compose_image(
     task_id: str,
-    current_user: User = Depends(PermissionChecker("ai_image:use")),
+    current_user: User = Depends(PermissionChecker("image_workbench:use")),
 ):
     from services import asset_compose_service as ACS
     t = ACS.get_task(task_id)

@@ -1,4 +1,8 @@
 """迁移「AI生图」权限（ai_image:use）到所有已初始化权限的租户：
+
+⚠️ 已退役（2026-12-09）：AI生图 页面由「图片工作台」替代，本权限已 soft delete。
+   不要在新环境执行本脚本；如需回滚，请用 migrations/retire_ai_image_permissions.py --rollback。
+
 1. permissions 表插入该权限（缺失时）
 2. 默认授予「美工」和「运营」类角色（用户 2026-10-30 指定）
 3. admin 角色不需要显式授权（PermissionChecker 里有 is_admin 直通）

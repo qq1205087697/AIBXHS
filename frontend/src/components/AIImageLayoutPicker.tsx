@@ -104,7 +104,6 @@ const AIImageLayoutPicker: React.FC<Props> = ({
   const [mine, setMine] = useState<AIImageLayout[]>([])
   const [favorites, setFavorites] = useState<AIImageLayout[]>([])
   const [apiLimit, setApiLimit] = useState(limit)
-  const [counts, setCounts] = useState<{ official?: number; structural?: number; mine?: number }>({})
   const [selected, setSelected] = useState<string[]>(value)
   const [uploading, setUploading] = useState(false)
   const [hoverKey, setHoverKey] = useState('')
@@ -169,7 +168,6 @@ const AIImageLayoutPicker: React.FC<Props> = ({
       setMine(data.mine || [])
       setFavorites(data.favorites || [])
       setApiLimit(data.limit || limit)
-      setCounts((data as any).counts || {})
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '读取版式库失败')
     } finally {

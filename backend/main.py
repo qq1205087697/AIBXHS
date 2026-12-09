@@ -62,10 +62,12 @@ logger = logging.getLogger(__name__)
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, image_workbench, ai_studio
+from routers import ai_image_provider_config
+from routers import ai_studio_settings
 from config import get_settings
 
 settings = get_settings()
@@ -138,6 +140,16 @@ app.include_router(media_requests.router)
 app.include_router(media_check.router)
 app.include_router(scheduler_settings.router)
 app.include_router(base_table.router)
+# 图片工作台（独立子应用）的两条代理路由，路径自带前缀，不加 /api
+app.include_router(image_workbench.router)
+app.include_router(ai_studio.router)
+# 代理端点单独挂载：Authorization 被上游占位 Key 占用，身份走 X-ERP-Token，
+# 权限校验在函数内手动执行（见 routers/ai_studio.py 的 _require_workbench_permission）
+app.include_router(ai_studio.proxy_router)
+# 企业统一 AI 配置中心（P0）：管理员独占读写，普通用户只能读 entry/capabilities
+app.include_router(ai_image_provider_config.router)
+# 图片工作台「设置」服务端持久化（租户级、版本化）
+app.include_router(ai_studio_settings.router)
 
 app.include_router(ads.router, prefix="/api")
 app.include_router(ad_rules.router, prefix="/api")
@@ -160,6 +172,22 @@ async def health_check():
         "message": "宝鑫华盛AI助手服务运行正常",
         "version": "1.0.0"
     }
+
+
+@app.get("/api/system/frontend-version")
+async def frontend_version():
+    """前端版本指纹（index.html 的 mtime+size）。
+
+    前端 VersionWatchdog 每 60s 轮询；发布新构建后指纹变化 → 页面自动刷新，
+    避免长驻 SPA 一直跑旧 bundle（2026-12-07 等级列不更新的真实原因）。
+    """
+    idx = os.path.join(static_dir, "index.html")
+    try:
+        st = os.stat(idx)
+        ver = f"{st.st_mtime_ns:x}-{st.st_size:x}"
+    except OSError:
+        ver = "0"
+    return {"version": ver}
 
 @app.get("/api/test-push-notifications")
 async def test_push_notifications():
@@ -307,7 +335,10 @@ async def serve_static_middleware(request: Request, call_next):
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），
     # Swagger UI 解析失败并报 “does not specify a valid version field”。
-    if path.startswith(("/api/", "/docs", "/redoc", "/openapi.json")):
+    # 图片工作台：/image-workbench 已改为 ERP 内的真实路由（iframe 内嵌子应用），
+    # 不能重定向，否则会把 ERP 页面顶掉。真正的子应用入口是 /image-workbench/index.html，
+    # 该文件存在，会被下面的静态分支直接直出。
+    if path.startswith(("/api/", "/image-proxy/", "/api-proxy/", "/docs", "/redoc", "/openapi.json")):
         return await call_next(request)
     
     file_path = os.path.join(static_dir, path.lstrip("/"))

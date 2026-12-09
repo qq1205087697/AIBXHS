@@ -1645,6 +1645,7 @@ async def upload_media_request(
             confirm_language_unknown=bool(body and body.confirm_language_unknown),
             video_language=(plan.get("language") or None),
             video_type=(row.video_type or plan.get("video_type") or None),
+            request_id=request_id,
         )
         precheck_sku_video_upload(sku_body, db, current_user.tenant_id)
         message = "已提交上传任务，正在写入平台通道（Amazon 飞书视频表 / Ozon）"

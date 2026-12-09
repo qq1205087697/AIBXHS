@@ -8,6 +8,17 @@
     POST /prompt            提交任务（JSON 里是工作流）
     GET  /history/{任务ID}   查状态（完成后 GET /view 下载图片）
 """
+# ⚠️ 退役中（2026-12-09）：AI生图页面（A+套图 / 主副图）已由「图片工作台」替代，前端入口与路由已下线。
+# 本文件暂不删除，因为仍有跨模块调用（改调用方之前禁止整文件删除/注释）：
+#   - routers/media_requests.py:192,1209  媒体任务中心「图片类需求」→ submit_image_task（后续改走图片工作台）
+#   - routers/media_requests.py:652       媒体任务中心 A+ 版式库 → ai_image_layout_service（后续取消）
+# 已确认**无** AI视频 依赖：_card_to_text 的唯一引用点是 routers/ai_creation.py 的
+#   POST /analyze-product（旧方案），而该端点只被已下线的 AI生图页面调用（AIImageStudio.tsx:813）。
+#   即 _card_to_text 目前无活跃调用方，可随页面一起退役。
+# 归零条件：① 媒体任务中心图片类需求改走工作台 ② 媒体任务中心 A+ 版式库取消
+# 删除顺序：先把公共层 _build_workflow / _api / _resolve_aplus_workflow / APLUS_SPECS /
+#           _order_images_by_clarity / _ensure_models_loaded 抽成独立模块（asset_compose_service、
+#           aplus_gpt_design 仍在用），再删业务层（队列 / 提交 / 轮询 / resume_pending_tasks）。
 import io
 import json
 import logging

@@ -280,16 +280,18 @@ def init_db():
 
         print("数据库表结构创建成功")
 
-        # 权限种子自查：AI 生图接口全部依赖 ai_image:use（由 migrations/add_ai_image_permission.py 写入）。
-        # 这里只做只读检查 + 告警，不自动授权，避免动到既有权限矩阵。
+        # 权限种子自查：原「AI生图」权限（ai_image:use）已于 2026-12-09 退役，
+        # 页面由「图片工作台」替代（image_workbench:use / image_workbench:delete）。
+        # 这里不再检查 ai_image:use——它已被 soft delete，缺失是预期状态。
+        # 若需确认工作台权限是否就绪，可执行 backend/migrations/add_image_workbench_permission.py
         try:
             with engine.connect() as conn:
-                _has_perm = conn.execute(text(
-                    "SELECT COUNT(*) FROM permissions WHERE code = 'ai_image:use' AND deleted_at IS NULL"
+                _has_wb_perm = conn.execute(text(
+                    "SELECT COUNT(*) FROM permissions WHERE code = 'image_workbench:use' AND deleted_at IS NULL"
                 )).scalar()
-            if not _has_perm:
-                print("⚠ 未找到权限 ai_image:use，AI 生图页面会返回 403；"
-                      "请在目标库执行 backend/migrations/add_ai_image_permission.py")
+            if not _has_wb_perm:
+                print("⚠ 未找到权限 image_workbench:use，图片工作台会返回 403；"
+                      "请在目标库执行 backend/migrations/add_image_workbench_permission.py")
         except Exception as _perm_err:
             print(f"权限种子自查跳过（权限表可能尚未创建）: {_perm_err}")
         

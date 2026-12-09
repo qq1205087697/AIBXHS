@@ -13,6 +13,7 @@ from models.conversation import ConversationHistory
 from models.product_sales import ProductSales
 from models.product_selection_favorite import ProductSelectionFavorite
 from models.product_grade import ProductSalesGrade
+from models.grade_pool_row import GradePoolRow
 from models.product_aging_inventory import ProductAgingInventory
 from models.product_buybox import ProductBuybox
 from models.product_shipment_notice import ProductShipmentNotice
@@ -23,6 +24,14 @@ from models.ad_product_info import AdProductInfo
 from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
 from models.currency_rate import CurrencyRate
 from models.platform_sync_log import PlatformSyncLog
+
+# 图片工作台（独立于 ai_image_tasks 的持久化表）
+from models.ai_studio import (
+    AIStudioProject,
+    AIStudioTask,
+    AIStudioAsset,
+    AIStudioTaskAsset,
+)
 
 __all__ = [
     "User",
@@ -59,4 +68,8 @@ __all__ = [
     "GroupUserPermission",
     "CurrencyRate",
     "PlatformSyncLog",
+    "AIStudioProject",
+    "AIStudioTask",
+    "AIStudioAsset",
+    "AIStudioTaskAsset",
 ]

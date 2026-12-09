@@ -2718,7 +2718,8 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               编辑
                             </Button>
                           </Tooltip>
-                          {hasPermission('media:delete_image') && (
+                          {/* media:delete_image 已随 AI生图 退役（2026-12-09），删除能力由 image_workbench:delete 承担 */}
+                          {hasPermission('image_workbench:delete') && (
                             <Popconfirm
                               title="确定删除该记录？"
                               onConfirm={() => handleDelete(task.id)}

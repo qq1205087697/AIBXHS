@@ -61,8 +61,8 @@ import {
   Zap,
   Clock,
   Layers,
+  LayoutGrid,
   Trophy,
-  ClipboardCheck,
   ChevronDown,
   X,
   Send,
@@ -76,6 +76,7 @@ import ErrorBoundary from "../ErrorBoundary";
 import KeepAliveHost from "../KeepAliveHost";
 import { notificationsApi } from "../../api";
 import dayjs from "dayjs";
+import { AI_IMAGE_STUDIO_ENABLED } from "../../config/featureFlags";
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
@@ -171,13 +172,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   // 面包屑页签：访问过的页面依次生成页签，刷新后从会话缓存恢复
   const [pageTabs, setPageTabs] = useState<PageTab[]>(loadStoredTabs);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const isAdmin = user?.role === "admin";
-
-  // 从通知列表计算未读数量
-  const calculateUnreadCount = (notifList: Notification[]) => {
-    return notifList.filter((n) => !n.is_read).length;
-  };
 
   useEffect(() => {
     if (user) {
@@ -283,9 +277,14 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     "/stores",
     "/scheduled-tasks",
   ];
-  // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级
-  const imagePaths = ["/ai-image", "/ai-image-aplus", "/ai-image-main"];
-  const mediaPaths = ["/ai-creation", "/upscale-center", "/media-check", "/video-upload", ...imagePaths];
+  // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级。
+  // 2026-12-09：AI生图已由「图片工作台」替代，入口下线；开关回滚后这里自动恢复。
+  const imagePaths = AI_IMAGE_STUDIO_ENABLED
+    ? ["/ai-image", "/ai-image-aplus", "/ai-image-main"]
+    : [];
+  // 图片工作台虽是 iframe 子应用，但挂在「媒体创作中心」分组下，
+  // 必须计入 mediaPaths，否则点击它时 onOpenChange 会把该分组收起来。
+  const mediaPaths = ["/ai-creation", "/upscale-center", "/media-check", "/video-upload", "/image-workbench", ...imagePaths];
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
@@ -390,7 +389,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
-    ...(hasPermission('ai_video:use') || hasPermission('ai_image:use') || hasPermission('upscale:view')
+    ...(hasPermission('ai_video:use') || hasPermission('image_workbench:use') || hasPermission('upscale:view')
       ? [{
           key: 'media-creation',
           icon: <Sparkles size={20} />,
@@ -406,7 +405,8 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               : []),
             // AI生图有独立权限码：只给美工开生图、不给视频时也要能进。
             // 结构：媒体创作中心 > AI生图（分组，无路由）> A+套图 / 主副图（共用 ai_image:use）
-            ...(hasPermission('ai_image:use')
+            // 2026-12-09 起整块由 AI_IMAGE_STUDIO_ENABLED 控制，默认下线（页面已由图片工作台替代）
+            ...(AI_IMAGE_STUDIO_ENABLED && hasPermission('ai_image:use')
               ? [{
                   key: 'ai-image-group',
                   icon: <ImageIcon size={18} />,
@@ -425,7 +425,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   ],
                 }]
               : []),
-            ...(hasPermission('upscale:view')
+            // 图片工作台：独立子应用（amazon-image-studio），与 AI生图 分组并列，
+            // 在本页以路由 /image-workbench 展开（iframe 内嵌），与 AI 生图模块零耦合。
+            // 2026-12-09 起使用独立权限码 image_workbench:use（由 ai_image:use 迁移继承而来）。
+            ...(hasPermission('image_workbench:use')
+              ? [{
+                  key: '/image-workbench',
+                  icon: <LayoutGrid size={18} />,
+                  label: '图片工作台',
+                }]
+              : []),
+            ...(hasPermission('ai_video:use') || hasPermission('upscale:use')
               ? [{
                   key: '/upscale-center',
                   icon: <Film size={18} />,
@@ -676,6 +686,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       '/ai-creation': 'AI视频',
       '/ai-image-aplus': 'A+套图',
       '/ai-image-main': '主副图',
+      '/image-workbench': '图片工作台',
       '/ai-image': 'AI生图',
       '/upscale-center': '高清处理',
       '/video-binding-review': '媒体绑定审核',

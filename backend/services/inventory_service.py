@@ -1,4 +1,5 @@
 import math
+import re
 import pandas as pd
 import numpy as np
 from datetime import date, datetime, timedelta
@@ -126,7 +127,8 @@ COUNTRY_SITE_MAP = {
 
 def build_visible_snapshots(db: Session, tenant_id: int, latest, *, keyword=None,
                             holiday_filter=None, account=None, country=None,
-                            user_stores=None, missing_ids=None):
+                            user_stores=None, missing_ids=None,
+                            include_shared_children=False):
     """统一的「可见快照 id」限定（不含 KEEP 语义 —— 那个要引用决策表，见 build_keep_cond）。
 
     覆盖：租户 + 快照日 + 未软删、共享库存/孤儿规则、用户店铺隔离、关键词、
@@ -138,13 +140,22 @@ def build_visible_snapshots(db: Session, tenant_id: int, latest, *, keyword=None
       []    → 无任何未收录行，返回 None（与「用户无可见店铺」同语义）
       非空  → 仅这些快照 id 可见
 
+    include_shared_children（等级池专用，2026-12-07 口径）：
+      False（默认）→ 共享子行仅在无父汇总行（孤儿）时可见（库存列表口径）
+      True         → 共享子行全部可见（等级池只展示子产品行）
+
     返回 Query 或 ``None``（None = 无可见行）。
     """
-    q = db.query(InventorySnapshot.id).filter(
+    base = [
         InventorySnapshot.tenant_id == tenant_id,
         InventorySnapshot.snapshot_date == latest,
         InventorySnapshot.deleted_at.is_(None),
-        or_(
+    ]
+    if include_shared_children:
+        # 等级池口径：共享子行全部可见（父行由调用方按业务规则排除）
+        q = db.query(InventorySnapshot.id).filter(*base)
+    else:
+        q = db.query(InventorySnapshot.id).filter(*base, or_(
             InventorySnapshot.summary_flag != "共享库存",
             InventorySnapshot.summary_flag.is_(None),
             # 孤儿子行：summary_flag='共享库存' 但该 ASIN 在最新日期没有 summary_flag='是' 的父汇总行
@@ -158,8 +169,7 @@ def build_visible_snapshots(db: Session, tenant_id: int, latest, *, keyword=None
                     )
                 ),
             ),
-        ),
-    )
+        ))
 
     # 用户数据隔离
     if user_stores is not None:
@@ -354,6 +364,10 @@ FIELD_MAPPING = {
     "可售天数(FBA)": "days_supply_fba",
     "可售天数(FBA + 在途)": "days_supply_fba_inbound",
     "断货时间": "stockout_date",
+    # Listing 时间（2026-12-07 新增）：
+    #   原始列进库后由 _parse_listing_* 归一化（去时区、多值取最早、原文存 raw）
+    "Listing创建时间": "listing_created_at",
+    "首单时间": "listing_first_order_at",
     # "日均销量": "daily_sales",  # 由公式计算，不直接导入
     "销量预测": "sales_forecast",
     "FBA库存": "fba_stock",
@@ -495,6 +509,57 @@ def _calculate_daily_sales(df: pd.DataFrame, db=None) -> np.ndarray:
     return result
 
 
+# ===== Listing 时间解析（2026-12-07 新增）=====
+# 来源列值形如：
+#   子行  "2026-03-06 22:25:17 -08:00" / "2026-04-30"
+#   父行  "2026-01-29 02:31:35 -08:00、2026-03-06 22:25:17 -08:00、2026-03-06 22:02:32 -06:00"
+# 口径（用户 2026-12-07 拍板）：保留站点本地时间、丢弃时区后缀；父行多值取最早。
+_TZ_SUFFIX_RE = re.compile(r"\s*(?:[+-]\d{2}:?\d{2}|Z)$")
+
+
+def _split_multi(raw) -> list:
+    if raw is None:
+        return []
+    s = str(raw).strip()
+    if not s or s.lower() in ("nan", "nat"):
+        return []
+    return [p.strip() for p in s.split("、") if p.strip()]
+
+
+def parse_listing_datetime(raw):
+    """'2026-03-06 22:25:17 -08:00' → datetime(2026,3,6,22,25,17)；多值取最早。"""
+    best = None
+    for part in _split_multi(raw):
+        p = _TZ_SUFFIX_RE.sub("", part).strip().replace("/", "-")
+        dt = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(p, fmt)
+                break
+            except ValueError:
+                continue
+        if dt and (best is None or dt < best):
+            best = dt
+    return best
+
+
+def parse_listing_date(raw):
+    """'2026-04-30' → date(2026,4,30)；带时间/时区也兼容；多值取最早。"""
+    best = None
+    for part in _split_multi(raw):
+        p = _TZ_SUFFIX_RE.sub("", part).strip().replace("/", "-")
+        d = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                d = datetime.strptime(p, fmt).date()
+                break
+            except ValueError:
+                continue
+        if d and (best is None or d < best):
+            best = d
+    return best
+
+
 def _parse_inbound_details_fast(raw_text: str) -> list:
     """快速解析在途详情"""
     if not raw_text or pd.isna(raw_text) or not str(raw_text).strip():
@@ -608,6 +673,17 @@ def import_inventory_data(db: Session, file_path: str = None, file_content: byte
 
     df["snapshot_date"] = today
     df["tenant_id"] = 1
+
+    # Listing 时间归一化（2026-12-07）：原文留 *_raw（父行多值串，前端下拉展开用），
+    # 主字段去时区 + 多值取最早
+    if "listing_created_at" in df.columns:
+        raw = df["listing_created_at"].astype(str).str.strip()
+        df["listing_created_raw"] = raw.where(~raw.str.lower().isin(["", "nan", "nat"]), None)
+        df["listing_created_at"] = raw.apply(parse_listing_datetime)
+    if "listing_first_order_at" in df.columns:
+        raw = df["listing_first_order_at"].astype(str).str.strip()
+        df["listing_first_raw"] = raw.where(~raw.str.lower().isin(["", "nan", "nat"]), None)
+        df["listing_first_order_at"] = raw.apply(parse_listing_date)
     _log("数据清洗完成")
 
     # ========== 步骤2: 建立旧数据索引（按产品取最新的一条） ==========
@@ -641,6 +717,10 @@ def import_inventory_data(db: Session, file_path: str = None, file_content: byte
     # ========== 步骤3: UPSERT 快照 ==========
     _log(f"开始 UPSERT inventory_snapshots ({total_rows} 条)...")
     available_columns = [col for col in FIELD_MAPPING.values() if col in df.columns] + ["snapshot_date", "tenant_id"]
+    # Listing 原始串列不在 FIELD_MAPPING（同源列复用），单独补进落库列
+    for _extra in ("listing_created_raw", "listing_first_raw"):
+        if _extra in df.columns:
+            available_columns.append(_extra)
     df_to_insert = df[available_columns].copy()
     df_to_insert["stock_up_duration"] = LEAD_TIME
 
@@ -1742,6 +1822,13 @@ def search_inventory(db: Session, tenant_id: int, keyword: str = None, risk_leve
             "daily_avg_7d": round(snap.daily_avg_7d, 2) if snap.daily_avg_7d else None,
             "daily_avg_14d": round(snap.daily_avg_14d, 2) if snap.daily_avg_14d else None,
             "stockout_date": dec.stockout_date_calc if dec else (snap.stockout_date.isoformat() if snap.stockout_date else "-"),
+            # Listing 时间（2026-12-07）：父行=多值最早，*_raw 供前端下拉展开全部
+            "listing_created_at": snap.listing_created_at.strftime("%Y-%m-%d %H:%M:%S")
+            if snap.listing_created_at else None,
+            "listing_first_order_at": snap.listing_first_order_at.isoformat()
+            if snap.listing_first_order_at else None,
+            "listing_created_raw": snap.listing_created_raw,
+            "listing_first_raw": snap.listing_first_raw,
             "age_12_plus": snap.age_12_plus,
             "risk_level": risk_map_r.get(dec.risk_level, "green") if dec else "green",
             "summary_flag": snap.summary_flag,
@@ -2070,8 +2157,8 @@ def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account:
         db, tenant_id, [c.product_name for c in children])
     for c in children:
         _status, _force = _child_verdict(c)
-        if _status != "KEEP":
-            continue  # K3：仅展示参与补货的子行（与主列表过滤率同口径）
+        # 2026-12-07 用户拍板：展开父行时子行全部显示（此前仅 KEEP 子行，
+        # 负毛利等子行被隐藏）；filter_status 保留随行返回供前端标注。
         out.append({
             "id": c.id,
             "asin": c.asin,
@@ -2096,6 +2183,12 @@ def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account:
             "sales_14d": c.sales_14d,
             "days_of_supply": c.days_supply_total,
             "stockout_date": c.stockout_date.isoformat() if c.stockout_date else None,
+            "listing_created_at": c.listing_created_at.strftime("%Y-%m-%d %H:%M:%S")
+            if c.listing_created_at else None,
+            "listing_first_order_at": c.listing_first_order_at.isoformat()
+            if c.listing_first_order_at else None,
+            "listing_created_raw": c.listing_created_raw,
+            "listing_first_raw": c.listing_first_raw,
             "risk_level": None,
             "summary_flag": c.summary_flag,
             "suggest_qty": None,
@@ -2173,6 +2266,8 @@ def export_inventory_to_excel(items: list, fields: list = None):
         "daily_avg_14d": "14日日均销量",
         "days_of_supply": "可售天数",
         "stockout_date": "断货时间",
+        "listing_created_at": "Listing创建时间",
+        "listing_first_order_at": "Listing首单时间",
         "risk_level": "风险等级",
         "suggest_qty": "建议补货数量",
         "replenishment_reason": "补货原因",
