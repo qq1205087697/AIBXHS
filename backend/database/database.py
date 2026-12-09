@@ -168,6 +168,10 @@ def init_db():
         from models.ai_image_layout import AIImageLayout
         from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
+        from models.admin_robot_item import AdminRobotItem
+        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
+        from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
+        from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
         from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
@@ -185,10 +189,39 @@ def init_db():
                 _seed_db.close()
         except Exception as _seed_err:  # noqa: BLE001
             print(f"低分产品统计演示数据播种跳过: {_seed_err}")
-        
+
         # 检查并添加缺失的字段（幂等：已存在则跳过，不再伪造「失败」日志）
         with engine.connect() as conn:
+            # OA面试记录表新增候选人关联字段（2026-10-24 面试按人员生成）
             _ensure_columns(conn, [
+                ("oa_interviews", "candidate_id",
+                 "ALTER TABLE oa_interviews ADD COLUMN candidate_id INT NULL COMMENT '关联候选人ID（oa_recruit_candidates.id）'"),
+            ])
+            # OA入职表新增入职资料字段（2026-10-26）
+            onboarding_columns = [
+                ("id_card_url", "TEXT NULL COMMENT '身份证附件URL'"),
+                ("medical_report_url", "TEXT NULL COMMENT '体检报告附件URL'"),
+                ("diploma_url", "TEXT NULL COMMENT '毕业证附件URL'"),
+                ("resignation_cert_url", "TEXT NULL COMMENT '上家公司离职证明附件URL'"),
+                ("bank_card_no", "VARCHAR(50) NULL COMMENT '银行卡卡号'"),
+                ("bank_name", "VARCHAR(100) NULL COMMENT '开户行'"),
+                ("social_security", "VARCHAR(100) NULL COMMENT '社保'"),
+                ("housing_fund", "VARCHAR(100) NULL COMMENT '公积金'"),
+                ("contract_url", "TEXT NULL COMMENT '签署合同附件URL'"),
+                ("contract_status", "VARCHAR(20) NULL DEFAULT '未签署' COMMENT '合同签署状态'"),
+                ("hire_date", "DATE NULL COMMENT '入职时间'"),
+                ("address", "VARCHAR(255) NULL COMMENT '住址'"),
+                ("phone", "VARCHAR(30) NULL COMMENT '电话'"),
+            ]
+            for col_name, col_def in onboarding_columns:
+                try:
+                    conn.execute(text(f"ALTER TABLE oa_onboardings ADD COLUMN {col_name} {col_def}"))
+                except Exception as e:
+                    print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
+            _ensure_columns(conn, [
+                # OA请假表附件列（事假通知部门主管截图、主管代请凭证）
+                ("oa_leave_requests", "attachments",
+                 "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),
                 ("product_sales", "deleted_at",
                  "ALTER TABLE product_sales ADD COLUMN deleted_at DATETIME NULL"),
                 # 差评分析表新增部门板块分类字段
@@ -280,10 +313,78 @@ def init_db():
 
         print("数据库表结构创建成功")
 
+        # 通知机器人表新增 QQ 官方机器人字段
+        with engine.connect() as conn:
+            try:
+                conn.execute(text("ALTER TABLE notify_bots ADD COLUMN app_id VARCHAR(64) NULL COMMENT 'QQ官方机器人AppID'"))
+            except Exception:
+                pass  # 列已存在则忽略
+            try:
+                conn.execute(text("ALTER TABLE notify_bots ADD COLUMN extra JSON NULL COMMENT '扩展信息(QQ官方机器人msg缓存等)'"))
+            except Exception:
+                pass
+            conn.commit()
+
+        # 通知模板新增各群独立内容字段
+        with engine.connect() as conn:
+            try:
+                conn.execute(text("ALTER TABLE notify_templates ADD COLUMN overrides JSON NULL COMMENT '各群独立内容 {bot_id:{enabled,content}}'"))
+                conn.commit()
+            except Exception:
+                pass
+
+        # 休假通知日期节点：大小周自动生成 + 发送日/确认流程字段（2026-12）
+        with engine.connect() as conn:
+            for ddl in [
+                "ALTER TABLE notify_nodes ADD COLUMN source VARCHAR(10) NULL COMMENT '来源：manual 手动 / auto 大小周自动生成'",
+                "ALTER TABLE notify_nodes ADD COLUMN week_type VARCHAR(10) NULL COMMENT '大小周类型：single 单休（周日）/ double 双休（周六日）'",
+                "ALTER TABLE notify_nodes ADD COLUMN send_time VARCHAR(5) NULL DEFAULT '18:00' COMMENT '发送时间点 HH:MM'",
+                "ALTER TABLE notify_nodes ADD COLUMN send_day VARCHAR(10) NULL COMMENT '实际发送日期（空则默认开始日期前一天）'",
+                "ALTER TABLE notify_nodes ADD COLUMN need_confirm TINYINT NULL DEFAULT 0 COMMENT '时段被修改后需管理员确认才发送'",
+                "ALTER TABLE notify_nodes ADD COLUMN confirmed TINYINT NULL DEFAULT 0 COMMENT '管理员已确认'",
+            ]:
+                try:
+                    conn.execute(text(ddl))
+                except Exception:
+                    pass  # 列已存在则忽略
+            # 结构性防重复：先清理历史重复（同租户同名同开始日期保留 id 最小），再加唯一索引
+            try:
+                conn.execute(text(
+                    "DELETE n1 FROM notify_nodes n1 JOIN notify_nodes n2 "
+                    "ON n1.tenant_id = n2.tenant_id AND n1.name = n2.name AND n1.start_date = n2.start_date "
+                    "AND n1.id > n2.id"
+                ))
+                conn.execute(text(
+                    "ALTER TABLE notify_nodes ADD UNIQUE KEY uk_notify_node (tenant_id, name, start_date)"
+                ))
+            except Exception:
+                pass  # 索引已存在则忽略
+            conn.commit()
+
+        # 汇报表新增飞书汇报风格字段
+        with engine.connect() as conn:
+            for ddl in [
+                "ALTER TABLE perf_month_reports ADD COLUMN rtype VARCHAR(10) NULL DEFAULT '月报' COMMENT '类型：日报/周报/月报'",
+                "ALTER TABLE perf_month_reports ADD COLUMN title VARCHAR(200) NULL COMMENT '汇报标题'",
+                "ALTER TABLE perf_month_reports ADD COLUMN sections JSON NULL COMMENT '结构化章节'",
+                "ALTER TABLE perf_month_reports ADD COLUMN status VARCHAR(10) NULL DEFAULT '已提交' COMMENT '状态：草稿/已提交'",
+                "ALTER TABLE perf_report_types ADD COLUMN sections JSON NULL COMMENT '填写章节模板'",
+                "ALTER TABLE perf_report_types ADD COLUMN allow_attachment TINYINT NULL DEFAULT 0 COMMENT '是否启用附件栏'",
+                "ALTER TABLE perf_report_types ADD COLUMN rich_text TINYINT NULL DEFAULT 0 COMMENT '章节使用富文本编辑'",
+                "ALTER TABLE perf_report_types ADD COLUMN due_day INT NULL COMMENT '每月提交截止日'",
+                "ALTER TABLE perf_month_reports ADD COLUMN attachments JSON NULL COMMENT '附件列表'",
+                "ALTER TABLE perf_month_reports ADD COLUMN comments JSON NULL COMMENT '评论列表'",
+            ]:
+                try:
+                    conn.execute(text(ddl))
+                except Exception:
+                    pass
+            conn.commit()
+
         # 权限种子自查：原「AI生图」权限（ai_image:use）已于 2026-12-09 退役，
         # 页面由「图片工作台」替代（image_workbench:use / image_workbench:delete）。
         # 这里不再检查 ai_image:use——它已被 soft delete，缺失是预期状态。
-        # 若需确认工作台权限是否就绪，可执行 backend/migrations/add_image_workbench_permission.py
+        # 只读检查工作台权限，不自动授权，避免动到既有权限矩阵。
         try:
             with engine.connect() as conn:
                 _has_wb_perm = conn.execute(text(

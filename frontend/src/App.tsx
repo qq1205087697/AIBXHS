@@ -32,6 +32,8 @@ import PermissionManagement from "./pages/PermissionManagement";
 import AllocateShipmentTest from "./pages/Inventory/AllocateShipmentTest";
 import ProductSelection from "./pages/ProductSelection";
 import ProductDevelopmentBot from "./pages/ProductDevelopmentBot";
+import AdminRobot from "./pages/AdminRobot";
+import OASystem from "./pages/OASystem";
 import ProductDevelopmentCreate from "./pages/ProductDevelopmentCreate";
 import AICreationCenter from './pages/AICreationCenter';
 import UpscaleCenter from './pages/UpscaleCenter';
@@ -356,6 +358,24 @@ function AppRoutes() {
             <MainLayout>
               <ProductDevelopmentCreate />
             </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/admin-robot"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <AdminRobot />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/oa"
+        element={
+          <ProtectedRoute>
+            <OASystem />
           </ProtectedRoute>
         }
       />

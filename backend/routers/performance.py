@@ -1,0 +1,453 @@
+from typing import Optional, List
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel as PyBaseModel
+from sqlalchemy.orm import Session
+from sqlalchemy import text
+
+from database.database import get_db, SessionLocal
+from dependencies import get_current_user, get_current_admin_user
+from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
+from models.notify_bot import NotifyNode
+from models.user import User
+
+router = APIRouter(prefix="/performance", tags=["performance"])
+
+CATS = ("考勤绩效", "业绩绩效")
+
+
+class ScoreIn(PyBaseModel):
+    user_id: int
+    month: str
+    category: str
+    score: Optional[float] = None
+    items: Optional[list] = None
+    remark: Optional[str] = None
+
+
+class ReportIn(PyBaseModel):
+    month: str
+    rtype: str = "月报"
+    title: Optional[str] = None
+    content: str = ""
+    sections: Optional[list] = None
+    status: str = "已提交"
+    user_id: Optional[int] = None
+    attachments: Optional[list] = None
+
+
+def _u(user: User):
+    return {"id": user.id, "username": user.username or "", "nickname": user.nickname or user.username or ""}
+
+
+DEFAULT_TYPE_SECTIONS = {
+    "月报": ["本月业绩情况", "本月工作大纲", "本月遇到的工作问题", "下个月工作规划", "下个月的目标", "其他"],
+    "年报": ["本年度业绩情况", "本年度工作总结", "本年度遇到的问题与改进", "明年工作规划", "明年的目标", "其他"],
+    "自由汇报": ["汇报内容", "其他"],
+}
+
+
+@router.get("/report-types")
+def list_report_types(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    types = db.query(PerfReportType).filter(PerfReportType.deleted_at.is_(None)).order_by(PerfReportType.sort, PerfReportType.id).all()
+    if not types:
+        defaults = [("月报", 0), ("年报", 1), ("自由汇报", 2)]
+        for name, i in defaults:
+            db.add(PerfReportType(name=name, sort=i, enabled=1,
+                                  sections=[{"name": n} for n in DEFAULT_TYPE_SECTIONS[name]],
+                                  allow_attachment=1))
+        db.commit()
+        types = db.query(PerfReportType).filter(PerfReportType.deleted_at.is_(None)).order_by(PerfReportType.sort, PerfReportType.id).all()
+    data = []
+    for t in types:
+        sections = t.sections or [{"name": n} for n in DEFAULT_TYPE_SECTIONS.get(t.name, ["汇报内容", "其他"])]
+        data.append({"id": t.id, "name": t.name, "sort": t.sort, "enabled": t.enabled,
+                     "sections": sections, "allow_attachment": bool(t.allow_attachment),
+                     "rich_text": bool(getattr(t, "rich_text", 0)),
+                     "due_day": t.due_day})
+    return {"success": True, "data": data}
+
+
+class ReportTypeIn(PyBaseModel):
+    name: str
+    sort: int = 0
+    sections: Optional[list] = None
+    allow_attachment: bool = True
+    rich_text: bool = False
+    due_day: Optional[int] = None
+
+
+@router.post("/report-types")
+def add_report_type(payload: ReportTypeIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    exists = db.query(PerfReportType).filter(PerfReportType.name == payload.name, PerfReportType.deleted_at.is_(None)).first()
+    if exists:
+        raise HTTPException(400, "该汇报种类已存在")
+    rec = PerfReportType(name=payload.name.strip(), sort=payload.sort, enabled=1,
+                         sections=payload.sections or [{"name": n} for n in ["汇报内容", "其他"]],
+                         allow_attachment=1 if payload.allow_attachment else 0,
+                         rich_text=1 if payload.rich_text else 0,
+                         due_day=payload.due_day)
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return {"success": True, "data": {"id": rec.id, "name": rec.name}}
+
+
+class ReportTypeUpdateIn(PyBaseModel):
+    name: Optional[str] = None
+    sections: Optional[list] = None
+    allow_attachment: Optional[bool] = None
+    rich_text: Optional[bool] = None
+    due_day: Optional[int] = None
+
+
+@router.put("/report-types/{tid}")
+def update_report_type(tid: int, payload: ReportTypeUpdateIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    rec = db.query(PerfReportType).filter(PerfReportType.id == tid, PerfReportType.deleted_at.is_(None)).first()
+    if not rec:
+        raise HTTPException(404, "种类不存在")
+    if payload.name and payload.name.strip():
+        rec.name = payload.name.strip()
+    if payload.sections is not None:
+        rec.sections = [{"name": s.get("name", "").strip()} for s in payload.sections if s.get("name", "").strip()]
+    if payload.allow_attachment is not None:
+        rec.allow_attachment = 1 if payload.allow_attachment else 0
+    if payload.rich_text is not None:
+        rec.rich_text = 1 if payload.rich_text else 0
+    if payload.due_day is not None:
+        rec.due_day = max(1, min(31, int(payload.due_day)))
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/report-types/{tid}")
+def delete_report_type(tid: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    rec = db.query(PerfReportType).filter(PerfReportType.id == tid, PerfReportType.deleted_at.is_(None)).first()
+    if not rec:
+        raise HTTPException(404, "种类不存在")
+    rec.deleted_at = __import__("datetime").datetime.now()
+    db.commit()
+    return {"success": True}
+
+
+@router.get("/members")
+def list_members(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    users = db.query(User).filter(User.deleted_at.is_(None), User.status == "active").all()
+    return {"success": True, "data": [_u(x) for x in users]}
+
+
+@router.get("/export")
+def export_performance(month: str, category: str = "考勤绩效", db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    """导出当月某类绩效明细为 Excel（考勤绩效附带考勤日历记录表）"""
+    import io
+    import urllib.parse
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from fastapi.responses import StreamingResponse
+
+    if category not in CATS:
+        raise HTTPException(400, "分类必须是 考勤绩效/业绩绩效")
+    scores = db.query(PerfScore).filter(
+        PerfScore.month == month, PerfScore.category == category, PerfScore.deleted_at.is_(None)).all()
+    users = {u.id: u for u in db.query(User).filter(User.deleted_at.is_(None)).all()}
+    dept_map = {}
+    try:
+        for r in db.execute(text(
+            "SELECT ud.user_id, GROUP_CONCAT(d.name SEPARATOR ', ') FROM user_departments ud "
+            "LEFT JOIN departments d ON ud.department_id = d.id AND d.deleted_at IS NULL "
+            "GROUP BY ud.user_id"
+        )).all():
+            dept_map[r[0]] = r[1] or ""
+    except Exception:
+        pass
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f"{category}明细"
+    header_fill = PatternFill("solid", fgColor="3370FF")
+    header_font = Font(bold=True, color="FFFFFF")
+    headers = ["姓名", "部门", "总分", "评分细项", "备注"]
+    ws.append(headers)
+    for c in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=c)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center")
+    for x in sorted(scores, key=lambda s: s.user_id):
+        u = users.get(x.user_id)
+        name = (u.nickname if u and u.nickname else x.username) or ""
+        dept = dept_map.get(x.user_id, "")
+        ws.append([name, dept, x.score, "；".join(f"{i.name}:{i.value}" for i in (x.items or [])), x.remark or ""])
+    for col, w in zip("ABCDE", [14, 18, 10, 46, 30]):
+        ws.column_dimensions[col].width = w
+
+    if category == "考勤绩效":
+        atts = db.query(PerfAttendance).filter(
+            PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None)).order_by(PerfAttendance.date).all()
+        ws2 = wb.create_sheet("考勤记录")
+        h2 = ["日期", "星期", "姓名", "部门", "状态", "备注"]
+        ws2.append(h2)
+        for c in range(1, len(h2) + 1):
+            cell = ws2.cell(row=1, column=c)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center")
+        _week = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+        for a in atts:
+            u = users.get(a.user_id)
+            name = (u.nickname if u and u.nickname else a.username) or ""
+            try:
+                import datetime as _dt
+                wk = _week[_dt.date.fromisoformat(a.date).weekday()]
+            except Exception:
+                wk = ""
+            ws2.append([a.date, wk, name, dept_map.get(a.user_id, ""), a.status, a.remark or ""])
+        for col, w in zip("ABCDEF", [14, 8, 14, 18, 10, 30]):
+            ws2.column_dimensions[col].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    fname = urllib.parse.quote(f"{month}_{category}_明细.xlsx")
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+    )
+
+
+@router.get("/my")
+def my_performance(month: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    scores = db.query(PerfScore).filter(
+        PerfScore.user_id == current_user.id, PerfScore.month == month,
+        PerfScore.deleted_at.is_(None)).order_by(PerfScore.category, PerfScore.id).all()
+    report = db.query(PerfMonthReport).filter(
+        PerfMonthReport.user_id == current_user.id, PerfMonthReport.month == month,
+        PerfMonthReport.deleted_at.is_(None)).order_by(PerfMonthReport.id.desc()).all()
+    return {"success": True, "data": {
+        "考勤绩效": [_s(x) for x in scores if x.category == "考勤绩效"],
+        "业绩绩效": [_s(x) for x in scores if x.category == "业绩绩效"],
+        "reports": [_r(x) for x in report],
+    }}
+
+
+def _s(x: PerfScore):
+    return {"id": x.id, "user_id": x.user_id, "username": x.username, "month": x.month,
+            "category": x.category, "score": x.score, "items": x.items or [], "remark": x.remark}
+
+
+class AttendanceIn(PyBaseModel):
+    user_id: int
+    date: str            # YYYY-MM-DD
+    status: str = "正常"  # 正常/异常；传"清除"则删除记录
+    remark: Optional[str] = None
+
+
+@router.get("/attendance")
+def get_attendance(month: str, user_id: Optional[int] = None, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """考勤记录 + 当月命中的放假日期节点（日历展示用）；查看前自动检测请假覆盖修正异常考勤"""
+    from routers.leave_extra import sync_leave_attendance
+    target_username = None
+    if user_id:
+        u = db.query(User).filter(User.id == user_id).first()
+        target_username = u.username if u else None
+    try:
+        sync_leave_attendance(db, username=target_username, month=month)
+    except Exception:
+        pass  # 自检失败不阻塞考勤查询
+    q = db.query(PerfAttendance).filter(
+        PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None))
+    if user_id:
+        q = q.filter(PerfAttendance.user_id == user_id)
+    recs = q.all()
+    month_start, month_end = f"{month}-01", f"{month}-31"
+    nodes = db.query(NotifyNode).filter(
+        NotifyNode.start_date <= month_end, NotifyNode.end_date >= month_start).all()
+    holidays = [{"name": n.name, "start_date": n.start_date, "end_date": n.end_date} for n in nodes]
+    return {"success": True, "data": {
+        "records": [{"date": r.date, "user_id": r.user_id, "status": r.status, "remark": r.remark} for r in recs],
+        "holidays": holidays,
+    }}
+
+
+@router.post("/attendance")
+def save_attendance(payload: AttendanceIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    from routers.leave_extra import sync_comp_on_attendance
+
+    u = db.query(User).filter(User.id == payload.user_id).first()
+    username = u.username if u else ""
+    if payload.status == "清除":
+        db.query(PerfAttendance).filter(
+            PerfAttendance.user_id == payload.user_id, PerfAttendance.date == payload.date,
+            PerfAttendance.deleted_at.is_(None)).delete()
+        # 清除考勤同时撤销该日调休
+        sync_comp_on_attendance(db, payload.user_id, username, payload.date, "清除")
+        db.commit()
+        return {"success": True, "message": "已清除该日考勤记录"}
+    if payload.status not in ("正常", "异常"):
+        raise HTTPException(400, "状态必须是 正常/异常/清除")
+    rec = db.query(PerfAttendance).filter(
+        PerfAttendance.user_id == payload.user_id, PerfAttendance.date == payload.date,
+        PerfAttendance.deleted_at.is_(None)).first()
+    if rec:
+        rec.status = payload.status
+        rec.remark = payload.remark
+    else:
+        rec = PerfAttendance(user_id=payload.user_id, date=payload.date, status=payload.status,
+                             remark=payload.remark, username=username)
+        db.add(rec)
+    db.commit()
+    # 调休联动：休息日/放假节点上班（正常）+1 天调休，否则撤销该日考勤产生的调休
+    sync_comp_on_attendance(db, payload.user_id, username, payload.date, payload.status)
+    db.commit()
+    return {"success": True, "message": f"已记录 {payload.date} 考勤：{payload.status}"}
+
+
+@router.get("/all")
+def all_performance(month: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    scores = db.query(PerfScore).filter(PerfScore.month == month, PerfScore.deleted_at.is_(None)).all()
+    reports = db.query(PerfMonthReport).filter(PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None)).all()
+    users = db.query(User).filter(User.deleted_at.is_(None), User.status == "active").all()
+    # 部门名映射（按部门分组展示用）
+    dept_map = {}
+    try:
+        for r in db.execute(text(
+            "SELECT ud.user_id, GROUP_CONCAT(d.name SEPARATOR ', ') FROM user_departments ud "
+            "LEFT JOIN departments d ON ud.department_id = d.id AND d.deleted_at IS NULL "
+            "GROUP BY ud.user_id"
+        )).all():
+            dept_map[r[0]] = r[1] or ""
+    except Exception:
+        pass
+    grouped = {}
+    for u in users:
+        grouped[u.id] = {"user_id": u.id, "username": u.username or "",
+                         "nickname": u.nickname or u.username or "",
+                         "department": dept_map.get(u.id, ""),
+                         "考勤绩效": [], "业绩绩效": [], "reports": []}
+    for x in scores:
+        g = grouped.setdefault(x.user_id, {"user_id": x.user_id, "username": x.username,
+                                           "nickname": x.username, "department": dept_map.get(x.user_id, ""),
+                                           "考勤绩效": [], "业绩绩效": [], "reports": []})
+        g.setdefault(x.category, []).append(_s(x))
+    for r in reports:
+        g = grouped.setdefault(r.user_id, {"user_id": r.user_id, "username": r.username,
+                                           "nickname": r.username, "department": dept_map.get(r.user_id, ""),
+                                           "考勤绩效": [], "业绩绩效": [], "reports": []})
+        g["reports"].append(_r(r))
+    return {"success": True, "data": list(grouped.values())}
+
+
+@router.post("/score")
+def upsert_score(payload: ScoreIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    if payload.category not in CATS:
+        raise HTTPException(400, "分类必须是 考勤绩效/业绩绩效")
+    user = db.query(User).filter(User.id == payload.user_id).first()
+    if not user:
+        raise HTTPException(404, "用户不存在")
+    rec = PerfScore(user_id=payload.user_id, username=user.username or "", month=payload.month,
+                    category=payload.category, score=payload.score, items=payload.items or [],
+                    remark=payload.remark)
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return {"success": True, "data": _s(rec)}
+
+
+@router.delete("/score/{sid}")
+def delete_score(sid: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    rec = db.query(PerfScore).filter(PerfScore.id == sid, PerfScore.deleted_at.is_(None)).first()
+    if not rec:
+        raise HTTPException(404, "记录不存在")
+    rec.deleted_at = __import__("datetime").datetime.now()
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/report")
+def upsert_report(payload: ReportIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    uid = payload.user_id or current_user.id
+    if uid != current_user.id and not _is_admin(db, current_user):
+        raise HTTPException(403, "仅可提交本人月报")
+    user = db.query(User).filter(User.id == uid).first()
+    rec = db.query(PerfMonthReport).filter(
+        PerfMonthReport.user_id == uid, PerfMonthReport.month == payload.month,
+        PerfMonthReport.rtype == payload.rtype, PerfMonthReport.status == "已提交",
+        PerfMonthReport.deleted_at.is_(None)).first()
+    if rec and payload.status == "已提交":
+        rec.content = payload.content
+        rec.title = payload.title or rec.title
+        rec.sections = payload.sections or rec.sections
+        rec.attachments = payload.attachments if payload.attachments is not None else rec.attachments
+    else:
+        rec = PerfMonthReport(user_id=uid, username=(user.username if user else current_user.username) or "",
+                              month=payload.month, rtype=payload.rtype, title=payload.title,
+                              content=payload.content, sections=payload.sections or [], status=payload.status,
+                              attachments=payload.attachments or [])
+        db.add(rec)
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/report/{rid}")
+def delete_report(rid: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rec = db.query(PerfMonthReport).filter(PerfMonthReport.id == rid, PerfMonthReport.deleted_at.is_(None)).first()
+    if not rec:
+        raise HTTPException(404, "汇报不存在")
+    if rec.user_id != current_user.id and not _is_admin(db, current_user):
+        raise HTTPException(403, "仅可删除本人汇报")
+    rec.deleted_at = __import__("datetime").datetime.now()
+    db.commit()
+    return {"success": True}
+
+
+def _is_admin(db: Session, user: User) -> bool:
+    if not user.role_id:
+        return False
+    from sqlalchemy import text
+    role = db.execute(text("SELECT code FROM roles WHERE id = :rid AND deleted_at IS NULL"),
+                      {"rid": user.role_id}).fetchone()
+    return bool(role and role[0] == "admin")
+
+
+@router.get("/reports")
+def list_reports(month: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if _is_admin(db, current_user):
+        recs = db.query(PerfMonthReport).filter(PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None)).all()
+    else:
+        recs = db.query(PerfMonthReport).filter(PerfMonthReport.user_id == current_user.id,
+                                                PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None)).all()
+    return {"success": True, "data": [_r(x) for x in recs]}
+
+
+def _r(x: PerfMonthReport):
+    return {"id": x.id, "user_id": x.user_id, "username": x.username, "month": x.month,
+            "rtype": x.rtype or "月报", "title": x.title, "content": x.content,
+            "sections": x.sections or [], "status": x.status or "已提交",
+            "attachments": x.attachments or [],
+            "comments": x.comments or [],
+            "created_at": x.created_at.strftime("%Y-%m-%d %H:%M") if x.created_at else ""}
+
+
+class CommentIn(PyBaseModel):
+    text: str
+
+
+@router.post("/report/{rid}/comment")
+def add_report_comment(rid: int, payload: CommentIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    """管理员对汇报发表评论"""
+    rec = db.query(PerfMonthReport).filter(PerfMonthReport.id == rid, PerfMonthReport.deleted_at.is_(None)).first()
+    if not rec:
+        raise HTTPException(404, "汇报不存在")
+    if not payload.text.strip():
+        raise HTTPException(400, "评论内容不能为空")
+    import datetime as _dt
+    comments = list(rec.comments or [])
+    comments.append({
+        "username": current_user.username or "",
+        "nickname": current_user.nickname or current_user.username or "",
+        "text": payload.text.strip(),
+        "created_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+    })
+    rec.comments = comments
+    db.commit()
+    return {"success": True, "data": comments}
