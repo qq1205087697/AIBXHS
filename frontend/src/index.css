@@ -369,6 +369,9 @@ code {
   display: none;
 }
 
+/* OA 验证码中心未读行高亮 */
+.oa-sms-unread td { background: #fff7e6; }
+
 /* ===== 页面优化机器人卡片（参考产品评分列表设计稿） ===== */
 /* 常态：浅灰边框 + 轻阴影；hover：阴影加深、边框轻微变化、上浮1px；红色只留给低分预警 */
 .rating-card.ant-card {
