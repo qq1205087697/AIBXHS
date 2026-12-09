@@ -204,6 +204,13 @@
 - **服务器部署注意**：重建 ERP 前端产物时**不要** `rm -rf backend/static`，改用保留子目录的方式，例如 `rsync -a --delete --exclude 'image-workbench/' frontend/dist/ backend/static/`，否则工作台产物会被一起清掉（本次空白的直接诱因）
 - **验证**：`git check-ignore` 确认工作台 11 文件全部解除忽略、ERP 产物（`static/index.html`、`static/assets/*`）仍被忽略；`git diff --cached --name-only` 仅 11 个文件、无夹带
 
+### [运维/nginx] erp.bxhsrpa.com 增加工作台反代，修复产物入库后仍空白
+- **现象（FACT）**：产物入库并 `git pull` 后，`/image-workbench/index.html` 仍返回 470 字节（ERP 首页）。服务器上 `backend/static/image-workbench/` **已存在**，但站点 nginx `root` 是 `/www/AIBXHS/frontend/dist`，该目录下没有 `image-workbench`，`location /` 的 `try_files $uri $uri/ /index.html` 把请求兜成 ERP 首页
+- **根因**：nginx 只反代了 `/api/`，工作台静态路径与它依赖的两个同源代理（`/image-proxy/`、`/api-proxy/`）都没有反代到后端
+- **修改（服务器 `/www/server/panel/vhost/nginx/html_erp.bxhsrpa.com.conf`）**：在 `location /api/` 之前新增三个 `location ^~` 前缀匹配，全部 `proxy_pass http://127.0.0.1:8002`（`^~` 必需，否则会被 `location /` 的 try_files 兜走）；`/image-proxy/` 额外 `proxy_read_timeout 120s` + `proxy_buffering off`（大图流式回传）
+- **验证**：`/image-workbench/index.html` → 200 / **3586** 字节（引用 `index-CAoMUI85.js`）；`assets/index-CAoMUI85.js` → 200 `application/javascript` 1052064B；`style-presets/bright-retail.png` → 200 `image/png`；`/image-proxy/` → 400 JSON「缺少 X-Image-Url 请求头」、`/api-proxy/test` → 403「该路径不允许经代理访问」（均为后端响应，证明反代生效）；ERP 首页仍 200、`/api/health` 200（无回归）；Playwright 打开工作台页面标题「亚马逊图片工作台」、渲染骨架、无 pageerror
+- **注意**：此配置在服务器上，不在仓库；若在宝塔里删除重建站点，需重新加这三个 location 块
+
 ### [前端+后端] 高清处理：批量审批 + 申请备注（SKU）；修复驳回弹窗字数与按钮重叠
 - **操作**：高清处理表格加勾选批量通过/驳回；变高清提示弹窗加「备注（选填）」；表格新增备注列；修正驳回弹窗 `showCount` 与底部按钮重叠
 - **交互（高清处理页 `UpscaleCenter`）**：
