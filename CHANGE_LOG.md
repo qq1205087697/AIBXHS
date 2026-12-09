@@ -194,6 +194,16 @@
 
 ## 2026-12-09
 
+### [构建/部署] 图片工作台产物入库；修复线上 `/image-workbench` 空白
+- **现象（FACT）**：`https://erp.bxhsrpa.com/image-workbench` 打开一片空白。实测 `/image-workbench/index.html`、`sw.js`、`manifest.webmanifest`、`assets/*.js` 全部返回 200 但 `content-type: text/html`、体积 470 字节（ERP 自身入口），即被 SPA fallback 兜走；对照 `/assets/index-0aWvryYQ.js` 返回 200，说明静态服务正常，只是缺工作台子目录
+- **根因（FACT）**：`backend/static/` 被 `.gitignore` 整体排除，工作台产物从未入库；而子应用源码（`amazon-image-studio`，独立开源项目）也不在本仓库 → 服务器既无产物也无法构建，`git pull` 后目录为空
+- **修改**：
+  - `.gitignore`：`backend/static/` 改为 `backend/static/*`（目录被整体排除后其内部否定规则不生效，必须改成排除子项），并加 `!backend/static/image-workbench/`、`!backend/static/image-workbench/**`（全局 `*.png` 规则会命中图标与风格预设图，需一并放行）
+  - 新增 `.gitattributes`：`backend/static/image-workbench/** -text`，产物按二进制处理，禁止换行转换，保证与构建结果逐字节一致、重新构建不产生 EOL 噪声 diff
+  - 产物入库 11 文件 / 2.6 MB，版本 `index-CAoMUI85.js` + `index-Cnn5kBr_.css`
+- **服务器部署注意**：重建 ERP 前端产物时**不要** `rm -rf backend/static`，改用保留子目录的方式，例如 `rsync -a --delete --exclude 'image-workbench/' frontend/dist/ backend/static/`，否则工作台产物会被一起清掉（本次空白的直接诱因）
+- **验证**：`git check-ignore` 确认工作台 11 文件全部解除忽略、ERP 产物（`static/index.html`、`static/assets/*`）仍被忽略；`git diff --cached --name-only` 仅 11 个文件、无夹带
+
 ### [前端+后端] 高清处理：批量审批 + 申请备注（SKU）；修复驳回弹窗字数与按钮重叠
 - **操作**：高清处理表格加勾选批量通过/驳回；变高清提示弹窗加「备注（选填）」；表格新增备注列；修正驳回弹窗 `showCount` 与底部按钮重叠
 - **交互（高清处理页 `UpscaleCenter`）**：
