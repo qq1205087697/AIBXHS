@@ -452,7 +452,7 @@ const OperationLogs: React.FC = () => {
     return fieldLabels.default[key] || key
   }
 
-  const renderData = (data: any, title: string) => {
+  const renderData = (data: any, _title: string) => {
     if (data === null || data === undefined) {
       return (
         <div style={{ background: currentTheme.primaryBg, padding: 12, borderRadius: 6 }}>

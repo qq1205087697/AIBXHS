@@ -19,14 +19,17 @@ const MIN_IMG_SIZE = 80 // 过滤关闭/切换动画中的缩小态与隐藏预�
 const updateSwitchPosition = () => {
   // 页面可能同时残留多个预览层（关闭后 display:none 的 wrap 仍挂在 DOM），
   // 只测量"可见 wrap 内、尺寸足够大"的预览图，取面积最大者
+  // 用 for...of 而非 forEach：回调内的赋值不参与 TS 的控制流收窄，
+  // 否则循环结束后 best 会被推断成 never，读 best.left 报类型错误。
   let best: DOMRect | null = null
-  document.querySelectorAll<HTMLElement>('.ant-image-preview-img').forEach((img) => {
+  const imgs = document.querySelectorAll<HTMLElement>('.ant-image-preview-img')
+  for (const img of Array.from(imgs)) {
     const wrap = img.closest<HTMLElement>('.ant-image-preview-wrap')
-    if (wrap && getComputedStyle(wrap).display === 'none') return
+    if (wrap && getComputedStyle(wrap).display === 'none') continue
     const rect = img.getBoundingClientRect()
-    if (rect.width < MIN_IMG_SIZE || rect.height < MIN_IMG_SIZE) return
+    if (rect.width < MIN_IMG_SIZE || rect.height < MIN_IMG_SIZE) continue
     if (!best || rect.width * rect.height > best.width * best.height) best = rect
-  })
+  }
   if (!best) return
   const viewportW = window.innerWidth
   const left = Math.max(8, Math.round(best.left - GAP))

@@ -386,7 +386,7 @@ const EmailBot: React.FC = () => {
     return <Tag color="default">未跟进</Tag>
   }
 
-  const getNeedReplyTag = (status: number, text: string, followUpStatus: number = 0) => {
+  const getNeedReplyTag = (status: number, _text: string, followUpStatus: number = 0) => {
     if (status === 1 && followUpStatus !== 1) {
       return <Tag color="blue">已提交回复，等待机器人跟进</Tag>
     }

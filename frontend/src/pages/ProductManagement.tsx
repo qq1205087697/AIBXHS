@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Switch, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Badge, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, UnorderedListOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { Resizable, ResizeCallbackData } from 'react-resizable'
 import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
@@ -738,22 +738,6 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
-  const handleEdit = (product: Product) => {
-    setEditingProduct(product)
-    setDetailModalProduct(product)
-    fillProductForm(product)
-    fetchSuppliers()
-    setDetailActiveTab('basic')
-    setDetailEditMode(true)
-    setDetailModalOpen(true)
-    // 补拉完整详情，回填 aplus_images 等列表接口没有的字段
-    productsApi.getById(product.id).then((res) => {
-      if (res.data?.success && res.data.data) {
-        setEditingProduct(res.data.data)
-        fillProductForm(res.data.data)
-      }
-    }).catch(() => { /* 保持列表行数据 */ })
-  }
 
   // ===== 领星在线商品图片同步（后台任务：立即返回 + 轮询进度，不同产品可并行） =====
   // 按产品记录同步状态，支持多产品同时同步、关闭弹窗再打开仍保持转圈
@@ -1461,22 +1445,6 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
-  const openPpDrawer = async (product: Product) => {
-    setPpCurrentProductId(product.id)
-    setPpCurrentProductName(product.name)
-    setPpDrawerOpen(true)
-    setPpLoading(true)
-    try {
-      const res = await productsApi.getPlatformProducts(product.id)
-      if (res.data.success) {
-        setPpList(res.data.data)
-      }
-    } catch (e) {
-      message.error('获取平台商品失败')
-    } finally {
-      setPpLoading(false)
-    }
-  }
 
   const fetchDetailPlatformProducts = async (productId: number) => {
     setPpLoading(true)
@@ -2307,9 +2275,6 @@ const productAttributeLabelMap: Record<string, string> = {
     )
   }
 
-  const handleResetPpColumns = () => {
-    setPpColumnStates(defaultPpColumns)
-  }
 
   const handleCurrentColumnToggle = (key: string, checked: boolean) => {
     if (columnSettingTarget === 'main') {
@@ -3702,7 +3667,7 @@ const productAttributeLabelMap: Record<string, string> = {
               placeholder="上传商品图片"
               maxCount={9}
               canDelete={hasPermission('media:delete')}
-              customName={(file, index) => {
+              customName={(_file, index) => {
                 const productCode = detailModalProduct?.product_code || 'unknown'
                 const platform = ppForm.getFieldValue('platform') || 'unknown'
                 const sku = ppForm.getFieldValue('sku') || 'unknown'

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react'
 import {
   Card, Table, Button, Modal, Form, Input, Select, message,
-  Popconfirm, Space, Tag, Tabs, Drawer, Transfer, Pagination, Dropdown, Menu,
+  Popconfirm, Space, Tag, Tabs, Drawer, Transfer, Pagination, Dropdown, 
   Spin, Empty, Tooltip, Switch, Checkbox,
 } from 'antd'
 import type { MenuProps } from 'antd'
@@ -11,9 +11,8 @@ import {
   MessageOutlined,
 } from '@ant-design/icons'
 import { storesApi, departmentsApi, storeGroupsApi, groupPermissionsApi } from '../api'
-import { useTheme } from '../contexts/ThemeContext'
 import { useResponsive } from '../hooks/useResponsive'
-import { CSSProperties, useMemo } from 'react'
+import { useMemo } from 'react'
 import { loadCustomPlatforms, saveCustomPlatform } from '../utils/customPlatforms'
 
 interface Store {
@@ -52,7 +51,6 @@ interface ImGroup {
 }
 
 const StoreManagement: React.FC = () => {
-  const { currentTheme } = useTheme()
   const resp = useResponsive()
 
   const [stores, setStores] = useState<Store[]>([])
@@ -72,7 +70,7 @@ const StoreManagement: React.FC = () => {
   const [memberModalOpen, setMemberModalOpen] = useState(false)
   const [memberStoreId, setMemberStoreId] = useState<number | null>(null)
   const [memberGroupId, setMemberGroupId] = useState<number | null>(null)
-  const [memberList, setMemberList] = useState<any[]>([])
+  const [, setMemberList] = useState<any[]>([])
   const [memberLoading, setMemberLoading] = useState(false)
   const [allUsers, setAllUsers] = useState<any[]>([])
   const [selectedUserIds, setSelectedUserIds] = useState<number[]>([])

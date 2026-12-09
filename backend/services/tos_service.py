@@ -105,6 +105,42 @@ def _build_public_url(object_key: str) -> str:
     return f"https://{bucket}.{endpoint}/{object_key}"
 
 
+def key_from_public_url(url: str) -> Optional[str]:
+    """公网 URL → 对象 key（`_build_public_url` 的逆运算）。
+
+    只认本桶的两种地址形态：
+      1) 自定义域名  https://{TOS_CUSTOM_DOMAIN}/{key}
+      2) 默认地址    https://{bucket}.{endpoint}/{key}
+    其它域名（第三方图床、外部 CDN）一律返回 None —— 不猜、不剥离路径。
+
+    之所以需要它：`upload_file_dedup` 只返回 URL，资产表要落 object_key
+    只能反解；历史数据回填同样依赖这个函数。
+    """
+    if not url:
+        return None
+    settings = get_settings()
+    raw = url.split("?", 1)[0].split("#", 1)[0].strip()
+    if not raw.startswith("http"):
+        return None
+
+    candidates = []
+    domain = (settings.TOS_CUSTOM_DOMAIN or "").strip().strip("/")
+    if domain:
+        candidates.append(f"https://{domain}/")
+        candidates.append(f"http://{domain}/")
+    bucket = (settings.TOS_BUCKET or "").strip()
+    endpoint = (settings.TOS_ENDPOINT or "").strip().strip("/")
+    if bucket and endpoint:
+        candidates.append(f"https://{bucket}.{endpoint}/")
+        candidates.append(f"http://{bucket}.{endpoint}/")
+
+    for prefix in candidates:
+        if raw.startswith(prefix):
+            key = raw[len(prefix):].lstrip("/")
+            return key or None
+    return None
+
+
 def build_thumbnail_url(url: str, width: int = 128) -> str:
     """为 TOS 图片 URL 追加缩略图处理参数（x-tos-process=img/resize），非本桶 URL 原样返回。
 
@@ -115,6 +151,10 @@ def build_thumbnail_url(url: str, width: int = 128) -> str:
     if not url or width <= 0:
         return url or ""
     settings = get_settings()
+    # 桶未开通图片处理时，x-tos-process 会返回 400（实测 2026-12-08），
+    # 导致所有 <img src=thumbUrl> 显示成损坏图。开关关闭时一律返回原图。
+    if not getattr(settings, "TOS_IMAGE_PROCESS_ENABLED", False):
+        return url
     bucket = (settings.TOS_BUCKET or "").strip().lower()
     endpoint = (settings.TOS_ENDPOINT or "").strip("/").lower()
     custom_domain = (settings.TOS_CUSTOM_DOMAIN or "").strip("/").lower()

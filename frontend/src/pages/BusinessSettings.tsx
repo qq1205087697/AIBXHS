@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Card, Typography, Button, InputNumber, Slider, Space, message, Spin, Divider, Tooltip } from 'antd'
+import { Card, Typography, Button, Slider, Space, message, Spin, Divider, Tooltip } from 'antd'
 import { Save, RotateCcw, Info } from 'lucide-react'
 import { businessSettingsApi, BusinessSetting, FormulaWeight } from '../api'
 
@@ -17,7 +17,7 @@ const PERIOD_LABELS: Record<string, string> = {
 const BusinessSettings: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [setting, setSetting] = useState<BusinessSetting | null>(null)
+  const [, setSetting] = useState<BusinessSetting | null>(null)
   const [weights, setWeights] = useState<FormulaWeight[]>([])
   const [totalWeight, setTotalWeight] = useState(0)
 

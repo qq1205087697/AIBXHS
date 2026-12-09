@@ -11,7 +11,7 @@ import {
   Col,
   Table,
   Tag,
-  Statistic,
+  
   Button,
   Input,
   InputNumber,
@@ -43,7 +43,7 @@ import {
   Search,
   Truck,
   BarChart3,
-  Upload as UploadIcon,
+  
   ChevronDown,
   ChevronRight,
   TrendingUp,
@@ -62,7 +62,6 @@ import { UploadOutlined, DownloadOutlined } from "@ant-design/icons";
 import { inventoryApi, localInventoryApi, tagsApi } from "../api";
 import GradeBadge, { GRADE_LABEL, GRADE_ORDER } from "../components/GradeBadge";
 import { useTheme } from "../contexts/ThemeContext";
-import { useAuth } from "../contexts/AuthContext";
 import { useResponsive } from "../hooks/useResponsive";
 
 // ==================== TypeScript Interfaces ====================
@@ -137,6 +136,15 @@ interface InventoryItem {
   sales_14d?: number;
   days_of_supply: number;
   stockout_date: string | null;
+  /** Listing 创建时间（站点本地时间，父行=多值最早） */
+  listing_created_at?: string | null;
+  /** Listing 首单时间（用于锚定上架时间，父行=多值最早） */
+  listing_first_order_at?: string | null;
+  /** 新品标记（上架≤3个月，强制 D） */
+  is_new?: boolean;
+  /** 原始串（父行顿号多值，用于下拉展开全部） */
+  listing_created_raw?: string | null;
+  listing_first_raw?: string | null;
   risk_level: string;
   replenishment_status: string;
   summary_flag: string;
@@ -165,7 +173,7 @@ interface InventoryItem {
   force_replenish?: number;
   filter_status?: string;
   tag_locked?: number;
-  /** 月销量等级（S/A/B/C/D/E，等级池每月 3 号按上月销量定版；父行=合并口径） */
+  /** 月销量等级（S/A/B/C/D/E，等级池每月 3 号按上月销量定版；父行=合并口径，子行=行级） */
   grade?: string | null;
   /** 等级对应的行级月销量 */
   monthly_sales?: number | null;
@@ -202,11 +210,6 @@ interface OverseasInventorySummary {
 const formatMinute = (v?: string | null): string =>
   (v || "").replace("T", " ").slice(0, 16);
 
-const getDaysSupplyColor = (days: number): string => {
-  if (days <= 30) return "#cf1322";
-  if (days <= 60) return "#fa8c16";
-  return "#52c41a";
-};
 
 const getDaysSupplyTag = (days: number) => {
   if (days <= 30) return <Tag color="red">{days}天</Tag>;
@@ -229,10 +232,6 @@ const formatNumber = (num: number | null | undefined): string => {
   return num.toLocaleString();
 };
 
-const truncateText = (text: string, maxLen: number): string => {
-  if (!text) return "-";
-  return text.length > maxLen ? text.substring(0, maxLen) + "..." : text;
-};
 
 // ==================== 国家 / 大区（区域）工具 ====================
 // 国家代码 -> 中文名
@@ -563,7 +562,6 @@ const CascadingFilter: React.FC<CascadingFilterProps> = ({
 
 const InventoryBot: React.FC = () => {
   const { currentTheme } = useTheme();
-  const { hasPermission } = useAuth();
   const res = useResponsive();
   const [messageApi, contextHolder] = message.useMessage();
 
@@ -645,6 +643,8 @@ const InventoryBot: React.FC = () => {
     { label: "14日日均销量", value: "daily_avg_14d" },
     { label: "可售天数", value: "days_of_supply" },
     { label: "断货时间", value: "stockout_date" },
+    { label: "Listing创建时间", value: "listing_created_at" },
+    { label: "Listing首单时间", value: "listing_first_order_at" },
     { label: "风险等级", value: "risk_level" },
     { label: "建议补货数量", value: "suggest_qty" },
     { label: "补货原因", value: "replenishment_reason" },
@@ -794,6 +794,8 @@ const InventoryBot: React.FC = () => {
       { key: "daily_avg_14d", label: "14日日均" },
       { key: "days_of_supply", label: "可售天数" },
       { key: "stockout_date", label: "断货时间" },
+      { key: "listing_created_at", label: "Listing创建时间" },
+      { key: "listing_first_order_at", label: "Listing首单时间" },
       { key: "suggest_qty", label: "建议补货" },
       { key: "age_12_plus", label: "12月+库龄" },
       { key: "risk_level", label: "风险等级" },
@@ -1658,37 +1660,6 @@ const InventoryBot: React.FC = () => {
   };
 
 
-  const handleFileUpload = async (file: File) => {
-    try {
-      setImportLoading(true);
-      const response = await inventoryApi.import(file);
-      if (response.data?.success) {
-        messageApi.success(
-          `导入成功：${response.data.data?.total_rows || 0}条记录`,
-        );
-        fetchOverview();
-        fetchInventoryList(
-          1,
-          pagination.pageSize,
-          searchText,
-          tableRiskFilter,
-          accountFilter,
-          countryFilter,
-          sortField,
-          sortOrder,
-          holidayFilter,
-        );
-      } else {
-        messageApi.warning(response.data?.message || "导入完成，请检查数据");
-      }
-    } catch (error: any) {
-      console.error("导入失败:", error);
-      messageApi.error(error?.response?.data?.detail || "导入失败");
-    } finally {
-      setImportLoading(false);
-    }
-    return false; // 阻止默认上传行为
-  };
 
   const handleClearLocalInventory = async () => {
     try {
@@ -2207,6 +2178,42 @@ const InventoryBot: React.FC = () => {
 
   // ==================== Table Columns ====================
 
+  /**
+   * Listing 时间列渲染：父汇总行显示「多值中的最早值」，点击下拉看全部原始值
+   * （原始串形如「2026-01-29 02:31:35 -08:00、2026-03-06 …」，保留站点时区）；
+   * 子行只有单值，不出现下拉。
+   */
+  const renderListingTime = (val?: string | null, raw?: string | null) => {
+    const rawList = (raw || "")
+      .split("、")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (rawList.length > 1) {
+      return (
+        <Popover
+          trigger="click"
+          placement="bottomLeft"
+          content={
+            <div style={{ maxHeight: 260, overflow: "auto", fontSize: 12, lineHeight: "22px" }}>
+              {rawList.map((t) => (
+                <div key={t}>{t}</div>
+              ))}
+            </div>
+          }
+        >
+          <span
+            style={{ cursor: "pointer", color: "#1677ff", whiteSpace: "nowrap" }}
+            title="点击查看全部时间"
+          >
+            {val || "-"}
+            <ChevronDown size={12} style={{ marginLeft: 2, verticalAlign: "middle" }} />
+          </span>
+        </Popover>
+      );
+    }
+    return <span style={{ whiteSpace: "nowrap" }}>{val || "-"}</span>;
+  };
+
   const inventoryColumns: ColumnsType<InventoryItem> = [
     {
       title: "",
@@ -2297,15 +2304,13 @@ const InventoryBot: React.FC = () => {
     },
     {
       // 月销量等级（等级池，每月 3 号按上月销量更新）：紧贴产品身份信息便于查看。
-      // 父合并行=合并口径等级，子行=行级等级；筛选入口在顶部筛选栏「筛选等级」。
+      // 父行=合并口径等级，子行=行级等级（2026-12-07 拍板：库存机器人父行/子行都显示）；
+      // 等级池页仍只展示子产品行。筛选入口在顶部筛选栏「筛选等级」。
       title: "等级",
       dataIndex: "grade",
       key: "grade",
       width: 64,
       render: (_: string | null | undefined, record: InventoryItem) => {
-        if (record.summary_flag === "共享库存") {
-          return <span style={{ color: "#999" }}>-</span>;
-        }
         if (record.grade == null) {
           return (
             <GradeBadge
@@ -2327,7 +2332,7 @@ const InventoryBot: React.FC = () => {
         return (
           <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{tip}</span>}>
             <span>
-              <GradeBadge grade={record.grade} />
+              <GradeBadge grade={record.grade} isNew={record.is_new} />
             </span>
           </Tooltip>
         );
@@ -2952,6 +2957,22 @@ const InventoryBot: React.FC = () => {
       },
     },
     {
+      title: "Listing创建时间",
+      dataIndex: "listing_created_at",
+      key: "listing_created_at",
+      width: 150,
+      render: (val: string | null, record: InventoryItem) =>
+        renderListingTime(val, record.listing_created_raw),
+    },
+    {
+      title: "Listing首单时间",
+      dataIndex: "listing_first_order_at",
+      key: "listing_first_order_at",
+      width: 130,
+      render: (val: string | null, record: InventoryItem) =>
+        renderListingTime(val, record.listing_first_raw),
+    },
+    {
       title: "断货时间",
       dataIndex: "stockout_date",
       key: "stockout_date",
@@ -3086,7 +3107,7 @@ const InventoryBot: React.FC = () => {
       key: "force_replenish",
       width: 100,
       align: "center",
-      render: (val: any, record: InventoryItem) => {
+      render: (_val: any, record: InventoryItem) => {
         if (record.summary_flag === "共享库存") {
           return null;
         }
@@ -3431,6 +3452,8 @@ const InventoryBot: React.FC = () => {
     "force_replenish",
     "tag_locked",
     "is_holiday",
+    "listing_created_at",
+    "listing_first_order_at",
   ]);
 
   const childWrappedColumns = useMemo(() => {
@@ -3512,6 +3535,14 @@ const InventoryBot: React.FC = () => {
           if (dataKey === "image_url") {
             // 子行与父行同产品：同样渲染图片（后端 get_summary_children 已返回 image_url）
             return renderProductImage(val);
+          }
+          if (dataKey === "grade") {
+            // 子行月销量等级（2026-12-07）：必须复用主列渲染——子行等级由
+            // 后端 summary-children 逐行返回（attach_grades），此前落到默认 "-" 分支
+            // 导致子行等级永远不显示（父行走主列正常显示，故只有子行空白）。
+            return originalRender
+              ? originalRender(val, record, index)
+              : (val ?? "-");
           }
           if (dataKey === "force_replenish") {
             return val === 1 ? (

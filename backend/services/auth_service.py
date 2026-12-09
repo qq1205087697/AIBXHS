@@ -248,9 +248,11 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
         {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
-        # AI生图
-        {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
-        {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
+        # AI生图权限（ai_image:use / media:delete_image）已于 2026-12-09 退役：
+        # 页面由「图片工作台」替代，权限管理不再提供这两个码；历史数据见 migrations/retire_ai_image_permissions.py
+        # 图片工作台（替代 AI生图 页面，2026-12-09）
+        {"name": "图片工作台", "code": "image_workbench:use", "type": "function", "module": "图片工作台", "sort_order": 1},
+        {"name": "删除记录/清空历史", "code": "image_workbench:delete", "type": "function", "module": "图片工作台", "sort_order": 2},
         # 高清处理
         {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
         {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},

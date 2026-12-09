@@ -60,12 +60,6 @@ const TenantManagement: React.FC = () => {
     }
   }
 
-  const handleCreate = () => {
-    setEditingTenant(null)
-    form.resetFields()
-    form.setFieldsValue({ status: "active" })
-    setModalOpen(true)
-  }
 
   const handleEdit = (tenant: Tenant) => {
     setEditingTenant(tenant)

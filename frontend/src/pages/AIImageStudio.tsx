@@ -41,6 +41,7 @@ import {
   RightOutlined,
   RedoOutlined,
   StopOutlined,
+  RocketOutlined,
   LinkOutlined,
   QuestionCircleOutlined,
   ClockCircleOutlined,
@@ -57,7 +58,33 @@ import {
   AIImageResultItem,
   AIImageLayout,
   AmazonProductAnalysisResult,
+  AplusDesignResult,
 } from '../api'
+
+/** A+ 策略 key → 中文名（与后端策略池对应） */
+const APLUS_STRATEGY_LABELS: Record<string, string> = {
+  value_proposition: '核心价值主张',
+  lifestyle_use_cases: '场景与生活方式',
+  feature_detail_proof: '功能与细节证明',
+  size_compatibility: '尺寸规格与适配指南',
+  howto_diy: '使用与 DIY 教程',
+  problem_solution: '痛点解决与常见问题',
+  comparison_selection: '产品对比与选购指南',
+  whats_included: '包装清单与开箱展示',
+  emotional_gifting: '情感与礼赠场景',
+  brand_story: '品牌故事与价值',
+}
+
+const APLUS_LAYOUT_LABELS: Record<string, string> = {
+  full_width_hero: '全幅主视觉',
+  split_layout: '左右分区',
+  central_focus: '中央辐射',
+  three_column_cards: '三列卡片',
+  top_bottom_split: '上下分区',
+  asymmetric_grid: '非对称网格',
+  step_by_step_flow: '步骤流程',
+  before_after_comparison: '前后对照',
+}
 
 const { Text } = Typography
 const { TextArea } = Input
@@ -96,7 +123,8 @@ interface SceneGroup {
 const LEGACY_TYPE_LABELS: Record<string, string> = { aplus: 'A+图' }
 
 const STATUS_COLORS: Record<string, string> = {
-  排队中: 'default',
+  排队中: 'cyan', // 等待执行：与「已取消」的灰色区分（2026-11-26 用户要求状态区分）
+  处理中: 'geekblue', // 素材合成专属：抠图/场景设计阶段，尚未提交 ComfyUI（插队无意义）
   生成中: 'processing',
   已完成: 'success',
   部分完成: 'warning',
@@ -242,7 +270,22 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
   const [brand, setBrand] = useState<BrandSettings>({ ...BRAND_DEFAULTS })
   const [extraPrompt, setExtraPrompt] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  // V2.0 智能设计：GPT-5.6-terra 单方案设计 → 用户确认 → gpt_direct 生图
+  // 交互与 AI 生视频完全一致：方案生成后自动回填提示词文本框（可编辑），
+  // 也可不生成方案直接手写提示词提交；右下角「智能设计/查看方案」+ 中文结构化方案弹窗
+  const [designing, setDesigning] = useState(false)
+  const [designResult, setDesignResult] = useState<AplusDesignResult | null>(null)
+  const [designFilesKey, setDesignFilesKey] = useState('')
+  const [designModalOpen, setDesignModalOpen] = useState(false)
+  /** 提示词文本框（方案回填，可编辑后提交；对标生视频的 promptText） */
+  const [designPromptText, setDesignPromptText] = useState('')
   const [resultDetail, setResultDetail] = useState<{ task: AIImageTask; index: number } | null>(null)
+  // 插队弹窗：排队任务选择「取消当前执行中任务」或「等待当前任务完成后执行」
+  const [prioritizeTask, setPrioritizeTask] = useState<AIImageTask | null>(null)
+  const [prioritizeMode, setPrioritizeMode] = useState<'interrupt' | 'wait'>('wait')
+  const [prioritizingId, setPrioritizingId] = useState<string | number | null>(null)
+  // 重试提交中的子项锁（提交同步耗时数十秒，loading 绑定到具体按钮）
+  const [retryingKey, setRetryingKey] = useState<string | null>(null)
   /** 待绑定至产品的图片（打开 BindProductModal） */
   const [bindTarget, setBindTarget] = useState<{ url: string; title?: string } | null>(null)
   const [h3BaseUrl, setH3BaseUrl] = useState('')
@@ -897,6 +940,300 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
     }
   }
 
+  // ===== V2.0 智能设计生图：后台任务化（对标 AI 生视频）=====
+  // 设计在服务端后台线程执行并落库；切页/刷新后凭 localStorage 的 design_request_id
+  // 恢复轮询（AIImageStudio 卸载不影响后台执行，与生视频任务同一纪律）
+  const DESIGN_REQ_KEY = 'aiAplusDesignReq'
+  /** 提示词文本框持久化（切页恢复编辑中的内容） */
+  const DESIGN_PROMPT_KEY = 'aiAplusDesignPrompt'
+
+  /** 设计方案 → 结构化中文文本（填入方案文本框，与生视频"方案回填提示词"同构） */
+  const buildDesignText = (r: AplusDesignResult): string => {
+    const d = r.design
+    const lines: string[] = []
+    lines.push(`【设计方案】${d.concept_name}（v${r.version_number}）`)
+    lines.push(`【主策略】${APLUS_STRATEGY_LABELS[d.strategy] || d.strategy} · 策略得分 ${d.strategy_score}`)
+    lines.push(`【营销目标】${d.marketing_objective}`)
+    lines.push(`【消费者需求】${d.target_customer_need}`)
+    lines.push(`【方案摘要】${d.concept_summary}`)
+    if (d.content_narrative?.length) lines.push(`【内容叙事】${d.content_narrative.join(' → ')}`)
+    if (d.module_plan?.length) {
+      lines.push('【模块规划】')
+      d.module_plan.forEach((m) => lines.push(`  · ${m.module_id} ${m.title}：${m.content}`))
+    }
+    const lp = d.layout_plan
+    if (lp) {
+      lines.push(`【空间布局】${APLUS_LAYOUT_LABELS[lp.layout_type] || lp.layout_type}（${lp.canvas_width}×${lp.canvas_height}${lp.canvas_ratio ? `，${lp.canvas_ratio}` : ''}）`)
+      ;(lp.regions || []).forEach((rg) => {
+        lines.push(
+          `  · ${rg.region_id}[${rg.role}] 位置(${rg.x_percent},${rg.y_percent}) `
+          + `占比 ${rg.width_percent}×${rg.height_percent}%：${rg.visual_content || ''}`
+          + (rg.text_content ? ` ｜ 文案区：${rg.text_content}` : ''),
+        )
+      })
+    }
+    if (d.unknown_information?.length) lines.push(`【待确认信息】${d.unknown_information.join('；')}`)
+    lines.push(`【执行提示词】（${r.meta?.final_prompt_chars || (d.final_prompt || '').length} 字符，中文结构化分区分镜式，原文直传 ComfyUI，PE 零调用）`)
+    lines.push(d.final_prompt || '')
+    return lines.join('\n')
+  }
+  const designPollRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const designReqRef = useRef<string>('')
+
+  const stopDesignPoll = () => {
+    if (designPollRef.current) {
+      clearTimeout(designPollRef.current)
+      designPollRef.current = null
+    }
+  }
+
+  const clearDesignReq = () => {
+    localStorage.removeItem(DESIGN_REQ_KEY)
+    designReqRef.current = ''
+  }
+
+  /** 后台状态轮询：designing 继续轮询；active 恢复设计面板；failed 提示并清理 */
+  const pollDesignStatus = (requestId: string, filesKey: string) => {
+    stopDesignPoll()
+    designPollRef.current = setTimeout(async () => {
+      try {
+        const { data } = await aiImageApi.getAplusDesignStatus(requestId)
+        if (data.status === 'designing') {
+          pollDesignStatus(requestId, filesKey)
+          return
+        }
+        if (data.status === 'active' && data.design) {
+          const result: AplusDesignResult = {
+            success: true,
+            concept_id: data.concept_id,
+            version_number: data.version_number,
+            design: data.design,
+            meta: data.meta || {
+              design_request_id: requestId,
+              model: data.gpt_model || '',
+              attempts: 0,
+              elapsed_seconds: 0,
+              final_prompt_sha256: '',
+              final_prompt_chars: 0,
+              canvas: { aplus_type: 'aplus_advanced', width: 1464, height: 600, ratio: '21:9' },
+              target_market: '',
+            },
+          }
+          setDesignResult(result)
+          // 与生视频一致：方案选定后把提示词回填文本框（用户可编辑后提交）
+          setDesignPromptText(data.design.final_prompt || '')
+          localStorage.setItem(DESIGN_PROMPT_KEY, data.design.final_prompt || '')
+          setDesignFilesKey(filesKey)
+          setDesigning(false)
+          clearDesignReq()
+          message.success('方案生成完成，提示词已回填文本框（可编辑）')
+          return
+        }
+        // failed / superseded
+        setDesigning(false)
+        clearDesignReq()
+        if (data.status === 'failed') {
+          message.error(`方案生成失败：${data.error_message || '未知原因'}`)
+        }
+      } catch (e: any) {
+        setDesigning(false)
+        clearDesignReq()
+        if (e?.response?.status !== 404) {
+          message.error('设计状态查询失败，请重试换一换')
+        }
+      }
+    }, 4000)
+  }
+
+  // 挂载恢复：进行中/已完成的后台设计凭 localStorage 恢复（切页切回来保留住）
+  useEffect(() => {
+    let cancelled = false
+    try {
+      const raw = localStorage.getItem(DESIGN_REQ_KEY)
+      if (!raw) return
+      const saved = JSON.parse(raw) as {
+        design_request_id: string; filesKey: string; startedAt: number
+      }
+      if (!saved?.design_request_id) return
+      // 超过 2 小时的残留请求直接清理
+      if (Date.now() - (saved.startedAt || 0) > 2 * 3600 * 1000) {
+        localStorage.removeItem(DESIGN_REQ_KEY)
+        return
+      }
+      designReqRef.current = saved.design_request_id
+      setDesignFilesKey(saved.filesKey || '')
+      ;(async () => {
+        try {
+          const { data } = await aiImageApi.getAplusDesignStatus(saved.design_request_id)
+          if (cancelled) return
+          if (data.status === 'designing') {
+            setDesigning(true)
+            pollDesignStatus(saved.design_request_id, saved.filesKey || '')
+          } else if (data.status === 'active' && data.design) {
+            setDesignResult({
+              success: true,
+              concept_id: data.concept_id,
+              version_number: data.version_number,
+              design: data.design,
+              meta: data.meta || {
+                design_request_id: saved.design_request_id,
+                model: data.gpt_model || '',
+                attempts: 0,
+                elapsed_seconds: 0,
+                final_prompt_sha256: '',
+                final_prompt_chars: 0,
+                canvas: { aplus_type: 'aplus_advanced', width: 1464, height: 600, ratio: '21:9' },
+                target_market: '',
+              },
+            })
+            // 文本框恢复：用户编辑过则保留编辑，否则回填方案提示词
+            const savedPrompt = localStorage.getItem(DESIGN_PROMPT_KEY) || ''
+            setDesignPromptText(savedPrompt || data.design.final_prompt || '')
+            setDesignFilesKey(saved.filesKey || '')
+            localStorage.removeItem(DESIGN_REQ_KEY)
+          } else if (data.status === 'failed') {
+            localStorage.removeItem(DESIGN_REQ_KEY)
+          }
+        } catch {
+          if (!cancelled) localStorage.removeItem(DESIGN_REQ_KEY)
+        }
+      })()
+    } catch {
+      localStorage.removeItem(DESIGN_REQ_KEY)
+    }
+    return () => {
+      cancelled = true
+      stopDesignPoll()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const _designFileKey = (files: File[]) =>
+    files.map((f) => `${f.name}:${f.size}`).join('|')
+
+  /** 智能设计（含换一换）：启动后台任务，立即返回；轮询状态恢复进度与结果 */
+  const handleDesign = async (previousConceptId = '') => {
+    if (designing) return
+    if (fileList.length === 0) {
+      message.warning('请先上传参考图')
+      return
+    }
+    setDesigning(true)
+    try {
+      const { files, failed } = await collectFiles()
+      if (!files.length) {
+        message.error(failed.length ? `参考图读取失败：${failed[0].reason}` : '请先上传参考图')
+        setDesigning(false)
+        return
+      }
+      if (failed.length) message.warning(`${failed.length} 张参考图读取失败，已跳过`)
+      const filesKey = _designFileKey(files)
+      // 类型分流（第六阶段）：高级A+=banner 单对象；普通A+=内容组（每张 970×600 一个设计对象）
+      if (aplusType !== 'aplus_advanced' && aplusType !== 'aplus_normal') {
+        message.warning('方案生成支持高级A+与普通A+类型（品牌A+/手机A+保持原有链路）')
+        setDesigning(false)
+        return
+      }
+      const r = await aiImageApi.designAplus(files, {
+        product_info: productInfo,
+        product_name: selectedProducts[0]?.name || '',
+        brand_settings: {
+          ...Object.fromEntries(Object.entries(brand).filter(([, v]) => v !== '')),
+        },
+        aplus_type: aplusType,
+        sheet_count: aplusType === 'aplus_normal' ? (aplusSheets || 1) : 1,
+        extra: extraPrompt,
+        no_text: brand.text_mode !== 'with_text',
+        previous_concept_id: previousConceptId,
+      })
+      designReqRef.current = r.data.design_request_id
+      localStorage.setItem(
+        DESIGN_REQ_KEY,
+        JSON.stringify({
+          design_request_id: r.data.design_request_id,
+          filesKey,
+          startedAt: Date.now(),
+        }),
+      )
+      setDesignFilesKey(filesKey)
+      pollDesignStatus(r.data.design_request_id, filesKey)
+      message.success('方案生成已转入后台执行（可切换页面，返回自动恢复）')
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail
+      const errText = typeof detail === 'string' ? detail : '方案生成启动失败，请稍后重试'
+      setDesigning(false)
+      message.error(errText)
+    }
+  }
+
+  /** 提交生图任务（gpt_direct：文本框提示词直传 direct 工作流）。
+   *  与生视频一致：方案回填文本框后可编辑，编辑后的内容即提交内容；
+   *  也可不生成方案直接手写提示词（concept_id 为空走纯文本直连）。 */
+  const handleDesignSubmit = async () => {
+    if (submitting) return
+    const promptText = designPromptText.trim()
+    if (!promptText) {
+      message.warning('请先方案生成（自动回填提示词），或直接在文本框填写生图提示词')
+      return
+    }
+    // 设计类型与内容组张数（来自设计方案本体，第六阶段类型分流）
+    const designType = designResult?.meta?.canvas?.aplus_type || 'aplus_advanced'
+    const designSheets = designResult?.design?.sheet_prompts?.length
+      || (designType === 'aplus_normal' ? (aplusSheets || 1) : 1)
+    setSubmitting(true)
+    try {
+      const { files } = await collectFiles()
+      if (!files.length) {
+        message.error('请先上传参考图')
+        setSubmitting(false)
+        return
+      }
+      // 上下文一致性（仅限基于设计方案提交时）：参考图与设计时的参考图必须一致
+      if (designResult && designFilesKey && _designFileKey(files) !== designFilesKey) {
+        message.warning('参考图已变化，与设计方案不匹配，请重新执行方案生成')
+        setSubmitting(false)
+        return
+      }
+      const firstFile = files[0]
+      const baseName = firstFile.name.replace(/\.[^.]+$/, '')
+      const taskTitle = `【AI方案生成】${selectedProducts[0]?.name || baseName || '高级A+'}`
+      const idemKey = `aiimg-g-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      await aiImageApi.createTask(
+        files,
+        {
+          title: taskTitle,
+          aplus_type: designType,
+          // 普通 A+ 内容组：每张 970×600 独立模块（张数=设计对象数）；高级 A+ 单张横幅
+          image_count: designType === 'aplus_normal' ? (designSheets || 1) : 1,
+          product_code: selectedProducts[0]?.product_code || '',
+          product_name: selectedProducts[0]?.name || '',
+          product_info: productInfo,
+          prompt: extraPrompt,
+          brand_settings: {
+            ...Object.fromEntries(Object.entries(brand).filter(([, v]) => v !== '')),
+          },
+          provider: 'local',
+          layout_ids: [],
+          prompt_variant: 'gpt_direct',
+          concept_id: designResult?.concept_id || '',
+          final_prompt_text: promptText,
+        },
+        idemKey,
+      )
+      message.success(
+        designType === 'aplus_normal'
+          ? `已提交生成任务（${designSheets || 1} 张独立 970×600 内容模块，逐张提示词直连 ComfyUI）`
+          : '已提交生成任务（提示词直连 ComfyUI，PE 零调用），进度见右侧列表',
+      )
+      localStorage.removeItem(DESIGN_PROMPT_KEY)
+      fetchTasks(false, { page, keyword, status: statusFilter })
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '提交任务失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const handleDelete = async (taskId: number) => {
     try {
       await aiImageApi.deleteTask(taskId)
@@ -927,8 +1264,37 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
     })
   }
 
-  /** 重试失败子项（复用已上传参考图，不要求重新上传） */
-  const handleRetry = async (taskId: number, indices?: number[]) => {
+  // ===== 排队任务插队：把本任务待执行子项整体顶到 ComfyUI 队首 =====
+  // 点确定立即关弹窗后台处理（后端逆序重放可能耗时数秒），完成后通知结果
+  const handlePrioritizeSubmit = () => {
+    if (!prioritizeTask || prioritizingId != null) return
+    const taskId = prioritizeTask.id
+    const reqMode = prioritizeMode
+    setPrioritizeTask(null)
+    setPrioritizingId(taskId)
+    const hide = message.loading('插队处理中，正在调整生成队列…', 0)
+    aiImageApi.prioritizeTask(taskId, reqMode)
+      .then(({ data }) => {
+        message.success(data?.message || '已插队')
+        fetchTasks(true, { page, keyword, status: statusFilter })
+      })
+      .catch((e: any) => {
+        message.error(e?.response?.data?.detail || '插队失败，请稍后重试')
+      })
+      .finally(() => {
+        hide()
+        setPrioritizingId(null)
+      })
+  }
+
+  /** 重试失败子项（复用已上传参考图，不要求重新上传）。
+   *  提交是同步的（下载参考图→上传→重建工作流→提交 ComfyUI，可达数十秒），
+   *  必须给常驻 loading 反馈，否则用户以为点击无效而反复点。 */
+  const handleRetry = async (taskId: number, indices?: number[], key?: string) => {
+    const lockKey = key || `t${taskId}`
+    if (retryingKey != null) return
+    setRetryingKey(lockKey)
+    const hide = message.loading('正在重新提交生成任务，请稍候…', 0)
     try {
       const { data } = await aiImageApi.retryTask(taskId, indices, mode)
       message.success(
@@ -937,6 +1303,9 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
       fetchTasks(true, { page, keyword, status: statusFilter })
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '重试失败')
+    } finally {
+      hide()
+      setRetryingKey(null)
     }
   }
 
@@ -1132,7 +1501,12 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
           <Text type="secondary" style={{ fontSize: 12 }}>
             {item.error || '生成失败'}
           </Text>
-          <Button size="small" icon={<RedoOutlined />} onClick={() => handleRetry(task.id, [index])}>
+          <Button
+            size="small"
+            icon={<RedoOutlined />}
+            loading={retryingKey === `${task.id}:${index}`}
+            onClick={() => handleRetry(task.id, [index], `${task.id}:${index}`)}
+          >
             重试此张
           </Button>
         </div>
@@ -1165,7 +1539,8 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
           <Button
             size="small"
             icon={<RedoOutlined />}
-            onClick={() => handleRetry(task.id, [index])}
+            loading={retryingKey === `${task.id}:${index}`}
+            onClick={() => handleRetry(task.id, [index], `${task.id}:${index}`)}
           >
             重试此张
           </Button>
@@ -1674,6 +2049,89 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
               </Card>
               )}
 
+              {/* ===== A+ 智能设计（位置与 AI 生视频的方案区一致；仅高级/普通 A+ 显示）=====
+                  品牌 A+ / 手机 A+ / 未选类型时不展示（这些类型走原有链路） */}
+              {isAplus && (aplusType === 'aplus_advanced' || aplusType === 'aplus_normal') && (
+              <Card
+                size="small"
+                type="inner"
+                title="A+ 方案生成"
+                extra={
+                  <Space size={6}>
+                    {designResult && <Tag style={{ fontSize: 11, marginRight: 0 }}>v{designResult.version_number}</Tag>}
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      {aplusType === 'aplus_advanced' ? '一张 1464×600 完整横幅' : `内容组 ${aplusSheets || 1} 张 970×600`}
+                    </Text>
+                  </Space>
+                }
+              >
+                <div style={{ position: 'relative' }}>
+                  <Input.TextArea
+                    value={designPromptText}
+                    onChange={(e) => {
+                      setDesignPromptText(e.target.value)
+                      localStorage.setItem(DESIGN_PROMPT_KEY, e.target.value)
+                    }}
+                    rows={9}
+                    placeholder={'点击右下角「方案生成」，AI 生成设计方案后自动把提示词回填至此（可编辑）；也可直接在此填写生图提示词'}
+                    style={{ fontFamily: 'monospace', fontSize: 12, paddingBottom: 44, resize: 'none' }}
+                  />
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<BulbOutlined />}
+                    loading={designing}
+                    disabled={fileList.length === 0 || designing}
+                    onClick={() => {
+                      // 与生视频一致：已有方案 → 查看方案（弹窗）；无方案 → 触发方案生成
+                      if (designResult) {
+                        setDesignModalOpen(true)
+                      } else {
+                        handleDesign('')
+                      }
+                    }}
+                    style={{ position: 'absolute', right: 12, bottom: 10 }}
+                  >
+                    {designing ? '方案生成中…' : designResult ? '查看方案' : '方案生成'}
+                  </Button>
+                </div>
+                {designing && (
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    方案在后台生成中，切换页面不受影响；返回本页将自动恢复进度与结果
+                  </Text>
+                )}
+                {designResult && (
+                  <div style={{ marginTop: 8, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Button size="small" onClick={() => setDesignModalOpen(true)}>
+                      查看方案详情
+                    </Button>
+                    <Button
+                      size="small"
+                      loading={designing}
+                      onClick={() => handleDesign(designResult.concept_id)}
+                    >
+                      换一换
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setDesignResult(null)
+                        clearDesignReq()
+                      }}
+                    >
+                      放弃
+                    </Button>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      {aplusType === 'aplus_normal'
+                        ? `将生成 ${aplusSheets || 1} 张独立 970×600 内容模块（每张一个营销任务）`
+                        : '将生成 1 张 1464×600 高级A+ 单幅横幅'}
+                      ；点下方「立即生成」出图
+                    </Text>
+                  </div>
+                )}
+              </Card>
+              )}
+
               {/* ===== 主副图设置（开关 + 行式勾选 + 每类型独立张数 + 比例按钮组）— 仅主副图页 ===== */}
               {!isAplus && (
               <Card
@@ -1920,17 +2378,161 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
             type="primary"
             icon={<ThunderboltOutlined />}
             loading={submitting}
-            onClick={handleSubmit}
+            onClick={() => {
+              // 有 AI 方案时走方案生图（gpt_direct 直连，普通A+ 内容组逐张）；否则走原有版式链路
+              if (designResult && designPromptText.trim()) {
+                handleDesignSubmit()
+              } else {
+                handleSubmit()
+              }
+            }}
             block
             size="large"
-            disabled={totalSheets === 0}
+            disabled={totalSheets === 0 && !(designResult && designPromptText.trim())}
           >
-            {totalSheets > 0
-              ? (isAplus
-                  ? `立即生成（共 ${totalSheets} 张：A+×${aplusSheets}）`
-                  : `立即生成（共 ${totalSheets} 张：主副图×${totalSheets}）`)
-              : (isAplus ? '立即生成（请先选择 A+ 图类型）' : '立即生成（请先选择主副图类型）')}
+            {designResult && designPromptText.trim()
+              ? (designResult.meta?.canvas?.aplus_type === 'aplus_normal'
+                  ? `立即生成（AI 方案 · ${designResult.design.sheet_prompts?.length || aplusSheets || 1} 张 970×600 内容模块）`
+                  : '立即生成（AI 方案 · 1464×600 单幅横幅）')
+              : totalSheets > 0
+                ? (isAplus
+                    ? `立即生成（共 ${totalSheets} 张：A+×${aplusSheets}）`
+                    : `立即生成（共 ${totalSheets} 张：主副图×${totalSheets}）`)
+                : (isAplus ? '立即生成（请先选择 A+ 图类型）' : '立即生成（请先选择主副图类型）')}
           </Button>
+          {designResult && (
+            <Modal
+              open={designModalOpen}
+              onCancel={() => setDesignModalOpen(false)}
+              title={`A+ 设计方案 · ${designResult.design.concept_name}（v${designResult.version_number}）`}
+              width={880}
+              footer={[
+                <Button
+                  key="copy"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(buildDesignText(designResult))
+                      message.success('方案书已复制（中文结构化文本）')
+                    } catch {
+                      message.error('复制失败，请手动选择文本')
+                    }
+                  }}
+                >
+                  复制方案书
+                </Button>,
+                <Button
+                  key="submit"
+                  type="primary"
+                  icon={<PictureOutlined />}
+                  loading={submitting}
+                  onClick={handleDesignSubmit}
+                >
+                  确认并生成图片
+                </Button>,
+                <Button
+                  key="refresh"
+                  loading={designing}
+                  onClick={() => {
+                    setDesignModalOpen(false)
+                    handleDesign(designResult.concept_id)
+                  }}
+                >
+                  换一换
+                </Button>,
+                <Button
+                  key="discard"
+                  onClick={() => {
+                    setDesignResult(null)
+                    clearDesignReq()
+                    setDesignModalOpen(false)
+                  }}
+                >
+                  放弃
+                </Button>,
+              ]}
+            >
+              <Space wrap size={6} style={{ marginBottom: 10 }}>
+                <Tag color="geekblue" style={{ marginRight: 0 }}>
+                  {APLUS_STRATEGY_LABELS[designResult.design.strategy] || designResult.design.strategy}
+                </Tag>
+                <Tag color="gold" style={{ marginRight: 0 }}>策略得分 {designResult.design.strategy_score}</Tag>
+                <Tag style={{ marginRight: 0 }}>
+                  {APLUS_LAYOUT_LABELS[designResult.design.layout_plan?.layout_type] || designResult.design.layout_plan?.layout_type}
+                </Tag>
+                <Tag style={{ marginRight: 0 }}>
+                  {designResult.meta.model || 'gpt-5.6-terra'} · {designResult.meta.elapsed_seconds}s · {designResult.meta.attempts} 次尝试
+                </Tag>
+              </Space>
+              <Text strong style={{ display: 'block', fontSize: 13 }}>
+                【营销目标】{designResult.design.marketing_objective}
+              </Text>
+              <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
+                【消费者需求】{designResult.design.target_customer_need}
+              </Text>
+              <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
+                【方案摘要】{designResult.design.concept_summary}
+              </Text>
+              {designResult.design.content_narrative?.length > 0 && (
+                <Text style={{ display: 'block', fontSize: 12, marginTop: 8 }}>
+                  【内容叙事】{designResult.design.content_narrative.join(' → ')}
+                </Text>
+              )}
+              {designResult.design.module_plan?.length > 0 && (
+                <div style={{ marginTop: 8 }}>
+                  <Text strong style={{ fontSize: 12 }}>【模块规划】</Text>
+                  {designResult.design.module_plan.map((m) => (
+                    <div key={m.module_id} style={{ fontSize: 12, marginTop: 4 }}>
+                      <Text type="secondary">
+                        · <Text strong style={{ fontSize: 12 }}>{m.title}</Text>
+                        （{m.module_type}）：{m.content}
+                      </Text>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {designResult.design.layout_plan?.regions?.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <Text strong style={{ fontSize: 12 }}>【空间布局】（{APLUS_LAYOUT_LABELS[designResult.design.layout_plan.layout_type] || designResult.design.layout_plan.layout_type}，画布 {designResult.design.layout_plan.canvas_width}×{designResult.design.layout_plan.canvas_height}）</Text>
+                  {designResult.design.layout_plan.regions.map((rg) => (
+                    <div key={rg.region_id} style={{ fontSize: 12, marginTop: 4 }}>
+                      <Text type="secondary">
+                        · <Text strong style={{ fontSize: 12 }}>{rg.region_id}</Text>［{rg.role}］
+                        位置({rg.x_percent},{rg.y_percent}) 占比 {rg.width_percent}×{rg.height_percent}% —— {rg.visual_content || ''}
+                        {rg.text_content ? `；文案区：${rg.text_content}` : ''}
+                      </Text>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(designResult.design.unknown_information?.length || 0) > 0 && (
+                <Text type="warning" style={{ display: 'block', fontSize: 12, marginTop: 8 }}>
+                  【待确认信息】{designResult.design.unknown_information?.join('；')}（以上信息不会写入画面）
+                </Text>
+              )}
+              <div style={{ marginTop: 10 }}>
+                <Text strong style={{ fontSize: 12 }}>
+                  【执行提示词】（中文结构化分区分镜式 · {designResult.meta.final_prompt_chars} 字符 · SHA-256 {designResult.meta.final_prompt_sha256?.slice(0, 12)}… · 原文直传）
+                </Text>
+                <div
+                  style={{
+                    marginTop: 4,
+                    maxHeight: 200,
+                    overflowY: 'auto',
+                    padding: 8,
+                    background: token.colorFillQuaternary,
+                    borderRadius: 6,
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-all',
+                    color: token.colorTextSecondary,
+                  }}
+                >
+                  {designResult.design.final_prompt}
+                </div>
+              </div>
+            </Modal>
+          )}
           {totalSheets > maxSheets && (
             <div style={{ marginTop: 4 }}>
               <Text type="danger" style={{ fontSize: 12 }}>
@@ -2055,7 +2657,24 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                       }
                       extra={
                         <Space size={4}>
-                          {(task.status === '排队中' || task.status === '生成中') && (
+                          {(task.status === '排队中' || task.status === '生成中')
+                            && task.provider !== 'relay' && task.provider !== 'asset_compose' && (
+                            <Tooltip title="插队：把本任务待生成的图片顶到生成队列最前">
+                              <Button
+                                size="small"
+                                icon={<RocketOutlined />}
+                                loading={prioritizingId === task.id}
+                                onClick={() => {
+                                  setPrioritizeMode('wait')
+                                  setPrioritizeTask(task)
+                                }}
+                              >
+                                插队
+                              </Button>
+                            </Tooltip>
+                          )}
+                          {(task.status === '排队中' || task.status === '生成中')
+                            && task.provider !== 'asset_compose' && (
                             <Tooltip title="取消任务（已完成的图保留）">
                               <Button
                                 size="small"
@@ -2072,7 +2691,8 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               <Button
                                 size="small"
                                 icon={<RedoOutlined />}
-                                onClick={() => handleRetry(task.id)}
+                                loading={retryingKey === `t${task.id}`}
+                                onClick={() => handleRetry(task.id, undefined, `t${task.id}`)}
                               >
                                 重试未完成
                               </Button>
@@ -2098,7 +2718,8 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               编辑
                             </Button>
                           </Tooltip>
-                          {hasPermission('media:delete_image') && (
+                          {/* media:delete_image 已随 AI生图 退役（2026-12-09），删除能力由 image_workbench:delete 承担 */}
+                          {hasPermission('image_workbench:delete') && (
                             <Popconfirm
                               title="确定删除该记录？"
                               onConfirm={() => handleDelete(task.id)}
@@ -2133,13 +2754,22 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                           <Space wrap size={4}>
                             {renderTypeTags(task)}
                           </Space>
-                          {task.status === '排队中' || task.status === '生成中' ? (
+                          {task.status === '排队中' || task.status === '生成中' || task.status === '处理中' ? (
                             <div style={{ marginTop: 2 }}>
-                              <Text type="secondary" style={{ fontSize: 12 }}>
-                                {task.status} ·{' '}
-                                {(task.result_images || []).filter((i) => i.status === '已完成').length}
-                                /{(task.result_images || []).length} 已完成…
-                              </Text>
+                              {task.provider === 'asset_compose' ? (
+                                // 素材合成：显示当前阶段与进度（"0/0 已完成"对单件任务无意义）
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                  {task.status}
+                                  {task.stage ? ` · ${task.stage}` : ''}
+                                  {task.progress != null ? ` · ${task.progress}%` : ''}
+                                </Text>
+                              ) : (
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                  {task.status} ·{' '}
+                                  {(task.result_images || []).filter((i) => i.status === '已完成').length}
+                                  /{(task.result_images || []).length} 已完成…
+                                </Text>
+                              )}
                               {/* 排队排位：ComfyUI 与超分/视频共用串行队列，不给提示会像卡死 */}
                               {task.queue?.hint && (
                                 <div style={{ marginTop: 2 }}>
@@ -2201,7 +2831,7 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               {` · ${task.main_aspect_ratio || task.aspect_ratio || ''}`}
                               {Array.isArray(task.main_types) && task.main_types.length
                                 ? ` · ${task.main_types.length} 类 ${Object.values(task.main_types).reduce((a: number, b: any) => a + Number(b || 1), 0)} 张`
-                                : task.main_types && typeof task.main_types === 'object'
+                                : task.main_types && typeof task.main_types === 'object' && Object.keys(task.main_types).length
                                   ? ` · ${Object.keys(task.main_types).length} 类 ${Object.values(task.main_types).reduce((a: number, b: any) => a + Number(b || 1), 0)} 张`
                                   : ''}
                               {task.aplus_type ? ` · A+×${task.image_count}` : ''}
@@ -2223,6 +2853,25 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                           {(task.result_images || []).map((item, idx) =>
                             renderResultItem(item, task, idx),
                           )}
+                        </div>
+                      )}
+                      {/* 素材合成进行中：无结果图时展示中间产物预览（场景图/融合草稿） */}
+                      {task.provider === 'asset_compose'
+                        && !(task.result_images || []).length
+                        && task.preview_image
+                        && (task.status === '处理中' || task.status === '生成中') && (
+                        <div style={{ marginTop: 10 }}>
+                          <Text type="secondary" style={{ fontSize: 11 }}>
+                            进行中预览（{task.stage || '处理中'}，最终成图可能变化）：
+                          </Text>
+                          <div style={{ marginTop: 6 }}>
+                            <Image
+                              alt="进行中预览"
+                              src={task.preview_image}
+                              width={260}
+                              style={{ borderRadius: 8, border: `1px solid ${token.colorBorderSecondary}` }}
+                            />
+                          </div>
                         </div>
                       )}
                     </Card>
@@ -2690,6 +3339,43 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
         onClose={() => setLayoutOpen(false)}
         onConfirm={(_keys, items) => setLayouts(items)}
       />
+
+      {/* 排队任务插队：取消当前执行中任务立即执行，或等当前任务完成后立即执行 */}
+      <Modal
+        title={`插队：${prioritizeTask?.title || '排队任务'}`}
+        open={!!prioritizeTask}
+        okText="确定插队"
+        cancelText="再想想"
+        confirmLoading={prioritizingId != null}
+        onOk={handlePrioritizeSubmit}
+        onCancel={() => setPrioritizeTask(null)}
+        width={460}
+      >
+        <div style={{ fontSize: 13, lineHeight: 1.9 }}>
+          <div>本任务当前为「{prioritizeTask?.status || '排队中'}」状态，选择插队方式：</div>
+          <Radio.Group
+            value={prioritizeMode}
+            onChange={(e) => setPrioritizeMode(e.target.value as 'interrupt' | 'wait')}
+            style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <Radio value="wait">
+              <b>等当前任务完成后立即执行</b>
+              <div style={{ fontSize: 12, color: '#888', marginLeft: 22 }}>
+                不打断正在生成的任务，把本任务排到生成队列最前
+              </div>
+            </Radio>
+            <Radio value="interrupt">
+              <b>取消当前执行中的任务，立即执行本任务</b>
+              <div style={{ fontSize: 12, color: '#888', marginLeft: 22 }}>
+                正在生成的其他任务会被取消（其记录可重试），本任务立即开始
+              </div>
+            </Radio>
+          </Radio.Group>
+          <div style={{ marginTop: 12, fontSize: 12, color: '#888' }}>
+            说明：本任务待生成的全部图片会整体移到生成队列最前，已完成的不受影响。
+          </div>
+        </div>
+      </Modal>
     </div>
     </>
   )

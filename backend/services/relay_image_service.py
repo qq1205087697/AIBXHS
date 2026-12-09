@@ -61,6 +61,22 @@ _BARE_BASE64 = re.compile(r"(data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{
 
 # 每类图的电商硬规范。全部写成「对参考图做哪一种编辑」，
 # 因为 Nano Banana 2 是图像编辑模型：说清"保持什么"比"重画一张"保真得多。
+# A+ 三档共用的 EDIT 保真基线（2026-11-30 增强，与 DESIGN_INSTRUCTION 的
+# CONFIRMED PRODUCT CARD / inventory 机制衔接）：
+# 1. INVENTORY 完整——清单内每件必须完整出现，件数/颜色/形态不变；
+# 2. 中心裁切安全区——最终横幅按 1464×600 / 970×600 / 600×450 裁切，主体不贴边；
+# 3. 画面零文字——文案由页面文字层承载，画面不得出现任何字符/Logo/水印。
+APLUS_EDIT_BASELINE = (
+    "PRODUCT FIDELITY (hard): every inventory piece in the CONFIRMED PRODUCT CARD must appear "
+    "complete, with the same count, colors, shapes and arrangement — never add, drop, merge or "
+    "redesign any piece. "
+    "COMPOSITION (hard): keep the product group centered and fully inside the safe area, away "
+    "from all four edges, because the frame is center-cropped to the final banner size; no piece "
+    "may be cut off. "
+    "NO TEXT (hard): no words, letters, numbers, logos, watermarks or price tags anywhere in the "
+    "frame — copy is added by the page text layer afterwards."
+)
+
 SHOT_SPECS: Dict[str, str] = {
     "white_background": (
         "EDIT: lift the decorations off the cake and stand them on a bare seamless white #FFFFFF "
@@ -118,17 +134,20 @@ SHOT_SPECS: Dict[str, str] = {
         "space reserved for copy blocks. Render NO text at all; leave blank layout areas for copy."
     ),
     "aplus_advanced": (
-        "EDIT: re-frame the same product set into an ultra-wide cinematic 21:9 banner, product "
-        "centered with negative space on both sides for copy, subject kept away from the edges "
-        "because the frame is center-cropped to 1464x600. All inventory pieces present."
+        "EDIT: re-frame the same product set into an ultra-wide cinematic 21:9 banner for an "
+        "Amazon Premium A+ header (center-cropped to 1464x600): product group centered, generous "
+        "negative space on both sides reserved for copy, subject kept away from all four edges. "
+        + APLUS_EDIT_BASELINE
     ),
     "aplus_normal": (
-        "EDIT: re-frame the same product set into a 970x600 banner, product complete and centered, "
-        "comfortable margins so nothing is lost when cropped, no text."
+        "EDIT: re-frame the same product set into a 970x600 Amazon A+ banner: product complete "
+        "and centered, comfortable margins so nothing is lost when cropped. "
+        + APLUS_EDIT_BASELINE
     ),
     "aplus_mobile": (
-        "EDIT: re-frame the same product set into 600x450, tighter composition, product large in "
-        "frame, details still readable on a small screen. All inventory pieces present."
+        "EDIT: re-frame the same product set into 600x450 for Amazon mobile A+: tighter "
+        "composition, product large in frame, details still readable on a small screen. "
+        + APLUS_EDIT_BASELINE
     ),
 }
 

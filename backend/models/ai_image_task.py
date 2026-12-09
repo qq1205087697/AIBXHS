@@ -44,6 +44,12 @@ class AIImageTask(BaseModel):
     # 结果：JSON 数组 [{type, url, status, error}]，status: 排队中/生成中/已完成/失败
     result_images = Column(Text, nullable=True, comment="生成结果（JSON 数组，按类型逐张）")
     comfy_prompt_ids = Column(Text, nullable=True, comment="ComfyUI 任务ID列表（JSON 数组，恢复轮询用）")
+    # 提示词变体（2026-11-30）：aplus_structured=A+ 板块化构造器（真实素材合成入口专用）；
+    # gpt_direct=GPT final_prompt 原文直传 direct workflow（PE 零调用）；
+    # 空 = 默认模板链路。重试按此字段重建提示词，保证与首次同口径。
+    prompt_variant = Column(String(30), nullable=True, comment="提示词变体：aplus_structured=板块化 / gpt_direct=GPT直连")
+    # A+ 设计方案引用（gpt_direct 专用）：指向 aplus_designs.concept_id
+    concept_id = Column(String(32), nullable=True, index=True, comment="引用的 A+ 设计方案 concept_id")
 
     started_at = Column(DateTime(timezone=True), nullable=True, comment="开始生成时间（首个子任务进入生成中）")
     error_message = Column(String(1000), nullable=True, comment="失败原因")

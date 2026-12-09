@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Date, ForeignKey, Text, Boolean
+from sqlalchemy import Column, Integer, String, Float, Date, DateTime, ForeignKey, Text, Boolean
 from models.base import BaseModel
 
 
@@ -65,6 +65,13 @@ class InventorySnapshot(BaseModel):
 
     # 断货与预测
     stockout_date = Column(Date, nullable=True, comment="断货时间")
+    # Listing 时间（2026-12-07 新增，来源：补货建议导出「Listing创建时间」「首单时间」）
+    # 创建时间保留站点本地时间（丢弃 -08:00 之类时区后缀），首单时间用于锚定上架时间；
+    # 父汇总行存「多值中的最早值」，原始多值串存 *_raw 供前端下拉展开/导出追溯
+    listing_created_at = Column(DateTime, nullable=True, comment="Listing创建时间（站点本地时间）")
+    listing_first_order_at = Column(Date, nullable=True, comment="Listing首单时间（用于锚定上架时间）")
+    listing_created_raw = Column(Text, nullable=True, comment="Listing创建时间原始串（辅助：父行多值顿号串）")
+    listing_first_raw = Column(Text, nullable=True, comment="Listing首单时间原始串（辅助：父行多值顿号串）")
     daily_sales = Column(Float, comment="日均销量")
     sales_forecast = Column(Float, comment="销量预测")
 

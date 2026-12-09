@@ -3189,7 +3189,7 @@ export interface AIImageResultItem {
 export interface AIImageTask {
   id: number;
   title: string;
-  status: "排队中" | "生成中" | "已完成" | "部分完成" | "失败" | "已取消";
+  status: "排队中" | "生成中" | "处理中" | "已完成" | "部分完成" | "失败" | "已取消";
   creator_name: string;
   generation_types: string[];
   aspect_ratio: string;
@@ -3207,8 +3207,8 @@ export interface AIImageTask {
   /* v2 为类型数组；v2.1 起为 {类型: 张数} 对象，前端两种形态都要兼容 */
   main_types?: string[] | Record<string, number>;
   main_aspect_ratio?: string | null;
-  /** 生成通道：local=本地 Qwen Image 2.1 / relay=中转站 Nano Banana 2 */
-  provider?: "local" | "relay";
+  /** 生成通道：local=本地 Qwen Image 2.1 / relay=中转站 Nano Banana 2 / asset_compose=第四阶段真实素材合成 */
+  provider?: "local" | "relay" | "asset_compose";
   provider_label?: string;
   brand_settings?: {
     main_color?: string;
@@ -3239,6 +3239,76 @@ export interface AIImageTask {
     /** 后端拼好的中文说明，前端直接展示 */
     hint: string;
   } | null;
+  /** 素材合成实验任务：当前阶段（抠图/场景设计/场景生成/合成排版/生成式融合） */
+  stage?: string;
+  /** 素材合成实验任务：阶段进度 0-100 */
+  progress?: number | null;
+  /** 素材合成实验任务：进行中中间产物预览（场景图/融合草稿），完成态为空 */
+  preview_image?: string;
+  /** 提示词变体：aplus_structured=板块化 / gpt_direct=GPT final_prompt 直连 */
+  prompt_variant?: string | null;
+  /** gpt_direct 引用的 A+ 设计方案 */
+  concept_id?: string | null;
+}
+
+/** A+ 智能设计结果（GPT-5.6-terra 单方案） */
+export interface AplusDesignResult {
+  success: boolean;
+  concept_id: string;
+  version_number: number;
+  design: {
+    concept_name: string;
+    strategy: string;
+    strategy_score: number;
+    strategy_scores?: Record<string, number>;
+    marketing_objective: string;
+    target_customer_need: string;
+    concept_summary: string;
+    content_narrative: string[];
+    module_plan: {
+      module_id: string;
+      module_type: string;
+      title: string;
+      objective?: string;
+      content: string;
+      text_requirement?: string;
+    }[];
+    layout_plan: {
+      layout_type: string;
+      canvas_width: number;
+      canvas_height: number;
+      canvas_ratio?: string;
+      visual_hierarchy: string[];
+      regions: {
+        region_id: string;
+        role: string;
+        x_percent: number;
+        y_percent: number;
+        width_percent: number;
+        height_percent: number;
+        visual_content?: string;
+        text_content?: string;
+        background?: string;
+      }[];
+    };
+    product_facts: { fact: string; source: string }[];
+    unknown_information?: string[];
+    final_prompt: string;
+    /** v4 第六阶段：图片类型（banner=高级A+ 单幅横幅 / module=普通A+ 内容组模块） */
+    image_type?: 'banner' | 'module';
+    /** 普通 A+ 内容组：逐张独立模块提示词（每张 970×600 一个营销任务） */
+    sheet_prompts?: string[];
+  };
+  meta: {
+    design_request_id: string;
+    model: string;
+    attempts: number;
+    elapsed_seconds: number;
+    final_prompt_sha256: string;
+    final_prompt_chars: number;
+    canvas: { aplus_type: string; width: number; height: number; ratio: string };
+    target_market: string;
+  };
 }
 
 export interface FinanceRecordItem {
@@ -3358,6 +3428,12 @@ export const aiImageApi = {
       layout_ids?: string[];
       /** 品牌A+横幅必填的英文品牌名（保留大小写，2–20 字符） */
       brand_name?: string;
+      /** 提示词变体：aplus_structured=A+ 板块化构造器 / gpt_direct=GPT final_prompt 原文直传 */
+      prompt_variant?: string;
+      /** gpt_direct 专用：引用的 A+ 设计方案 concept_id（可选，无方案时可手写提示词直连） */
+      concept_id?: string;
+      /** gpt_direct 专用：文本框当前提示词（方案回填后可编辑；非空时优先于方案原文） */
+      final_prompt_text?: string;
     },
     idempotencyKey?: string,
   ) => {
@@ -3381,6 +3457,9 @@ export const aiImageApi = {
     if (params.provider) formData.append("provider", params.provider);
     formData.append("layout_ids", JSON.stringify(params.layout_ids || []));
     if (params.brand_name) formData.append("brand_name", params.brand_name);
+    if (params.prompt_variant) formData.append("prompt_variant", params.prompt_variant);
+    if (params.concept_id) formData.append("concept_id", params.concept_id);
+    if (params.final_prompt_text) formData.append("final_prompt_text", params.final_prompt_text);
     return apiClient.post<AIImageTask>("/ai-image/tasks", formData, {
       headers: {
         "Content-Type": "multipart/form-data",
@@ -3389,6 +3468,71 @@ export const aiImageApi = {
       timeout: 300000,
     });
   },
+  /** A+ 智能设计（V2.0 后台任务化）：立即返回 design_request_id，
+   *  GPT-5.6-terra 设计在服务端后台执行；切页后凭 design_request_id 轮询恢复 */
+  designAplus: (
+    files: File[],
+    params: {
+      product_info?: string;
+      product_name?: string;
+      brand_settings?: Record<string, string>;
+      aplus_type?: string;
+      /** 普通 A+ 内容组的模块张数（高级 A+ 恒为 1） */
+      sheet_count?: number;
+      extra?: string;
+      no_text?: boolean;
+      preferred_strategy?: string;
+      exclude_strategies?: string[];
+      layout_preference?: string;
+      previous_concept_id?: string;
+    },
+  ): Promise<{ data: { success: boolean; design_request_id: string; concept_id: string; status: string } }> => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append("files", f));
+    fd.append("product_info", params.product_info || "");
+    fd.append("product_name", params.product_name || "");
+    if (params.brand_settings && Object.keys(params.brand_settings).length)
+      fd.append("brand_settings", JSON.stringify(params.brand_settings));
+    fd.append("aplus_type", params.aplus_type || "aplus_advanced");
+    fd.append("sheet_count", String(params.sheet_count || 1));
+    fd.append("extra", params.extra || "");
+    fd.append("no_text", String(params.no_text !== false));
+    fd.append("preferred_strategy", params.preferred_strategy || "");
+    if (params.exclude_strategies?.length)
+      fd.append("exclude_strategies", JSON.stringify(params.exclude_strategies));
+    fd.append("layout_preference", params.layout_preference || "");
+    fd.append("previous_concept_id", params.previous_concept_id || "");
+    return apiClient.post<{
+      success: boolean;
+      design_request_id: string;
+      concept_id: string;
+      status: string;
+    }>("/ai-image/aplus/design", fd, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    });
+  },
+  /** A+ 设计后台任务状态轮询（切页恢复用） */
+  getAplusDesignStatus: (designRequestId: string) =>
+    apiClient.get<{
+      success: boolean;
+      status: "designing" | "active" | "failed" | "superseded";
+      concept_id: string;
+      version_number: number;
+      strategy: string | null;
+      layout_type: string | null;
+      gpt_model: string | null;
+      error_message: string | null;
+      design?: AplusDesignResult["design"];
+      meta?: AplusDesignResult["meta"];
+    }>(`/ai-image/aplus/design/status/${designRequestId}`),
+  /** 读取已保存的 A+ 设计方案 */
+  getAplusDesign: (conceptId: string) =>
+    apiClient.get<{ success: boolean; concept_id: string; design: Record<string, unknown> }>(
+      `/ai-image/aplus/design/${conceptId}`,
+    ),
+  // 旧「真实素材合成」独立链路已于 2026-11-30 退役（端点 410）：
+  // 入口改走 createTask + prompt_variant，历史记录走主任务列表
   /** 套图生成任务列表（分页 + 关键词 + 状态 + 模式，状态/模式由服务端过滤保证分页自洽） */
   listTasks: (page = 1, pageSize = 20, keyword = "", status = "", mode = "") =>
     apiClient.get<{ items: AIImageTask[]; total: number }>("/ai-image/tasks", {
@@ -3400,6 +3544,12 @@ export const aiImageApi = {
   /** 取消排队中/生成中的任务 */
   cancelTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message?: string }>(`/ai-image/tasks/${taskId}/cancel`),
+  /** 排队任务插队：interrupt=取消当前执行中的任务立即执行 / wait=当前任务完成后立即执行 */
+  prioritizeTask: (taskId: number, mode: "interrupt" | "wait") =>
+    apiClient.post<{ action: string; message: string }>(
+      `/ai-image/tasks/${taskId}/prioritize`,
+      { mode },
+    ),
   /** 重试失败子项（indices 缺省=全部失败项） */
   retryTask: (taskId: number, indices?: number[], mode = "") =>
     apiClient.post<{ retried: number; failed: string[] }>(
@@ -3464,6 +3614,58 @@ export const aiImageApi = {
 
 // ==================== 产品月销量等级池 ====================
 
+export interface GradePoolItem {
+  snapshot_id: number;
+  asin: string;
+  sku?: string;
+  msku?: string;
+  product_name?: string;
+  account?: string;
+  country?: string;
+  summary_flag?: string;
+  grade?: string | null;
+  monthly_sales?: number | null;
+  sales_source?: string | null;
+  prev_grade?: string | null;
+  computed_at?: string | null;
+  /** 新品（上架≤3个月，销量不参与评级，一律 D；合并行按四国最早首单） */
+  is_new?: boolean;
+  /** Listing 首单时间（合并行=四国最早） */
+  listing_first_order_at?: string | null;
+  /** 是否为德/法/意/西 共享库存合并行（销量与等级 = 四国合计） */
+  is_group?: boolean;
+  /** 合并行覆盖的国家列表（普通行 = 单元素） */
+  group_countries?: string[];
+  /** 合并行覆盖的店铺列表（普通行 = 单元素） */
+  group_accounts?: string[];
+}
+
+export interface GradePoolResult {
+  items: GradePoolItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  period?: string | null;
+  distribution: Record<string, number>;
+  /** 各档中「新品」的计数（用于把 D 的新品/普通分开着色） */
+  distribution_new?: Record<string, number>;
+  new_total?: number;
+  /** 筛选候选：当前池口径内真实存在的国家（已排除父行与 GRADE_EXCLUDED_COUNTRIES） */
+  countries?: string[];
+  /** 筛选候选：当前池口径内真实存在的店铺 */
+  accounts?: string[];
+  /** 数据完整性提示（product_sales 覆盖率不足时后端下发） */
+  integrity_warning?: string | null;
+  grade_note?: string | null;
+}
+
+export interface GradeSummary {
+  period?: string | null;
+  distribution: Record<string, number>;
+  total: number;
+  fallback_ratio: number;
+  integrity_warning?: string | null;
+}
 export const financeApi = {
   /** 查询财务流水（按板块/日期范围过滤） */
   list: (params: { category?: string; start_date?: string; end_date?: string }) =>

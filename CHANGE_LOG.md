@@ -4,6 +4,194 @@
 
 ---
 
+## 2026-12-01
+
+### [前端] 方案生成卡文案精简 + 主「立即生成」按钮统一出图入口
+- 卡片描述段落移除；「智能设计」按钮改名**「方案生成」**（生成中=「方案生成中…」），卡片标题改为「A+ 方案生成」
+- 卡片内**移除独立「生成图片」按钮**——主「立即生成」按钮统一出图入口：存在 AI 方案且文本框有内容时点击「立即生成」走方案生图（gpt_direct 直连；普通A+ 内容组逐张），按钮文案显示"AI 方案 · 单幅横幅/内容组张数"；无方案时走原有版式链路
+- 卡片操作行仅保留：查看方案详情 / 换一换 / 放弃（提示文案按类型动态）
+- 全部 UI 文案统一"智能设计"→"方案生成"（含任务标题前缀【AI方案生成】、成功/失败/警告提示）
+- 验证：TS 清零；npm run build 通过
+
+### [前端] 智能设计区位置同步 AI 生视频 + 按类型显示
+- 智能设计卡（方案文本框+右下角「智能设计/查看方案」+操作行）从「立即生成」下方的实验入口**移至 A+ 图设置卡片之后**（与生视频"参考图→方案文本框→参数"的布局同构），作为主输入区
+- **按类型显示**：仅 `aplus_advanced`（高级A+ 单幅横幅）与 `aplus_normal`（普通A+ 内容组，卡片 extra 显示张数）显示；**品牌A+ / 手机A+ / 未选类型不展示**（走原有链路）
+- 卡片标题带类型徽标（1464×600 横幅 / 内容组张数）；底部说明按类型动态；操作行提示文案按类型区分
+- 验证：TS 清零；npm run build 通过；`AIImageStudio.tsx` 单文件改动
+
+### [后端+前端] A+ 第六阶段：图片类型纠偏——高级A+ 单幅横幅 / 普通A+ 独立模块 / 提示词精简
+- **审计结论（FACT，代码+运行记录证明）**：①三种类型尺寸已统一走 `APLUS_SPECS`（advanced 1464×600 / normal 970×600 / banner 970×300 专用工作流裁切）——尺寸无混用；②品牌A+ 独立链路未受影响；③direct 工作流真实节点核实：无 PE（565/569 不存在），649=TESpeedQwenImage21 是速度优化节点非 PE；④高级A+ 被画成多卡片拼贴的根因=第五阶段把"三层堆叠+卡片层"写成硬性要求且校验器强制"卡片"字样（任务 #144/#145/e54ec582 实拍全是卡片组合）；⑤提示词过长根因=compile_prompt 逐分区堆叠 14 字段+身份锁/基线/风格锁整段重复（实测 3161 字符）；⑥普通A+ 无模块设计能力=版式模板驱动（ai_image_layouts 固定 zones），gpt_direct 只接 advanced
+- **实施（最小必要修改）**：
+  - 系统提示词 v4：卡片/分栏/多图拼贴降级为**候选手法**（由商品特点决定并说明理由），禁默认五格/三栏/固定45%文字区；无文字模式禁无目的空白 + **商品自带印刷文字保留条款**；高级A+=1 个 banner 设计对象（七段式提示词 300~600 字目标），普通A+=N 个 module 设计对象（每张 970×600 八段式 250~500 字目标）
+  - `aplus_page_planner.py`：新增 `parse_design_v4`（策略可追溯字段保留+对象解析+兼容字段合成）与 `compile_banner_prompt`（七段式）/`compile_module_prompt`（八段式）——**Prompt Compiler 按类型分流，同源编译**
+  - `design_aplus`：v4 分支（【画面设计】标记）→ 对象数量校验（banner=1 / module=sheet_count）→ 逐对象后端硬过滤复核降级 → 类型化编译；v3/v2 旧格式兼容分支保留
+  - 校验器：按 image_type 分流（banner 七段式标记/中文占比/印刷文字条款；module 八段式；旧格式沿用旧规则）——不再强制卡片字样
+  - `ai_image_service.py`：普通A+ 内容组逐张提示词（gen 循环与重试循环按 seq 取 `sheet_prompts[seq % n]`）；提交侧携带 sheet_prompts（文本框编辑覆盖第一张）
+  - 路由+前端：design API 增加 `sheet_count`；智能设计支持 advanced/normal 类型分流（品牌A+/手机A+ 保持原链路）；提交按设计类型带张数
+- **验证**：190 passed（新增 v4 用例 6：banner 单对象/module 内容组解析与编译/类型化校验/对象数）；TS 清零；build 通过
+- **涉及文件**：`services/aplus_gpt_design.py`（提示词 v4+类型分流+校验分流）、`services/aplus_page_planner.py`（v4 解析器+两套编译器）、`services/ai_image_service.py`（内容组逐张提示词）、`routers/ai_image.py`（sheet_count）、`frontend/src/api.ts`+`frontend/src/pages/AIImageStudio.tsx`（类型分流提交）、`tests/test_aplus_v4.py`（新增）
+- **待办（PENDING）**：5 张参考图（image.webp 等）未出现在可访问目录——真实图片验证（测试 A/B/C）待用户提供参考图后执行
+
+### [后端] A+ 第五阶段：Page Planner / Module Planner / Prompt Compiler（策略池保持不变）
+- **架构分层**（任务书第五阶段）：策略池（商业方向，不变）→ Page Planner（页面内容故事）→ Module Planner（模块视觉任务）→ **Prompt Compiler（纯程序编译 Qwen 执行提示词）**；不引入额外付费模型调用（仍为单次 GPT 流式调用，输出文本方案书 v3，程序负责解析/校验/编译）
+- **新增 `services/aplus_page_planner.py`**：
+  - `parse_plan_v3`：v3 文本方案书解析——【商品卡】（含[使用方式]行→结构/插接关系）+【策略评分】（score_reason/evidence_refs/missing_evidence/filter_reason/辅助策略/10策略得分表，可追溯性 §十一）+【模块规划】（Module Planner 必备字段：module_strategy/marketing_purpose/product_components/required_evidence/scene/visual_subject/composition/camera/lighting/color/subject_position/text_policy/safe_area/forbidden_content）+【coverage_plan】
+  - `backend_strategy_check`：**硬过滤后端复核**（§三.2）——whats_included 需真实组件清单、size_compatibility 需真实尺寸数据、comparison_selection 需已验证比较资料、brand_story 需品牌资料、value_proposition 需核心卖点；主策略不合法依次降级（辅助策略→得分表次优），降级记录进 filter_reason
+  - `compile_prompt`：**Prompt Compiler**——从模块字段+风格锁+商品事实程序化编译中文分区分镜式执行提示词（画布/身份锁含组件清单与使用方式/视觉风格基线三层/统一风格=风格锁六项/逐分区【内容】=camera+composition+visual_subject+scene+lighting+位置+证据/文字区/负面约束含各模块 forbidden 并集）——布局 JSON 与执行提示词同源，结构性一致由构造保证
+  - `validate_page_plan`：模块字段完整性/坐标复用布局校验/营销目的重复检查/组件覆盖检查（§八 coverage_plan 程序复核）/套装总览检查/文字模式联动（text_policy 必填）
+- **design_aplus 接入**：v3 分支（【策略评分】标记）→ 硬过滤复核降级 → 编译 → 校验；含【执行提示词】的旧格式走 v2 兼容解析（旧流程不删除）
+- **单张高级 A+ 规则**（§五.A）：模块数 2~4、主策略 1 个 + 辅助 ≤1 个、模块营销目的不得重复
+- **真实案例验证（蛋糕装饰套装，#145 参考图实跑）**：主策略 whats_included 97 分（评分依据引用[组件][使用方式]）→ 辅助 lifestyle_use_cases → 3 模块（①完成态主题蛋糕主视觉=插签插入蛋糕的使用状态 ②16件全套组成总览 ③插签结构细节辅策略）→ 风格锁六项 → 编译提示词 3161 字全标记齐全；comparison_selection=0 分、brand_story=0 分（无资料硬过滤生效）
+- **验证**：新增 22 用例（v3 解析 4 + 后端硬过滤 5 + 编译器 2 + 覆盖校验 3 + 既有回归）；全量 187 passed
+- **涉及文件**：`backend/services/aplus_page_planner.py`（新增）、`backend/services/aplus_gpt_design.py`（输出格式 v3+循环分支）、`backend/tests/test_aplus_page_planner.py`（新增）
+- **待办**：仙女纸袋/宠物配饰两个案例需真实商品图（用户提供后跑）；新旧规划对照与实际图片比较（§十三）待下轮生成任务
+
+### [后端] A+ 设计规则五项升级（实拍任务 e54ec582 五问修复）
+- **触发**：任务实拍（粉熊蛋糕装饰，卡片风格已成型）暴露五问题：①右侧大面积无目的空白；②泰迪熊/木马无独立展示、彩虹只在主视觉、全套组成无完整呈现、模块无营销层次；③**商品结构改变**（球形插签长杆→圆形底座、花朵长杆→短杆底座、5白+5粉分组不可靠对应）——商品真实性问题；④卡片体系松散（边框粗细不一/尺寸无层级/无阅读顺序）；⑤营销信息缺失（文字模式无标题卖点、无文字模式无套装组成视觉表达）
+- **多图核实**：设计 GPT（全部参考图压缩传入）与生图 ComfyUI（497 images.image_1..N 全编码）两条链路均已利用多图——问题在提示词规则未强制逐图结构锁定与使用状态，非链路缺陷
+- **规则升级（DESIGN_SYSTEM_PROMPT）**：
+  1. 多图纪律：多张参考图必须全部纳入分析（主图+细节互补），跨图交叉核对组件结构与数量分组
+  2. **套装完整性与商品结构保真（最高优先级）**：所有组件在分区规划中至少完整出现一次；套装必设「全套组成总览」分区；模块营销层次（主视觉使用状态→组件证明→使用场景→文案区）；**主视觉必须展示真实使用状态（插签插在蛋糕上/贴纸贴上墙/组装完成态）**；结构保真——杆状商品锁定长杆结构（球形插签=细长杆+顶部球体，**不得画成带底座的立式摆件**）
+  3. 卡片体系统一：同边框/圆角/投影；1 主卡+N 辅卡尺寸层级；对齐网格；阅读顺序明确（主→辅→文案）
+  4. 无文字模式禁止无目的空白：剩余区域用商品视觉组织，排版负空间 ≤15% 且必须位于标题位
+  5. 排版层强化：允许文字时大标题+副标题+件数/尺寸信息条
+- **final_prompt 骨架**：身份锁增加"结构与使用方式逐组件锁定"；负面约束增加"改变商品结构（长杆改底座/杆长变短）"禁令；分区粒度增加"主视觉必须使用状态"+"套装必设总览分区"
+- **校验器**：画布覆盖率阈值 0.50→**0.75**（无目的空洞留白判败）；新增结构/使用方式锁定检查、套装缺总览检查（解析器新增 [组件] 行→组件清单提取）；新增 3 用例
+- **验证**：173 passed
+- **涉及文件**：`backend/services/aplus_gpt_design.py`、`backend/tests/test_aplus_gpt_design.py`
+
+## 2026-11-30
+
+### [后端] A+ 设计固化"三层堆叠"高级感视觉基线（对标头部卖家后期合成风格）
+- **触发**：用户给出对标参考图（吹风机 Premium A+："Your Style, Your Hue" 标题 + 真实卧室场景背景 + 圆角白框商品卡片错落叠放），判定最新生成（任务 #145，16 件套蛋糕装饰）仍是"商品平铺陈列照"，无高级感——参考图的高级感来自三层堆叠的后期合成结构
+- **任务 #145 实拍诊断**：所有组件平铺在同一石材台面+纯色渐变背景墙，无真实场景、无卡片层次、无排版层——文字模式为无文字时连排版负空间也未强化
+- **重构（视觉风格基线固化进设计系统）**：DESIGN_SYSTEM_PROMPT 新增【视觉风格基线】硬性要求——
+  1. **背景层**：真实使用场景摄影实景（甜品台/料理台/梳妆台，有陈设/景深/窗光），禁纯色无缝背景墙与摄影棚灰底
+  2. **卡片层**：商品（或使用瞬间）装入**圆角白框照片卡片**——柔和投影、±3~6 度微旋、大小不一、错落叠放、边缘压过背景陈设；卡片内商品受身份锁约束
+  3. **排版层**：允许文字模式 → 大标题+副标题排版（文案仅来自真实卖点，风格对标 "Your Style, Your Hue"）；无文字模式 → 干净负空间但保留标题位构图
+  4. **色彩呼应**：商品主色出现在环境装饰（气球/花艺/桌布/织物）
+- **final_prompt 骨架**：新增【视觉风格基线】小节（背景层/卡片层/排版层/色彩呼应逐项写实）；分区【内容】粒度要求改为卡片摆放/叠放/投影/卡内商品呈现；负面约束新增"商品平铺陈列照"禁令
+- **校验器**：final_prompt 必须含【视觉风格基线】+ 卡片/排版层描述，缺失判败（新增 2 用例：缺基线/平铺写法判败）
+- **验证**：171 passed
+- **涉及文件**：`backend/services/aplus_gpt_design.py`、`backend/tests/test_aplus_gpt_design.py`
+
+### [后端] A+ 设计输出改用文本方案书 + 宽松解析（复刻生视频 parse_voiceover_plan_text 机制）
+- **触发**（日志实锤）：第 1 次尝试流式生成 10398 字但 **JSON 解析失败**（大 JSON 含多行中文长字符串，转义/截断易碎）；第 2 次纠错回喂的是 `{}`（解析失败后的空对象）导致纠错无效，仍输出不合规 final_prompt
+- **对标发现**：生视频方案生成早已弃用 JSON——输出**纯文本方案书**（[标签] 字段+方案段+分镜段）+ 宽松文本解析，天然免疫转义/截断问题
+- **重构**：
+  - DESIGN_SYSTEM_PROMPT 输出格式改为五段文本方案书：【商品卡】（[品名][品类][颜色][材质][组件][核心卖点][使用场景][待确认]）→【方案】（方案名/主策略/策略得分/营销目标/消费者需求/摘要/内容叙事）→【模块规划】（· module_01｜标题｜目标｜内容｜文字要求｜对应分区）→【空间布局】（布局类型 + [分区N]：标题｜role=…｜x=… y=… w=… h=… + 【内容】≥60字）→【执行提示词】（其后内容整体原文直传）
+  - 新增 `parse_design_text()` 宽松解析器（对标 `parse_voiceover_plan_text`）：逐段/逐行正则提取，缺段以错误清单返回并回喂纠错（纠错带上一轮真实文本片段，不再是空对象）
+  - 流式调用不再传 response_format（纯文本模式，与生视频一致）；提示语言行改为 Chinese
+- **验证**：169 passed（新增解析器 4 用例：全文本/缺段/畸形分区行/空输入）
+- **涉及文件**：`backend/services/aplus_gpt_design.py`、`backend/tests/test_aplus_gpt_design.py`
+
+### [后端+前端] A+ 设计输出重构：中文分区分镜式（复刻 AI 生视频的分镜粒度机制）
+- **触发**：任务 #144（B-森语粉熊蛋糕装饰，prompt_id d2581c76）实拍——图片不达标（右侧组件陈列悬浮拼贴无落地、"HAPPY"字样、整体似产品陈列照而非 A+ 商业设计）+ 输出文案为 3001 字英文散文式 prompt（A-H 段落），不像生视频的中文结构分明
+- **机制研究（生视频为什么好）**：视频方案是中文结构化分镜——每个【镜头】带【视角标注】（俯拍/特写/手持）+ ≥60 字具体画面描述（动作/道具/光影明确），模型按粒度精确执行；A+ 旧版把空间关系压缩成英文长文，Qwen 执行松散
+- **重构（分区 = 分镜）**：DESIGN_SYSTEM_PROMPT 要求 final_prompt 为**全中文结构化执行提示词**，骨架 = 【画布规格】【商品身份锁】【统一风格】+ 逐分区【分区N】角色/位置/占比 + **【内容】（必须以【视角/构图标注】开头，≥60 字，具体到商品摆放姿态/台面背景/道具位置关系/光影景深/相邻衔接）** + 【文字区说明】+【负面约束】；组件陈列分区必须写明"逐件立于台面带真实接触阴影，绝不悬浮"
+- **语言规则**：方案书所有字段（方案名/目标/摘要/叙事/模块/区域描述/事实卡）全部中文（关键术语可带英文括号）——方案书与生视频同款中文结构分明
+- **校验器同步**：中文占比 ≥30%（英文散文直接判败）、必须含【分区】+【内容】粒度段、【商品身份锁】、【负面约束】、画布数值；单测夹具/断言同步（28 用例）
+- **前端**：弹窗与方案书标签改为【执行提示词（中文结构化分区分镜式）】
+- **验证**：165 passed；TS 清零；npm run build 通过
+- **涉及文件**：`backend/services/aplus_gpt_design.py`（系统提示词重构+校验器）、`backend/tests/test_aplus_gpt_design.py`、`frontend/src/pages/AIImageStudio.tsx`
+
+### [后端] A+ 智能设计"卡死"诊断与修复：根因为非流式调用超时，切换为生视频同款流式机制
+- **现象**：智能设计长时间停留"设计中"后落 failed，错误 `Request timed out.`——完整设计 JSON 输出量大（10 策略评分+模块+布局 regions+完整英文 Prompt，2~5 分钟），旧调用 180s 单次硬超时三次全被掐断（累计 7.5 分钟像卡死）
+- **根因对比**（为什么生视频不超时）：生视频方案生成走**流式** `_call_vision_stream_sync`（stream=True，read timeout 只约束相邻 token 块间隔，每秒都有 token 永不触发；默认 600s；断流返回已收部分不整次作废）；A+ 旧实现走**非流式** `_create_chat_completion`（整包响应，超时=总等待时间）
+- **修复**：
+  - 设计调用切换为与生视频同机制的**流式调用**：复用 `_call_vision_stream_sync`（向后兼容增加可选 `response_format` 参数，流式同样支持 JSON mode），间隔超时对齐生视频 600s——长 JSON 生成不再被整体超时掐断，断流还能拿部分结果
+  - 三层兜底保留：设计总时限 480s（跨尝试）、后台线程看门狗 600s（防 AI 调用槽 ai_call_slot 容量 3 被其他业务占满时无限阻塞）、状态轮询自愈（designing 行超 8 分钟无进展自动落 failed——进程重启/线程意外死亡也能自愈）
+  - `models/aplus_design.py` 的 `final_prompt` 改 nullable（designing 预创建行为空）+ init_db 幂等 MODIFY 修正存量表约束 + 预创建行防御写空串（修 "Column 'final_prompt' cannot be null" 1048 报错）
+- **验证**：164 passed（含流式 mock 断言：模型必须是 gpt-5.6-terra、必须走流式且用设计专用间隔超时）
+- **追加修复（任务 #143「final_prompt 为空」）**：前端 createTask 的 `concept_id` 只加进了 TS 类型**从未 append 进 FormData** → 后端 concept_id=None、gpt_design=None → 生成线程报"final_prompt 为空"。修复：① api.ts 补 `formData.append("concept_id", ...)`；② 提交期快速失败（gpt_direct 缺 concept_id 直接报"请先完成智能设计"，不再落库后在线程里报模糊错误）；③ 设计行 concept_id 全程固定（预生成 ID 传入 design_aplus，designing→active 轮询期间 ID 不变）；④ 设计进行中禁用「确认并生成图片」（防过期方案提交）
+- **涉及文件**：`backend/services/ai_creation_service.py`（_create_chat_completion 可选 timeout、_call_vision_stream_sync 可选 response_format，均向后兼容）、`backend/services/aplus_gpt_design.py`（流式调用+三层兜底+concept_id 稳定）、`backend/services/ai_image_service.py`（提交期校验）、`backend/models/aplus_design.py`、`backend/database/database.py`、`frontend/src/api.ts`、`frontend/src/pages/AIImageStudio.tsx`、`backend/tests/test_aplus_gpt_design.py`
+
+### [后端+前端] A+ 智能设计交互全面对齐 AI 生视频：方案回填可编辑文本框 + 手写直连
+- **用户裁定**：不强制"先智能设计才能生图"——与生视频完全同构：方案自动回填提示词文本框（可编辑后提交）、也可直接手写提示词生图；方案保持中文结构化展示
+- **前端**：
+  - 提示词文本框改为**可编辑**（monospace TextArea）：智能设计完成后自动回填 `final_prompt`（对标生视频"选定方案回填提示词"），用户编辑后的内容即提交内容；编辑内容 localStorage 持久化（切页恢复），提交成功后清理
+  - 常驻「生成图片」按钮：文本框有内容即可提交——`concept_id` 有 → 关联设计方案（参考图一致性守卫仅在此分支生效）；无 → 纯文本直连（手写提示词，与生视频"手写直接生成"一致）
+  - 「查看方案详情」弹窗：中文结构化方案书（策略/得分/营销目标/叙事/模块/布局 regions/待确认信息/英文 Prompt+SHA）+ 新增「复制方案书」（`buildDesignText` 渲染的中文结构化全文一键复制）
+  - 换一换按钮移入常驻按钮行；设计进行中禁用生成
+- **后端**：
+  - `submit_image_task`/createTask 增 `final_prompt_text`（文本框当前提示词）：非空时优先于方案原文直传；concept_id 无但有 final_prompt_text → 允许纯文本直连（gpt_design 无方案上下文）；两者皆无 → 提交期快速失败
+  - prompt_hash 校验语义：用户编辑后 hash 以实际提交文本为准（设计方案 hash 仅在未编辑时严格比对）
+- **验证**：164 passed；TS 清零；npm run build 通过
+- **涉及文件**：`frontend/src/api.ts`、`frontend/src/pages/AIImageStudio.tsx`、`backend/services/ai_image_service.py`、`backend/routers/ai_image.py`
+
+### [后端+前端] A+ 智能生图系统 V2.0：GPT-5.6-terra 单方案设计 → gpt_direct 直连生图（PE 零调用）
+- **决策**（任务书 V2.0 终版 + 用户补充）：推翻"板块化提示词 + PE"方案（aplus_structured 保留兼容），新增 GPT 驱动的 A+ 智能设计系统——GPT-5.6-terra 完成商品事实卡、策略评分（8 核心+2 条件）、唯一主策略、内容叙事、模块规划、结构化空间布局 regions、完整英文 final_prompt；Qwen-Image 2.1 直连执行，**PE 零调用**。**设计生成后台任务化（对标 AI 生视频）：服务端 daemon 线程执行并落库，切页/刷新后凭 localStorage 的 design_request_id 恢复轮询与结果**
+- **新增 `services/aplus_gpt_design.py`**：
+  - 策略池 8+2（value_proposition/lifestyle_use_cases/feature_detail_proof/size_compatibility/howto_diy/problem_solution/comparison_selection/whats_included + emotional_gifting/brand_story，含硬性过滤条件）
+  - 单方案设计器（对标生视频 VOICEOVER_PLAN 模板骨架：策略池+随机规则+全局参数+工作流程+输出格式），显式指定 OPENAI_VISION_MODEL（gpt-5.6-terra，禁止误用 luna）
+  - 校验引擎：Schema 校验（策略 key/得分/叙事/模块/事实卡齐全，禁多方案字段）+ 布局校验（8 种布局类型、坐标 0-100、越界、严重重叠>35%、商品区被文字遮挡>20%、文字区空间<4% 画布、覆盖率<50% 空白、画布尺寸一致性）+ final_prompt 校验（≥300 字符、含画布尺寸、含 Product Identity Lock、含 Negative Constraints、含空间布局描述、禁中文）
+  - 纠错重试：校验错误回喂 GPT 最多 3 次尝试（记录 attempts），禁止回退 PE/旧 Prompt/多方案伪装
+  - final_prompt SHA-256、design_request_id、结构化 DESIGN 日志
+  - 方案存储 `aplus_designs` 表（新模型注册 + create_all）：concept_id/完整设计 JSON/strategy/final_prompt/prompt_hash/画布/GPT 模型/version_number/previous_concept_id/status（换一换版本化，旧版 superseded）
+- **新增 API**：`POST /ai-image/aplus/design`（**后台任务化**：立即返回 design_request_id，GPT 设计在服务端 daemon 线程执行并落库 designing→active/failed）、`GET /ai-image/aplus/design/status/{design_request_id}`（状态轮询，切页恢复）、`GET /ai-image/aplus/design/{concept_id}`（读取）
+- **新增 `gpt_direct` 生图分支**（ai_image_service）：
+  - 提交：concept_id 校验方案存在 → 强制 variant=gpt_direct → 落库 concept_id
+  - 生成：`_gpt_direct_workflow_path()` 复用 `qwen_image_workflow_aplus_direct.json`（571→497 直连、无 565/572/573/569）；final_prompt 原文直传 571（零拼接：跳过 art_direction/版式/比例尾巴）；`_gpt_direct_evidence` 提交期证据（workflow SHA、pe_nodes 清单、pe_used=false、final_prompt/submitted 双 SHA-256 一致性，不一致禁止提交）
+  - 重试同口径：从 aplus_designs 取 final_prompt 原文、强制 direct 工作流、同样证据校验；修复"重试时 variant 提示词被 _build_prompt 重建覆盖"的 bug（板块化与 gpt_direct 均受保护）
+- **前端**（交互与 AI 生视频同构）：方案文本框（TextArea monospace，方案生成后自动回填结构化方案书：商品卡/策略/叙事/模块/布局/final_prompt）+ 右下角悬浮「智能设计/查看方案」按钮 + 方案详情弹窗（策略/得分/布局 regions 明细/模块/待确认信息/英文 Prompt 与 SHA/模型耗时，底部「确认并生成图片」「换一换」「放弃」）；后台任务化（切页/刷新凭 localStorage 恢复）；参考图变化与方案不匹配时拦截提交；api.ts 新增 designAplus/getAplusDesignStatus/AplusDesignResult
+- **兼容**：aplus_structured 旧任务保持原口径；主副图/品牌横幅/Relay/视频/ComfyUI 全局/任务管理零改动；PE 节点与其工作流保留（其他业务仍用）
+- **验证**：新增设计器单测 27 用例（校验引擎/策略池/JSON 提取/单方案流程 mock，含"必须使用 gpt-5.6-terra"断言）；全量 164 passed；`npm run build` 通过
+- **涉及文件**：`services/aplus_gpt_design.py`（新增）、`models/aplus_design.py`（新增）、`database/database.py`（注册+2 ALTER）、`services/ai_image_service.py`（gpt_direct 分支+证据+重试修复）、`routers/ai_image.py`（设计 API+concept_id 透传）、`models/ai_image_task.py`（concept_id 列）、`frontend/src/api.ts`、`frontend/src/pages/AIImageStudio.tsx`、`tests/test_aplus_gpt_design.py`（新增）、`docs/plans/2026-11-30_APlus板块化生图链路_coding文档.md`
+- **未完成/未测试**（如实标注）：真实商品生图验证（阶段 10-11：需重启后端后对 ≥3 个真实类目跑设计+生图）；strategy_scores 全池评分展示、换一换排除策略的历史版本 UI、策略指定入口未做前端控件（后端已支持）
+
+### [后端+前端] 全面推翻真实素材合成链路 → A+ 板块化生图（走主链路，立即生成零改动）
+- **决策**：推翻抠图+空场景+程序合成+Nano Banana 融合的旧实验链路（pymatting CG 不收敛卡死 40min+ 任务 #140/#141、融合"立硬币"贴纸感、背景固定 brief），入口保留并重构为纯 ComfyUI A+ 板块化生图
+- **新链路三步**：
+  1. 商品理解：复用现有「AI 分析」（analyzeProduct 11 字段商品卡：品名/英文品名/品类/颜色/核心卖点/使用方式/使用场景），可选不分析
+  2. 板块化提示词：新增 `services/aplus_structured_prompt.py`——高级A+ 概念重述（1464×600 全宽沉浸式/≤7 富媒体模块/移动端 600×450/内容红线，写入 571 让 PE 真正理解）+ 五板块结构（主视觉/卖点/场景/细节/留白，对标生视频"分镜"）+ PE 行为指令两态（有商品卡=权威锚定不得重新识别；无商品卡=先看图识别再优化）+ 国家/语言/平台/文字模式/附加要求；**排版不传入**（无 layout_ids、无 572 契约）
+  3. 提交走主链路：`createTask + prompt_variant=aplus_structured`（provider=local、aplus_advanced、1 张）——插队/重试/取消/耗时 Σgen_seconds/两级提示词详情面板全部自动复刻立即生成
+- **实现**：
+  - `ai_image_tasks` 新列 `prompt_variant`（init_db 幂等 ALTER）；`submit_image_task` 透传落库
+  - `_prepare_and_run` 生成循环与重试循环接入 variant 分支（构造器重建提示词、强制跳过版式、强制走 A+ append 工作流含 PE 且 572 空）——重试与首次同口径
+  - asset-compose 生成类端点（submit/prioritize/cancel/recover/recover-all）退役返回 410 提示；保留 list/get/image/media（#133-#141 历史可回看）
+  - 启动恢复对遗留非终态实验任务改为 `mark_legacy_failed`（标记"链路已升级"失败并提示新入口，不再接续）
+  - 前端：按钮改名「AI 分析生图（实验）」并改走 createTask；移除 assetComposeSubmit/Prioritize/Cancel 等旧 API 与处理函数；旧 asset_compose 记录隐藏插队/取消按钮（保留详情查看）
+- **立即生成链路零改动**：variant 仅对新提交任务生效，无 variant 的任务与主副图流程完全不变
+- **验证**：新增构造器单测 11 用例（两态 PE 指令/文字两态/五板块/高级A+ 定义/品牌区域/排版零出现）；全量 137 passed；`npm run build` 通过
+- **涉及文件**：`backend/services/aplus_structured_prompt.py`（新增）、`backend/services/ai_image_service.py`、`backend/models/ai_image_task.py`、`backend/database/database.py`、`backend/routers/ai_image.py`、`backend/services/asset_compose_service.py`（mark_legacy_failed）、`frontend/src/api.ts`、`frontend/src/pages/AIImageStudio.tsx`、`backend/tests/test_aplus_structured_prompt.py`（新增）、`docs/plans/2026-11-30_APlus板块化生图链路_coding文档.md`（新增）
+
+### [后端+前端] 素材合成通道进行中体验：处理中/生成中状态机、取消、ComfyUI 实际耗时口径、中间产物预览
+- **触发**：任务 #137「G-化妆品派对手提袋」运行中反馈：未提交 ComfyUI 显示"生成中"且插队可点必报错；任务卡"生成中 · 0/0 已完成…"无意义；完成态耗时含全流程排队；生成中无取消无预览
+- **状态机**：排队中 → **处理中**（抠图/场景设计，未提交 ComfyUI）→ **生成中**（scene_pid 提交后由 `_gen_background` 切换）→ 终态；JSON 与 DB 同步；`STATUS_COLORS` 加"处理中"自动进筛选；插队按钮对 asset_compose 仅"生成中"显示
+- **取消**：新增 `POST /ai-image/asset-compose/tasks/{id}/cancel`（`ACS.cancel`：置 cancel_requested + 立即落终态 + 场景在 ComfyUI 排队则 `/queue delete`）；`_run`/`_resume_run`/`_finalize`/`_wait_scene` 共 6 处检查点（`TaskCancelled` 控制流）；`resume()` 终态兼容；前端取消按钮放开 asset_compose（`assetComposeCancel` API + 确认弹窗）
+- **耗时口径**：`_wait_scene` 按 history execution_start→success 算 ComfyUI 实际执行时长（复用 `_comfy_gen_seconds`）；result item `gen_seconds = 场景执行 + 融合调用`（不含排队/抠图/设计）→ `_serialize` Σgen_seconds 优先逻辑自动生效，任务卡耗时不再含排队
+- **阶段/进度/预览**：`_serialize` 经 `ACS.get_stage_by_db_id` 注入 `stage/progress/preview_image`；任务卡显示"{status} · {阶段} · {progress}%"；结果区进行中展示中间产物预览（场景图独立存 `{task_id}_scene.png` → 融合草稿，完成态清空）
+- **验证**：新增 7 用例（取消终态/终态拒绝/检查点/_finalize 尊重取消/gen_seconds/get_stage/resume 跳过已取消）；全量 126 passed；`npm run build` 通过
+- **涉及文件**：`backend/services/asset_compose_service.py`、`backend/services/ai_image_service.py`（_serialize 注入）、`backend/routers/ai_image.py`（cancel 端点）、`frontend/src/api.ts`、`frontend/src/pages/AIImageStudio.tsx`、`backend/tests/test_asset_compose_redesign.py`、`docs/plans/2026-11-30_APlus图像编辑路线_coding文档.md`（第 10 节）
+
+### [后端+前端] 素材合成通道融合重设计 v2：推翻固定背景 brief + Nano Banana 2 生成式融合
+- **触发**：任务 #136（asset `5defbef338bb`，prompt_id `83be1cc6-...`）实拍确认：柠檬纸盘仍配硬编码"仙园派对"背景（粉牡丹），与产品完全不匹配；程序贴图"立硬币"感依旧 → 用户判定背景固定提示词推翻、融合机制重新设计
+- **推翻**：`_SCENE_BRIEF` 仙园派对硬编码 → 中性兜底 brief（仅设计失败时使用）
+- **场景产品感知**（`_design_scene`）：视觉模型（OPENAI_VISION_MODEL 通道）读主商品图+品名 → 输出产品专属空场景 brief JSON（匹配使用场景/风格/色彩族）；失败回退不阻断；设计结果落任务 JSON（scene_design），实际提交 brief 落 scene_final_prompt/scene_brief
+- **生成式融合**（`_harmonize`）：程序草稿（构图钉位）→ Nano Banana 2 编辑融合——Image2 附商品原图作印刷对照；指令钉死商品像素（印刷/件数/位置/尺寸不变），仅修透视落地/接触阴影/光影统一，消除贴纸感；草稿另存 `{task_id}_draft.png` 可回看
+- **永不倒退**：融合失败或 `IMAGE_ASSET_HARMONIZE=false`（config.py 新增开关，默认 True）→ 自动回退草稿，report 记 `harmonized`/`harmonize_error`，note 按状态区分；插队重建工作流改用任务自己的 scene_brief
+- **风险标注**：融合经编辑模型重绘，商品像素非 100% 原样（消除贴纸感的代价），印刷细节需人工复核
+- **验证**：新增 `tests/test_asset_compose_redesign.py` 8 用例（全 mock 不触网）；全量回归 119 passed；npm run build 通过
+- **涉及文件**：`backend/services/asset_compose_service.py`、`backend/config.py`、`frontend/src/pages/AIImageStudio.tsx`、`backend/tests/test_asset_compose_redesign.py`（新增）、`docs/plans/2026-11-30_APlus图像编辑路线_coding文档.md`（第 9 节）
+
+### [后端+前端] A+ 生图方案升级：图像编辑主路线 + 素材合成可观测性补齐与素材门禁
+- **背景**：任务 #135「D-蓝黄柠檬纸盘」（provider=asset_compose）产品未完美融入；详情面板不显示 ComfyUI 任务ID/提示词。实拍核实：asset0/1 抠图干净（"白方块"为盘面白色设计），真正问题是 asset2 来自 72×72 小图放大必糊 + 正视图圆形贴透视桌面（"立硬币"感）+ 接触阴影弱——后者属程序侧合成优化，随 B 路线降级搁置
+- **方案决策**（详见 `docs/plans/2026-11-30_APlus图像编辑路线_coding文档.md`）：A+ 主路线切换「图像编辑」（商品原图作编辑基底，模型保持商品重绘环境，免抠图免合成）；中转站 Nano Banana 2 已是该范式，做指令增强；本地 Edit-2509 探测未通过（节点在、权重缺），保持关闭并留部署说明
+- **可观测性**：
+  - `asset_compose_service._gen_background` 落 scene_final_prompt（brief+契约）、`_wait_scene` 捕获 PE 运行时输出（569）存 scene_enhanced_prompt
+  - `_db_update` 把 scene_pid 写入 comfy_prompt_ids、result_images[0] 补 prompt_id/final_prompt/enhanced_prompt（失败任务也记 pid 便于排查）
+  - 新增 `scripts/backfill_asset_compose_meta.py` 幂等回填：#133/#134/#135 已回填（enhanced 从 ComfyUI history 取回），前端详情面板任务ID/提示词即时生效（渲染逻辑原有，零前端结构改动）
+- **素材门禁**：`_gate_asset`（低清 <120px 剔除 / 内切椭圆外浅色残留 >4% 剔除 / matting 失效剔除），明细记 report.rejected，全部剔除则任务失败；`_white_exterior_mask`→`_exterior_mask` 边缘色自适应泛洪（修奶油底规格图掩码不启用的根因）；前端上传文案同步
+- **relay A+ 指令增强**：三档 A+ EDIT 指令接入共用基线 APLUS_EDIT_BASELINE（INVENTORY 完整 / 中心裁切安全区 / 画面零文字）
+- **探测**：新增 `scripts/probe_comfy_edit.py`（只读），结论 `_probe_edit_output/probe_result.json`：TextEncodeQwenImageEditPlus 节点存在，qwen_image_edit 权重缺失（H3 为 int8_convrot 定制生态）；`IMAGE_APLUS_PROMPT_MODE` 保持 append
+- **验证**：pytest test_ai_image_pipeline + test_comfy_priority 111 passed；npm run build 通过；#135 序列化端到端核验（provider_label/prompt_id/final/enhanced 全透出）
+- **涉及文件**：
+  - `backend/services/asset_compose_service.py`（落库 meta + 门禁 + 掩码泛化）
+  - `backend/services/relay_image_service.py`（APLUS_EDIT_BASELINE + 三档指令）
+  - `backend/scripts/backfill_asset_compose_meta.py`、`backend/scripts/probe_comfy_edit.py`（新增）
+  - `frontend/src/pages/AIImageStudio.tsx`（上传文案）
+  - `docs/plans/2026-11-30_APlus图像编辑路线_coding文档.md`（新增）
+
 ## 2026-12-09
 
 ### [前端+后端] 高清处理：批量审批 + 申请备注（SKU）；修复驳回弹窗字数与按钮重叠

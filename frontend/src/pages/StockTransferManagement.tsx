@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import {
   Table, Button, Modal, Form, Input, Select, InputNumber, Space, Card,
-  Tag, message, Pagination, Divider, Dropdown, Menu, Popconfirm, DatePicker, Alert
+  Tag, message, Pagination, Divider, Dropdown, Menu, DatePicker, Alert
 } from 'antd'
 import type { ColumnsType, MenuProps } from 'antd/es/table'
 import {
-  PlusOutlined, CheckOutlined, DownOutlined, ArrowLeftRight,
+  PlusOutlined, CheckOutlined, DownOutlined, 
   InfoCircleOutlined, EditOutlined, SearchOutlined, DeleteOutlined,
   CloseOutlined, ReloadOutlined
 } from '@ant-design/icons'
@@ -152,7 +152,7 @@ const StockTransferManagement: React.FC = () => {
 
   const [sourceWarehouse, setSourceWarehouse] = useState<string>('')
   const [warehouseProducts, setWarehouseProducts] = useState<WarehouseProduct[]>([])
-  const [warehouses, setWarehouses] = useState<string[]>([])
+  const [, setWarehouses] = useState<string[]>([])
   const [warehouseList, setWarehouseList] = useState<WarehouseItem[]>([])
   const [whProductsLoading, setWhProductsLoading] = useState(false)
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
@@ -977,7 +977,7 @@ const StockTransferManagement: React.FC = () => {
           {!sourceWarehouse && !viewingOrder && !editingOrder && (
             <Alert message="请先选择源仓库，然后选择要挪动的商品" type="info" showIcon style={{ marginBottom: 16 }} />
           )}
-          {formItems.map((item, index) => {
+          {formItems.map((item, _index) => {
             const currentWp = warehouseProducts.find(wp => wp.batch_id === item.batch_id)
             return (
               <div

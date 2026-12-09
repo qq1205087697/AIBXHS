@@ -1,10 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import RatingOptimizationBot from '../pages/RatingOptimizationBot'
+import ImageWorkbench from '../pages/ImageWorkbench'
 
 // 需要常驻缓存（keep-alive）的页面路由
 const KEEP_ALIVE_PATHS: Record<string, () => ReactNode> = {
   '/rating-optimization': () => <RatingOptimizationBot />,
+  // 图片工作台是 iframe 内嵌的独立子应用：常驻可避免切页签时重载 iframe，
+  // 生图/策划的进行中状态不会丢
+  '/image-workbench': () => <ImageWorkbench />,
 }
 
 /**

@@ -80,6 +80,32 @@ class Settings(BaseSettings):
     # media-amazon.com，换 CDN 或新增图源时在此追加，无需改代码
     PROXY_IMAGE_HOST_SUFFIXES: str = ""
 
+    # 图片工作台（独立子应用 amazon-image-studio，静态托管在 static/image-workbench/）
+    # 图片下载代理白名单追加项（逗号分隔，后缀匹配）。默认已含 volces.com /
+    # volcengine.com / aliyun.com / aliyuncs.com
+    IMAGE_WORKBENCH_IMAGE_PROXY_HOSTS: str = ""
+    # API 代理上游地址（如 https://xxx/v1）。留空 = 关闭 /api-proxy/，
+    # 子应用里的「API 代理」开关将不可用，只能直连各家 API
+    IMAGE_WORKBENCH_API_PROXY_URL: str = ""
+
+    # 图片工作台「从产品库导入参考图」时允许服务端抓取的图片域名（逗号分隔，后缀匹配）。
+    # 产品图片主要来自领星 ERP 图床与亚马逊图床，只放行这几类，避免变成任意 URL 抓取器。
+    AI_STUDIO_IMPORT_HOSTS: str = (
+        "cdn.bxhsrpa.com,distributetop.com,ssl-images-amazon.com,"
+        "media-amazon.com,images-amazon.com,amazon.com"
+    )
+
+    # ---- 企业统一 AI 配置（P0） ----
+    # 企业模式：off=关闭（默认，行为与改造前完全一致）；tenant=按租户白名单灰度；all=全员
+    IMAGE_STUDIO_ENTERPRISE_MODE: str = "off"
+    # 灰度白名单（逗号分隔的 tenant_id / user_id），user 命中优先放行
+    IMAGE_STUDIO_ENTERPRISE_TENANTS: str = ""
+    IMAGE_STUDIO_ENTERPRISE_USERS: str = ""
+    # 允许配置指向内网/本机上游（默认禁止，后端代发会变成 SSRF）
+    IMAGE_STUDIO_ALLOW_PRIVATE_UPSTREAM: bool = False
+    # 每个配置版本的 API Key 保留天数（与未完成任务恢复窗口绑定，过期由清理任务删除）
+    IMAGE_STUDIO_KEY_RETAIN_DAYS: int = 30
+
     # MiniMax H3 本地视频生成（ComfyUI API，需 Basic Auth 账号密码）
     
     H3_BASE_URL: str = ""
@@ -136,6 +162,11 @@ class Settings(BaseSettings):
     IMAGE_LAYOUT_PRESETS_PATH: str = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "prompts", "aplus_layouts.json"
     )
+    # P2 规则版商业视觉方向（Art Direction）配置：关键词命中类目 → 场景/光线/构图候选。
+    # 未命中 = unknown，不注入任何场景断言。运营可直接改 JSON，无需改代码。
+    IMAGE_ART_DIRECTION_PATH: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "prompts", "visual_art_direction.json"
+    )
     IMAGE_MAX_LAYOUTS_PER_TASK: int = 8  # 单任务最多选几个版式（每个版式生成一张，对齐官方交互）
     IMAGE_POLL_INTERVAL: int = 2        # 轮询生成进度间隔（秒）：首轮立即查，之后按此间隔
     IMAGE_MAX_WAIT_MINUTES: int = 30    # 单任务最长等待时间（分钟），PE 首载 GGUF 可能 1~3 分钟
@@ -155,6 +186,9 @@ class Settings(BaseSettings):
     IMAGE_RELAY_LABEL: str = "Nano Banana 2"
     IMAGE_RELAY_CONCURRENCY: int = 4    # 并行生成数（中转站无排队）
     IMAGE_RELAY_TIMEOUT: int = 240
+    # 素材合成实验通道的生成式融合（2026-11-30）：草稿合成后交 Nano Banana 2 编辑
+    # 融合（商品像素钉死，仅修透视落地/接触阴影/光影统一）。False = 保持纯程序合成草稿。
+    IMAGE_ASSET_HARMONIZE: bool = True
     # 提示词设计单次调用的超时（输出较长，但 240s 会拖垮整单；失败会自动重试一次再降级模板）
     IMAGE_RELAY_DESIGN_TIMEOUT: int = 180
     # 设计输出的 token 上限。1600 在多组件商品（气球套装、餐具套装）上会截断：
@@ -188,6 +222,11 @@ class Settings(BaseSettings):
     TOS_PREFIX: str = "uploads/"     # 对象前缀（目录）
     # 桶访问域名（用于拼接公网访问URL，若为空则使用 https://{bucket}.{endpoint} 形式）
     TOS_CUSTOM_DOMAIN: str = ""
+    # 桶是否开通了图片处理（x-tos-process=img/resize）。未开通时该参数返回 400，
+    # 若仍下发 thumb_url，前端 <img> 会加载失败并回退到 /media 取 base64。
+    # 默认关闭：此时不生成 thumb_url，前端自动改用 CDN 原图。
+    # 控制台开通「图片处理」后把它设为 True，缩略图即自动生效（历史行需重算）。
+    TOS_IMAGE_PROCESS_ENABLED: bool = False
 
     # 领星开放平台凭证（在线商品图片同步等）
     LINGXING_APP_ID: str = ""

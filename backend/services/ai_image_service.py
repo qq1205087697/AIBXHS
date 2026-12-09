@@ -8,6 +8,17 @@
     POST /prompt            提交任务（JSON 里是工作流）
     GET  /history/{任务ID}   查状态（完成后 GET /view 下载图片）
 """
+# ⚠️ 退役中（2026-12-09）：AI生图页面（A+套图 / 主副图）已由「图片工作台」替代，前端入口与路由已下线。
+# 本文件暂不删除，因为仍有跨模块调用（改调用方之前禁止整文件删除/注释）：
+#   - routers/media_requests.py:192,1209  媒体任务中心「图片类需求」→ submit_image_task（后续改走图片工作台）
+#   - routers/media_requests.py:652       媒体任务中心 A+ 版式库 → ai_image_layout_service（后续取消）
+# 已确认**无** AI视频 依赖：_card_to_text 的唯一引用点是 routers/ai_creation.py 的
+#   POST /analyze-product（旧方案），而该端点只被已下线的 AI生图页面调用（AIImageStudio.tsx:813）。
+#   即 _card_to_text 目前无活跃调用方，可随页面一起退役。
+# 归零条件：① 媒体任务中心图片类需求改走工作台 ② 媒体任务中心 A+ 版式库取消
+# 删除顺序：先把公共层 _build_workflow / _api / _resolve_aplus_workflow / APLUS_SPECS /
+#           _order_images_by_clarity / _ensure_models_loaded 抽成独立模块（asset_compose_service、
+#           aplus_gpt_design 仍在用），再删业务层（队列 / 提交 / 轮询 / resume_pending_tasks）。
 import io
 import json
 import logging
@@ -241,6 +252,54 @@ def _resolve_aplus_workflow() -> Optional[str]:
     return path
 
 
+def _gpt_direct_workflow_path() -> str:
+    """gpt_direct 分支专用：无 PE 的 direct 工作流（571→497 直连，复用不重建）。
+
+    PE 零调用的结构性证据：该工作流文件不含 565/569/572/573 节点。
+    """
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(settings.IMAGE_WORKFLOW_PATH)),
+        "qwen_image_workflow_aplus_direct.json",
+    )
+    if not os.path.isfile(path):
+        raise AIImageError(f"A+ direct 工作流文件缺失: {path}")
+    return path
+
+
+def _gpt_direct_evidence(task_id: int, seq: int, workflow: Dict[str, Any],
+                         wf_path: str, final_prompt: str,
+                         expected_hash: str, concept_id: str) -> None:
+    """gpt_direct 提交期证据（任务书 §34/§35）：PE 零调用 + Prompt 一致性。
+
+    Hash 不一致或工作流含 PE 节点 → 抛错禁止提交生图。
+    """
+    import hashlib
+    import json as _json
+
+    submitted = str((workflow.get("571") or {}).get("inputs", {}).get("value") or "")
+    submitted_hash = hashlib.sha256(submitted.encode("utf-8")).hexdigest()
+    pe_nodes = [n for n in ("565", "569", "572", "573") if n in workflow]
+    ok = (submitted == final_prompt and not pe_nodes
+          and (not expected_hash or submitted_hash == expected_hash))
+    evidence = {
+        "task": task_id, "seq": seq, "concept_id": concept_id,
+        "workflow": os.path.basename(wf_path),
+        "workflow_sha": hashlib.sha256(
+            json.dumps(workflow, sort_keys=True).encode("utf-8")).hexdigest()[:16],
+        "pe_nodes": pe_nodes,
+        "pe_used": bool(pe_nodes),
+        "final_prompt_sha256": hashlib.sha256(final_prompt.encode("utf-8")).hexdigest(),
+        "submitted_sha256": submitted_hash,
+        "hash_match": submitted == final_prompt,
+        "consistency_ok": ok,
+    }
+    logger.info("[AI生图][GPT_DIRECT] %s", _json.dumps(evidence, ensure_ascii=False))
+    if pe_nodes:
+        raise AIImageError(f"gpt_direct 工作流包含 PE 相关节点 {pe_nodes}，禁止提交生图")
+    if submitted != final_prompt:
+        raise AIImageError("GPT final_prompt 与实际提交 Prompt 不一致（Hash 校验失败），禁止提交生图")
+
+
 def _pct(v: float) -> str:
     return f"{round(float(v) * 100):g}%"
 
@@ -275,6 +334,47 @@ def _zones_to_clause(zones: List[Dict[str, Any]], canvas: Tuple[int, int],
     return "\n".join(lines)
 
 
+def _sanitize_zones(zones: Any) -> List[Dict[str, Any]]:
+    """P3 §4.4：zones 合法性校验（0–1 坐标、宽高>0、越界裁剪、类型白名单）。
+
+    只校验不扩 schema（§4.3）：非法项丢弃并告警，绝不静默使用坏数据；
+    越界项裁剪回画布内而不是整条丢弃（保住大部分有效面积）。
+    """
+    out: List[Dict[str, Any]] = []
+    if not isinstance(zones, list):
+        return out
+    allowed_t = {"img", "txt", "band", "gap"}
+    for i, z in enumerate(zones):
+        if not isinstance(z, dict):
+            logger.warning(f"[AI生图] zones[{i}] 非对象，已忽略")
+            continue
+        try:
+            x, y = float(z.get("x", 0)), float(z.get("y", 0))
+            w, h = float(z.get("w", 0)), float(z.get("h", 0))
+        except (TypeError, ValueError):
+            logger.warning(f"[AI生图] zones[{i}] 坐标非法，已忽略: {z}")
+            continue
+        if w <= 0 or h <= 0:
+            logger.warning(f"[AI生图] zones[{i}] 宽高<=0，已忽略: {z}")
+            continue
+        x2, y2 = min(x + w, 1.0), min(y + h, 1.0)
+        x, y = max(x, 0.0), max(y, 0.0)
+        w, h = x2 - x, y2 - y
+        if w <= 0 or h <= 0:
+            logger.warning(f"[AI生图] zones[{i}] 完全越界，已忽略")
+            continue
+        t = z.get("t") if z.get("t") in allowed_t else "img"
+        zz = dict(z)
+        zz.update({"x": round(x, 4), "y": round(y, 4),
+                   "w": round(w, 4), "h": round(h, 4), "t": t})
+        out.append(zz)
+    if len(out) != len(zones):
+        logger.warning(
+            f"[AI生图] zones 校验：{len(zones)} 项中 {len(zones) - len(out)} 项非法被忽略"
+        )
+    return out
+
+
 def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
                      no_text: bool) -> Optional[str]:
     """A+ 子项的最终版式契约（append 模式写入 572，PE 之后拼接，PE 改写不到）。
@@ -296,7 +396,7 @@ def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
         return None
     spec = APLUS_SPECS.get(aplus_type) or {}
     canvas = tuple(spec.get("target_size") or (1464, 600))
-    zones = lay.get("zones") or []
+    zones = _sanitize_zones(lay.get("zones") or [])
     if zones:
         body = _zones_to_clause(zones, canvas, no_text)
     else:
@@ -343,6 +443,163 @@ def _layout_contract(lay: Optional[Dict[str, Any]], aplus_type: str,
             "不得新增、删除、移动或合并分区。"
         )
     return f"【最终版式约束 —— 优先级最高，逐条执行】\n{body}\n{rule}"
+
+
+# ============================================================
+# P2 规则版商业视觉方向（Art Direction）
+# 规则配置：prompts/visual_art_direction.json（运营可改，无需改代码）。
+# 职责：在进 PE 前给出确定性的场景/光线/构图方向候选（按 seq 轮换避免同任务同场景）；
+# 未知类目不注入任何断言（保守，禁止编造场景）。摄影语言进 571 供 PE 润色；
+# props_denylist（非空时）随契约进 572（PE 不可改写）。
+# ============================================================
+
+_ART_CACHE: Dict[str, Any] = {"mtime": 0.0, "data": None}
+_art_lock = threading.Lock()
+
+
+def _load_art_directions() -> Dict[str, Any]:
+    path = settings.IMAGE_ART_DIRECTION_PATH
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError as e:
+        logger.warning(f"[AI生图] 视觉方向配置不可读（跳过注入）: {e}")
+        return {}
+    with _art_lock:
+        if _ART_CACHE["data"] is not None and _ART_CACHE["mtime"] == mtime:
+            return _ART_CACHE["data"]
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:  # noqa: BLE001 配置坏了不阻断生成
+            logger.warning(f"[AI生图] 视觉方向配置解析失败（跳过注入）: {e}")
+            return {}
+        _ART_CACHE["data"] = data if isinstance(data, dict) else {}
+        _ART_CACHE["mtime"] = mtime
+        return _ART_CACHE["data"]
+
+
+def resolve_art_direction(product_name: str, product_info: str,
+                          fact_card: Optional[Dict[str, Any]] = None,
+                          seq: int = 0) -> Optional[Dict[str, Any]]:
+    """规则命中类目 → 结构化视觉方向；未命中返回 None（unknown 保守不注入）。
+
+    计分文本 = 商品名 + 商品信息 + 事实卡（name/category/theme，如有）。
+    命中最多者胜；exclude_keywords 命中则整类剔除（防「宠物横幅」误入派对类）。
+    """
+    cfg = _load_art_directions()
+    cats = cfg.get("categories") or []
+    if not cats:
+        return None
+    card = fact_card if isinstance(fact_card, dict) else {}
+    ident = card.get("product_identity") or {}
+    visual = card.get("visual_identity") or {}
+    text = "；".join(filter(None, [
+        str(product_name or ""), str(product_info or ""),
+        str(ident.get("name") or ""), str(ident.get("category") or ""),
+        str(ident.get("theme") or ""), str(visual.get("theme") or ""),
+    ]))
+    if not text.strip():
+        return None
+
+    best: Optional[Tuple[int, Dict[str, Any]]] = None
+    for cat in cats:
+        if not isinstance(cat, dict):
+            continue
+        kws = [str(k).lower() for k in (cat.get("keywords") or [])]
+        if not kws:
+            continue
+        low = text.lower()
+        if any(str(x).lower() in low for x in (cat.get("exclude_keywords") or [])):
+            continue
+        hits = sum(1 for k in kws if k in low)
+        if hits <= 0:
+            continue
+        if best is None or hits > best[0]:
+            best = (hits, cat)
+    if best is None:
+        return None
+
+    cat = best[1]
+
+    def _pick(key: str) -> str:
+        arr = cat.get(key) or []
+        return str(arr[seq % len(arr)]) if arr else ""
+
+    return {
+        "category_id": cat.get("id") or "",
+        "category_label": cat.get("label") or "",
+        "scene": _pick("scene_candidates"),
+        "lighting": _pick("lighting_candidates"),
+        "color_mood": str(cat.get("color_mood") or ""),
+        "composition": str(cat.get("composition") or ""),
+        "style": str(cat.get("style") or ""),
+        "props_allowlist": [str(x) for x in (cat.get("props_allowlist") or [])],
+        "props_denylist": [str(x) for x in (cat.get("props_denylist") or [])],
+    }
+
+
+def _render_art_direction(d: Optional[Dict[str, Any]]) -> str:
+    """视觉方向 → 571 追加文本（§3.6：摄影/场景语言，允许 PE 润色）。"""
+    if not d:
+        return ""
+    lines = ["【商业视觉方向（按此执行；若与参考图商品的实际用途冲突，以参考图为准，不得虚构场景）】"]
+    lines.append(f"类目判断：{d.get('category_label')}（关键词推断，仅供参考）")
+    if d.get("scene"):
+        lines.append(f"场景方向：{d['scene']}")
+    if d.get("lighting"):
+        lines.append(f"光线：{d['lighting']}")
+    if d.get("color_mood"):
+        lines.append(f"色彩氛围：{d['color_mood']}")
+    if d.get("composition"):
+        lines.append(f"构图：{d['composition']}")
+    if d.get("style"):
+        lines.append(f"摄影风格：{d['style']}")
+    if d.get("props_allowlist"):
+        lines.append("允许的辅助道具：" + "、".join(d["props_allowlist"]))
+    lines.append("商品始终是画面最清晰的主体；不得为丰富场景引入与商品无关的物件。")
+    return "\n".join(lines)
+
+
+def _product_hard_constraints(product_name: str,
+                              fact_card: Optional[Dict[str, Any]]) -> str:
+    """P1：append 模式 572 的商品硬约束（PE 输出之后拼接，PE 改写不到）。
+
+    只写真实存在的信息（任务书 §2.3 原则，不编造）：
+    - 用户确认的商品名（有则写；画面不得改名、不得替换为其他商品）；
+    - 事实卡组件清单（有则逐项 ×数量，作为唯一件数依据）；
+    - 无事实卡时的通用保护条款：以参考图实际组成为准，未知属性不得编造。
+    banner/direct/default 分支不调用本函数。
+    """
+    lines: List[str] = ["【商品硬约束（PE 输出之后追加，优先级高于上方任何描述）】"]
+    name = (product_name or "").strip()
+    if name:
+        lines.append(
+            f"商品名称（用户确认，不得改写）：{name}。"
+            "画面必须呈现参考图中该商品本身，不得替换为其他商品，不得虚构品类或适用对象。"
+        )
+    comps = []
+    if fact_card:
+        comps = [c for c in (fact_card.get("components") or [])
+                 if isinstance(c, dict) and c.get("is_sold_item")]
+    if comps:
+        parts = []
+        for c in comps:
+            qty = c.get("quantity", "待确认")
+            parts.append(f"{c.get('name', '')}×{qty}")
+        lines.append(
+            "组件与件数（唯一数量依据，不得增减，不得为填充版式而重复整套商品）："
+            + "、".join(parts)
+        )
+        excluded = fact_card.get("excluded_objects") or []
+        if excluded:
+            lines.append("禁止出现的对象（不得作为道具重新引入）：" + "、".join(map(str, excluded)))
+    else:
+        lines.append(
+            "商品组成以参考图实际商品为准：不得增加、删除或替换任何组件；"
+            "无法从参考图确认的材质、数量与适用对象一律不得编造；"
+            "商品名称缺失时不得自行命名商品。"
+        )
+    return "\n".join(lines)
 
 # 参考图上限：受 PE 节点可选输入约束（图片/图片2..图片8 共 8 个通道）。
 # 编码器 images 通道虽支持 image_1..image_16，但第 9 张进不了 PE，故上限取 8。
@@ -436,6 +693,21 @@ def _release_task_slot(task_id: int) -> None:
             advance_user = owner
     if advance_user is not None:
         _advance_user_queue(advance_user)
+
+
+def _task_running(task_id: int) -> bool:
+    """该任务当前是否已有后台轮询线程在跑。"""
+    with _lock:
+        return task_id in _running
+
+
+_RETRY_LOCKS: Dict[int, threading.Lock] = {}
+
+
+def _retry_lock(task_id: int) -> threading.Lock:
+    """重试提交段的 per-task 互斥锁（非阻塞抢占，防双击双提交）。"""
+    with _lock:
+        return _RETRY_LOCKS.setdefault(task_id, threading.Lock())
 
 
 def _register_task_run(task_id: int, user_id: int, prep_kwargs: Dict[str, Any]) -> bool:
@@ -535,15 +807,18 @@ _queue_snapshot_lock = threading.Lock()
 
 
 def _comfy_queue_state() -> Dict[str, Any]:
-    """ComfyUI 队列快照：{ok, running, pending, positions{pid: 1 基排位}}"""
+    """ComfyUI 队列快照：{ok, running, pending, running_ids, positions{pid: 1 基排位}}"""
     with _queue_snapshot_lock:
         cached = _queue_snapshot.get("data")
         if cached is not None and time.time() - float(_queue_snapshot.get("at") or 0) < _QUEUE_SNAPSHOT_TTL:
             return cached
-    data: Dict[str, Any] = {"ok": False, "running": 0, "pending": 0, "positions": {}}
+    data: Dict[str, Any] = {"ok": False, "running": 0, "pending": 0,
+                            "running_ids": [], "positions": {}}
     try:
         q = _api("GET", "/queue", timeout=4).json()
         pending = q.get("queue_pending") or []
+        running_ids = [e[1] for e in (q.get("queue_running") or [])
+                       if isinstance(e, (list, tuple)) and len(e) > 1]
         positions: Dict[str, int] = {}
         for i, entry in enumerate(pending):
             pid = entry[1] if isinstance(entry, (list, tuple)) and len(entry) > 1 else None
@@ -551,8 +826,9 @@ def _comfy_queue_state() -> Dict[str, Any]:
                 positions[str(pid)] = i + 1
         data = {
             "ok": True,
-            "running": len(q.get("queue_running") or []),
+            "running": len(running_ids),
             "pending": len(pending),
+            "running_ids": running_ids,
             "positions": positions,
         }
     except Exception:
@@ -883,14 +1159,16 @@ def _image_area(content: bytes) -> int:
 
 
 def _order_images_by_clarity(images: List[Tuple[str, bytes]]) -> List[Tuple[str, bytes]]:
-    """把像素最大的参考图排到第一位（同尺寸保持原顺序）。
+    """主参考图选择（P4 §5.1）：优先尊重用户上传顺序，小图兜底才重排。
 
-    主参考图决定 local 的 LoadImage(475)/PE「图片」与 relay 的看图设计。
-    产品库首图常是亚马逊 `_SL75_` 缩略图（175x175 / 2KB），实测会让模型把
-    「金色月桂皇冠 4 件套」认成「海滩度假套装」——商品信息、件数清单、提示词全错。
-    排序后主图自动取 1080x1080 那张。
+    接口约定「第 1 张为主参考」（routers/ai_image.py files 字段说明），
+    用户上传顺序即明确的意图。只有当用户首图过小（< 512px，产品库 _SL75
+    缩略图事故：175px 缩略图把皇冠认成海滩套装）时，才按像素清晰度重排接管。
+    首图足够清晰时不再重排——避免把大场景图误顶到主图位。
     """
     if len(images) < 2:
+        return list(images)
+    if _image_area(images[0][1]) >= _MIN_MAIN_IMAGE_SIDE ** 2:
         return list(images)
     indexed = list(enumerate(images))
     indexed.sort(key=lambda x: (-_image_area(x[1][1]), x[0]))
@@ -1234,7 +1512,12 @@ def _build_prompt(gen_type: str, product_info: str, extra_prompt: str,
     if no_text and genes:
         genes = "；".join(p for p in genes.split("；") if "画面文字语言" not in p)
 
-    info = (product_info or "").strip() or "（未提供，请以参考图可见特征为准）"
+    info = (product_info or "").strip()
+    # P1 §2.5：纯数字/空白 = 占位输入（如任务 #122 的「1」），不能当商品描述注入提示词；
+    # 含文字的数量/规格描述（「2件装」「数量2」）不受影响。
+    if re.fullmatch(r"[\d\s．.]+", info or ""):
+        info = ""
+    info = info or "（未提供，请以参考图可见特征为准）"
     structured_intro = "商品信息（运营提供，优先采用；与参考图核对后写入事实卡）："
     if fact_card:
         from services.aplus_fact_card import render_fact_card
@@ -1297,6 +1580,59 @@ def _warn_if_speed_chain_broken(wf: Dict[str, Any]) -> None:
             "[AI生图] 工作流加速链不完整（期望 476→649 TESpeed→483 Cache→481），"
             "生图会明显变慢；请检查 workflow 是否误删加速节点"
         )
+
+
+def _submission_diagnostics(task_id: int, seq: Any, gen_type: str,
+                            wf: Dict[str, Any], workflow_path: Optional[str],
+                            layout_contract: Optional[str],
+                            prompt_id: str = "") -> None:
+    """POST /prompt 提交期结构化诊断（P0 §1.2）。
+
+    目的：把「常驻进程实际执行的东西」打出来，用于排查 append 工作流未生效问题：
+    - 模块真实加载路径 + mtime + SHA256（识别旧代码副本/沙箱快照）；
+    - 进程内 module 级 settings 的 IMAGE_APLUS_PROMPT_MODE 与 get_settings() 现读值
+      并排输出（识别配置缓存失效）；
+    - 最终解析出的工作流路径、SHA256、节点数、572/573/565/569 存在性与 497.prompt 接线。
+    单行 JSON，grep「[AI生图][SUBMIT]」即可追踪。
+    """
+    import hashlib
+    import inspect
+    import sys as _sys
+
+    try:
+        module_file = inspect.getfile(_sys.modules[__name__])
+        module_mtime = os.path.getmtime(module_file)
+        with open(module_file, "rb") as f:
+            module_sha = hashlib.sha256(f.read()).hexdigest()[:12]
+    except Exception as e:  # noqa: BLE001 诊断本身不允许影响提交
+        module_file, module_mtime, module_sha = f"introspect-failed: {e}", 0.0, "-"
+    sandbox_markers = sorted(
+        k for k in os.environ if ("CODEBUDDY" in k or "WORKBUDDY" in k)
+    )
+    enc = (wf.get(NODE_ENCODE) or {}).get("inputs") or {}
+    try:
+        wf_sha = hashlib.sha256(
+            json.dumps(wf, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+    except Exception:
+        wf_sha = "-"
+    fresh = get_settings()
+    diag = {
+        "task": task_id, "seq": seq, "type": gen_type,
+        "pid": os.getpid(), "exe": _sys.executable, "cwd": os.getcwd(),
+        "module": module_file, "module_mtime": module_mtime, "module_sha": module_sha,
+        "sandbox_env_markers": sandbox_markers,
+        "mode_module_settings": getattr(settings, "IMAGE_APLUS_PROMPT_MODE", ""),
+        "mode_fresh": getattr(fresh, "IMAGE_APLUS_PROMPT_MODE", ""),
+        "wf_path": workflow_path or settings.IMAGE_WORKFLOW_PATH,
+        "wf_sha": wf_sha, "nodes": len(wf),
+        "has_572": "572" in wf, "has_573": "573" in wf,
+        "has_565": "565" in wf, "has_569": "569" in wf,
+        "n497_prompt": enc.get("prompt"),
+        "contract_len": len(layout_contract or ""),
+        "prompt_id": prompt_id,
+    }
+    logger.info("[AI生图][SUBMIT] %s", json.dumps(diag, ensure_ascii=False))
 
 
 def _build_workflow(
@@ -1599,6 +1935,139 @@ def _pick_retry_targets(
     return [i for i, it in enumerate(items) if it.get("status") in retryable]
 
 
+def _sync_pending_from_db(task_id: int, pending: Dict[str, int]) -> None:
+    """每轮轮询前从 DB 同步 pending 映射（DB 是唯一真源）。
+
+    插队重排会删除旧条目并以新 pid 重新提交（front:true），DB 中
+    comfy_prompt_ids / result_images 子项 prompt_id 已同步替换；本线程手里的
+    pending 是启动时快照，若不同步则旧 pid 在 /history 永远查不到，子项会一直
+    挂到整单超时。与超分轮询「每轮跟随 DB 最新 ComfyUI ID」同语义。
+    """
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
+        if task is None:
+            return
+        items = _read_json_list(task.result_images)
+        fresh: Dict[str, int] = {}
+        for i, it in enumerate(items):
+            if (it.get("status") or "") in ("已完成", "失败", "已取消"):
+                continue
+            pid = (it.get("prompt_id") or "").strip()
+            if pid:
+                fresh[pid] = i
+        if fresh != pending:
+            logger.info(
+                f"[AI生图] 任务 {task_id} 轮询映射同步：{len(pending)} → {len(fresh)}"
+                f"（插队重排或子项状态变化）"
+            )
+            pending.clear()
+            pending.update(fresh)
+    except Exception as e:  # noqa: BLE001 同步失败不影响本轮轮询
+        logger.warning(f"[AI生图] 任务 {task_id} 轮询映射同步失败（沿用旧映射）: {e}")
+    finally:
+        db.close()
+
+
+def _mark_interrupted_items(task_id: int, pending: Dict[str, int]) -> int:
+    """把「已被移出队列且不在执行中」的子项标记失败（被插队中断，可重试）。
+
+    ComfyUI 的 /history 只含已执行完的任务，pending/running 阶段查不到——与
+    「被中断」不可区分。判定：pid 不在当前队列（running_ids + positions）且已
+    连续观测多轮 → 该条目已被删除（插队重排的旧 pid 已由 DB 同步处理，能走到
+    这里的只剩被 interrupt 打断的子项），标记失败让用户可一键重试。
+    返回本轮标记的子项数。
+    """
+    state = _comfy_queue_state()
+    if not state.get("ok"):
+        return 0
+    positions = state.get("positions") or {}
+    running_ids = set(state.get("running_ids") or [])
+    gone = [pid for pid in pending if pid not in positions and pid not in running_ids]
+    if not gone:
+        return 0
+    # 连续观测窗口：_MISS_STREAK_REQUIRED 轮都消失才判定（避免提交瞬间竞态）
+    missed = _pid_miss_streak.setdefault(task_id, {})
+    for pid in gone:
+        missed[pid] = missed.get(pid, 0) + 1
+    for pid in list(pending):
+        if pid not in gone:
+            missed.pop(pid, None)
+    confirmed = [pid for pid, n in missed.items() if n >= _MISS_STREAK_REQUIRED]
+    if not confirmed:
+        return 0
+
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    marked = 0
+    try:
+        task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
+        if task is None:
+            return 0
+        items = _read_json_list(task.result_images)
+        for pid in confirmed:
+            idx = pending.get(pid)
+            if idx is None or idx >= len(items):
+                continue
+            sub = dict(items[idx])
+            if (sub.get("status") or "") in ("已完成", "失败", "已取消"):
+                continue
+            sub["status"] = "失败"
+            sub["error"] = "执行被中断（可能被其他任务插队），可重试"
+            items[idx] = sub
+            pending.pop(pid, None)
+            missed.pop(pid, None)
+            marked += 1
+            logger.warning(
+                f"[AI生图] 任务 {task_id} 子项 #{idx} 已连续 {_MISS_STREAK_REQUIRED} 轮"
+                f"不在 ComfyUI 队列，标记失败（被中断）"
+            )
+        if marked:
+            agg = _aggregate_status(items)
+            fields: Dict[str, Any] = {"result_images": _dump_items(items), "status": agg}
+            if agg in ("已完成", "部分完成", "失败", "已取消") and all(
+                s in ("已完成", "失败", "已取消")
+                for s in [it.get("status") for it in items]
+            ):
+                fields["finished_at"] = datetime.now()
+            for k, v in fields.items():
+                setattr(task, k, v)
+            db.commit()
+    finally:
+        db.close()
+    return marked
+
+
+_PID_MISS_STREAK: Dict[int, Dict[str, int]] = {}
+_pid_miss_streak = _PID_MISS_STREAK
+_MISS_STREAK_REQUIRED = 3  # 轮询间隔 2s → 连续 3 轮 ≈ 6s 消失才判定
+
+
+def _mark_generation_started(task_id: int, pending: Dict[str, int]) -> bool:
+    """首次检测到本任务子项进入 ComfyUI 执行 → 写 started_at（实际开始生成时刻）。
+
+    口径背景：started_at 只在轮询里被动写入，单张任务从排队一次性跑完时聚合态
+    直接跳「已完成」，started_at 永远不写 → 耗时回退 created_at 把排队也算进去
+    （任务 122：排队 1h47m 被计成「耗时 115分37秒」）。此处主动探测：任一待跑
+    子项出现在 ComfyUI running 集合即为开始生成，与队列快照共用 3s TTL 缓存。
+    返回是否已写入。
+    """
+    if not pending:
+        return False
+    state = _comfy_queue_state()
+    running = set(state.get("running_ids") or [])
+    if not (state.get("ok") and running & set(pending.keys())):
+        return False
+    _update_task(task_id, started_at=datetime.now())
+    logger.info(f"[AI生图] 任务 {task_id} 子项进入 ComfyUI 执行，记录实际开始时间")
+    return True
+
+
 def _run_task(task_id: int, comfy_prompt_ids: List[str],
               index_map: Optional[Dict[str, int]] = None) -> None:
     """后台线程：轮询本任务全部子项的 ComfyUI 状态，逐张完成后下载并上传 TOS
@@ -1640,6 +2109,15 @@ def _run_task(task_id: int, comfy_prompt_ids: List[str],
                 if not _is_current_token(task_id, token):
                     abandoned = True
                     logger.info(f"[AI生图] 任务 {task_id} 已被新的执行接管，旧轮询退出")
+                    break
+                # 每轮从 DB 同步 pid 映射：插队重排会替换子项 prompt_id（DB 唯一真源）
+                _sync_pending_from_db(task_id, pending)
+                # 首次发现子项进入 ComfyUI 执行 → 记录实际开始生成时间（耗时不含排队）
+                if not started_written:
+                    started_written = _mark_generation_started(task_id, pending)
+                # 子项被移出队列（被其他任务插队中断）→ 标记失败，不让整单干等到超时
+                _mark_interrupted_items(task_id, pending)
+                if not pending:
                     break
                 # 首轮立即查询，不白等一个 interval（单张任务可省 2s 感知延迟）
                 if poll_count:
@@ -2006,6 +2484,9 @@ def submit_image_task(
     layout_keys: Optional[List[str]] = None,
     product_fact_card: Optional[Dict[str, Any]] = None,
     brand_name: str = "",
+    prompt_variant: str = "",
+    concept_id: str = "",
+    final_prompt_text: str = "",
 ) -> Dict[str, Any]:
     """提交套图生成任务：落库后立即返回，准备与轮询全部在后台线程
 
@@ -2013,6 +2494,12 @@ def submit_image_task(
     :param images: [(文件名, 图片字节)]，1~8 张参考图
     :param product_fact_card: P4 结构化商品事实卡；提供时覆盖 product_info 作为唯一事实来源
     :param brand_name: 品牌A+横幅必填的英文品牌名（保留大小写），其他类型忽略
+    :param prompt_variant: 提示词变体：aplus_structured（板块化构造器，走 PE）|
+        gpt_direct（GPT final_prompt 原文直传 direct workflow，PE 零调用）
+    :param concept_id: gpt_direct 专用——引用的 A+ 设计方案（aplus_designs.concept_id）；
+        提供时校验方案存在并强制 prompt_variant=gpt_direct
+    :param final_prompt_text: gpt_direct 专用——文本框当前提示词（对标 AI 生视频：
+        方案自动回填文本框、可编辑后提交；非空时优先于方案原文，无方案时可手写直连）
     """
     _ensure_models_loaded()
     from database.database import SessionLocal
@@ -2169,6 +2656,15 @@ def submit_image_task(
         contract = ""
         if mode in ("zones", "text"):
             contract = _layout_contract(lay, aplus_type, aplus_no_text) or ""
+            # P1：append 契约并入商品硬约束（随模板快照固化，重试/生成一致）
+            hard = _product_hard_constraints(product_name, fact_card)
+            if hard:
+                contract = f"{contract}\n\n{hard}".strip()
+            # P2 §3.6：props_denylist 非空时随契约进 572（PE 不可改写）
+            art0 = resolve_art_direction(product_name, product_info, fact_card, 0)
+            if art0 and art0.get("props_denylist"):
+                contract = (contract + "\n画面不得出现的无关元素："
+                            + "、".join(art0["props_denylist"])).strip()
         snap = {
             "layout_id": lay.get("id") or lay.get("key"),
             "key": lay.get("key"),
@@ -2223,6 +2719,44 @@ def submit_image_task(
     display_types = [aplus_type] if aplus_type else []
     display_types += list(main_counts.keys())
 
+    # gpt_direct（对标 AI 生视频交互）：
+    # - concept_id 有 → 校验设计方案存在，final_prompt 默认取方案原文
+    # - final_prompt_text 非空 → 以文本框当前内容为准（用户可编辑/手写，与生视频
+    #   "方案回填提示词文本框、可编辑后提交"完全一致）；concept_id 仅作设计上下文
+    # - 都没有 → 快速失败（避免落库后才在线程里报模糊错误）
+    gpt_design: Optional[Dict[str, Any]] = None
+    variant_norm = (prompt_variant or "").strip().lower()
+    concept_norm = (concept_id or "").strip()
+    override_prompt = (final_prompt_text or "").strip()
+    if concept_norm:
+        from services.aplus_gpt_design import get_design as _get_design
+        design_row = _get_design(concept_norm, tenant_id)
+        if not design_row:
+            raise AIImageError(f"A+ 设计方案不存在或已失效: {concept_norm}")
+        # 普通A+ 内容组：逐张独立提示词（每张 970×600 一个营销任务）
+        sheet_prompts = list((design_row.get("design") or {}).get("sheet_prompts") or [])
+        if override_prompt and sheet_prompts:
+            # 文本框编辑覆盖第一张（其余张沿用设计），与"方案回填可编辑"语义一致
+            sheet_prompts = [override_prompt] + sheet_prompts[1:]
+        gpt_design = {
+            "concept_id": concept_norm,
+            "final_prompt": override_prompt or design_row["final_prompt"],
+            "sheet_prompts": sheet_prompts,
+            "prompt_hash": ("" if override_prompt else design_row.get("prompt_hash") or ""),
+            "strategy": design_row.get("strategy") or "",
+            "layout_type": str((design_row["design"].get("layout_plan") or {}).get("layout_type") or ""),
+        }
+        variant_norm = "gpt_direct"
+    elif variant_norm == "gpt_direct":
+        # 无方案直连（与生视频"手写提示词直接生成"一致）：文本框内容即执行提示词
+        if not override_prompt:
+            raise AIImageError(
+                "gpt_direct 需要 final_prompt_text（先智能设计生成方案，或直接填写生图提示词）")
+        gpt_design = {"concept_id": "", "final_prompt": override_prompt,
+                      "prompt_hash": "", "strategy": "", "layout_type": ""}
+    if variant_norm not in ("", "aplus_structured", "gpt_direct"):
+        raise AIImageError(f"不支持的提示词变体: {variant_norm}")
+
     prep_kwargs = {
         "images": images,
         "gen_plan": gen_plan,
@@ -2235,6 +2769,11 @@ def submit_image_task(
         "layouts": layouts,
         "fact_card": fact_card,
         "brand_name": brand_name,
+        # 板块化变体：原始提示词走构造器、排版不传入（无 572 契约）
+        "brand_settings": brand_settings,
+        "prompt_variant": variant_norm,
+        # gpt_direct：GPT 设计结果（final_prompt 原文直传 direct workflow）
+        "gpt_design": gpt_design,
     }
 
     db = SessionLocal()
@@ -2257,6 +2796,8 @@ def submit_image_task(
                 main_types=json.dumps(main_counts, ensure_ascii=False) if main_counts else None,
                 main_aspect_ratio=main_aspect_ratio if main_counts else None,
                 brand_settings=json.dumps(brand_settings, ensure_ascii=False) if brand_settings else None,
+                prompt_variant=_safe_text(prep_kwargs.get("prompt_variant"), 30),
+                concept_id=_safe_text(concept_norm, 32),
                 result_images=_dump_items(items),
             )
             db.add(task)
@@ -2864,6 +3405,9 @@ def _prepare_and_run(
     layouts: Optional[List[Dict[str, Any]]] = None,
     fact_card: Optional[Dict[str, Any]] = None,
     brand_name: str = "",
+    brand_settings: Optional[Dict[str, Any]] = None,
+    prompt_variant: str = "",
+    gpt_design: Optional[Dict[str, Any]] = None,
 ) -> None:
     """后台线程：参考图传 TOS → 传 ComfyUI → 逐项提交工作流（不同 seed）→ 轮询到完成"""
     from services import tos_service
@@ -2966,6 +3510,16 @@ def _prepare_and_run(
         aplus_wf_path = _resolve_aplus_workflow()
         for (t, gen_ratio, target_size, label, seq, no_text, mp) in gen_plan:
             is_banner = t == "aplus_banner"
+            # A+ 板块化变体（真实素材合成入口）：原始提示词走构造器，排版不传入
+            use_structured = (
+                prompt_variant == "aplus_structured"
+                and t.startswith("aplus") and not is_banner
+            )
+            # A+ GPT 直连变体（V2.0）：final_prompt 原文直传 direct workflow，PE 零调用
+            use_gpt_direct = (
+                prompt_variant == "gpt_direct"
+                and t.startswith("aplus") and not is_banner
+            )
             if is_banner:
                 # 品牌横幅：571 只设计「只有品牌名的底图」，品牌名同时进 571（让 PE 使用真名）
                 # 和 572 后置合约（逐字渲染）；参考图只进 PE 提取风格，497 不接图像条件。
@@ -2974,12 +3528,26 @@ def _prepare_and_run(
                     multi_shot=(t in multi_types), no_text=True, fact_card=fact_card,
                     brand_name=brand_name,
                 )
+            elif use_gpt_direct:
+                # 原文直传：不做任何语义加工（任务书 §23 Prompt 直连原则）
+                # 普通A+ 内容组：逐张取独立模块提示词（seq 对应设计对象序号）
+                _sheets = (gpt_design or {}).get("sheet_prompts") or []
+                if _sheets:
+                    prompt_text = str(_sheets[seq % len(_sheets)])
+                else:
+                    prompt_text = str((gpt_design or {}).get("final_prompt") or "")
+                if not prompt_text.strip():
+                    raise AIImageError("A+ 设计方案 final_prompt 为空，禁止提交生图")
+            elif use_structured:
+                from services.aplus_structured_prompt import build_structured_prompt
+                prompt_text = build_structured_prompt(
+                    product_info, brand_settings, extra_prompt, no_text=no_text)
             else:
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             multi_shot=(t in multi_types), no_text=no_text,
                                             fact_card=fact_card)
             item_images = list(image_names)
-            lay = (None if is_banner else (
+            lay = (None if (is_banner or use_structured or use_gpt_direct) else (
                 layouts[seq] if (layouts and t.startswith("aplus") and seq < len(layouts))
                 else None
             ))
@@ -3003,6 +3571,15 @@ def _prepare_and_run(
                     )
                 if ref_name:
                     item_images.append(ref_name)
+            # P2：A+（非品牌横幅）注入规则版商业视觉方向（场景候选按 seq 轮换，
+            # 避免同一任务多张 A+ 全部同场景）；摄影语言进 571，允许 PE 润色。
+            # gpt_direct 不追加：final_prompt 原文直传，禁止任何隐藏拼接（任务书 §23）
+            if t.startswith("aplus") and not is_banner and not use_gpt_direct:
+                art_text = _render_art_direction(
+                    resolve_art_direction(product_name, product_info, fact_card, seq)
+                )
+                if art_text:
+                    prompt_text += f"\n\n{art_text}"
             wf_path = None
             contract = None
             encode_images = True
@@ -3013,7 +3590,13 @@ def _prepare_and_run(
                 wf_path = settings.IMAGE_BRAND_BANNER_WORKFLOW_PATH
                 encode_images = False
             elif t.startswith("aplus") and aplus_wf_path:
-                if aplus_mode == "append":
+                if use_gpt_direct:
+                    # GPT 直连：复用无 PE 的 direct 工作流（571→497，参考图条件编码保留）
+                    wf_path = _gpt_direct_workflow_path()
+                elif use_structured:
+                    # 板块化变体：排版不传入 → 无 572 契约，但必须走 A+ 工作流（含 PE 优化）
+                    wf_path = aplus_wf_path
+                elif aplus_mode == "append":
                     # P4.1：只读创建任务时的模板契约快照；模板后续被修改不影响本任务
                     contract = (lay.get("_snapshot") or {}).get("layout_contract") or None
                     if contract is None:
@@ -3040,9 +3623,17 @@ def _prepare_and_run(
                 layout_contract=contract,
                 encode_images=encode_images,
             )
+            if use_gpt_direct:
+                # PE 零调用 + Prompt 一致性证据；不一致直接禁止提交生图
+                _gpt_direct_evidence(
+                    task_id, seq, workflow, wf_path, prompt_text,
+                    str((gpt_design or {}).get("prompt_hash") or ""),
+                    str((gpt_design or {}).get("concept_id") or ""),
+                )
             _wait_comfy_queue_slot(task_id)
             resp = _api("POST", "/prompt", json={"prompt": workflow})
             pid = resp.json()["prompt_id"]
+            _submission_diagnostics(task_id, seq, t, workflow, wf_path, contract, pid)
             prompt_ids.append(pid)
             item = {
                 "type": t, "label": label, "seq": seq,
@@ -3149,15 +3740,24 @@ def _serialize(task) -> Dict[str, Any]:
         return {}
     result_images = _read_json_list(task.result_images)
     images = _read_json_list(task.images)
+    # 耗时口径：优先 Σ 子项 ComfyUI 真实执行时长（gen_seconds，不含排队/TOS 上传）。
+    # 端到端时长在队列被视频/超分占用时会失真（任务 122：实际生成 56s 显示成 115 分）。
+    # 旧数据无 gen_seconds 时回退 finished - started_at（NULL 再回退 created_at）。
+    gen_vals = [
+        float(i["gen_seconds"]) for i in result_images
+        if isinstance(i.get("gen_seconds"), (int, float)) and float(i["gen_seconds"]) > 0
+    ]
     cost_seconds = None
-    if task.finished_at:
+    if gen_vals:
+        cost_seconds = int(sum(gen_vals))
+    elif task.finished_at:
         start = task.started_at or task.created_at
         if start:
             try:
                 cost_seconds = int((task.finished_at - start).total_seconds())
             except Exception:
                 cost_seconds = None
-    return {
+    out = {
         "id": task.id,
         "title": task.title or "商品套图任务",
         "status": task.status,
@@ -3165,7 +3765,8 @@ def _serialize(task) -> Dict[str, Any]:
         "provider_label": (
             (settings.IMAGE_RELAY_LABEL or "Nano Banana 2")
             if (getattr(task, "provider", None) or "local") == "relay"
-            else "Qwen Image 2.1"
+            else ("真实素材合成" if (getattr(task, "provider", None) or "") == "asset_compose"
+                  else "Qwen Image 2.1")
         ),
         "creator_name": task.creator_name or "",
         "generation_types": _read_json_list(task.generation_types) if task.generation_types else [],
@@ -3182,12 +3783,26 @@ def _serialize(task) -> Dict[str, Any]:
         "images": images,
         "result_images": result_images,
         "comfy_prompt_ids": _read_json_list(task.comfy_prompt_ids),
+        "prompt_variant": (getattr(task, "prompt_variant", None) or "") or None,
+        "concept_id": (getattr(task, "concept_id", None) or "") or None,
         "cost_seconds": cost_seconds,
         "error_message": task.error_message,
         "created_at": task.created_at.strftime("%Y-%m-%d %H:%M") if task.created_at else "",
         # 进行中任务的排队排位（已完成/失败为 None）：排队中到底在等什么、前面还有多少
         "queue": _queue_info(task),
     }
+    # 素材合成实验任务：附加进行中阶段/进度/中间产物预览（供任务卡替代"0/0 已完成"）
+    if (getattr(task, "provider", None) or "") == "asset_compose":
+        try:
+            from services.asset_compose_service import get_stage_by_db_id
+            stage_meta = get_stage_by_db_id(int(task.id))
+            if stage_meta:
+                out["stage"] = stage_meta.get("stage") or ""
+                out["progress"] = stage_meta.get("progress")
+                out["preview_image"] = stage_meta.get("preview_image") or ""
+        except Exception:  # noqa: BLE001 — 附加信息失败不影响列表
+            pass
+    return out
 
 
 def get_comfy_prompt_history(prompt_id: str) -> Dict[str, Any]:
@@ -3485,6 +4100,184 @@ def delete_image_task(tenant_id: int, task_id: int) -> None:
             target=_delete_task_tos_objects, args=(task_id, urls),
             daemon=True, name=f"ai-image-tos-cleanup-{task_id}",
         ).start()
+
+
+def _apply_image_pid_remap(task_id: int, new_pid_by_old: Dict[str, str]) -> None:
+    """插队重排后同步 DB：comfy_prompt_ids 按值替换 + 子项 prompt_id 替换。
+
+    轮询线程每轮经 _sync_pending_from_db 跟随 DB 最新映射，不需要通知。
+    """
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
+        if task is None:
+            return
+        pids = _read_json_list(task.comfy_prompt_ids)
+        pids = [new_pid_by_old.get(p, p) for p in pids]
+        items = _read_json_list(task.result_images)
+        for it in items:
+            old = (it.get("prompt_id") or "").strip()
+            if old in new_pid_by_old:
+                it["prompt_id"] = new_pid_by_old[old]
+        task.comfy_prompt_ids = json.dumps(pids, ensure_ascii=False)
+        task.result_images = _dump_items(items)
+        db.commit()
+        logger.info(
+            f"[AI生图] 任务 {task_id} 插队重排映射已写入 DB：{len(new_pid_by_old)} 个子项"
+        )
+    finally:
+        db.close()
+
+
+def prioritize_image_task(tenant_id: int, task_id: int, mode: str) -> Dict[str, str]:
+    """生图排队任务插队（语义对齐超分/H3 视频的 interrupt / wait 两模式）。
+
+    与超分的关键差异：一个生图任务有 N 个子项 workflow，插队是把**所有仍在
+    ComfyUI pending 的子项**整体顶到队首（逆序 front:true 重放，保持原相对顺序）；
+    interrupt 只中断「非本任务」的执行中条目——中断自己正在跑的子项会让其轮询
+    永远查不到 history（已由 _mark_interrupted_items 兜底标记失败，可重试）。
+    workflow 来源：排队中的子项从 /queue 的 queue_pending 条目直接取回提交时的
+    完整工作流（未执行过的子项不会进 /history）；已执行过的回退 /history/{pid}。
+    返回 {action, message}。
+    """
+    if mode not in ("interrupt", "wait"):
+        raise AIImageError("无效的插队方式")
+    _ensure_models_loaded()
+    from database.database import SessionLocal
+    from models.ai_image_task import AIImageTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIImageTask).filter(
+            AIImageTask.id == task_id,
+            AIImageTask.tenant_id == tenant_id,
+            AIImageTask.deleted_at.is_(None),
+        ).first()
+        if not task:
+            raise AIImageError("任务不存在或已删除")
+        if task.status not in ("排队中", "生成中"):
+            raise AIImageError("任务已结束，无需插队")
+        items = _read_json_list(task.result_images)
+        own_pids: Dict[str, int] = {}
+        for i, it in enumerate(items):
+            p = (it.get("prompt_id") or "").strip()
+            if p:
+                own_pids[p] = i
+    finally:
+        db.close()
+
+    if not own_pids:
+        raise AIImageError("任务尚未提交到 ComfyUI（准备中），请稍后再试")
+
+    try:
+        queue = _api("GET", "/queue", timeout=15).json()
+        running_ids = [e[1] for e in (queue.get("queue_running") or [])
+                       if isinstance(e, (list, tuple)) and len(e) > 1]
+        pending_ids = [e[1] for e in (queue.get("queue_pending") or [])
+                       if isinstance(e, (list, tuple)) and len(e) > 1]
+    except Exception as e:
+        raise AIImageError(f"查询 ComfyUI 队列失败，请稍后重试: {str(e)[:200]}")
+
+    own_running = [p for p in running_ids if p in own_pids]
+    # pending 内按队列原顺序排列
+    own_pending = sorted((p for p in pending_ids if p in own_pids), key=pending_ids.index)
+
+    if not own_pending:
+        if own_running:
+            raise AIImageError("任务已在处理中，无需插队")
+        raise AIImageError("任务子项均已完成，无需插队")
+
+    # 本任务 pending 子项已占据队首连续段 = 已是队首
+    is_front = pending_ids[: len(own_pending)] == own_pending
+
+    def _fetch_workflow(pid: str) -> Optional[Dict]:
+        """取回子项提交时的完整 workflow。
+
+        关键：/history 只收录**执行过**（完成/中断）的条目；纯排队中的子项
+        从未执行，唯一副本在 /queue 的 queue_pending 条目里
+        （[number, prompt_id, workflow, extra_data, outputs]，第 3 元素）。
+        """
+        for e in (queue.get("queue_pending") or []):
+            if (isinstance(e, (list, tuple)) and len(e) > 2 and e[1] == pid
+                    and isinstance(e[2], dict) and e[2]):
+                return e[2]
+        # 已执行过的子项回退 /history/{pid}
+        try:
+            hist = _api("GET", f"/history/{pid}", timeout=20).json()
+            entry = hist.get(pid) or {}
+            prompt_field = entry.get("prompt") or []
+            wf = prompt_field[2] if len(prompt_field) > 2 else None
+            if isinstance(wf, dict) and wf:
+                return wf
+        except Exception as e:
+            logger.warning(
+                f"[AI生图] 插队任务 {task_id} 读取 {pid[:8]} 工作流失败: {e}"
+            )
+        return None
+
+    def _jump_to_front() -> None:
+        new_pid_by_old: Dict[str, str] = {}
+        # 逆序 front 重放：每次都插到最前，最终保持原相对顺序
+        for old_pid in reversed(own_pending):
+            # 先取 workflow 再 delete：delete 后 queue 条目即消失，顺序不可颠倒
+            workflow = _fetch_workflow(old_pid)
+            if not workflow:
+                raise AIImageError(
+                    "无法从 ComfyUI 读取该任务的工作流（可能服务已重启），请稍后重试"
+                )
+            try:
+                _api("POST", "/queue", timeout=15, json={"delete": [old_pid]})
+            except Exception as e:
+                logger.warning(
+                    f"[AI生图] 插队任务 {task_id} 移出旧条目 {old_pid[:8]} 失败: {e}"
+                )
+            try:
+                resp = _api("POST", "/prompt", timeout=60,
+                            json={"prompt": workflow, "front": True})
+                new_pid = resp.json()["prompt_id"]
+            except Exception as e:
+                raise AIImageError(f"插队重新提交工作流失败: {str(e)[:200]}")
+            new_pid_by_old[old_pid] = new_pid
+        _apply_image_pid_remap(task_id, new_pid_by_old)
+        logger.info(
+            f"[AI生图] 任务 {task_id} 插队重排 {len(new_pid_by_old)} 个子项 → 队首"
+        )
+
+    def _interrupt_foreign() -> bool:
+        foreign = [p for p in running_ids if p not in own_pids]
+        if not foreign:
+            return False
+        try:
+            _api("POST", "/interrupt", timeout=15)
+            logger.info(
+                f"[AI生图] 插队任务 {task_id} 已中断其他任务 {foreign[0][:8]}"
+                f"（其自身轮询会标记失败）"
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"[AI生图] 插队任务 {task_id} 中断当前任务失败: {e}")
+            return False
+
+    if mode == "interrupt" and running_ids:
+        if _interrupt_foreign():
+            if not is_front:
+                _jump_to_front()
+            return {"action": "interrupted",
+                    "message": "已取消当前执行中的任务，本任务开始处理"}
+        # running 是本任务自己的子项：不中断，退化为把剩余排队子项顶到队首
+
+    if is_front:
+        return {"action": "already_front",
+                "message": "本任务已在队首，将紧随当前任务执行" if running_ids
+                else "本任务已是队首，即将开始处理"}
+
+    _jump_to_front()
+    return {"action": "jumped",
+            "message": "本任务已排到队首，当前任务完成后立即执行" if running_ids
+            else "本任务已排到队首，即将开始处理"}
 
 
 def cancel_image_task(tenant_id: int, task_id: int) -> Dict[str, Any]:
@@ -3810,11 +4603,10 @@ def retry_image_items(tenant_id: int, task_id: int,
         task = query.first()
         if not task:
             raise AIImageError("任务不存在或已删除")
-        if task.status in ("排队中", "生成中"):
-            raise AIImageError("任务仍在生成中，请等它结束或先取消")
 
         items = _read_json_list(task.result_images)
-        # 可重试范围：失败 + 已取消（取消后想补齐是常见诉求，前端按钮口径与此一致）
+        # 可重试范围：失败 + 已取消（取消后想补齐是常见诉求，前端按钮口径与此一致）。
+        # 按实时状态过滤天然防「重试排队中子项」；并发双击由 _retry_lock 互斥防护。
         targets = _pick_retry_targets(items, indices, ("失败", "已取消"))
         if not targets:
             raise AIImageError("没有可重试的失败或已取消图片")
@@ -3824,6 +4616,8 @@ def retry_image_items(tenant_id: int, task_id: int,
             raise AIImageError("参考图已丢失，请重新提交任务")
 
         product_info = task.product_info or ""
+        # P2 Art Direction 需要商品名（retry 与首次同口径；缺名时规则按 unknown 保守处理）
+        product_name = (getattr(task, "product_name", None) or "")
         extra_prompt = task.prompt or ""
         try:
             brand = json.loads(task.brand_settings) if task.brand_settings else None
@@ -3833,14 +4627,43 @@ def retry_image_items(tenant_id: int, task_id: int,
         stored_brand_name = str((brand or {}).get("brand_name") or "") if isinstance(brand, dict) else ""
         main_ratio = task.main_aspect_ratio or task.aspect_ratio or "1:1"
         provider = getattr(task, "provider", None) or "local"
+        # 重试与首次同口径：板块化变体任务必须仍走构造器（否则静默退回旧模板链路）
+        prompt_variant = (getattr(task, "prompt_variant", None) or "").strip()
+        # gpt_direct：重试从方案库取 final_prompt 原文（禁止切换 PE/append）
+        gpt_concept_id = (getattr(task, "concept_id", None) or "").strip()
+        gpt_design_retry: Optional[Dict[str, Any]] = None
+        if prompt_variant == "gpt_direct" and gpt_concept_id:
+            from services.aplus_gpt_design import get_design as _get_design
+            gpt_design_retry = _get_design(gpt_concept_id, tenant_id)
+            if not gpt_design_retry:
+                raise AIImageError(
+                    f"A+ 设计方案不存在或已失效（{gpt_concept_id}），无法重试")
         snapshot = [(i, dict(items[i])) for i in targets]
     finally:
         db.close()
 
-    # 抢占执行槽必须在任何子项状态变更之前：否则与上一轮线程的收尾阶段交错时，
-    # 新提交的 pid 会无人轮询，任务永远停在「生成中」。
-    if not _claim_task_slot(task_id):
-        raise AIImageError("任务正在执行中，请稍后再试")
+    # 任务已有轮询线程在跑 → 委托它收集新子项（pending 每轮从 DB 重建，
+    # 新 pid 落库即被接管），不抢槽、不起新线程，避免双线程写竞争。
+    delegated = _task_running(task_id)
+
+    if not delegated:
+        # 抢占执行槽必须在任何子项状态变更之前：否则与上一轮线程的收尾阶段交错时，
+        # 新提交的 pid 会无人轮询，任务永远停在「生成中」。
+        # 探测-抢槽间存在极小竞态窗口（线程恰在探测后退出），重试几次兜底。
+        for _ in range(3):
+            if _claim_task_slot(task_id):
+                break
+            time.sleep(0.5)
+        else:
+            raise AIImageError("任务正在执行中，请稍后再试")
+
+    # 提交段互斥：委托路径不占执行槽，快速双击同一张图会双重提交（白花一次
+    # 生成费）。非阻塞抢占——第二击直接拒绝，不排队叠加。
+    lk = _retry_lock(task_id)
+    if not lk.acquire(blocking=False):
+        if not delegated:
+            _release_task_slot(task_id)
+        raise AIImageError("上一次重试仍在处理中，请稍候")
 
     started = False
     try:
@@ -3890,6 +4713,16 @@ def retry_image_items(tenant_id: int, task_id: int,
                 failed.append(f"{t} 类型已不支持")
                 continue
             is_banner = t == "aplus_banner"
+            # 板块化变体：重试与首次同口径（构造器重建，排版不传入）
+            use_structured = (
+                prompt_variant == "aplus_structured"
+                and t.startswith("aplus") and not is_banner
+            )
+            # GPT 直连变体：重试与首次同口径（final_prompt 原文直传 direct workflow）
+            use_gpt_direct = (
+                prompt_variant == "gpt_direct"
+                and t.startswith("aplus") and not is_banner
+            )
             banner_brand = ""
             if is_banner:
                 # 品牌名优先取子项快照（创建任务时固化），其次回退 brand_settings
@@ -3899,13 +4732,32 @@ def retry_image_items(tenant_id: int, task_id: int,
                     continue
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             no_text=True, brand_name=banner_brand)
+            elif use_gpt_direct:
+                # 普通A+ 内容组：重试同样按 seq 取独立模块提示词
+                _retry_sheets = (gpt_design_retry or {}).get("sheet_prompts") or []
+                _seq_r = int(it.get("seq") or 0)
+                if _retry_sheets:
+                    prompt_text = str(_retry_sheets[_seq_r % len(_retry_sheets)])
+                else:
+                    prompt_text = str(gpt_design_retry.get("final_prompt") or "")
+                if not prompt_text.strip():
+                    failed.append(f"{t}: 设计方案 final_prompt 为空")
+                    continue
+            elif use_structured:
+                from services.aplus_structured_prompt import build_structured_prompt
+                prompt_text = build_structured_prompt(
+                    product_info, brand, extra_prompt, no_text=bool(it.get("no_text")))
             else:
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             no_text=bool(it.get("no_text")))
             # 版式必须复现：重试单独一张时也要用当初那个版式，否则重试结果和其余张版式不一致
+            # （variant 任务无版式且提示词已定稿：板块化=构造器结果、gpt_direct=原文直传，
+            #   两者都不得被 _build_prompt 重建覆盖）
             use_names = image_names
-            lay = None if is_banner else _item_layout(it)
-            if lay and lay.get("structure"):
+            lay = None if (is_banner or use_structured or use_gpt_direct) else _item_layout(it)
+            if use_gpt_direct:
+                pass  # final_prompt 原文直传，禁止任何重建/追加
+            elif lay and lay.get("structure"):
                 # 版式版正文：重新构建，替换掉自由构图条款
                 prompt_text = _build_prompt(t, product_info, extra_prompt, brand_genes,
                                             no_text=bool(it.get("no_text")),
@@ -3929,6 +4781,14 @@ def retry_image_items(tenant_id: int, task_id: int,
                     )
                 if ref_name:
                     use_names = image_names + [ref_name]
+            # P2：重试与首次同口径注入商业视觉方向（A+ 非品牌横幅；gpt_direct 不追加）
+            if t.startswith("aplus") and not is_banner and not use_gpt_direct:
+                art_text = _render_art_direction(
+                    resolve_art_direction(product_name, product_info, None,
+                                          int(it.get("seq") or 0))
+                )
+                if art_text:
+                    prompt_text += f"\n\n{art_text}"
             wf_path = None
             contract = None
             encode_images = True
@@ -3936,7 +4796,13 @@ def retry_image_items(tenant_id: int, task_id: int,
                 wf_path = settings.IMAGE_BRAND_BANNER_WORKFLOW_PATH
                 encode_images = False
             elif t.startswith("aplus") and aplus_wf_path:
-                if aplus_mode == "append":
+                if use_gpt_direct:
+                    # GPT 直连重试：仍走 direct 工作流（禁止切换 PE/append）
+                    wf_path = _gpt_direct_workflow_path()
+                elif use_structured:
+                    # 板块化变体：无版式契约，重试仍走 A+ 工作流（与首次同口径）
+                    wf_path = aplus_wf_path
+                elif aplus_mode == "append":
                     # P4.1：重试必须复现创建任务时的契约，不得按当前模板重新生成
                     contract = lay.get("layout_contract") or _layout_contract(lay, t, bool(it.get("no_text")))
                     if contract is not None:
@@ -3960,9 +4826,20 @@ def retry_image_items(tenant_id: int, task_id: int,
                     layout_contract=contract,
                     encode_images=encode_images,
                 )
+                if use_gpt_direct:
+                    # 重试同样强制 PE 零调用 + Prompt 一致性证据
+                    _gpt_direct_evidence(
+                        task_id, int(it.get("seq") or 0), wf, wf_path, prompt_text,
+                        str((gpt_design_retry or {}).get("prompt_hash") or ""),
+                        gpt_concept_id,
+                    )
                 _wait_comfy_queue_slot(task_id)
                 resp = _api("POST", "/prompt", json={"prompt": wf})
-                prompt_map[resp.json()["prompt_id"]] = idx
+                retry_pid = resp.json()["prompt_id"]
+                _submission_diagnostics(
+                    task_id, it.get("seq", idx), t, wf, wf_path, contract, retry_pid,
+                )
+                prompt_map[retry_pid] = idx
                 prompt_text_map[idx] = prompt_text
             except AIImageError:
                 raise
@@ -3975,6 +4852,8 @@ def retry_image_items(tenant_id: int, task_id: int,
         # 落库：目标子项回到排队中，任务回到生成中。
         # comfy_prompt_ids 必须按子项下标同步更新：重启恢复只认这份任务级列表，
         # 不同步会导致重试中的子项在重启后无人轮询；详情页的历史提示词归属校验也依赖它。
+        # 委托路径下轮询线程在并发推进子项状态，必须**重新读取最新 result_images**
+        # 只改目标下标，否则提交期间旧线程的更新会被本快照整行覆盖。
         db = SessionLocal()
         try:
             task = db.query(AIImageTask).filter(AIImageTask.id == task_id).first()
@@ -4007,11 +4886,55 @@ def retry_image_items(tenant_id: int, task_id: int,
             db.close()
 
         _clear_cancel(task_id)
-        _start_task_thread(task_id, list(prompt_map.keys()), index_map=prompt_map)
+
+        def _take_over_polling(latest_items: List[Dict[str, Any]],
+                               need_claim: bool) -> None:
+            """兜底起轮询线程，index_map 覆盖全部非终态子项。
+
+            供「无线程」与「线程恰在提交期间退出」两条路径复用；全量而非仅
+            重试子项，防竞态下其他排队中子项漏轮询。
+            need_claim：无线程路径主体已抢好槽传 False；委托路径线程中途退出、
+            槽已释放，需重新抢占传 True。
+            """
+            if need_claim:
+                for _ in range(3):
+                    if _claim_task_slot(task_id):
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise AIImageError("任务正在执行中，请稍后再试")
+            try:
+                fresh_map: Dict[str, int] = {}
+                for i, it in enumerate(latest_items):
+                    fp = (it.get("prompt_id") or "").strip()
+                    if ((it.get("status") or "") not in ("已完成", "失败", "已取消")
+                            and fp):
+                        fresh_map[fp] = i
+                _start_task_thread(task_id, list(fresh_map.keys()),
+                                   index_map=fresh_map)
+            except Exception:
+                _release_task_slot(task_id)
+                raise
+
+        if delegated and _task_running(task_id):
+            logger.info(
+                f"[AI生图] 任务 {task_id} 重试 {len(prompt_map)} 个子项已提交，"
+                f"由现有轮询线程接管收集"
+            )
+        else:
+            if delegated:
+                # 线程恰在提交期间退出（其他子项刚好完成/超时）→ 兜底接管
+                logger.info(f"[AI生图] 任务 {task_id} 委托时轮询线程已退出，兜底接管")
+            # 无线程路径主体已持槽（need_claim=False）；委托但线程退出时槽已
+            # 释放，需重新抢占（need_claim=True）
+            _take_over_polling(
+                items, need_claim=delegated and not _task_running(task_id)
+            )
         started = True
         return {"retried": len(prompt_map), "failed": failed}
     finally:
-        if not started:
+        lk.release()
+        if not started and not delegated:
             _release_task_slot(task_id)
 
 
@@ -4056,11 +4979,26 @@ def build_task_zip(tenant_id: int, task_id: int, mode: str = "") -> Tuple[bytes,
     # 直连取图：走系统代理时隧道抖动会把下载拖到超时（沙箱环境尤其明显）
     http = requests.Session()
     http.trust_env = False
+    _static_root = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for it in items:
             try:
-                resp = http.get(it["url"], timeout=120)
-                resp.raise_for_status()
+                url = it["url"]
+                if url.startswith("/"):
+                    # 本地静态产物，直接读盘（素材合成走
+                    # /api/ai-image/asset-compose/media/<file> → static/asset-compose）
+                    if "/asset-compose/media/" in url:
+                        local = os.path.join(_static_root, "asset-compose",
+                                             os.path.basename(url))
+                    else:
+                        local = os.path.join(_static_root, url.lstrip("/"))
+                    with open(local, "rb") as f:
+                        content = f.read()
+                else:
+                    resp = http.get(url, timeout=120)
+                    resp.raise_for_status()
+                    content = resp.content
             except Exception as e:
                 logger.warning(f"[AI生图] 任务 {task_id} 打包下载失败: {e}")
                 failed.append(it.get("label") or it.get("type") or "image")
@@ -4080,7 +5018,7 @@ def build_task_zip(tenant_id: int, task_id: int, mode: str = "") -> Tuple[bytes,
                 name = f"{base[:-len(ext)]}-{n}{ext}"
                 n += 1
             used.add(name)
-            zf.writestr(name, resp.content)
+            zf.writestr(name, content)
 
         # 部分失败时写入清单，避免用户以为图片全都在
         if failed and used:
@@ -4132,6 +5070,20 @@ def resume_pending_tasks() -> None:
         relay_ids = set(relay_owners)
         pending = [(tid, uid, pids) for tid, uid, pids in pending if tid not in relay_ids]
 
+        # 素材合成任务（provider=asset_compose）的场景在 ComfyUI 里仍然存活，
+        # 重启不判失败：由 asset_compose_service.resume 接续轮询/重新提交场景。
+        asset_rows = (
+            db.query(AIImageTask)
+            .filter(
+                AIImageTask.status.in_(["排队中", "生成中"]),
+                AIImageTask.provider == "asset_compose",
+                AIImageTask.deleted_at.is_(None),
+            )
+            .all()
+        )
+        asset_ids = {r.id for r in asset_rows}
+        pending = [(tid, uid, pids) for tid, uid, pids in pending if tid not in asset_ids]
+
         # 未拿到 ComfyUI 任务 ID 的记录已无法追踪，直接标记失败。
         # 必须连子项一起落终态：只改任务级会让子项永远停在「排队中」，
         # 前端就不再轮询、详情弹窗一直转圈，且「重试未完成」按钮也不会出现。
@@ -4144,7 +5096,8 @@ def resume_pending_tasks() -> None:
             )
             .all()
         )
-        orphan_rows = [r for r in orphan_rows if r.id not in relay_ids]
+        orphan_rows = [r for r in orphan_rows
+                       if r.id not in relay_ids and r.id not in asset_ids]
         for row in orphan_rows:
             items = _read_json_list(row.result_images)
             touched = False
@@ -4177,3 +5130,15 @@ def resume_pending_tasks() -> None:
         _mark_task_resumed(task_id, relay_owners[task_id])
         if not _ensure_relay_resume_worker(task_id):
             logger.info(f"[AI生图] 任务 {task_id} 已有执行在跑，跳过重启恢复")
+
+    # 素材合成任务（2026-11-30 链路已退役）：遗留非终态任务不再接续，
+    # 标记失败并提示使用新入口（AI 分析生图）；db 已在上面的 finally 中关闭，
+    # 这里只能用会话内取好的纯 id
+    from services import asset_compose_service as ACS
+    for aid in sorted(asset_ids):
+        try:
+            res = ACS.mark_legacy_failed(aid)
+            if res:
+                logger.info(f"[AI生图] 素材合成任务 {aid} 已标记链路升级（{res.get('action')}）")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[AI生图] 素材合成任务 {aid} 标记失败: {str(e)[:150]}")

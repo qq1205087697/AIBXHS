@@ -758,6 +758,11 @@ async def analyze_product(
     """
     【旧方案】上传商品图片（最多 9 张），调用视觉模型分析 Amazon 产品信息。
     返回结构化的产品名称、卖点、类目、关键词等信息。
+
+    ⚠️ 退役中（2026-12-09）：本端点虽挂在 ai_creation 路由下，但**AI视频页面从未使用**
+    （AICreationCenter.tsx 无任何调用）；唯一调用方是已下线的 AI生图页面
+    （AIImageStudio.tsx:813 的「AI 分析」按钮）。页面下线后本端点无活跃调用方，
+    仅保留以便回滚；它也是 ai_image_service._card_to_text 的最后引用点。
     """
     _validate_images(files)
 
