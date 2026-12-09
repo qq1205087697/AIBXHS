@@ -9,7 +9,7 @@ class VideoUpscaleTask(BaseModel):
     id = Column(Integer, primary_key=True, index=True, comment="任务ID")
     tenant_id = Column(Integer, nullable=False, index=True, comment="租户ID")
     user_id = Column(Integer, nullable=True, comment="提交人ID")
-    creator_name = Column(String(100), nullable=True, comment="提交人用户名")
+    creator_name = Column(String(100), nullable=True, comment="提交人姓名")
     title = Column(String(200), nullable=True, comment="任务标题")
     source_video_url = Column(String(1000), nullable=False, comment="源视频公网地址（TOS）")
     source_width = Column(Integer, nullable=True, comment="源视频宽度")

@@ -287,7 +287,7 @@ def init_db():
                 pass  # 列已存在则忽略
             # 视频生成任务表新增生成者字段，并按提交用户回填
             try:
-                conn.execute(text("ALTER TABLE ai_video_tasks ADD COLUMN creator_name VARCHAR(100) NULL COMMENT '生成者用户名' AFTER user_id"))
+                conn.execute(text("ALTER TABLE ai_video_tasks ADD COLUMN creator_name VARCHAR(100) NULL COMMENT '生成者姓名' AFTER user_id"))
                 conn.commit()
             except Exception:
                 pass  # 列已存在则忽略
@@ -498,6 +498,39 @@ def init_db():
                     conn.commit()
                 except Exception:
                     pass  # 列已存在则忽略
+            # 人名展示统一改为「姓名」：历史数据里的登录账号回填为昵称（无昵称的保持不变）
+            _name_backfills = [
+                ("UPDATE ai_video_tasks t JOIN users u ON t.user_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.creator_name = u.nickname "
+                 "WHERE t.creator_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE ai_image_tasks t JOIN users u ON t.user_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.creator_name = u.nickname "
+                 "WHERE t.creator_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE video_upscale_tasks t JOIN users u ON t.user_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.creator_name = u.nickname "
+                 "WHERE t.creator_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE media_requests t JOIN users u ON t.submitter_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.submitter_name = u.nickname "
+                 "WHERE t.submitter_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE media_requests t JOIN users u ON t.reviewer_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.reviewer_name = u.nickname "
+                 "WHERE t.reviewer_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE media_request_logs t JOIN users u ON t.actor_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.actor_name = u.nickname "
+                 "WHERE t.actor_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE video_binding_requests t JOIN users u ON t.requester_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.requester_name = u.nickname "
+                 "WHERE t.requester_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+                ("UPDATE video_binding_requests t JOIN users u ON t.reviewer_id = u.id AND u.tenant_id = t.tenant_id "
+                 "SET t.reviewer_name = u.nickname "
+                 "WHERE t.reviewer_name COLLATE utf8mb4_unicode_ci = u.username AND COALESCE(u.nickname, '') <> ''"),
+            ]
+            for _sql in _name_backfills:
+                try:
+                    conn.execute(text(_sql))
+                    conn.commit()
+                except Exception:
+                    pass  # 表/列不存在时忽略
             # 创建 scheduler_locks 表
             create_lock_table_sql = """
                 CREATE TABLE IF NOT EXISTS scheduler_locks (

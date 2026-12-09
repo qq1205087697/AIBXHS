@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { authApi, permissionsApi } from '../api';
+import { clearUserScopedCache } from '../utils/userCache';
 
 interface User {
   id: number;
@@ -62,9 +63,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const logout = useCallback(() => {
     localStorage.removeItem('token');
-    localStorage.removeItem(USER_CACHE_KEY);
-    localStorage.removeItem(PERM_CACHE_KEY);
-    sessionStorage.removeItem('product_management_session_filters_v1');
+    // 清掉所有随账号走的本地缓存（页签 / 筛选项 / 上传图片 / 同步状态等），
+    // 否则同一标签页换账号登录还会看到上一个账号的页签与数据
+    clearUserScopedCache();
     setUser(null);
     setPermissions([]);
     setAuthError(null);

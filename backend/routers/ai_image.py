@@ -389,7 +389,7 @@ async def create_image_task(
         task = submit_image_task(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username or "",
+            creator_name=(current_user.nickname or current_user.username) or "",
             title=title or product_name or "商品套图",
             generation_types=types,
             aspect_ratio=aspect_ratio,

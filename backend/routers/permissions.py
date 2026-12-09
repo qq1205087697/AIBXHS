@@ -699,11 +699,14 @@ async def init_default_permissions(
         # AI视频
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
+        {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
         # AI生图
         {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
         {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
         # 高清处理
-        {"name": "高清处理", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
+        {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
@@ -849,11 +852,14 @@ async def add_missing_permissions(
         # AI视频
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
+        {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
         # AI生图
         {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
         {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
         # 高清处理
-        {"name": "高清处理", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
+        {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
@@ -973,16 +979,39 @@ async def add_missing_permissions(
         """), {"tenant_id": tenant_id}).fetchone()
         if admin_role:
             for perm_id in added_permission_ids:
-                # 检查是否已分配
+                # 检查是否已分配（含软删除记录，存在则恢复，避免唯一键冲突）
                 existing_rp = db.execute(text("""
-                    SELECT id FROM role_permissions 
+                    SELECT id, deleted_at FROM role_permissions 
                     WHERE tenant_id = :tenant_id AND role_id = :role_id AND permission_id = :perm_id
                 """), {"tenant_id": tenant_id, "role_id": admin_role[0], "perm_id": perm_id}).fetchone()
-                if not existing_rp:
+                if existing_rp:
+                    if existing_rp[1] is not None:
+                        db.execute(text("""
+                            UPDATE role_permissions SET deleted_at = NULL, updated_at = NOW()
+                            WHERE id = :id
+                        """), {"id": existing_rp[0]})
+                else:
                     db.execute(text("""
                         INSERT INTO role_permissions (tenant_id, role_id, permission_id, created_at, updated_at)
                         VALUES (:tenant_id, :role_id, :perm_id, NOW(), NOW())
                     """), {"tenant_id": tenant_id, "role_id": admin_role[0], "perm_id": perm_id})
+
+    def grant_role_bindings(src_pid: int, dst_pid: int) -> int:
+        """把 src 权限的角色绑定复制到 dst 权限（含跨租户隔离）。
+
+        唯一键 uix_tenant_role_permission 不区分软删除：只要存在绑定记录（含已软删）
+        就跳过，既避免重复键报错，也不会把管理员主动撤销的权限重新开通。
+        """
+        result = db.execute(text("""
+            INSERT INTO role_permissions (tenant_id, role_id, permission_id, created_at, updated_at)
+            SELECT rp.tenant_id, rp.role_id, :dst_pid, NOW(), NOW() FROM role_permissions rp
+            WHERE rp.permission_id = :src_pid AND rp.deleted_at IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM role_permissions t
+                WHERE t.tenant_id = rp.tenant_id AND t.role_id = rp.role_id AND t.permission_id = :dst_pid
+              )
+        """), {"src_pid": src_pid, "dst_pid": dst_pid})
+        return result.rowcount or 0
     
     # 迁移旧「AI创作中心」权限到「媒体创作中心-AI视频」（保留角色绑定关系）
     legacy_perm = db.execute(text("""
@@ -1032,15 +1061,7 @@ async def add_missing_permissions(
         for new_pid in (task_perm[0] if task_perm else None, check_perm[0] if check_perm else None):
             if not new_pid:
                 continue
-            db.execute(text("""
-                INSERT INTO role_permissions (tenant_id, role_id, permission_id, created_at, updated_at)
-                SELECT rp.tenant_id, rp.role_id, :new_pid, NOW(), NOW() FROM role_permissions rp
-                WHERE rp.permission_id = :old_pid AND rp.deleted_at IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM role_permissions t
-                    WHERE t.role_id = rp.role_id AND t.permission_id = :new_pid AND t.deleted_at IS NULL
-                  )
-            """), {"new_pid": new_pid, "old_pid": old_approve[0]})
+            grant_role_bindings(old_approve[0], new_pid)
         db.execute(text("""
             UPDATE permissions SET deleted_at = NOW(), updated_at = NOW() WHERE id = :pid
         """), {"pid": old_approve[0]})
@@ -1059,21 +1080,15 @@ async def add_missing_permissions(
             """), {"tid": tenant_id, "code": code}).fetchone()
             if not new_pid:
                 continue
-            db.execute(text("""
-                INSERT INTO role_permissions (tenant_id, role_id, permission_id, created_at, updated_at)
-                SELECT rp.tenant_id, rp.role_id, :new_pid, NOW(), NOW() FROM role_permissions rp
-                WHERE rp.permission_id = :old_pid AND rp.deleted_at IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM role_permissions t
-                    WHERE t.role_id = rp.role_id AND t.permission_id = :new_pid AND t.deleted_at IS NULL
-                  )
-            """), {"new_pid": new_pid[0], "old_pid": old_delete[0]})
+            grant_role_bindings(old_delete[0], new_pid[0])
 
     # 细分动作权限迁移：任务中心/检测中心页面权限与 AI视频持有者补齐动作权限
     grant_map = [
         ("media_task:center", ("media_task:report", "media_task:generate", "media_task:approve", "media_task:upload", "media_task:delete")),
         ("media_check:center", ("media_check:apply",)),
-        ("ai_video:use", ("media_task:report", "media_task:generate")),
+        ("ai_video:use", ("media_task:report", "media_task:generate", "ai_video:prioritize")),
+        # 拆分前「高清处理」= 页面 + 变高清，老角色补齐查看页面权限，避免升级后看不到页面
+        ("upscale:use", ("upscale:prioritize", "upscale:view")),
     ]
     granted_count = 0
     for src_code, dst_codes in grant_map:
@@ -1090,16 +1105,7 @@ async def add_missing_permissions(
             """), {"tid": tenant_id, "code": dst_code}).fetchone()
             if not dst_perm:
                 continue
-            result = db.execute(text("""
-                INSERT INTO role_permissions (tenant_id, role_id, permission_id, created_at, updated_at)
-                SELECT rp.tenant_id, rp.role_id, :dst_pid, NOW(), NOW() FROM role_permissions rp
-                WHERE rp.permission_id = :src_pid AND rp.deleted_at IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM role_permissions t
-                    WHERE t.role_id = rp.role_id AND t.permission_id = :dst_pid AND t.deleted_at IS NULL
-                  )
-            """), {"dst_pid": dst_perm[0], "src_pid": src_perm[0]})
-            granted_count += result.rowcount or 0
+            granted_count += grant_role_bindings(src_perm[0], dst_perm[0])
 
     # 规范化已有权限的模块和名称（防止之前的数据错乱）
     fix_map = [
@@ -1116,9 +1122,12 @@ async def add_missing_permissions(
         {"code": "media:delete", "name": "删除产品媒体", "module": "产品管理"},
         {"code": "ai_video:use", "name": "AI视频", "module": "AI视频"},
         {"code": "media:delete_video", "name": "删除视频任务", "module": "AI视频"},
+        {"code": "ai_video:prioritize", "name": "视频任务插队", "module": "AI视频"},
         {"code": "ai_image:use", "name": "AI生图", "module": "AI生图"},
         {"code": "media:delete_image", "name": "删除生图任务", "module": "AI生图"},
-        {"code": "upscale:use", "name": "高清处理", "module": "高清处理"},
+        {"code": "upscale:view", "name": "查看页面", "module": "高清处理"},
+        {"code": "upscale:use", "name": "变高清", "module": "高清处理"},
+        {"code": "upscale:prioritize", "name": "超分任务插队", "module": "高清处理"},
         {"code": "media_task:center", "name": "媒体任务中心", "module": "媒体任务中心"},
         {"code": "media_task:report", "name": "提报", "module": "媒体任务中心"},
         {"code": "media_task:generate", "name": "生成", "module": "媒体任务中心"},
