@@ -493,9 +493,9 @@ async def retry_upscale_task_endpoint(
 @router.delete("/upscale-tasks/{task_id}")
 async def delete_upscale_task_endpoint(
     task_id: int,
-    current_user: User = Depends(PermissionChecker("media:delete")),
+    current_user: User = Depends(PermissionChecker("media:delete_video")),
 ):
-    """删除超分任务（软删除，仅管理员/已授予删除媒体权限的角色）"""
+    """删除超分任务（软删除，仅管理员/已授予删除视频任务权限的角色）"""
     from services.upscale_service import delete_upscale_task, UpscaleError
 
     try:
@@ -618,9 +618,9 @@ async def recover_video_task_endpoint(
 @router.delete("/video-tasks/{task_id}")
 async def delete_video_task_endpoint(
     task_id: int,
-    current_user: User = Depends(PermissionChecker("media:delete")),
+    current_user: User = Depends(PermissionChecker("media:delete_video")),
 ):
-    """删除视频生成任务记录（仅管理员/已授予删除媒体权限的角色）"""
+    """删除视频生成任务记录（仅管理员/已授予删除视频任务权限的角色）"""
     delete_video_task(current_user.tenant_id, task_id)
     return {"success": True}
 

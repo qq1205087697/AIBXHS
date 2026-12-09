@@ -122,6 +122,7 @@ def init_db():
         from models import conversation
         from models import department
         from models import product_selection
+        from models import product_selection_favorite
         from models import data_warning
         from models import product_aging_inventory
         
@@ -143,6 +144,7 @@ def init_db():
         from models.conversation import ConversationHistory
         from models.department import Department, UserDepartment
         from models.product_selection import ProductSelection
+        from models.product_selection_favorite import ProductSelectionFavorite
         from models.data_warning import DataWarning
         from models.product_sales import ProductSales
         from models.product_aging_inventory import ProductAgingInventory
@@ -252,6 +254,10 @@ def init_db():
                  "ALTER TABLE stores ADD COLUMN ozon_api_key VARCHAR(255) NULL COMMENT 'Ozon Seller API Api-Key（不回传前端）'"),
                 ("product_selections", "store_group_ids",
                  "ALTER TABLE product_selections ADD COLUMN store_group_ids TEXT NULL COMMENT '申请店铺分组ID列表(JSON数组)'"),
+                # 申请店铺分组改为表格（店铺分组/数量两列），逐行记录各分组申请数量
+                ("product_selections", "store_group_quantities",
+                 "ALTER TABLE product_selections ADD COLUMN store_group_quantities TEXT NULL "
+                 "COMMENT '申请店铺分组与数量明细(JSON数组[{store_group_id,quantity}])'"),
                 ("inbound_order_items", "shelf_number",
                  "ALTER TABLE inbound_order_items ADD COLUMN shelf_number VARCHAR(50) NULL COMMENT '货架号'"),
                 ("inbound_order_items", "purchase_order_item_id",

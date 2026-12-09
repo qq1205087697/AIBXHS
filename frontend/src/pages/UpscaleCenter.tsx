@@ -381,7 +381,7 @@ const UpscaleCenter: React.FC = () => {
                       重试
                     </Button>
                   )}
-                  {hasPermission('media:delete') && (
+                  {hasPermission('media:delete_video') && (
                     <Button
                       type="text"
                       size="small"

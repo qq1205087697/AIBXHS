@@ -49,6 +49,16 @@ import {
     TableOutlined,
     ContactsOutlined,
     VideoCameraOutlined,
+    FileImageOutlined,
+    RocketOutlined,
+    ProfileOutlined,
+    FileSearchOutlined,
+    AppstoreOutlined,
+    DownOutlined,
+    RightOutlined,
+    SettingOutlined,
+    WalletOutlined,
+    ReconciliationOutlined,
 } from "@ant-design/icons";
 import { permissionsApi } from "../api";
 import { useResponsive } from "../hooks/useResponsive";
@@ -86,6 +96,20 @@ interface User {
   roles?: { id: number; name: string }[];
 }
 
+// 历史遗留模块归并：数据库 module 字段保持不变，权限管理页面并入归属模块展示
+const MODULE_ALIASES: Record<string, string> = {
+  '知识库': '页面优化机器人',
+  '平台商品': '产品管理',
+};
+
+// 已废弃权限码：业务实际使用 platform:*，旧的 platform_product:* 不再展示
+const LEGACY_PERMISSION_CODES = new Set([
+  'platform_product:view',
+  'platform_product:create',
+  'platform_product:edit',
+  'platform_product:delete',
+]);
+
 const PermissionManagement: React.FC = () => {
   const resp = useResponsive();
   const [roles, setRoles] = useState<Role[]>([]);
@@ -105,6 +129,10 @@ const PermissionManagement: React.FC = () => {
   // 权限相关状态
   const [permissions, setPermissions] = useState<Record<string, Permission[]>>({});
   const [selectedPermissions, setSelectedPermissions] = useState<number[]>([]);
+  // 功能权限类目：先选类目再显示该类目的权限
+  const [activeModule, setActiveModule] = useState<string>("");
+  // 权限分组折叠状态（默认全部展开）
+  const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
 
   // 用户相关状态
   const [usersLoading, setUsersLoading] = useState(false);
@@ -152,9 +180,17 @@ const PermissionManagement: React.FC = () => {
     try {
       const res = await permissionsApi.getRolePermissions(roleId);
       if (res.data.success) {
-        setPermissions(res.data.data);
+        // 归并历史遗留模块（知识库→页面优化机器人、平台商品→产品管理），并隐藏废弃权限码
+        const merged: Record<string, Permission[]> = {};
+        Object.entries(res.data.data as Record<string, Permission[]>).forEach(([module, perms]) => {
+          const kept = perms.filter((p) => !LEGACY_PERMISSION_CODES.has(p.code));
+          if (kept.length === 0) return;
+          const target = MODULE_ALIASES[module] || module;
+          merged[target] = [...(merged[target] || []), ...kept];
+        });
+        setPermissions(merged);
         const selected: number[] = [];
-        Object.values(res.data.data).forEach((perms: any) => {
+        Object.values(merged).forEach((perms) => {
           perms.forEach((p: Permission) => {
             if (p.selected) {
               selected.push(p.id);
@@ -403,8 +439,81 @@ const PermissionManagement: React.FC = () => {
         '底表管理': { icon: <TableOutlined />, color: '#13c2c2' },
         '供应商管理': { icon: <ContactsOutlined />, color: '#fa8c16' },
         '媒体创作中心': { icon: <VideoCameraOutlined />, color: '#722ed1' },
+        'AI视频': { icon: <VideoCameraOutlined />, color: '#722ed1' },
+        'AI生图': { icon: <FileImageOutlined />, color: '#eb2f96' },
+        '高清处理': { icon: <RocketOutlined />, color: '#fa8c16' },
+        '媒体任务中心': { icon: <ProfileOutlined />, color: '#1677ff' },
+        '媒体检测中心': { icon: <FileSearchOutlined />, color: '#52c41a' },
         '开发机器人': { icon: <RobotOutlined />, color: '#1677ff' },
+        '财务机器人': { icon: <WalletOutlined />, color: '#fa8c16' },
+        '盘点管理': { icon: <ReconciliationOutlined />, color: '#13c2c2' },
     };
+
+  // 一级分组：按业务菜单把页面级模块收纳起来，组内顺序即展示顺序
+  const moduleGroups: {
+    key: string;
+    label: string;
+    icon: React.ReactNode;
+    color: string;
+    modules: string[];
+  }[] = [
+    {
+      key: 'inventory',
+      label: '进销存',
+      icon: <DatabaseOutlined />,
+      color: '#52c41a',
+      modules: [
+        '产品管理', '补货管理', '采购管理', '入库管理', '出库管理',
+        '挪货管理', '仓库管理', '库存管理', '盘点管理', '呆滞库存', '发货管理',
+        '供应商管理', '底表管理',
+      ],
+    },
+    {
+      key: 'robot',
+      label: '机器人',
+      icon: <RobotOutlined />,
+      color: '#1677ff',
+      modules: ['库存机器人', '差评机器人', '邮件机器人', '页面优化机器人', '选品管理', '开发机器人', '财务机器人'],
+    },
+    {
+      key: 'media',
+      label: '媒体创作中心',
+      icon: <VideoCameraOutlined />,
+      color: '#722ed1',
+      modules: ['媒体创作中心', 'AI视频', 'AI生图', '高清处理', '媒体任务中心', '媒体检测中心'],
+    },
+    {
+      key: 'system',
+      label: '系统设置',
+      icon: <SettingOutlined />,
+      color: '#f5222d',
+      modules: ['组织管理', '权限管理', '系统管理', '店铺管理'],
+    },
+  ];
+
+  // 功能权限类目列表 = 权限数据中出现的全部模块（moduleConfig 提供图标配色，未配置的用后备样式）
+  const allModuleNames = [
+    ...Object.keys(moduleConfig).filter((m) => (permissions[m] || []).length > 0),
+    ...Object.keys(permissions).filter((m) => (permissions[m] || []).length > 0 && !moduleConfig[m]),
+  ];
+
+  // 按分组收纳实际存在的模块；未覆盖的模块统一收进「其他」
+  const groupedModules = (() => {
+    const groups = moduleGroups
+      .map((g) => ({
+        ...g,
+        modules: g.modules.filter((m) => (permissions[m] || []).length > 0),
+      }))
+      .filter((g) => g.modules.length > 0);
+    const assigned = new Set(groups.flatMap((g) => g.modules));
+    const rest = allModuleNames.filter((m) => !assigned.has(m));
+    if (rest.length > 0) {
+      groups.push({ key: 'other', label: '其他', icon: <AppstoreOutlined />, color: '#8c8c8c', modules: rest });
+    }
+    return groups;
+  })();
+  // 当前生效类目：未选过或所选类目已无权限时，回落到第一个类目
+  const effectiveModule = activeModule && allModuleNames.includes(activeModule) ? activeModule : allModuleNames[0];
 
   // 计算权限总数
   const totalPermissionsCount = Object.values(permissions).reduce(
@@ -668,89 +777,138 @@ const PermissionManagement: React.FC = () => {
                           保存权限
                         </Button>
                       </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))', gap: 16 }}>
-                        {Object.entries(moduleConfig).map(([moduleName, config]) => {
-                          const modulePerms = permissions[moduleName];
-                          if (!modulePerms || modulePerms.length === 0) return null;
-                          const allSelected = isModuleAllSelected(moduleName);
-                          const indeterminate = isModuleIndeterminate(moduleName);
-                          const selectedCount = modulePerms.filter(p => selectedPermissions.includes(p.id)).length;
-                          const headerBg = allSelected ? `${config.color}08` : '#fafafa';
-                          return (
-                            <div
-                              key={moduleName}
-                              style={{
-                                border: allSelected ? `1px solid ${config.color}40` : '1px solid #e8e8e8',
-                                borderRadius: 8,
-                                overflow: 'hidden',
-                                background: '#fff',
-                                transition: 'box-shadow 0.2s, border-color 0.2s',
-                              }}
-                              onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.boxShadow = '0 2px 8px rgba(0,0,0,0.08)'; }}
-                              onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.boxShadow = 'none'; }}
-                            >
-                              <div style={{
-                                padding: '12px 16px',
-                                background: headerBg,
-                                borderBottom: '1px solid #f0f0f0',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                              }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                                  <span style={{ fontSize: 18, color: config.color }}>
-                                    {config.icon}
+                      {/* 左侧类目列表 + 右侧权限表格 */}
+                      <div style={{ display: 'flex', border: '1px solid #e8e8e8', borderRadius: 8, overflow: 'hidden' }}>
+                        {/* 类目侧栏：一级业务分组 + 二级页面模块 */}
+                        <div style={{ width: 200, flexShrink: 0, background: '#fafafa', borderRight: '1px solid #f0f0f0', overflowY: 'auto', maxHeight: 'calc(100vh - 300px)' }}>
+                          {groupedModules.map((group, groupIndex) => {
+                            const collapsed = collapsedGroups.includes(group.key);
+                            const groupPerms = group.modules.flatMap((m) => permissions[m] || []);
+                            const groupSelCount = groupPerms.filter((p) => selectedPermissions.includes(p.id)).length;
+                            return (
+                              <div key={group.key}>
+                                {/* 一级分组头：点击展开/收起 */}
+                                <div
+                                  onClick={() =>
+                                    setCollapsedGroups((prev) =>
+                                      prev.includes(group.key)
+                                        ? prev.filter((k) => k !== group.key)
+                                        : [...prev, group.key],
+                                    )
+                                  }
+                                  style={{
+                                    padding: '9px 12px',
+                                    cursor: 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                    background: '#f5f5f5',
+                                    borderTop: groupIndex === 0 ? 'none' : '1px solid #f0f0f0',
+                                    fontWeight: 600,
+                                    color: 'rgba(0,0,0,0.78)',
+                                    userSelect: 'none',
+                                  }}
+                                >
+                                  <span style={{ color: group.color, display: 'flex' }}>{group.icon}</span>
+                                  <span style={{ flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{group.label}</span>
+                                  <span style={{ fontSize: 12, color: '#999', fontWeight: 400 }}>
+                                    {groupSelCount}/{groupPerms.length}
                                   </span>
-                                  <span style={{ fontWeight: 600, fontSize: 15 }}>{moduleName}</span>
+                                  {collapsed
+                                    ? <RightOutlined style={{ fontSize: 10, color: '#999' }} />
+                                    : <DownOutlined style={{ fontSize: 10, color: '#999' }} />}
                                 </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                  <span style={{ fontSize: 12, color: '#999' }}>
-                                    {selectedCount}/{modulePerms.length}
-                                  </span>
-                                  <Checkbox
-                                    checked={allSelected}
-                                    indeterminate={indeterminate}
-                                    onChange={(e) => {
-                                      e.stopPropagation();
-                                      handleSelectAllModulePermissions(moduleName, e.target.checked);
-                                    }}
-                                  />
-                                </div>
+                                {/* 二级页面模块 */}
+                                {!collapsed && group.modules.map((moduleName) => {
+                                  const cfg = moduleConfig[moduleName] || { icon: <AppstoreOutlined />, color: '#1677ff' };
+                                  const perms = permissions[moduleName] || [];
+                                  const selCount = perms.filter(p => selectedPermissions.includes(p.id)).length;
+                                  const active = moduleName === effectiveModule;
+                                  return (
+                                    <div
+                                      key={moduleName}
+                                      onClick={() => setActiveModule(moduleName)}
+                                      style={{
+                                        padding: '9px 12px 9px 28px',
+                                        cursor: 'pointer',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        gap: 8,
+                                        background: active ? '#e6f4ff' : 'transparent',
+                                        borderLeft: active ? '3px solid #1677ff' : '3px solid transparent',
+                                        color: active ? '#1677ff' : 'rgba(0,0,0,0.78)',
+                                        fontWeight: active ? 600 : 400,
+                                        transition: 'background 0.2s',
+                                      }}
+                                      onMouseEnter={(e) => { if (!active) (e.currentTarget as HTMLElement).style.background = '#f0f0f0'; }}
+                                      onMouseLeave={(e) => { if (moduleName !== effectiveModule) (e.currentTarget as HTMLElement).style.background = 'transparent'; }}
+                                    >
+                                      <span style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
+                                        <span style={{ color: active ? '#1677ff' : (cfg as any).color, display: 'flex' }}>{cfg.icon}</span>
+                                        <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{moduleName}</span>
+                                      </span>
+                                      <span style={{ fontSize: 12, color: active ? '#1677ff' : '#999', flexShrink: 0 }}>
+                                        {selCount}/{perms.length}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
                               </div>
-                              <div style={{ padding: '8px 16px 12px' }}>
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                                  {modulePerms.map(perm => {
-                                    const isChecked = selectedPermissions.includes(perm.id);
-                                    return (
-                                      <Checkbox
-                                        key={perm.id}
-                                        checked={isChecked}
-                                        onChange={(e) => {
-                                          e.stopPropagation();
-                                          if (e.target.checked) {
-                                            setSelectedPermissions(prev => [...prev, perm.id]);
-                                          } else {
-                                            setSelectedPermissions(prev => prev.filter(id => id !== perm.id));
-                                          }
-                                        }}
-                                        style={{
-                                          marginRight: 0,
-                                          padding: '4px 10px',
-                                          borderRadius: 4,
-                                          border: isChecked ? `1px solid ${config.color}60` : '1px solid transparent',
-                                          background: isChecked ? `${config.color}10` : 'transparent',
-                                          transition: 'all 0.2s',
-                                        }}
-                                      >
-                                        {perm.name}
-                                      </Checkbox>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
+                        {/* 当前类目权限表格 */}
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          {effectiveModule && (() => {
+                            const config = moduleConfig[effectiveModule] || { icon: <AppstoreOutlined />, color: '#1677ff' };
+                            const modulePerms = permissions[effectiveModule] || [];
+                            const allSelected = isModuleAllSelected(effectiveModule);
+                            const indeterminate = isModuleIndeterminate(effectiveModule);
+                            const selectedCount = modulePerms.filter(p => selectedPermissions.includes(p.id)).length;
+                            return (
+                              <Table
+                                size="middle"
+                                rowKey="id"
+                                dataSource={modulePerms}
+                                pagination={false}
+                                scroll={{ y: 'calc(100vh - 360px)' }}
+                                columns={[
+                                  {
+                                    title: (
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                        <Checkbox
+                                          checked={allSelected}
+                                          indeterminate={indeterminate}
+                                          onChange={(e) => handleSelectAllModulePermissions(effectiveModule, e.target.checked)}
+                                        />
+                                        <span style={{ color: config.color, fontSize: 16 }}>{config.icon}</span>
+                                        <span style={{ fontWeight: 600 }}>{effectiveModule}</span>
+                                        <span style={{ fontSize: 12, color: '#999' }}>{selectedCount}/{modulePerms.length}</span>
+                                      </div>
+                                    ),
+                                    dataIndex: 'name',
+                                    render: (name: string, perm: Permission) => (
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                                        <Checkbox
+                                          checked={selectedPermissions.includes(perm.id)}
+                                          onChange={(e) => {
+                                            if (e.target.checked) {
+                                              setSelectedPermissions(prev => [...prev, perm.id]);
+                                            } else {
+                                              setSelectedPermissions(prev => prev.filter(id => id !== perm.id));
+                                            }
+                                          }}
+                                        />
+                                        <span>{name}</span>
+                                      </div>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            );
+                          })()}
+                        </div>
                       </div>
                     </div>
                   ),

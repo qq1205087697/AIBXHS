@@ -65,7 +65,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings
 from config import get_settings
 
 settings = get_settings()
@@ -102,6 +102,8 @@ app.include_router(stores.router)
 app.include_router(store_groups.router)
 app.include_router(products.router)
 app.include_router(tenants.router)
+# 收藏夹子路由必须在选品主路由之前注册，避免 /{selection_id} 吞掉 /favorites 路径
+app.include_router(product_selection_favorites.router)
 app.include_router(product_selection.router)
 app.include_router(emails.router, prefix="/api")
 app.include_router(data_warnings.router, prefix="/api")
@@ -358,8 +360,8 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    # 健康检查与同步任务进度轮询不记录，避免后台任务期间控制台被轮询日志刷屏
-    if path == "/api/health" or path.endswith("/status") and (
+    # 健康检查、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
+    if path in ("/api/health", "/api/notifications/unread-count") or path.endswith("/status") and (
         path.startswith("/api/products/sync-platform-info/")
         or path.startswith("/api/products/sync-product-images")
     ):

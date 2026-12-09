@@ -178,6 +178,63 @@ def _parse_json_int_list(val) -> list:
         return []
 
 
+def _parse_group_quantities(raw) -> list:
+    """解析申请店铺分组数量明细 JSON -> [{"store_group_id": int, "quantity": int}, ...]"""
+    if not raw:
+        return []
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+    if not isinstance(data, list):
+        return []
+    out = []
+    for r in data:
+        if not isinstance(r, dict):
+            continue
+        try:
+            gid = int(r.get("store_group_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not gid:
+            continue
+        try:
+            qty = int(r.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        out.append({"store_group_id": gid, "quantity": qty})
+    return out
+
+
+def _normalize_group_quantities(items) -> list:
+    """前端提交的 [{store_group_id, quantity}] -> 规整为去重列表（同分组数量合并，保持首次出现顺序）"""
+    out: list = []
+    seen: dict = {}
+    for r in items or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            gid = int(r.get("store_group_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not gid:
+            continue
+        try:
+            qty = int(r.get("quantity") or 0)
+        except (TypeError, ValueError):
+            continue
+        if gid in seen:
+            if qty > 0:
+                seen[gid]["quantity"] += qty
+            continue
+        entry = {"store_group_id": gid, "quantity": qty}
+        seen[gid] = entry
+        out.append(entry)
+    return out
+
+
 def _get_user_store_group(db: Session, tenant_id: int, user_id: int) -> tuple | None:
     """用户所属店铺分组（user_stores -> stores -> store_groups，与 /store-groups/my-group 同口径），
     返回 (id, name) | None。拼团成员记录自动带上该分组"""
@@ -193,15 +250,19 @@ def _get_user_store_group(db: Session, tenant_id: int, user_id: int) -> tuple | 
     return (row[0], row[1]) if row else None
 
 
-def _resolve_group_quantities(members_raw, sg_ids_raw, fallback_qty) -> list:
+def _resolve_group_quantities(members_raw, sg_ids_raw, fallback_qty, sq_raw=None) -> list:
     """按拼团成员分组汇总采购数量，返回 [(gid, qty, creator_id), ...]：
     - 成员带分组 -> 归入该分组，creator_id = 该分组第一个成员（数量归属人）
     - 成员无分组 -> 归入申请分组第一个（sg_ids[0]）
-    - 无成员记录（直接达标提交，无拼团）-> 每个申请分组各 fallback_qty，creator_id=None
+    - 无成员记录（直接达标提交，无拼团）-> 优先用申请时逐行填写的
+      store_group_quantities（每组各自数量）；没有该明细时每个申请分组各 fallback_qty
     gid=0 表示成员完全无分组归属，由调用方决定跳过或兜底"""
     members = _parse_group_members(members_raw)
     sg_ids = _parse_json_int_list(sg_ids_raw)
     if not members:
+        group_qty = _parse_group_quantities(sq_raw)
+        if group_qty:
+            return [(g["store_group_id"], g["quantity"], None) for g in group_qty]
         return [(g, int(fallback_qty or 0), None) for g in sg_ids]
     agg: dict = {}  # gid -> [qty合计, creator_id]
     default_gid = sg_ids[0] if sg_ids else 0
@@ -271,6 +332,8 @@ def _row_to_dict(row) -> dict:
         "applicant_name": (row[46] or "") if len(row) > 46 else "",
         "store_group_name": (row[47] or "") if len(row) > 47 else "",
         "store_group_ids": _parse_json_int_list(row[48]) if len(row) > 48 else [],
+        # 申请店铺分组数量明细（表格形式填写，逐组数量）
+        "store_group_quantities": _parse_group_quantities(row[49]) if len(row) > 49 else [],
     }
 
 
@@ -621,7 +684,7 @@ async def get_product_selections(
                    ps.group_members, ps.group_deadline,
                    COALESCE(NULLIF(u.nickname, ''), u.username) AS applicant_name,
                    sg.name AS store_group_name,
-                   ps.store_group_ids
+                   ps.store_group_ids, ps.store_group_quantities
             FROM product_selections ps{profit_join}
             LEFT JOIN users u ON u.id = ps.applicant_id
             LEFT JOIN store_groups sg ON sg.id = ps.store_group_id AND sg.deleted_at IS NULL
@@ -684,7 +747,7 @@ async def get_product_selection(
                    ps.group_members, ps.group_deadline,
                    COALESCE(NULLIF(u.nickname, ''), u.username) AS applicant_name,
                    sg.name AS store_group_name,
-                   ps.store_group_ids
+                   ps.store_group_ids, ps.store_group_quantities
             FROM product_selections ps
             LEFT JOIN users u ON u.id = ps.applicant_id
             LEFT JOIN store_groups sg ON sg.id = ps.store_group_id AND sg.deleted_at IS NULL
@@ -1813,6 +1876,7 @@ class SubmitForApprovalData(BaseModel):
     purchase_quantity: Optional[int] = None
     store_group_id: Optional[int] = None
     store_group_ids: Optional[List[int]] = None  # 多选店铺：每店一条独立申请（第一个留本记录，其余复制）
+    store_group_quantities: Optional[List[dict]] = None  # 表格逐行填写的 [{"store_group_id":1,"quantity":100}]
     apply_remark: Optional[str] = None
     apply_images: Optional[List[str]] = None
     moq: Optional[int] = None
@@ -1839,10 +1903,15 @@ async def submit_for_approval(
         if current_status == "approved":
             raise HTTPException(status_code=400, detail="该选品已审批通过")
 
-        # 店铺分组（支持多选）：确定最终店铺 id 列表
+        # 店铺分组（表格形式：逐行填写分组 + 数量）：确定最终店铺 id 列表
+        group_qty_items = _normalize_group_quantities(data.store_group_quantities) if data else []
+        if group_qty_items and any(g["quantity"] <= 0 for g in group_qty_items):
+            raise HTTPException(status_code=400, detail="申请店铺分组的数量必须大于0")
         store_ids: list = []
         if data:
-            if data.store_group_ids:
+            if group_qty_items:
+                store_ids = [g["store_group_id"] for g in group_qty_items]
+            elif data.store_group_ids:
                 store_ids = [g for g in data.store_group_ids if g]
             elif data.store_group_id:
                 store_ids = [data.store_group_id]
@@ -1859,6 +1928,12 @@ async def submit_for_approval(
                 raise HTTPException(status_code=400, detail=f"店铺分组不存在: {invalid}")
             # 主记录写入第一个分组（兼容现有列表 JOIN 显示），全部分组存 store_group_ids（JSON）合并为一条申请
             data.store_group_id = store_ids[0]
+
+        # 数量：表格逐行填写时，总数 = 各行数量之和（未单独传 purchase_quantity 时兜底）
+        if data and data.purchase_quantity is None and group_qty_items:
+            total_qty = sum(g["quantity"] for g in group_qty_items)
+            if total_qty > 0:
+                data.purchase_quantity = total_qty
 
         # 起订量判断：申请数量 < 起订量 -> 待拼团（grouping，期限7天），否则 -> 待审批
         eff_moq = data.moq if (data and data.moq is not None) else row[3]
@@ -1909,6 +1984,10 @@ async def submit_for_approval(
                 # 多选店铺合并为一条申请：全部分组存 JSON（单选时也统一记录）
                 set_clause += ", store_group_ids = :sgids"
                 params["sgids"] = json.dumps(store_ids)
+            # 表格逐行填写的「分组 + 数量」明细：审批生成补货单时按各组自身数量拆分
+            if group_qty_items:
+                set_clause += ", store_group_quantities = :sgqty"
+                params["sgqty"] = json.dumps(group_qty_items, ensure_ascii=False)
             # 申请扩展信息：多个1688链接/备注/图片/起订量
             if data.ali_1688_urls is not None:
                 urls = [u.strip() for u in data.ali_1688_urls if u and u.strip()]
@@ -2053,7 +2132,8 @@ async def approve_selection(
     try:
         row = db.execute(text(
             "SELECT id, status, product_title, image_url, asin, purchase_price, purchase_quantity, "
-            "applicant_id, store_group_id, store_group_ids, group_members FROM product_selections "
+            "applicant_id, store_group_id, store_group_ids, group_members, store_group_quantities "
+            "FROM product_selections "
             "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
         ), {"id": selection_id, "tid": current_user.tenant_id}).fetchone()
         if not row:
@@ -2064,7 +2144,8 @@ async def approve_selection(
             raise HTTPException(status_code=400, detail="只能审批待审批状态的选品")
 
         (_, _, product_title, image_url, asin,
-         purchase_price, purchase_quantity, applicant_id, store_group_id, sg_ids_raw, members_raw) = row
+         purchase_price, purchase_quantity, applicant_id, store_group_id, sg_ids_raw, members_raw,
+         sg_qty_raw) = row
 
         product_name = (data.product_name or "").strip() if data else ""
         if not product_name:
@@ -2118,9 +2199,9 @@ async def approve_selection(
 
         # 3. 创建补货单（申请人为选品申请人）
         # 数量按拼团成员分组汇总：成员带分组归该组，无分组归申请分组第一个；
-        # 无成员记录（直接达标）时每个申请分组各一份申请数量
+        # 无成员记录（直接达标）时优先按申请表格填写的逐组数量，未填写则每个分组各一份申请数量
         # gid=0（成员完全无分组）的记录跳过，不生成补货单
-        group_qty_list = _resolve_group_quantities(members_raw, sg_ids_raw, purchase_quantity)
+        group_qty_list = _resolve_group_quantities(members_raw, sg_ids_raw, purchase_quantity, sg_qty_raw)
         order_id = None
         order_number = None
         order_count = 0
@@ -2235,7 +2316,8 @@ async def batch_approve_selections(
         params["tid"] = current_user.tenant_id
         rows = db.execute(text(
             f"SELECT id, status, product_title, image_url, asin, purchase_price, purchase_quantity, "
-            f"applicant_id, store_group_id, store_group_ids, group_members FROM product_selections "
+            f"applicant_id, store_group_id, store_group_ids, group_members, store_group_quantities "
+            f"FROM product_selections "
             f"WHERE id IN ({placeholders}) AND tenant_id = :tid AND deleted_at IS NULL"
         ), params).fetchall()
         row_map = {r[0]: r for r in rows}
@@ -2285,11 +2367,11 @@ async def batch_approve_selections(
 
         # 按 (创建人, 店铺分组) 分组，保持输入顺序
         # 数量按拼团成员分组汇总：成员带分组归该组且创建人=该组成员，无分组归申请分组第一个；
-        # 无成员记录（直接达标）时创建人=申请人、每个申请分组各一份申请数量
+        # 无成员记录（直接达标）时创建人=申请人，优先按申请表格填写的逐组数量
         groups: Dict[tuple, list] = {}  # (creator_id, gid) -> [(item, row, qty), ...]
         for item, row in valid:
             applicant_id = row[7] or current_user.id
-            for gid, qty, creator_id in _resolve_group_quantities(row[10], row[9], row[6]):
+            for gid, qty, creator_id in _resolve_group_quantities(row[10], row[9], row[6], row[11]):
                 if not gid:
                     logger.warning(f"选品 {row[0]} 存在无分组归属的拼团数量 {qty}，跳过补货明细")
                     continue
@@ -2305,7 +2387,7 @@ async def batch_approve_selections(
             if item.selection_id in product_map:
                 continue
             (_, _, product_title, image_url, asin,
-             purchase_price, purchase_quantity, applicant_id, _, _) = row
+             purchase_price, purchase_quantity, applicant_id, *_rest) = row
 
             product_name = (item.product_name or "").strip()
             if not product_name:
@@ -2589,6 +2671,7 @@ async def cancel_approval_application(
                 applicant_id = NULL,
                 store_group_id = NULL,
                 store_group_ids = NULL,
+                store_group_quantities = NULL,
                 ali_1688_url = NULL,
                 ali_1688_urls = NULL,
                 purchase_price = NULL,
@@ -2641,6 +2724,7 @@ async def batch_cancel_approval_application(
                 applicant_id = NULL,
                 store_group_id = NULL,
                 store_group_ids = NULL,
+                store_group_quantities = NULL,
                 ali_1688_url = NULL,
                 ali_1688_urls = NULL,
                 purchase_price = NULL,

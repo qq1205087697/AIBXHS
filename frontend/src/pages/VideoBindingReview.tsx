@@ -84,7 +84,7 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
   }, [statusFilter, searchText])
 
   useEffect(() => {
-    if (hasPermission('ai_video:approve')) {
+    if (hasPermission('media_task:approve')) {
       loadRequests(1, pagination.pageSize)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -234,11 +234,11 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
     }
   }
 
-  if (!hasPermission('ai_video:approve')) {
+  if (!hasPermission('media_task:approve')) {
     return (
       <div style={{ padding: 24 }}>
         <Card>
-          <Empty description="暂无访问权限（需要「审批视频绑定」权限）" />
+          <Empty description="暂无访问权限（需要「审批」权限）" />
         </Card>
       </div>
     )

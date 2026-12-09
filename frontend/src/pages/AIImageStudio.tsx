@@ -2718,7 +2718,7 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
                               编辑
                             </Button>
                           </Tooltip>
-                          {hasPermission('media:delete') && (
+                          {hasPermission('media:delete_image') && (
                             <Popconfirm
                               title="确定删除该记录？"
                               onConfirm={() => handleDelete(task.id)}

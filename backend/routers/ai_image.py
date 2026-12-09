@@ -465,8 +465,8 @@ async def get_task(
 
 
 @router.delete("/tasks/{task_id}")
-async def remove_task(task_id: int, current_user: User = Depends(PermissionChecker("media:delete"))):
-    """删除任务记录，并清理该任务在 TOS 的参考图/生成图（仅管理员/已授予删除媒体权限的角色）"""
+async def remove_task(task_id: int, current_user: User = Depends(PermissionChecker("media:delete_image"))):
+    """删除任务记录，并清理该任务在 TOS 的参考图/生成图（仅管理员/已授予删除生图任务权限的角色）"""
     try:
         delete_image_task(current_user.tenant_id, task_id)
     except AIImageError as e:
