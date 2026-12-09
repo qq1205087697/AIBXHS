@@ -346,24 +346,65 @@ def init_db():
                     user_id INT NULL,
                     creator_name VARCHAR(100) NULL,
                     title VARCHAR(200) NULL,
+                    remark VARCHAR(500) NULL,
                     source_video_url VARCHAR(1000) NOT NULL,
                     source_width INT NULL,
                     source_height INT NULL,
                     scale FLOAT NULL,
-                    status VARCHAR(20) DEFAULT '排队中',
+                    status VARCHAR(20) DEFAULT '待审批',
                     error_message TEXT NULL,
                     video_url VARCHAR(1000) NULL,
                     comfy_prompt_id VARCHAR(64) NULL,
                     started_at DATETIME NULL,
                     finished_at DATETIME NULL,
+                    approval_status VARCHAR(20) DEFAULT 'pending',
+                    reject_reason VARCHAR(500) NULL,
+                    reviewer_id INT NULL,
+                    reviewer_name VARCHAR(100) NULL,
+                    reviewed_at DATETIME NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                     deleted_at DATETIME NULL,
                     INDEX idx_upscale_tenant (tenant_id),
-                    INDEX idx_upscale_status (status)
+                    INDEX idx_upscale_status (status),
+                    INDEX idx_upscale_approval (approval_status)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """))
             conn.commit()
+            # 已存在的 video_upscale_tasks 表补审批字段（变高清改为「提交申请 → 审批通过才执行」）
+            # 注意：approval_status 先以 NULL 默认值新增，历史记录回填为 approved 后再改默认值 pending，
+            # 否则 ALTER 会把历史任务全部填成 pending（显示成一堆待审批）。
+            _upscale_extra_columns = [
+                ("approval_status", "ALTER TABLE video_upscale_tasks ADD COLUMN approval_status VARCHAR(20) NULL COMMENT '审批状态：pending/approved/rejected' AFTER finished_at"),
+                ("reject_reason", "ALTER TABLE video_upscale_tasks ADD COLUMN reject_reason VARCHAR(500) NULL COMMENT '驳回原因' AFTER approval_status"),
+                ("reviewer_id", "ALTER TABLE video_upscale_tasks ADD COLUMN reviewer_id INT NULL COMMENT '审批人ID' AFTER reject_reason"),
+                ("reviewer_name", "ALTER TABLE video_upscale_tasks ADD COLUMN reviewer_name VARCHAR(100) NULL COMMENT '审批人姓名' AFTER reviewer_id"),
+                ("reviewed_at", "ALTER TABLE video_upscale_tasks ADD COLUMN reviewed_at DATETIME NULL COMMENT '审批时间' AFTER reviewer_name"),
+                ("remark", "ALTER TABLE video_upscale_tasks ADD COLUMN remark VARCHAR(500) NULL COMMENT '申请备注（如满足月销量门槛的 SKU 等）' AFTER title"),
+            ]
+            for _col, _sql in _upscale_extra_columns:
+                try:
+                    conn.execute(text(_sql))
+                    conn.commit()
+                except Exception:
+                    pass  # 列已存在则忽略
+            # 历史超分任务（审批功能上线前提交的）统一视为「已通过」，避免列表里全部显示待审批
+            try:
+                conn.execute(text(
+                    "UPDATE video_upscale_tasks SET approval_status = 'approved' "
+                    "WHERE approval_status IS NULL"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 回填失败不影响启动
+            # 回填完成后把新记录默认值改为 pending（ORM 层也会显式写入，这里是双保险）
+            try:
+                conn.execute(text(
+                    "ALTER TABLE video_upscale_tasks ALTER COLUMN approval_status SET DEFAULT 'pending'"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 老版本 MySQL / 权限不足时忽略
             # 媒体创作中心：需求单据表（运营提报 → 主管审核 → 美工生成 → 内容审核 → 运营确认 → 待上传 → 已上传）
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS media_requests (
@@ -385,7 +426,7 @@ def init_db():
                     plan TEXT NULL COMMENT 'AI生成的视频方案（JSON）',
                     ref_images TEXT NULL COMMENT '参考图地址（JSON 数组，1~9 张）',
                     ratio VARCHAR(10) DEFAULT '9:16' COMMENT '视频比例',
-                    resolution VARCHAR(10) DEFAULT '0.3' COMMENT '分辨率档位',
+                    resolution VARCHAR(10) DEFAULT '0.5' COMMENT '分辨率档位',
                     duration INT DEFAULT 15 COMMENT '视频时长（5/10/15）',
                     video_type VARCHAR(20) DEFAULT '口播带货' COMMENT '视频类型：口播带货/产品展示',
                     stage VARCHAR(20) NOT NULL DEFAULT '待提交' COMMENT '流转阶段',

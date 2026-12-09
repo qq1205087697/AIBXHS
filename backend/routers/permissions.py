@@ -707,6 +707,7 @@ async def init_default_permissions(
         {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
         {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
         {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
+        {"name": "高清处理审批", "code": "upscale:approve", "type": "function", "module": "高清处理", "sort_order": 4},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
@@ -860,6 +861,7 @@ async def add_missing_permissions(
         {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
         {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
         {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
+        {"name": "高清处理审批", "code": "upscale:approve", "type": "function", "module": "高清处理", "sort_order": 4},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
@@ -1089,6 +1091,8 @@ async def add_missing_permissions(
         ("ai_video:use", ("media_task:report", "media_task:generate", "ai_video:prioritize")),
         # 拆分前「高清处理」= 页面 + 变高清，老角色补齐查看页面权限，避免升级后看不到页面
         ("upscale:use", ("upscale:prioritize", "upscale:view")),
+        # 审批人必须能打开「高清处理」页面才能审批
+        ("upscale:approve", ("upscale:view",)),
     ]
     granted_count = 0
     for src_code, dst_codes in grant_map:
@@ -1128,6 +1132,7 @@ async def add_missing_permissions(
         {"code": "upscale:view", "name": "查看页面", "module": "高清处理"},
         {"code": "upscale:use", "name": "变高清", "module": "高清处理"},
         {"code": "upscale:prioritize", "name": "超分任务插队", "module": "高清处理"},
+        {"code": "upscale:approve", "name": "高清处理审批", "module": "高清处理"},
         {"code": "media_task:center", "name": "媒体任务中心", "module": "媒体任务中心"},
         {"code": "media_task:report", "name": "提报", "module": "媒体任务中心"},
         {"code": "media_task:generate", "name": "生成", "module": "媒体任务中心"},

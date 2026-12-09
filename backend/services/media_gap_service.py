@@ -419,7 +419,7 @@ def _insert_pending(db: Session, tenant_id: int, product, entries: List[Dict[str
         VALUES
             (:tid, :no, :seq, :pid, :pcode, :pname, :pimg,
              :platform, :items, :types, :desc, '', :refs,
-             '9:16', '0.3', 15, :vtype, '待提交', :gen_options,
+             '9:16', '0.5', 15, :vtype, '待提交', :gen_options,
              NULL, '系统自动检测', NOW(), NOW())
     """), {
         "tid": tenant_id, "no": int(next_no), "seq": str(next_no),

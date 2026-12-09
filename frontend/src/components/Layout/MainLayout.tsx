@@ -391,6 +391,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
         ]
       : []),
     ...(hasPermission('ai_video:use') || hasPermission('ai_image:use') || hasPermission('upscale:view')
+      || hasPermission('upscale:approve')
       ? [{
           key: 'media-creation',
           icon: <Sparkles size={20} />,
@@ -425,7 +426,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   ],
                 }]
               : []),
-            ...(hasPermission('upscale:view')
+            ...(hasPermission('upscale:view') || hasPermission('upscale:approve')
               ? [{
                   key: '/upscale-center',
                   icon: <Film size={18} />,

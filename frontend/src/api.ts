@@ -2230,6 +2230,8 @@ export interface GenerateVideoParams {
 export interface VideoUpscaleTask {
   id: number;
   title: string;
+  /** 申请备注（申请人填写的满足月销量门槛的 SKU 等说明） */
+  remark?: string;
   creator_name: string;
   source_video_url: string;
   source_width?: number | null;
@@ -2238,6 +2240,13 @@ export interface VideoUpscaleTask {
   status: string;
   error_message?: string;
   video_url?: string;
+  /** 审批状态：pending=待审批 / approved=已通过 / rejected=已驳回（历史记录按已通过） */
+  approval_status?: "pending" | "approved" | "rejected";
+  approval_status_label?: string;
+  /** 驳回原因 */
+  reject_reason?: string;
+  reviewer_name?: string;
+  reviewed_at?: string;
   /** 绑定状态：成片或源视频已通过审核绑定至产品（后端附加） */
   bound?: boolean;
   /** 排队位置：前方还有几条任务（仅排队中任务，后端按 ComfyUI 实际队列计算附加） */
@@ -2545,7 +2554,7 @@ export const mediaRequestApi = {
   /** 运营二次审核 → 待高清 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
-  /** 待高清 → 提交超分任务（强制高清门禁，scale 仅支持 ×2 / ×3），完成后自动绑定产品进入待上传 */
+  /** 待高清 → 提交超分任务（强制高清门禁；scale 按 0.3 档高清输出档换算，完成后自动绑定产品进入待上传） */
   upscale: (id: number, scale?: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
       `/media-requests/${id}/upscale`,
@@ -2979,29 +2988,73 @@ export const aiCreationApi = {
     apiClient.post<{ success: boolean; action: "resumed" | "resubmitted"; message: string }>(
       `/ai-creation/video-tasks/${taskId}/recover`,
     ),
-  /** 提交视频超分任务（Topaz 星光 2.6，倍数仅支持 ×2 / ×3，后台下载/上传/入队/轮询） */
+  /** 提交变高清申请（进入待审批，审批通过后才下载/上传/入队/轮询） */
   createUpscaleTask: (params: {
     title: string;
     source_video_url: string;
     source_width?: number;
     source_height?: number;
     scale: number;
+    /** 申请备注（选填）：满足月销量门槛的 SKU 或其他说明 */
+    remark?: string;
   }) =>
-    apiClient.post<{ success: boolean; data: VideoUpscaleTask }>(
+    apiClient.post<{ success: boolean; message?: string; data: VideoUpscaleTask }>(
       "/ai-creation/upscale-tasks",
       params,
       { timeout: 300000 },
     ),
-  /** 超分任务列表（分页 + 标题搜索 + 绑定状态筛选） */
+  /** 超分任务/申请列表（分页 + 标题搜索 + 绑定状态/审批状态筛选） */
   listUpscaleTasks: (
     page = 1,
     pageSize = 20,
     keyword = "",
     bindStatus: "all" | "bound" | "unbound" = "all",
+    approvalStatus: "all" | "pending" | "approved" | "rejected" = "all",
   ) =>
-    apiClient.get<{ success: boolean; data: { items: VideoUpscaleTask[]; total: number } }>(
-      "/ai-creation/upscale-tasks",
-      { params: { page, page_size: pageSize, keyword, bind_status: bindStatus } },
+    apiClient.get<{
+      success: boolean;
+      data: { items: VideoUpscaleTask[]; total: number; approval_counts?: Record<string, number> };
+    }>("/ai-creation/upscale-tasks", {
+      params: {
+        page,
+        page_size: pageSize,
+        keyword,
+        bind_status: bindStatus,
+        approval_status: approvalStatus,
+      },
+    }),
+  /** 审批通过变高清申请（通过后立即进入排队处理） */
+  approveUpscaleTask: (taskId: number) =>
+    apiClient.post<{ success: boolean; message: string; data: VideoUpscaleTask }>(
+      `/ai-creation/upscale-tasks/${taskId}/approve`,
+    ),
+  /** 批量通过变高清申请（勾选多条一次性审批） */
+  batchApproveUpscaleTasks: (ids: number[]) =>
+    apiClient.post<{ success: boolean; processed: number; skipped: number; message: string }>(
+      "/ai-creation/upscale-tasks/batch-approve",
+      { ids },
+    ),
+  /** 批量驳回变高清申请（统一驳回原因，选填） */
+  batchRejectUpscaleTasks: (ids: number[], reason = "") =>
+    apiClient.post<{ success: boolean; processed: number; skipped: number; message: string }>(
+      "/ai-creation/upscale-tasks/batch-reject",
+      { ids, reason },
+    ),
+  /** 驳回变高清申请 */
+  rejectUpscaleTask: (taskId: number, reason = "") =>
+    apiClient.post<{ success: boolean; message: string; data: VideoUpscaleTask }>(
+      `/ai-creation/upscale-tasks/${taskId}/reject`,
+      { reason },
+    ),
+  /** 申请人撤销待审批的高清申请 */
+  withdrawUpscaleTask: (taskId: number) =>
+    apiClient.post<{ success: boolean; message: string }>(
+      `/ai-creation/upscale-tasks/${taskId}/withdraw`,
+    ),
+  /** 待审批的高清申请数量 */
+  getUpscalePendingCount: () =>
+    apiClient.get<{ success: boolean; pending_count: number }>(
+      "/ai-creation/upscale-tasks/pending-count",
     ),
   /** 删除超分任务 */
   deleteUpscaleTask: (taskId: number) =>
