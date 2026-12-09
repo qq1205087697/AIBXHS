@@ -1,14 +1,17 @@
 import React from 'react';
-import { Navigate } from 'react-router-dom';
-import { Spin } from 'antd';
+import { Navigate, useNavigate } from 'react-router-dom';
+import { Button, Result, Spin } from 'antd';
 import { useAuth } from '../contexts/AuthContext';
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
+  /** 页面级权限码：非管理员且未授权时不渲染页面内容（admin 默认全部放行） */
+  permission?: string;
 }
 
-const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
-  const { user, loading } = useAuth();
+const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, permission }) => {
+  const { user, loading, hasPermission } = useAuth();
+  const navigate = useNavigate();
 
   if (loading) {
     return (
@@ -25,6 +28,18 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
 
   if (!user) {
     return <Navigate to="/login" replace />;
+  }
+
+  // 页面级权限：直接输入 URL 也无法绕过（菜单隐藏只是视觉层，这里兜底拦截）
+  if (permission && !hasPermission(permission)) {
+    return (
+      <Result
+        status="403"
+        title="无访问权限"
+        subTitle="您没有访问该页面的权限，请联系管理员开通。"
+        extra={<Button type="primary" onClick={() => navigate('/')}>返回首页</Button>}
+      />
+    );
   }
 
   return <>{children}</>;

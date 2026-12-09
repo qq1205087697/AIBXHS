@@ -348,7 +348,7 @@ const UpscaleCenter: React.FC = () => {
                       绑定至产品
                     </Button>
                   )}
-                  {item.status === '排队中' && (
+                  {item.status === '排队中' && hasPermission('upscale:prioritize') && (
                     <Button
                       size="small"
                       icon={<RocketOutlined />}

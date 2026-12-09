@@ -95,7 +95,7 @@ def _add_log(db: Session, tenant_id: int, request_id: int, user: Optional[User],
         "tid": tenant_id,
         "rid": request_id,
         "uid": user.id if user else None,
-        "uname": user.username if user else "系统",
+        "uname": (user.nickname or user.username) if user else "系统",
         "action": action,
         "note": (note or "")[:1000],
     })
@@ -227,7 +227,7 @@ def _promote_queued_image_rows(db: Session, tenant_id: int) -> None:
             _add_log(db, tenant_id, r[0], None, "生成失败", f"需求类型 {demand_type} 不支持自动生图，请人工处理")
             continue
 
-        uname = db.execute(text("SELECT username FROM users WHERE id = :uid"), {"uid": uid}).scalar() or ""
+        uname = db.execute(text("SELECT COALESCE(NULLIF(nickname, ''), username) FROM users WHERE id = :uid"), {"uid": uid}).scalar() or ""
         try:
             images = _download_ref_images([u for u in _json(r[5], []) if u], 8, 30)
         except ValueError as e:
@@ -847,7 +847,7 @@ async def create_media_request(
         "media_style": media_style_val,
         "hd_url": media_url_val if (external and media_kind == "video") else None,
         "uid": current_user.id,
-        "uname": current_user.username,
+        "uname": current_user.nickname or current_user.username,
     })
     request_id = result.lastrowid
     if external:
@@ -969,7 +969,7 @@ async def submit_media_request(
         SET submit_time = NOW(), submitter_id = :uid,
             submitter_name = :uname, updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
 
     if len(types) > 1:
@@ -1036,7 +1036,7 @@ async def delete_media_request(
         WHERE id = :id AND tenant_id = :tid
     """), {"id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "删除单据",
-             f"{current_user.username} 删除了「{row.stage}」阶段的单据")
+             f"{current_user.nickname or current_user.username} 删除了「{row.stage}」阶段的单据")
     db.commit()
     return {"success": True, "message": "已删除"}
 
@@ -1087,7 +1087,7 @@ async def generate_media_request(
             submit_video_task,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=f"{row.product_code or ''} {row.demand_type or ''}".strip()[:200] or "视频生成任务",
             prompt=prompt,
             images=images,
@@ -1225,7 +1225,7 @@ async def generate_media_image(
                 submit_image_task,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
-                creator_name=current_user.username or "",
+                creator_name=(current_user.nickname or current_user.username) or "",
                 title=f"{row.product_code or ''} {demand_type}".strip()[:200] or "商品套图",
                 product_info=(row.description or "").strip()[:5000],
                 prompt=(row.prompt or "").strip()[:2000],
@@ -1413,7 +1413,7 @@ async def review_generated_media(
             SET stage = '待确认', reviewer_id = :uid, reviewer_name = :uname,
                 reviewer_at = NOW(), updated_at = NOW()
             WHERE id = :id AND tenant_id = :tid
-        """), {"uid": current_user.id, "uname": current_user.username,
+        """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "id": request_id, "tid": current_user.tenant_id})
         _add_log(db, current_user.tenant_id, request_id, current_user, "成片审核通过",
                  "成片内容符合要求，转运营二次审核")
@@ -1427,7 +1427,7 @@ async def review_generated_media(
             gen_time = NULL, upload_status = NULL, upload_result = NULL,
             reviewer_id = :uid, reviewer_name = :uname, reviewer_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "成片审核不通过",
              (body.reason or "成片不符合要求，退回重新生成")[:1000])
@@ -1454,7 +1454,7 @@ async def confirm_media_request(
                 SET reviewer_id = :uid, reviewer_name = :uname,
                     reviewer_at = NOW(), updated_at = NOW()
                 WHERE id = :id AND tenant_id = :tid
-            """), {"uid": current_user.id, "uname": current_user.username,
+            """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                    "id": request_id, "tid": current_user.tenant_id})
             _add_log(db, current_user.tenant_id, request_id, current_user, "运营确认通过",
                      "二次审核通过；图片需求免高清")
@@ -1467,7 +1467,7 @@ async def confirm_media_request(
             SET stage = '待高清', reviewer_id = :uid, reviewer_name = :uname,
                 reviewer_at = NOW(), updated_at = NOW()
             WHERE id = :id AND tenant_id = :tid
-        """), {"uid": current_user.id, "uname": current_user.username,
+        """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "id": request_id, "tid": current_user.tenant_id})
         _add_log(db, current_user.tenant_id, request_id, current_user, "运营确认通过",
                  "二次审核通过，进入「待高清」（高清为绑定前强制环节）")
@@ -1481,7 +1481,7 @@ async def confirm_media_request(
             gen_time = NULL, upload_status = NULL, upload_result = NULL,
             reviewer_id = :uid, reviewer_name = :uname, reviewer_at = NOW(), updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
-    """), {"uid": current_user.id, "uname": current_user.username,
+    """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
            "id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "运营驳回",
              (body.reason or "二次审核未通过，退回重新生成")[:1000])
@@ -1522,7 +1522,7 @@ async def upscale_media_request(
             submit_upscale_task,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=f"{row.product_code or ''} 高清处理".strip()[:200] or "高清处理任务",
             source_video_url=media_url,
             scale=scale,
@@ -1626,7 +1626,7 @@ async def upload_media_request(
         background_tasks.add_task(
             _write_image_records_background,
             current_user.tenant_id, request_id,
-            current_user.id, current_user.username,
+            current_user.id, current_user.nickname or current_user.username,
             image_urls, product[1] or "", amazon_entries, image_style,
         )
         return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
@@ -1663,7 +1663,7 @@ async def upload_media_request(
         background_tasks.add_task(
             _upload_video_background,
             current_user.tenant_id, request_id,
-            current_user.id, current_user.username, sku_body,
+            current_user.id, current_user.nickname or current_user.username, sku_body,
         )
         return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
                 "data": {"queued": True},
