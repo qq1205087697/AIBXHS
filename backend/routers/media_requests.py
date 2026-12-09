@@ -132,7 +132,7 @@ def _defaults_for(demand_type: str) -> Dict[str, Any]:
     # 图片类需求不走视频生成管线，video_type 留空；生成方式为美工在待生成页直接上传成片
     return {
         "ratio": "9:16",
-        "resolution": "0.3",
+        "resolution": "0.5",
         "duration": 15,
         "video_type": VIDEO_TYPE_MAP.get(demand_type, "" if demand_type in IMAGE_TYPES else "口播带货"),
     }
@@ -838,7 +838,7 @@ async def create_media_request(
         "refs": _dumps(ref_images),
         # 已有素材不写视频参数（那是 AI 生成链的参数，对现成素材无意义）
         "ratio": None if external else "9:16",
-        "resolution": None if external else "0.3",
+        "resolution": None if external else "0.5",
         "duration": None if external else 15,
         "vtype": VIDEO_TYPE_MAP.get(demand_types[0], "") if demand_types else "",
         "stage": "待提交",
@@ -1070,7 +1070,7 @@ async def generate_media_request(
     if duration not in DURATIONS:
         raise HTTPException(status_code=400, detail="视频时长仅支持 5 / 10 / 15 秒")
     ratio = row.ratio if row.ratio in RATIOS else "9:16"
-    resolution = row.resolution if row.resolution in RESOLUTIONS else "0.3"
+    resolution = row.resolution if row.resolution in RESOLUTIONS else "0.5"
 
     items = _json(row.platform_items, [])
     market = SITE_MARKET.get((items[0].get("site") if items else "") or "", "US")
@@ -1502,15 +1502,15 @@ async def upscale_media_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(GEN_PERM),
 ):
-    """待高清页提交超分任务（Topaz 星光 2.6，档位 ×2 / ×3）：完成后自动绑定产品并进入「待上传」。"""
+    """待高清页提交超分任务（Topaz 星光 2.6，档位按输出长边 1280/1472/1920 换算）：完成后自动绑定产品并进入「待上传」。"""
     row = _load_row(db, current_user.tenant_id, request_id)
     if row.stage != "待高清":
         raise HTTPException(status_code=400, detail="只有「待高清」的单据可以提交高清")
     if row.hd_status == "高清中":
         raise HTTPException(status_code=400, detail="该单据正在高清处理中，请等待完成")
     scale = float(body.scale or 2.0)
-    if scale not in (2.0, 3.0):
-        raise HTTPException(status_code=400, detail="高清倍数仅支持 ×2 / ×3")
+    if not (1.0 <= scale <= 4.0):
+        raise HTTPException(status_code=400, detail="放大倍数需在 ×1.0 ~ ×4.0 之间")
     media_url = (row.media_url or "").strip()
     if not media_url:
         raise HTTPException(status_code=400, detail="单据缺少成片地址，无法提交高清")
@@ -1526,6 +1526,9 @@ async def upscale_media_request(
             title=f"{row.product_code or ''} 高清处理".strip()[:200] or "高清处理任务",
             source_video_url=media_url,
             scale=scale,
+            # 媒体任务中心单据本身已走「提报→主管审核→生成→内容审核」流程，
+            # 提交高清是流程内的强制门禁步骤，不再二次走变高清审批，直接入队。
+            require_approval=False,
         )
     except UpscaleError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1540,7 +1543,7 @@ async def upscale_media_request(
         WHERE id = :id AND tenant_id = :tid
     """), {"task_id": task.get("id"), "id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "提交高清",
-             f"超分任务 #{task.get('id')} · {scale}x")
+             f"超分任务 #{task.get('id')} · {round(scale, 2)}x")
     db.commit()
     return {"success": True, "message": "已提交高清处理，完成后自动绑定产品并进入「待上传」",
             "data": _serialize(_load_row(db, current_user.tenant_id, request_id))}
