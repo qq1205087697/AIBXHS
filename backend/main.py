@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse
 import os
 
 from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, image_workbench, ai_studio
@@ -350,17 +350,19 @@ _STATIC_EXTS = {
 async def serve_static_middleware(request: Request, call_next):
     path = request.url.path
 
-    # 图片工作台裸路径统一跳到子应用真实入口 /image-workbench/index.html。
-    # 不处理会两种坏结果：本地 backend/static 有 ERP 的 index.html → SPA fallback
-    # 返回 ERP 外壳（iframe 里空白）；服务器 backend/static 只有 image-workbench/
-    # 目录 → 走到 call_next 后无路由匹配，返回 {"detail":"Not Found"}。
-    # 用 302 + no-store，避免浏览器把重定向缓存住影响后续发版。
+    # 图片工作台目录路径直接返回 index.html（不做重定向）：
+    # /image-workbench/ 应当像静态站根目录一样「原地返回 index.html」，URL 保持不变；
+    # 之前用 RedirectResponse 会多一跳并把地址栏改写成 .../index.html，不符合静态站语义。
+    # 裸路径 /image-workbench 在生产环境由 nginx 先 301 补斜杠（与 /api、/assets 同行为），
+    # 本地无 nginx 时也在这里一并处理。
     if path in ("/image-workbench", "/image-workbench/"):
-        return RedirectResponse(
-            url="/image-workbench/index.html",
-            status_code=302,
-            headers={"Cache-Control": "no-store"},
-        )
+        wb_index = os.path.join(static_dir, "image-workbench", "index.html")
+        if os.path.isfile(wb_index):
+            response = FileResponse(wb_index)
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+            return response
 
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），
