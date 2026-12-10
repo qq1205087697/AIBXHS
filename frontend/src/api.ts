@@ -885,6 +885,14 @@ export const notifyApi = {
 // ========== OA 独立系统 API ==========
 export const oaApi = {
   getSummary: () => apiClient.get("/oa/summary"),
+  // 员工档案：导入员工信息表 / 全员档案 / 我的档案
+  staffImport: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return apiClient.post("/oa-extra/staff/import", fd, { headers: { "Content-Type": "multipart/form-data" } });
+  },
+  staffProfiles: () => apiClient.get("/oa-extra/staff/list"),
+  myStaffProfile: () => apiClient.get("/oa-extra/staff/me"),
   // 公告
   listAnnouncements: () => apiClient.get("/oa/announcements"),
   createAnnouncement: (data: { title: string; content?: string; level?: string }) =>

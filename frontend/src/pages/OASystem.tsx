@@ -2394,6 +2394,7 @@ function StaffModule() {
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [viewing, setViewing] = useState<any>(null);
+  const [profiles, setProfiles] = useState<Record<string, any>>({});
   const [offTarget, setOffTarget] = useState<any>(null);
   const [offConfirming, setOffConfirming] = useState(false);
 
@@ -2403,6 +2404,17 @@ function StaffModule() {
       .then((res: any) => setUsers(res?.data?.data || []))
       .catch(() => setUsers([]))
       .finally(() => setLoading(false));
+    // 员工档案（职务、证件、银行等详细信息），按姓名/账号索引
+    oaApi.staffProfiles()
+      .then((res: any) => {
+        const map: Record<string, any> = {};
+        (res?.data?.data || []).forEach((p: any) => {
+          if (p.nickname) map[p.nickname] = p;
+          if (p.username) map[p.username] = p;
+        });
+        setProfiles(map);
+      })
+      .catch(() => setProfiles({}));
   }, []);
 
   useEffect(() => {
@@ -2457,9 +2469,41 @@ function StaffModule() {
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0], "zh-CN"));
   }, [users]);
 
-  const roleLabel = (r?: string | null) => r || "—";
+  // 员工档案详细信息弹窗内容（档案字段 + 系统字段）
+  const renderProfileDetail = (v: any) => {
+    const p = v?.profile || {};
+    const rows: [string, any][] = [
+      ["职务", p.title || "—"],
+      ["姓名", v?.nickname || "—"],
+      ["电话", p.phone || "—"],
+      ["身份证号", p.id_number || "—"],
+      ["生日", p.birthday || "—"],
+      ["身份证地址", p.id_address || "—"],
+      ["居住地址", p.living_address || "—"],
+      ["银行卡号", p.bank_card || "—"],
+      ["银行名称", p.bank_name || "—"],
+      ["开户行名称", p.bank_branch || "—"],
+      ["入职时间", p.hire_date || "—"],
+      ["公积金", p.fund || "—"],
+      ["民族", p.ethnicity || "—"],
+      ["年假备注", p.annual_note || "—"],
+      ["紧急联系人", p.emergency_contact || "—"],
+      ["邮箱", v?.email || "—"],
+      ["部门", v?.department_names || "未分配"],
+      ["系统账号", v?.username || "未关联"],
+    ];
+    return (
+      <Descriptions column={1} size="small" bordered>
+        {rows.map(([k, val]) => (
+          <Descriptions.Item key={k} label={k}>{val}</Descriptions.Item>
+        ))}
+      </Descriptions>
+    );
+  };
 
-  const renderUserRow = (u: any) => (
+  const renderUserRow = (u: any) => {
+    const p = profiles[u.username] || profiles[u.nickname] || {};
+    return (
     <div
       key={`${u.id}-${u.username}`}
       style={{
@@ -2475,9 +2519,8 @@ function StaffModule() {
       <Avatar size={28} style={{ background: "#3370ff", fontSize: 13 }}>
         {(u.nickname || u.username || "?").slice(0, 1)}
       </Avatar>
+      {p.title ? <Tag color="geekblue">{p.title}</Tag> : <Tag>未设职务</Tag>}
       <Text strong>{u.nickname || u.username}</Text>
-      <Text type="secondary" style={{ fontSize: 12 }}>@{u.username}</Text>
-      <Tag style={{ marginLeft: 4 }}>{roleLabel(u.role)}</Tag>
       {u.status === "active" ? <Tag color="green">在职</Tag> : <Tag color="red">已离职</Tag>}
       <div style={{ flex: 1 }} />
       {isAdmin && u.status === "active" && (
@@ -2485,9 +2528,10 @@ function StaffModule() {
           离职选项
         </Button>
       )}
-      <Button size="small" onClick={() => setViewing(u)}>查看</Button>
+      <Button size="small" onClick={() => setViewing({ ...u, profile: p })}>查看</Button>
     </div>
-  );
+    );
+  };
 
   if (!isAdmin) {
     return (
@@ -2504,14 +2548,7 @@ function StaffModule() {
           footer={null}
           onCancel={() => setViewing(null)}
         >
-          <Descriptions column={1} size="small" bordered>
-            <Descriptions.Item label="用户名">{viewing?.username || "—"}</Descriptions.Item>
-            <Descriptions.Item label="昵称">{viewing?.nickname || "—"}</Descriptions.Item>
-            <Descriptions.Item label="邮箱">{viewing?.email || "—"}</Descriptions.Item>
-            <Descriptions.Item label="角色">{roleLabel(viewing?.role)}</Descriptions.Item>
-            <Descriptions.Item label="部门">{viewing?.department_names || "未分配"}</Descriptions.Item>
-            <Descriptions.Item label="状态">{viewing?.status === "active" ? "在职" : viewing?.status || "—"}</Descriptions.Item>
-          </Descriptions>
+          {renderProfileDetail(viewing)}
         </Modal>
       </div>
     );
@@ -2523,6 +2560,27 @@ function StaffModule() {
         <Users size={16} color="#3370ff" />
         <Text strong>公司全员（{users.length} 人）</Text>
         <Text type="secondary" style={{ fontSize: 12 }}>按部门分组，数据来自系统组织管理</Text>
+        <div style={{ flex: 1 }} />
+        <Upload
+          accept=".xlsx,.xls"
+          showUploadList={false}
+          customRequest={async (opts: any) => {
+            try {
+              const r: any = await oaApi.staffImport(opts.file as File);
+              const d = r?.data?.data || {};
+              message.success(`已导入 ${d.imported || 0} 条员工档案`, 4);
+              const unk: string[] = d.unmatched || [];
+              if (unk.length) message.warning(`未关联系统账号：${unk.join("、")}`, 6);
+              opts.onSuccess?.({}, opts.file);
+              load();
+            } catch (e: any) {
+              message.error(e?.response?.data?.detail || "导入失败");
+              opts.onError?.(e, opts.file);
+            }
+          }}
+        >
+          <Button size="small" icon={<UploadIcon size={13} />}>导入员工信息表</Button>
+        </Upload>
       </div>
       {/* 离职确认弹窗 */}
       <Modal
@@ -2567,15 +2625,7 @@ function StaffModule() {
         footer={null}
         onCancel={() => setViewing(null)}
       >
-        <Descriptions column={1} size="small" bordered>
-          <Descriptions.Item label="ID">{viewing?.id ?? "—"}</Descriptions.Item>
-          <Descriptions.Item label="用户名">{viewing?.username || "—"}</Descriptions.Item>
-          <Descriptions.Item label="昵称">{viewing?.nickname || "—"}</Descriptions.Item>
-          <Descriptions.Item label="邮箱">{viewing?.email || "—"}</Descriptions.Item>
-          <Descriptions.Item label="角色">{roleLabel(viewing?.role)}</Descriptions.Item>
-          <Descriptions.Item label="部门">{viewing?.department_names || "未分配"}</Descriptions.Item>
-          <Descriptions.Item label="状态">{viewing?.status === "active" ? "在职" : viewing?.status || "—"}</Descriptions.Item>
-        </Descriptions>
+        {renderProfileDetail(viewing)}
       </Modal>
     </Spin>
   );
@@ -2588,6 +2638,7 @@ function PersonalCenterModule() {
   const [bindings, setBindings] = useState<any[]>([]);
   const [bindForm] = Form.useForm();
   const [quota, setQuota] = useState<any>(null);
+  const [profile, setProfile] = useState<any>(null);
   const [quotaEditing, setQuotaEditing] = useState<number | null>(null);
   const [savingQuota, setSavingQuota] = useState(false);
   const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
@@ -2600,6 +2651,10 @@ function PersonalCenterModule() {
     } catch {
       setBindings([]);
     }
+    // 员工档案详细信息（员工信息表导入）
+    oaApi.myStaffProfile()
+      .then((r: any) => setProfile(r?.data?.data || null))
+      .catch(() => setProfile(null));
     // 年假额度（以个人中心为准）
     try {
       const r: any = await oaApi.getLeaveQuota();
@@ -2633,6 +2688,30 @@ function PersonalCenterModule() {
           <div><Text type="secondary">邮箱：</Text><Text strong>{(user as any)?.email || "—"}</Text></div>
           <div><Text type="secondary">角色：</Text>{(user as any)?.role ? <Tag color="blue">{(user as any).role}</Tag> : <Tag>普通成员</Tag>}</div>
         </div>
+      </Card>
+
+      <Card size="small" title="详细信息" style={{ marginBottom: 16 }}>
+        {profile ? (
+          <Descriptions column={1} size="small" bordered>
+            <Descriptions.Item label="职务">{profile.title || "—"}</Descriptions.Item>
+            <Descriptions.Item label="姓名">{profile.nickname || "—"}</Descriptions.Item>
+            <Descriptions.Item label="电话">{profile.phone || "—"}</Descriptions.Item>
+            <Descriptions.Item label="身份证号">{profile.id_number || "—"}</Descriptions.Item>
+            <Descriptions.Item label="生日">{profile.birthday || "—"}</Descriptions.Item>
+            <Descriptions.Item label="身份证地址">{profile.id_address || "—"}</Descriptions.Item>
+            <Descriptions.Item label="居住地址">{profile.living_address || "—"}</Descriptions.Item>
+            <Descriptions.Item label="银行卡号">{profile.bank_card || "—"}</Descriptions.Item>
+            <Descriptions.Item label="银行名称">{profile.bank_name || "—"}</Descriptions.Item>
+            <Descriptions.Item label="开户行名称">{profile.bank_branch || "—"}</Descriptions.Item>
+            <Descriptions.Item label="入职时间">{profile.hire_date || "—"}</Descriptions.Item>
+            <Descriptions.Item label="公积金">{profile.fund || "—"}</Descriptions.Item>
+            <Descriptions.Item label="民族">{profile.ethnicity || "—"}</Descriptions.Item>
+            <Descriptions.Item label="年假备注">{profile.annual_note || "—"}</Descriptions.Item>
+            <Descriptions.Item label="紧急联系人">{profile.emergency_contact || "—"}</Descriptions.Item>
+          </Descriptions>
+        ) : (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无档案信息（管理员可在人事管理导入员工信息表）" />
+        )}
       </Card>
 
       <Card size="small" title="年假额度" style={{ marginBottom: 16 }}>
