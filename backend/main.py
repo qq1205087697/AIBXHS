@@ -350,19 +350,10 @@ _STATIC_EXTS = {
 async def serve_static_middleware(request: Request, call_next):
     path = request.url.path
 
-    # 图片工作台目录路径直接返回 index.html（不做重定向）：
-    # /image-workbench/ 应当像静态站根目录一样「原地返回 index.html」，URL 保持不变；
-    # 之前用 RedirectResponse 会多一跳并把地址栏改写成 .../index.html，不符合静态站语义。
-    # 裸路径 /image-workbench 在生产环境由 nginx 先 301 补斜杠（与 /api、/assets 同行为），
-    # 本地无 nginx 时也在这里一并处理。
-    if path in ("/image-workbench", "/image-workbench/"):
-        wb_index = os.path.join(static_dir, "image-workbench", "index.html")
-        if os.path.isfile(wb_index):
-            response = FileResponse(wb_index)
-            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
-            return response
+    # 图片工作台已并入 ERP 前端（原生页面，路由 /image-workbench 由 ERP 的 SPA 渲染），
+    # 这里**不能**再返回旧子应用的 index.html，否则会劫持 ERP 路由、把整页顶掉。
+    # 子应用产物（backend/static/image-workbench/）仅作为回滚保留，不再对外提供入口。
+    # 注意：nginx 侧也不能再有 location ^~ /image-workbench/ 的反代，否则同样会绕过 SPA。
 
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），

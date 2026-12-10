@@ -1,4 +1,0 @@
-# 图片工作台构建产物（backend/static/image-workbench/）按二进制处理：
-# 禁止任何换行转换，保证仓库内容与构建结果逐字节一致，
-# 也避免重新构建后因 EOL 差异产生整文件 diff。
-backend/static/image-workbench/** -text
