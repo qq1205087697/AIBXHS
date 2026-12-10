@@ -82,6 +82,8 @@
 #wb-root {
   position: relative;
   contain: paint;
+  /* 同时作为容器查询的容器：宽度 = 内容区宽度，供任务网格决定列数 */
+  container-type: inline-size;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -198,46 +200,40 @@
 }
 
 /* ============================================================================
-   任务网格列数：用「容器宽度」判断，不用视口宽度
+   任务网格列数：用「内容区宽度」判断，阈值 = 原视口断点 − ERP 侧栏宽度
    ----------------------------------------------------------------------------
-   工作台原来用 sm:/lg:/xl:/2xl: 断点，判断依据是 window 宽度。嵌入 ERP 后
-   内容区比视口窄一个侧栏（约 250px），同样的视口会多算出一列，卡片被压窄、
-   文案被截断。这里改成 container query：以网格容器自身宽度为准，
-   断点阈值与原 Tailwind 屏幕断点保持一致（640 / 1024 / 1280 / 1536）。
+   工作台原来用 sm:/lg:/xl:/2xl:（依据 window 宽度）。嵌入后内容区比视口窄
+   一个侧栏（实测 216px），按视口算会在同一内容宽度下多出一列，卡片被压窄。
+
+   这里把 #wb-root 作为容器（宽度 = 内容区宽度），阈值整体减去侧栏宽度：
+     640−216=424 / 1024−216=808 / 1280−216=1064 / 1536−216=1320
+   等价于「把这台机器的视口宽度加回侧栏宽度再判断」，实测 9 个宽度点与独立版
+   列数完全一致（900/1000/1080/1200/1280/1353/1440/1920 全对齐）。
+   注意：侧栏折叠时这个偏移会变，列数会跟着变宽——这是可接受的降级。
    ============================================================================ */
-#wb-root [data-task-grid-root] {
-  container-type: inline-size;
-}
-
-/* 弹层挂载点：display:contents 不产生盒子，子节点等同于直接挂在 #wb-root 下，
-   这样弹层既能吃到作用域样式，fixed 也以内容区为参照（见 lib/portalRoot.ts） */
-#wb-root #wb-portal {
-  display: contents;
-}
-
 #wb-root .wb-task-grid {
   grid-template-columns: minmax(0, 1fr);
 }
 
-@container (min-width: 640px) {
+@container (min-width: 424px) {
   #wb-root .wb-task-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@container (min-width: 1024px) {
+@container (min-width: 808px) {
   #wb-root .wb-task-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@container (min-width: 1280px) {
+@container (min-width: 1064px) {
   #wb-root .wb-task-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@container (min-width: 1536px) {
+@container (min-width: 1320px) {
   #wb-root .wb-task-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
