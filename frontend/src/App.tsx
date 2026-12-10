@@ -24,6 +24,7 @@ import OperationLogs from './pages/OperationLogs'
 import StockTransferManagement from './pages/StockTransferManagement'
 import ShipmentManagement from './pages/ShipmentManagement'
 import SupplierManagement from './pages/SupplierManagement'
+import SupplierDocuments from './pages/SupplierDocuments'
 import WarehouseManagement from './pages/WarehouseManagement'
 import BaseTableManagement from './pages/BaseTableManagement'
 import DeadStockManagement from './pages/DeadStockManagement'
@@ -291,6 +292,16 @@ function AppRoutes() {
           <ProtectedRoute>
             <MainLayout>
               <SupplierManagement />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supplier-documents"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <SupplierDocuments />
             </MainLayout>
           </ProtectedRoute>
         }

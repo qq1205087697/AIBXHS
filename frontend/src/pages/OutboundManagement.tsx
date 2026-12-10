@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Popconfirm, Space, Tag, Divider, Alert, Dropdown, Menu, Pagination, Tooltip } from 'antd'
-import { PlusOutlined, DeleteOutlined, EditOutlined, CheckOutlined, SearchOutlined, DownloadOutlined, UploadOutlined, InfoCircleOutlined, MoreOutlined, DownOutlined, AppstoreOutlined, LinkOutlined, CloseCircleFilled } from '@ant-design/icons'
+import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Popconfirm, Space, Tag, Divider, Alert, Dropdown, Menu, Pagination, Tooltip, Upload, Image, Popover } from 'antd'
+import { PlusOutlined, DeleteOutlined, EditOutlined, CheckOutlined, SearchOutlined, DownloadOutlined, UploadOutlined, InfoCircleOutlined, MoreOutlined, DownOutlined, AppstoreOutlined, LinkOutlined, CloseCircleFilled, PaperClipOutlined, FileDoneOutlined, PictureOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { outboundOrdersApi, productsApi, inventoryBatchesApi, warehousesApi, storeGroupsApi } from '../api'
+import { outboundOrdersApi, productsApi, inventoryBatchesApi, warehousesApi, storeGroupsApi, uploadApi } from '../api'
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { useNavigate } from 'react-router-dom'
@@ -54,6 +54,16 @@ interface OutboundOrder {
   confirmer_name: string
   store_group_id?: number
   store_group_name?: string
+  logistics_company?: string
+  shipping_channel?: string
+  weight_kg?: number | null
+  goods_location?: string
+  goods_images?: string[]
+  invoice_urls?: string[]
+  invoice_names?: string[]
+  invoice_status?: string
+  box_label_urls?: string[]
+  box_label_status?: string
   items: OutboundOrderItem[]
 }
 
@@ -175,6 +185,15 @@ const createEmptyFormItem = (): OutboundFormItem => ({
   selected_batch_number: '',
 })
 
+// 出库（点出库/审批）前必填字段校验：物流公司 / 发货渠道 / 重量公斤数
+const getMissingShipFields = (o: Partial<OutboundOrder>): string[] => {
+  const miss: string[] = []
+  if (!(o.logistics_company || '').trim()) miss.push('物流公司')
+  if (!(o.shipping_channel || '').trim()) miss.push('发货渠道')
+  if (!o.weight_kg || o.weight_kg <= 0) miss.push('重量（公斤）')
+  return miss
+}
+
 const OutboundManagement: React.FC = () => {
   const { currentTheme: _ } = useTheme()
   const { user, hasPermission } = useAuth()
@@ -219,6 +238,17 @@ const OutboundManagement: React.FC = () => {
   const [uploading, setUploading] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
+  // 备货照片/位置（主弹窗编辑用）
+  const [goodsImageUrls, setGoodsImageUrls] = useState<string[]>([])
+  const [goodsUploading, setGoodsUploading] = useState(false)
+  // 备货照片补充弹窗（行操作，追加模式，草稿/已审批均可补传）
+  const [goodsModalOpen, setGoodsModalOpen] = useState(false)
+  const [goodsTargetOrder, setGoodsTargetOrder] = useState<OutboundOrder | null>(null)
+  const [goodsAppendUrls, setGoodsAppendUrls] = useState<string[]>([])
+  const [goodsLocationInput, setGoodsLocationInput] = useState('')
+  const [goodsSaving, setGoodsSaving] = useState(false)
+  // 详情弹窗发票/箱唛人工上传中
+  const [detailUploading, setDetailUploading] = useState<'invoice' | 'box_label' | null>(null)
 
   // 使用 Form watch 监听出库类型变化
   const watchOutboundType = Form.useWatch('outbound_type', form)
@@ -454,7 +484,12 @@ const OutboundManagement: React.FC = () => {
       order_number: orderNumber,
       handler: handler,
       outbound_date: dayjs(),
+      logistics_company: '',
+      shipping_channel: '',
+      weight_kg: undefined,
+      goods_location: '',
     })
+    setGoodsImageUrls([])
     setFormItems([createEmptyFormItem()])
     setProductBatchesMap({})
 
@@ -478,7 +513,12 @@ const OutboundManagement: React.FC = () => {
       outbound_date: order.outbound_date ? dayjs(order.outbound_date) : undefined,
       notes: order.notes,
       store_group_id: order.store_group_id || undefined,
+      logistics_company: order.logistics_company || '',
+      shipping_channel: order.shipping_channel || '',
+      weight_kg: order.weight_kg ?? undefined,
+      goods_location: order.goods_location || '',
     })
+    setGoodsImageUrls(order.goods_images || [])
     // 加载出库明细
     if (order.items && order.items.length > 0) {
       const items = order.items.map((item: any) => ({
@@ -516,7 +556,12 @@ const OutboundManagement: React.FC = () => {
       outbound_date: order.outbound_date ? dayjs(order.outbound_date) : undefined,
       notes: order.notes,
       store_group_id: order.store_group_id || undefined,
+      logistics_company: order.logistics_company || '',
+      shipping_channel: order.shipping_channel || '',
+      weight_kg: order.weight_kg ?? undefined,
+      goods_location: order.goods_location || '',
     })
+    setGoodsImageUrls(order.goods_images || [])
     setProductBatchesMap({})
     // 加载出库明细
     if (order.items && order.items.length > 0) {
@@ -584,6 +629,11 @@ const OutboundManagement: React.FC = () => {
           handler: values.handler,
           notes: values.notes,
           store_group_id: values.store_group_id || null,
+          logistics_company: values.logistics_company || '',
+          shipping_channel: values.shipping_channel || '',
+          weight_kg: values.weight_kg ?? null,
+          goods_location: values.goods_location || '',
+          goods_images: goodsImageUrls,
           items,
         }
         if (values.outbound_date) {
@@ -624,6 +674,11 @@ const OutboundManagement: React.FC = () => {
           handler: values.handler,
           notes: values.notes,
           store_group_id: values.store_group_id || null,
+          logistics_company: values.logistics_company || '',
+          shipping_channel: values.shipping_channel || '',
+          weight_kg: values.weight_kg ?? null,
+          goods_location: values.goods_location || '',
+          goods_images: goodsImageUrls,
           items,
         }
         if (values.outbound_date) {
@@ -644,9 +699,17 @@ const OutboundManagement: React.FC = () => {
   }
 
   const handleConfirm = async (id: number) => {
+    const target = orders.find((o) => o.id === id)
+    if (target) {
+      const missing = getMissingShipFields(target)
+      if (missing.length > 0) {
+        message.error(`出库前必须填写：${missing.join('、')}，请先在「操作 → 编辑」中补充完整`)
+        return
+      }
+    }
     Modal.confirm({
       title: '确认审批',
-      content: '确定要审批此出库订单吗？此操作将自动扣减库存。',
+      content: '确定要审批此出库订单吗？此操作将自动扣减库存，并触发发票/箱唛RPA任务。',
       okText: '确定',
       cancelText: '取消',
       onOk: async () => {
@@ -740,31 +803,228 @@ const OutboundManagement: React.FC = () => {
       return
     }
 
+    const draftOrders = orders.filter(
+      (order) => selectedRowKeys.includes(order.id) && order.status === 'draft'
+    )
+
+    // 出库必填校验：物流公司/发货渠道/重量缺失的订单跳过并提示
+    const readyOrders = draftOrders.filter((order) => getMissingShipFields(order).length === 0)
+    const blockedOrders = draftOrders.filter((order) => getMissingShipFields(order).length > 0)
+    if (readyOrders.length === 0) {
+      message.warning('选中的订单均未填写物流公司/发货渠道/重量，无法出库；请先补充完整')
+      return
+    }
+    if (blockedOrders.length > 0) {
+      Modal.confirm({
+        title: '部分订单缺少出库必填信息',
+        content: `以下订单缺物流公司/发货渠道/重量将被跳过：${blockedOrders.map((o) => o.order_number).join('、')}。是否继续出库其余 ${readyOrders.length} 条？`,
+        okText: '继续出库',
+        cancelText: '取消',
+        onOk: () => runBatchConfirm(readyOrders),
+      })
+      return
+    }
+
     Modal.confirm({
       title: '批量审批确认',
       content: `确定要审批选中的 ${draftCount} 条出库订单吗？此操作将自动扣减库存。`,
       okText: '确定',
       cancelText: '取消',
-      onOk: async () => {
-        try {
-          const draftOrders = orders
-            .filter(order => 
-              selectedRowKeys.includes(order.id) && order.status === 'draft'
-            )
-          
-          for (const order of draftOrders) {
-            await outboundOrdersApi.confirm(order.id)
-          }
-          
-          message.success('批量审批成功')
-          setSelectedRowKeys([])
-          fetchData()
-        } catch (e: any) {
-          const errorMsg = e.response?.data?.detail || e.message || '批量审批失败，请稍后重试'
-          message.error(errorMsg)
-        }
-      }
+      onOk: () => runBatchConfirm(readyOrders),
     })
+  }
+
+  const runBatchConfirm = async (readyOrders: OutboundOrder[]) => {
+    try {
+      for (const order of readyOrders) {
+        await outboundOrdersApi.confirm(order.id)
+      }
+
+      message.success('批量审批成功')
+      setSelectedRowKeys([])
+      fetchData()
+    } catch (e: any) {
+      const errorMsg = e.response?.data?.detail || e.message || '批量审批失败，请稍后重试'
+      message.error(errorMsg)
+    }
+  }
+
+  // ===== 备货照片/位置（行操作，追加模式）=====
+  const openGoodsModal = (order: OutboundOrder) => {
+    setGoodsTargetOrder(order)
+    setGoodsAppendUrls([])
+    setGoodsLocationInput(order.goods_location || '')
+    setGoodsModalOpen(true)
+  }
+
+  const handleGoodsSave = async () => {
+    if (!goodsTargetOrder) return
+    if (goodsAppendUrls.length === 0 && (goodsLocationInput || '') === (goodsTargetOrder.goods_location || '')) {
+      message.warning('没有新的修改（未上传照片，位置也未变化）')
+      return
+    }
+    setGoodsSaving(true)
+    try {
+      await outboundOrdersApi.updateGoods(goodsTargetOrder.id, {
+        append_urls: goodsAppendUrls,
+        goods_location: goodsLocationInput,
+      })
+      message.success('备货信息已保存')
+      setGoodsModalOpen(false)
+      fetchData()
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || e.message || '保存失败')
+    } finally {
+      setGoodsSaving(false)
+    }
+  }
+
+  // 备货照片 TOS 命名规范：uploads/outbound/goods/{出库单号}_goods_{时间戳}{rand4}.{ext}
+  // （原文件名不保留于对象名；新建单据用表单中预生成的出库单号）
+  const uploadGoodsFile = async (file: File, onDone: (url: string) => void, onFail: () => void) => {
+    setGoodsUploading(true)
+    try {
+      const orderNo = String(
+        goodsTargetOrder?.order_number ||
+        (form.getFieldValue('order_number') as string | undefined) ||
+        'outbound'
+      ).replace(/[^\w-]/g, '') || 'outbound'
+      const customName = `${orderNo}_goods_${Date.now()}${Math.random().toString(36).slice(2, 6)}`
+      const res = await uploadApi.uploadImage(file, customName, 'outbound/goods')
+      const url = res.data?.data?.url
+      if (url) {
+        onDone(url)
+      } else {
+        message.error('图片上传失败')
+        onFail()
+      }
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || '图片上传失败')
+      onFail()
+    } finally {
+      setGoodsUploading(false)
+    }
+  }
+
+  // ===== 详情/编辑弹窗：发票/箱唛人工上传（均追加，支持多张）=====
+  const handleDetailUploadAttachment = async (order: OutboundOrder, taskType: 'invoice' | 'box_label', file: File) => {
+    setDetailUploading(taskType)
+    try {
+      await outboundOrdersApi.uploadAttachment(order.id, taskType, file)
+      message.success(taskType === 'invoice' ? '发票附件已上传' : '箱唛附件已上传')
+      // 重新拉取该单，保持弹窗内容与列表同步（查看态/编辑态都要更新）
+      const res2 = await outboundOrdersApi.getList({ search: order.order_number, page: 1, page_size: 10 })
+      const updated = ((res2.data?.data || []) as OutboundOrder[]).find((o) => o.id === order.id)
+      if (updated) {
+        if (viewingOrder?.id === updated.id) setViewingOrder(updated)
+        if (editingOrder?.id === updated.id) setEditingOrder(updated)
+      }
+      fetchData()
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || e.message || '上传失败')
+    } finally {
+      setDetailUploading(null)
+    }
+  }
+
+  // 删除附件（发票清空；箱唛删指定一张，url 不传=清空全部）
+  const handleDeleteAttachment = async (order: OutboundOrder, taskType: 'invoice' | 'box_label', url?: string) => {
+    setDetailUploading(taskType)
+    try {
+      await outboundOrdersApi.deleteAttachment(order.id, taskType, url)
+      message.success(taskType === 'invoice' ? '发票附件已删除' : '箱唛附件已删除')
+      const res2 = await outboundOrdersApi.getList({ search: order.order_number, page: 1, page_size: 10 })
+      const updated = ((res2.data?.data || []) as OutboundOrder[]).find((o) => o.id === order.id)
+      if (updated) {
+        if (viewingOrder?.id === updated.id) setViewingOrder(updated)
+        if (editingOrder?.id === updated.id) setEditingOrder(updated)
+      }
+      fetchData()
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || e.message || '删除失败')
+    } finally {
+      setDetailUploading(null)
+    }
+  }
+
+  const ATTACHMENT_ACCEPT = '.pdf,.jpg,.jpeg,.png,.gif,.webp,.bmp,.xlsx,.xls,.doc,.docx,.csv,.zip'
+
+  // 详情弹窗附件区域渲染（taskType: invoice=发票 box_label=箱唛）
+  const renderDetailAttachment = (order: OutboundOrder, taskType: 'invoice' | 'box_label') => {
+    const canOperate = hasPermission('outbound:edit') && order.status !== 'cancelled'
+    const statusTag = (status: string | undefined) => (
+      <Tag color={status === '待RPA' ? 'processing' : status === '触发失败' ? 'error' : 'default'}>
+        {status || '未上传'}
+      </Tag>
+    )
+    const deleteBtn = (url?: string, tip?: string) => (
+      <Popconfirm
+        title={tip || '确定删除该附件吗？'}
+        okText="删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        onConfirm={() => handleDeleteAttachment(order, taskType, url)}
+      >
+        <Button type="link" danger size="small" icon={<DeleteOutlined />} loading={detailUploading === taskType} />
+      </Popconfirm>
+    )
+
+    if (taskType === 'invoice') {
+      const invUrls = order.invoice_urls || []
+      const invNames = order.invoice_names || []
+      return (
+        <Space wrap size={12} style={{ marginBottom: 12 }}>
+          {invUrls.length > 0 ? invUrls.map((u, i) => (
+            <Space key={i} size={2} style={{ marginRight: 8 }}>
+              <Tooltip title={invNames[i] || `发票${i + 1}`}>
+                <a href={u} target="_blank" rel="noreferrer">
+                  <FileDoneOutlined /> {invNames[i] || `发票${i + 1}`}
+                </a>
+              </Tooltip>
+              {canOperate && deleteBtn(u, `确定删除${invNames[i] || `发票${i + 1}`}吗？删除后可重新上传，RPA任务不会自动重跑。`)}
+            </Space>
+          )) : statusTag(order.invoice_status)}
+          {canOperate && (
+            <Upload
+              accept={ATTACHMENT_ACCEPT}
+              showUploadList={false}
+              multiple
+              customRequest={({ file }) => {
+                handleDetailUploadAttachment(order, 'invoice', file as File)
+              }}
+            >
+              <Button size="small" icon={<UploadOutlined />} loading={detailUploading === 'invoice'}>上传发票</Button>
+            </Upload>
+          )}
+        </Space>
+      )
+    }
+
+    const boxUrls = order.box_label_urls || []
+    return (
+      <Space wrap size={12} style={{ marginBottom: 12 }}>
+        {boxUrls.length > 0 ? boxUrls.map((u, i) => (
+          <Space key={i} size={2} style={{ marginRight: 8 }}>
+            <a href={u} target="_blank" rel="noreferrer">
+              <PaperClipOutlined /> 箱唛{i + 1}
+            </a>
+            {canOperate && deleteBtn(u, `确定删除箱唛${i + 1}吗？`)}
+          </Space>
+        )) : statusTag(order.box_label_status)}
+        {canOperate && (
+          <Upload
+            accept={ATTACHMENT_ACCEPT}
+            showUploadList={false}
+            multiple
+            customRequest={({ file }) => {
+              handleDetailUploadAttachment(order, 'box_label', file as File)
+            }}
+          >
+            <Button size="small" icon={<UploadOutlined />} loading={detailUploading === 'box_label'}>上传箱唛</Button>
+          </Upload>
+        )}
+      </Space>
+    )
   }
 
   const batchActionsMenu: MenuProps['items'] = [
@@ -935,6 +1195,95 @@ const OutboundManagement: React.FC = () => {
     }
   }
 
+  // 列表单元格公共：RPA状态标签
+  const renderRpaTag = (status: string | undefined) => {
+    const label = status || '未触发'
+    const color = status === '待RPA' ? 'processing' : status === '触发失败' ? 'error' : 'default'
+    const tip = status === '触发失败'
+      ? 'RPA触发失败，请联系管理员处理'
+      : status === '待RPA'
+        ? '等待RPA自动处理并上传附件'
+        : 'RPA未触发（点出库后自动写入飞书调度表）'
+    return (
+      <Tooltip title={tip}>
+        <Tag color={color} style={{ marginRight: 0 }}>{label}</Tag>
+      </Tooltip>
+    )
+  }
+
+  // 发票列单元格：可多张，链接 + 计数悬浮列表
+  const renderInvoiceCell = (record: OutboundOrder) => {
+    const urls = record.invoice_urls || []
+    if (urls.length === 0) return renderRpaTag(record.invoice_status)
+    if (urls.length === 1) {
+      return (
+        <Tooltip title={record.invoice_names?.[0] || '点击查看'}>
+          <a href={urls[0]} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+            <FileDoneOutlined /> 发票
+          </a>
+        </Tooltip>
+      )
+    }
+    return (
+      <Popover
+        title={`发票附件（${urls.length}个）`}
+        content={
+          <Space direction="vertical" size={4}>
+            {urls.map((u, i) => (
+              <a key={i} href={u} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+                {record.invoice_names?.[i] || `发票${i + 1}`}
+              </a>
+            ))}
+          </Space>
+        }
+      >
+        <a onClick={(e) => e.stopPropagation()}><FileDoneOutlined /> 发票×{urls.length}</a>
+      </Popover>
+    )
+  }
+
+  // 箱唛列单元格：可多张
+  const renderBoxLabelCell = (record: OutboundOrder) => {
+    const urls = record.box_label_urls || []
+    if (urls.length === 0) return renderRpaTag(record.box_label_status)
+    return (
+      <Popover
+        title={`箱唛附件（${urls.length}个）`}
+        content={
+          <Space direction="vertical" size={4}>
+            {urls.map((u, i) => (
+              <a key={i} href={u} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+                箱唛{i + 1}
+              </a>
+            ))}
+          </Space>
+        }
+      >
+        <a onClick={(e) => e.stopPropagation()}><PaperClipOutlined /> 箱唛×{urls.length}</a>
+      </Popover>
+    )
+  }
+
+  // 备货列单元格：位置 + 实拍照片
+  const renderGoodsCell = (record: OutboundOrder) => {
+    const photos = record.goods_images || []
+    if (photos.length === 0 && !record.goods_location) return null
+    return (
+      <Popover
+        title={`备货照片（位置：${record.goods_location || '未填写'}）`}
+        content={
+          <Space wrap size={4} style={{ maxWidth: 300 }}>
+            {photos.map((u, i) => (
+              <Image key={i} src={u} width={72} height={72} style={{ objectFit: 'cover' }} />
+            ))}
+          </Space>
+        }
+      >
+        <a onClick={(e) => e.stopPropagation()}><PictureOutlined /> 备货{photos.length > 0 ? `×${photos.length}` : ''}</a>
+      </Popover>
+    )
+  }
+
   const columns: ColumnsType<OutboundOrder> = [
     {
       title: '出库单号',
@@ -974,6 +1323,51 @@ const OutboundManagement: React.FC = () => {
       key: 'warehouse',
       responsive: ['md'],
       width: 120,
+    },
+    {
+      title: '物流公司',
+      dataIndex: 'logistics_company',
+      key: 'logistics_company',
+      responsive: ['md'],
+      width: 110,
+      render: (v: string) => v || <span style={{ color: '#999' }}>-</span>,
+    },
+    {
+      title: '发货渠道',
+      dataIndex: 'shipping_channel',
+      key: 'shipping_channel',
+      responsive: ['md'],
+      width: 110,
+      render: (v: string) => v || <span style={{ color: '#999' }}>-</span>,
+    },
+    {
+      title: '重量(kg)',
+      dataIndex: 'weight_kg',
+      key: 'weight_kg',
+      responsive: ['md'],
+      width: 90,
+      render: (v: number | null) => (v != null ? `${v} kg` : <span style={{ color: '#999' }}>-</span>),
+    },
+    {
+      title: '发票',
+      key: 'invoices',
+      responsive: ['md'],
+      width: 110,
+      render: (_: any, record: OutboundOrder) => renderInvoiceCell(record),
+    },
+    {
+      title: '箱唛',
+      key: 'box_labels',
+      responsive: ['md'],
+      width: 110,
+      render: (_: any, record: OutboundOrder) => renderBoxLabelCell(record),
+    },
+    {
+      title: '备货位置',
+      key: 'goods',
+      responsive: ['md'],
+      width: 90,
+      render: (_: any, record: OutboundOrder) => renderGoodsCell(record),
     },
     {
       title: '发起者',
@@ -1050,6 +1444,7 @@ const OutboundManagement: React.FC = () => {
       width: 160,
       fixed: 'right',
       render: (_: any, record: OutboundOrder) => {
+        const missingFields = getMissingShipFields(record)
         const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
           switch (key) {
             case 'view':
@@ -1059,6 +1454,9 @@ const OutboundManagement: React.FC = () => {
               if (record.status === 'draft') {
                 handleEdit(record)
               }
+              break
+            case 'goods':
+              openGoodsModal(record)
               break
             case 'delete':
               if (record.status === 'draft' || isAdmin) {
@@ -1104,6 +1502,19 @@ const OutboundManagement: React.FC = () => {
           })
         }
 
+        // 备货照片/位置补充：草稿与已审批均可补传（已取消除外）
+        if (hasPermission('outbound:edit') && record.status !== 'cancelled') {
+          menuItems.push({
+            key: 'goods',
+            label: (
+              <span>
+                <PictureOutlined style={{ marginRight: 8 }} />
+                备货照片/位置
+              </span>
+            ),
+          })
+        }
+
         if (hasPermission('outbound:delete') && (record.status === 'draft' || isAdmin)) {
           menuItems.push({
             key: 'delete',
@@ -1122,16 +1533,26 @@ const OutboundManagement: React.FC = () => {
         return (
           <Space>
             {hasPermission('outbound:confirm') && (
-              <Button
-                size="small"
-                type="primary"
-                icon={<CheckOutlined />}
-                loading={confirmingId === record.id}
-                onClick={() => handleConfirm(record.id)}
-                disabled={record.status !== 'draft'}
+              <Tooltip
+                title={
+                  record.status !== 'draft'
+                    ? undefined
+                    : missingFields.length > 0
+                      ? `出库前必须填写：${missingFields.join('、')}，请先「操作 → 编辑」补充`
+                      : undefined
+                }
               >
-                审批
-              </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<CheckOutlined />}
+                  loading={confirmingId === record.id}
+                  onClick={() => handleConfirm(record.id)}
+                  disabled={record.status !== 'draft' || missingFields.length > 0}
+                >
+                  出库
+                </Button>
+              </Tooltip>
             )}
             <Dropdown overlay={menu} placement="bottomRight" trigger={['click']}>
               <Button size="small">
@@ -1349,7 +1770,7 @@ const OutboundManagement: React.FC = () => {
           dataSource={orders}
           columns={columns}
           rowKey="id"
-          scroll={{ x: 1500 }}
+          scroll={{ x: 2000 }}
           pagination={false}
           rowSelection={{
             type: 'checkbox',
@@ -1383,7 +1804,15 @@ const OutboundManagement: React.FC = () => {
         onCancel={() => setModalOpen(false)}
         confirmLoading={submitting}
         okText={viewingOrder ? '确定' : undefined}
-        width={res.isMobile ? '95vw' : (viewingOrder ? 900 : (editingOrder ? 640 : 900))}
+        footer={viewingOrder ? (
+          <Space>
+            {viewingOrder.status === 'draft' && hasPermission('outbound:edit') && (
+              <Button onClick={() => handleEdit(viewingOrder)}>编辑</Button>
+            )}
+            <Button type="primary" onClick={() => setModalOpen(false)}>确定</Button>
+          </Space>
+        ) : undefined}
+        width={res.isMobile ? '95vw' : 900}
         style={{ top: 20 }}
         styles={{ body: {
           maxHeight: 'calc(100vh - 180px)',
@@ -1442,6 +1871,36 @@ const OutboundManagement: React.FC = () => {
             </Form.Item>
           </div>
           <div className="responsive-form-grid">
+            <Form.Item
+              name="logistics_company"
+              label="物流公司"
+              rules={viewingOrder ? [] : [{ required: true, message: '请输入物流公司' }]}
+            >
+              <Input placeholder="如：顺丰速运 / 德邦物流" disabled={viewingOrder || (editingOrder?.status === 'confirmed')} allowClear />
+            </Form.Item>
+            <Form.Item
+              name="shipping_channel"
+              label="发货渠道"
+              rules={viewingOrder ? [] : [{ required: true, message: '请输入发货渠道' }]}
+            >
+              <Input placeholder="如：美森快船 / 空派DHL" disabled={viewingOrder || (editingOrder?.status === 'confirmed')} allowClear />
+            </Form.Item>
+            <Form.Item
+              name="weight_kg"
+              label="重量（公斤）"
+              rules={viewingOrder ? [] : [{ required: true, message: '请输入重量（公斤）' }]}
+            >
+              <InputNumber
+                min={0}
+                precision={2}
+                style={{ width: '100%' }}
+                placeholder="整票重量（kg）"
+                addonAfter="kg"
+                disabled={viewingOrder || (editingOrder?.status === 'confirmed')}
+              />
+            </Form.Item>
+          </div>
+          <div className="responsive-form-grid">
             <Form.Item name="store_group_id" label="店铺分组">
               <Select
                 placeholder="请选择店铺分组（可选）"
@@ -1457,6 +1916,70 @@ const OutboundManagement: React.FC = () => {
           <Form.Item name="notes" label="备注">
             <Input.TextArea rows={3} placeholder="请输入备注" disabled={viewingOrder || (editingOrder?.status === 'confirmed')} />
           </Form.Item>
+
+          <Divider orientation="left" plain>备货信息</Divider>
+          <Form.Item name="goods_location" label="备货位置">
+            <Input
+              placeholder="请输入仓库备货位置"
+              disabled={viewingOrder || (editingOrder?.status === 'confirmed')}
+              allowClear
+            />
+          </Form.Item>
+          <Form.Item label="备货照片">
+            {viewingOrder || (editingOrder?.status === 'confirmed') ? (
+              goodsImageUrls.length > 0 ? (
+                <Space wrap size={8}>
+                  <Image.PreviewGroup>
+                    {goodsImageUrls.map((u, i) => (
+                      <Image key={i} src={u} width={64} height={64} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                    ))}
+                  </Image.PreviewGroup>
+                </Space>
+              ) : (
+                <span style={{ color: '#999' }}>未上传备货照片（可通过「操作 → 备货照片/位置」补传）</span>
+              )
+            ) : (
+              <Upload
+                listType="picture-card"
+                accept="image/*"
+                multiple
+                disabled={goodsUploading}
+                fileList={goodsImageUrls.map((url, i) => ({
+                  uid: `goods-${i}`,
+                  name: `备货照片${i + 1}`,
+                  status: 'done' as const,
+                  url,
+                }))}
+                customRequest={({ file, onSuccess, onError }) => {
+                  uploadGoodsFile(file as File, (url) => {
+                    setGoodsImageUrls((prev) => [...prev, url])
+                    onSuccess?.(url)
+                  }, () => onError?.(new Error('上传失败')))
+                }}
+                onRemove={(f) => {
+                  setGoodsImageUrls((prev) => prev.filter((u) => u !== f.url))
+                }}
+              >
+                <div>
+                  <UploadOutlined />
+                  <div style={{ marginTop: 4, fontSize: 12 }}>上传照片</div>
+                </div>
+              </Upload>
+            )}
+          </Form.Item>
+          {(() => {
+            // 查看/编辑态都显示发票/箱唛附件分区（新建单据未落库，不支持提前传附件）
+            const ao = viewingOrder || editingOrder
+            if (!ao) return null
+            return (
+              <>
+                <Divider orientation="left" plain>发票附件</Divider>
+                {renderDetailAttachment(ao, 'invoice')}
+                <Divider orientation="left" plain>箱唛附件</Divider>
+                {renderDetailAttachment(ao, 'box_label')}
+              </>
+            )
+          })()}
 
           <Divider orientation="left" plain>出库商品</Divider>
           {(() => {
@@ -1783,6 +2306,69 @@ const OutboundManagement: React.FC = () => {
             },
           ]}
         />
+      </Modal>
+
+      {/* 备货照片/位置补充弹窗（行操作，追加模式） */}
+      <Modal
+        className="responsive-modal"
+        title={`备货照片/位置 - ${goodsTargetOrder?.order_number || ''}`}
+        open={goodsModalOpen}
+        onOk={handleGoodsSave}
+        onCancel={() => setGoodsModalOpen(false)}
+        confirmLoading={goodsSaving}
+        okText="保存"
+        cancelText="取消"
+        width={res.isMobile ? '95vw' : 640}
+      >
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 6, fontSize: 12, color: '#666', fontWeight: 500 }}>备货位置</div>
+          <Input
+            value={goodsLocationInput}
+            onChange={(e) => setGoodsLocationInput(e.target.value)}
+            placeholder="如：A区3排2架"
+            allowClear
+          />
+        </div>
+        <div style={{ marginBottom: 6, fontSize: 12, color: '#666', fontWeight: 500 }}>
+          已有照片（{(goodsTargetOrder?.goods_images || []).length}张）
+        </div>
+        {(goodsTargetOrder?.goods_images || []).length > 0 ? (
+          <Space wrap size={8} style={{ marginBottom: 12 }}>
+            <Image.PreviewGroup>
+              {(goodsTargetOrder?.goods_images || []).map((u, i) => (
+                <Image key={i} src={u} width={64} height={64} style={{ objectFit: 'cover', borderRadius: 4 }} />
+              ))}
+            </Image.PreviewGroup>
+          </Space>
+        ) : (
+          <div style={{ color: '#999', fontSize: 12, marginBottom: 12 }}>暂无照片</div>
+        )}
+        <div style={{ marginBottom: 6, fontSize: 12, color: '#666', fontWeight: 500 }}>上传新照片</div>
+        <Upload
+          listType="picture-card"
+          accept="image/*"
+          multiple
+          fileList={goodsAppendUrls.map((url, i) => ({
+            uid: `goods-append-${i}`,
+            name: `新照片${i + 1}`,
+            status: 'done' as const,
+            url,
+          }))}
+          customRequest={({ file, onSuccess, onError }) => {
+            uploadGoodsFile(file as File, (url) => {
+              setGoodsAppendUrls((prev) => [...prev, url])
+              onSuccess?.(url)
+            }, () => onError?.(new Error('上传失败')))
+          }}
+          onRemove={(f) => {
+            setGoodsAppendUrls((prev) => prev.filter((u) => u !== f.url))
+          }}
+        >
+          <div>
+            <UploadOutlined />
+            <div style={{ marginTop: 4, fontSize: 12 }}>上传照片</div>
+          </div>
+        </Upload>
       </Modal>
     </div>
   )
