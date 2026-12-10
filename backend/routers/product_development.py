@@ -2143,25 +2143,7 @@ async def push_project_to_feishu(
         fields = fdata.get("data", {}).get("items", [])
 
         # 2. 数据库列备注 -> 字段名 匹配
-        col_by_name = {}
-        for col in AdProductInfo.__table__.columns:
-            if col.name in _PUSH_SKIP_COLUMNS:
-                continue
-            norm = _norm_field_name(col.comment or "")
-            if norm:
-                col_by_name[norm] = col
-        fields_payload: dict = {}
-        field_meta = {}
-        for f in fields:
-            fname = f.get("field_name") or ""
-            col = col_by_name.get(_norm_field_name(fname))
-            if col is None:
-                continue
-            value = _coerce_field_value(col.type, getattr(item, col.name), f.get("type"))
-            if value is None:
-                continue
-            fields_payload[fname] = value
-            field_meta[fname] = f
+        fields_payload = _build_feishu_fields_payload(fields, item)
 
         # 3. 按记录 ID 判断新增/修改
         rresp = await client.get(f"{base}/records/{item.record_id}", headers=auth)
@@ -2221,13 +2203,316 @@ async def push_project_to_feishu(
             logger.warning(f"记录ID {feishu_rid} 已存在，保留原ID {old_rid}")
             rid_changed = False
 
+def _build_feishu_fields_payload(fields: List[dict], item: AdProductInfo) -> dict:
+    """按「数据库列备注 <-> 多维表字段名」映射，把记录转成飞书字段载荷"""
+    col_by_name = {}
+    for col in AdProductInfo.__table__.columns:
+        if col.name in _PUSH_SKIP_COLUMNS:
+            continue
+        norm = _norm_field_name(col.comment or "")
+        if norm:
+            col_by_name[norm] = col
+    fields_payload: dict = {}
+    for f in fields:
+        fname = f.get("field_name") or ""
+        col = col_by_name.get(_norm_field_name(fname))
+        if col is None:
+            continue
+        value = _coerce_field_value(col.type, getattr(item, col.name), f.get("type"))
+        if value is None:
+            continue
+        fields_payload[fname] = value
+    return fields_payload
+
+
+def _feishu_text_value(value) -> Optional[str]:
+    """多维表文本/多选值转纯文本（文本可能返回分段列表）"""
+    if value is None:
+        return None
+    if isinstance(value, list):
+        parts = []
+        for seg in value:
+            if isinstance(seg, dict):
+                parts.append(str(seg.get("text") or seg.get("name") or ""))
+            else:
+                parts.append(str(seg))
+        s = "".join(parts).strip()
+        return s or None
+    s = str(value).strip()
+    return s or None
+
+
+def _feishu_value_to_db(col, value):
+    """多维表字段值转数据库列值；空值/无法解析返回 None（不覆盖本地）"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(col.type, Date):
+            try:
+                return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d")
+            except Exception:
+                return None
+        return value
+    s = _feishu_text_value(value)
+    if not s:
+        return None
+    return s
+
+
+async def _feishu_pull_phase(db: Session, client: "httpx.AsyncClient", auth: dict, tenant_id: int):
+    """飞书 → 机器人拉取阶段：按「记录 ID」字段匹配更新本地，未匹配到的飞书记录在本地新建。
+    不提交事务，由调用方 commit。返回 (fields, rid_field, feishu_rids, feishu_updated, feishu_created)"""
+    # 1. 字段定义：确定「记录 ID」字段，并建立 飞书字段名 -> 本地列 反向映射（仅简单类型）
+    table_base = f"{FEISHU_API_BASE}/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_DESIGN_TABLE_ID}"
+    fresp = await client.get(f"{table_base}/fields?page_size=100", headers=auth)
+    fdata = fresp.json()
+    if fdata.get("code") != 0:
+        raise HTTPException(status_code=502, detail=f"获取多维表字段失败: {fdata.get('msg')}")
+    fields = fdata.get("data", {}).get("items", [])
+    rid_field = next(
+        (f.get("field_name") for f in fields if _norm_field_name(f.get("field_name") or "").lower() == "记录id"),
+        None,
+    )
+    simple_types = {1, 2, 3, 4, 5}  # 文本/数字/单选/多选/日期
+    db_col_by_norm = {}
+    for col in AdProductInfo.__table__.columns:
+        if col.name in _PUSH_SKIP_COLUMNS:
+            continue
+        norm = _norm_field_name(col.comment or "")
+        if norm:
+            db_col_by_norm[norm] = col
+    pull_map: dict = {}  # field_name -> column
+    for f in fields:
+        fname = f.get("field_name") or ""
+        if f.get("type") not in simple_types or (rid_field and fname == rid_field):
+            continue
+        col = db_col_by_norm.get(_norm_field_name(fname))
+        if col is not None:
+            pull_map[fname] = col
+
+    # 2. 分页拉取全部飞书记录（飞书翻页偶发 "Data not ready"，自动重试）
+    records: List[dict] = []
+    page_token = None
+    while True:
+        params = {"page_size": 500}
+        if page_token:
+            params["page_token"] = page_token
+        rdata = {}
+        for attempt in range(3):
+            rresp = await client.get(f"{table_base}/records", headers=auth, params=params)
+            rdata = rresp.json()
+            if rdata.get("code") == 0:
+                break
+            if attempt < 2:
+                logger.warning(f"拉取多维表记录重试({attempt + 1}/3): {rdata.get('msg')}")
+                await asyncio.sleep(2 * (attempt + 1))
+        if rdata.get("code") != 0:
+            raise HTTPException(status_code=502, detail=f"拉取多维表记录失败: {rdata.get('msg')}")
+        data = rdata.get("data", {}) or {}
+        records.extend(data.get("items") or [])
+        if not data.get("has_more"):
+            break
+        page_token = data.get("page_token")
+
+    feishu_rids = {r.get("record_id") for r in records if r.get("record_id")}
+    local_map = {
+        it.record_id: it
+        for it in db.query(AdProductInfo).filter(AdProductInfo.tenant_id == tenant_id).all()
+        if it.record_id
+    }
+
+    # 3. 按「记录 ID」字段匹配更新，未匹配到则新建
+    feishu_updated, feishu_created = 0, 0
+    for rec in records:
+        rid = rec.get("record_id")
+        if not rid:
+            continue
+        fv = rec.get("fields") or {}
+        rid_val = _feishu_text_value(fv.get(rid_field)) if rid_field else None
+        target = local_map.get(rid_val) if rid_val else None
+        if target is None:
+            target = AdProductInfo(
+                record_id=rid,
+                tenant_id=tenant_id,
+                purchased="未采购",
+            )
+            db.add(target)
+            local_map[rid] = target
+            feishu_created += 1
+        for fname, col in pull_map.items():
+            v = _feishu_value_to_db(col, fv.get(fname))
+            if v is not None:
+                setattr(target, col.name, v)
+        if rid_val:
+            feishu_updated += 1
+
+    return fields, rid_field, feishu_rids, feishu_updated, feishu_created
+
+
+async def _feishu_push_records(
+    client: "httpx.AsyncClient", auth: dict, fields: List[dict], rid_field: Optional[str], items: List[AdProductInfo]
+):
+    """机器人 → 飞书回传阶段：把指定记录写入多维表（新增 + 回写记录 ID 字段）。
+    成功后原地更新 item.record_id。返回 (pushed, failed)"""
+    table_base = f"{FEISHU_API_BASE}/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_DESIGN_TABLE_ID}"
+    pushed, failed = 0, []
+    for it in items:
+        payload = _build_feishu_fields_payload(fields, it)
+        try:
+            cres = await client.post(f"{table_base}/records", headers=auth, json={"fields": payload})
+            cdata = cres.json()
+            if cdata.get("code") != 0:
+                failed.append(f"{(it.product_name_zh or it.record_id)}: {cdata.get('msg')}")
+                continue
+            new_rid = (cdata.get("data", {}).get("record", {}) or {}).get("record_id") or it.record_id
+            if rid_field:
+                try:
+                    await client.patch(f"{table_base}/records/{new_rid}", headers=auth,
+                                       json={"fields": {rid_field: new_rid}})
+                except Exception as e:
+                    logger.warning(f"回写记录ID字段失败: {e}")
+            it.record_id = new_rid
+            pushed += 1
+        except Exception as e:
+            failed.append(f"{(it.product_name_zh or it.record_id)}: {e}")
+    return pushed, failed
+
+
+@router.post("/projects/feishu-sync/pull")
+async def feishu_sync_pull(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """飞书 → 机器人拉取（双向同步第一步）：更新本地记录并返回待回传清单"""
+    from sqlalchemy.exc import IntegrityError
+
+    try:
+        token = await get_access_token()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"获取飞书凭证失败: {e}")
+    auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient(timeout=60) as client:
+        fields, _rid_field, feishu_rids, updated, created = await _feishu_pull_phase(
+            db, client, auth, current_user.tenant_id
+        )
+        pending = [
+            {"record_id": it.record_id, "name": it.product_name_zh or it.title_en or it.record_id}
+            for it in db.query(AdProductInfo).filter(AdProductInfo.tenant_id == current_user.tenant_id).all()
+            if it.record_id and it.record_id not in feishu_rids
+        ]
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="同步落库失败：记录 ID 冲突，请重试")
+
     return {
         "success": True,
         "data": {
-            "mode": mode,
-            "record_id": feishu_rid,
-            "record_id_changed": rid_changed,
-            "fields_filled": len(fields_payload),
-            "images_attached": attached,
+            "feishu_total": len(feishu_rids),
+            "feishu_updated": updated,
+            "feishu_created": created,
+            "pending": pending,
+        },
+    }
+
+
+class FeishuSyncPushBody(BaseModel):
+    record_ids: List[str]
+
+
+@router.post("/projects/feishu-sync/push")
+async def feishu_sync_push(
+    body: FeishuSyncPushBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """机器人 → 飞书回传（双向同步第二步）：分批推送指定记录，便于前端展示进度"""
+    from sqlalchemy.exc import IntegrityError
+
+    if not body.record_ids:
+        return {"success": True, "data": {"pushed": 0, "failed": []}}
+
+    try:
+        token = await get_access_token()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"获取飞书凭证失败: {e}")
+    auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient(timeout=60) as client:
+        fresp = await client.get(
+            f"{FEISHU_API_BASE}/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_DESIGN_TABLE_ID}/fields?page_size=100",
+            headers=auth,
+        )
+        fdata = fresp.json()
+        if fdata.get("code") != 0:
+            raise HTTPException(status_code=502, detail=f"获取多维表字段失败: {fdata.get('msg')}")
+        fields = fdata.get("data", {}).get("items", [])
+        rid_field = next(
+            (f.get("field_name") for f in fields if _norm_field_name(f.get("field_name") or "").lower() == "记录id"),
+            None,
+        )
+        items = (
+            db.query(AdProductInfo)
+            .filter(
+                AdProductInfo.tenant_id == current_user.tenant_id,
+                AdProductInfo.record_id.in_(body.record_ids),
+            )
+            .all()
+        )
+        pushed, failed = await _feishu_push_records(client, auth, fields, rid_field, items)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="回传落库失败：记录 ID 冲突，请重试")
+
+    return {"success": True, "data": {"pushed": pushed, "failed": failed}}
+
+
+@router.post("/projects/feishu-sync")
+async def sync_feishu_bidirectional(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """飞书多维表双向同步（一键版）：先拉取更新本地，再把待回传记录全部推送。
+    前端进度弹窗使用 pull/push 分步接口；本接口供一键调用。"""
+    from sqlalchemy.exc import IntegrityError
+
+    try:
+        token = await get_access_token()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"获取飞书凭证失败: {e}")
+    auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient(timeout=60) as client:
+        fields, rid_field, feishu_rids, updated, created = await _feishu_pull_phase(
+            db, client, auth, current_user.tenant_id
+        )
+        local_items = (
+            db.query(AdProductInfo).filter(AdProductInfo.tenant_id == current_user.tenant_id).all()
+        )
+        to_push = [it for it in local_items if it.record_id and it.record_id not in feishu_rids]
+        pushed, push_failed = await _feishu_push_records(client, auth, fields, rid_field, to_push)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        logger.warning("飞书双向同步落库失败：记录 ID 冲突，已回滚本次变更")
+        raise HTTPException(status_code=409, detail="同步落库失败：记录 ID 冲突，请重试")
+
+    return {
+        "success": True,
+        "data": {
+            "feishu_total": len(feishu_rids),
+            "local_total": len(local_items),
+            "feishu_updated": updated,
+            "feishu_created": created,
+            "pushed": pushed,
+            "push_failed": push_failed[:10],
         },
     }

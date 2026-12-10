@@ -2013,6 +2013,8 @@ export const developmentBotApi = {
     seasonality?: string;
     developer?: string;
     date?: string;
+    date_start?: string;
+    date_end?: string;
     status?: string;
     missing?: string;
   }) => apiClient.get("/product-development/projects", { params }),
@@ -2063,6 +2065,12 @@ export const developmentBotApi = {
   // 回传飞书多维表（存在则修改，不存在则新增并回传记录ID）
   pushToFeishu: (record_id: string) =>
     apiClient.post(`/product-development/projects/${record_id}/push-to-feishu`),
+  // 飞书多维表双向同步：分步接口（便于前端展示进度，离开页面可中断）
+  feishuSyncPull: () => apiClient.post("/product-development/projects/feishu-sync/pull"),
+  feishuSyncPush: (record_ids: string[]) =>
+    apiClient.post("/product-development/projects/feishu-sync/push", { record_ids }),
+  // 一键版（脚本用）：拉取 + 全部回传
+  syncFeishu: () => apiClient.post("/product-development/projects/feishu-sync"),
   // 美工图片批量迁移到 TOS（管理员，分批执行）
   migrateDesignerImages: (batch = 100) =>
     apiClient.post(`/product-development/designer-images/migrate-to-tos?batch=${batch}`),

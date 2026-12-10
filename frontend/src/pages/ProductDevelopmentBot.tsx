@@ -16,6 +16,7 @@ import {
   Pagination,
   Popconfirm,
   Popover,
+  Progress,
   Row,
   Select,
   Space,
@@ -891,6 +892,63 @@ const ProductDevelopmentBot: React.FC = () => {
     }
   };
 
+  // 飞书多维表双向同步：分步执行（拉取→分批回传），弹窗展示进度；离开页面自动停止后续批次
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncStage, setSyncStage] = useState<"pull" | "push" | "done">("pull");
+  const [syncInfo, setSyncInfo] = useState<{
+    feishu_updated: number;
+    feishu_created: number;
+    pendingTotal: number;
+    pushed: number;
+    failed: string[];
+  }>({ feishu_updated: 0, feishu_created: 0, pendingTotal: 0, pushed: 0, failed: [] });
+  const syncAbortRef = React.useRef(false);
+  // 组件卸载（切换到其他模块）时置中断标记，停止发送后续回传批次
+  React.useEffect(() => () => { syncAbortRef.current = true; }, []);
+
+  const handleFeishuSync = async () => {
+    setSyncOpen(true);
+    setSyncStage("pull");
+    syncAbortRef.current = false;
+    setSyncInfo({ feishu_updated: 0, feishu_created: 0, pendingTotal: 0, pushed: 0, failed: [] });
+    let pushed = 0;
+    const failed: string[] = [];
+    try {
+      const pull = await developmentBotApi.feishuSyncPull();
+      const d = pull.data?.data || {};
+      const pending: { record_id: string; name: string }[] = d.pending || [];
+      setSyncInfo((s) => ({
+        ...s,
+        feishu_updated: d.feishu_updated ?? 0,
+        feishu_created: d.feishu_created ?? 0,
+        pendingTotal: pending.length,
+      }));
+      setSyncStage("push");
+      for (let i = 0; i < pending.length; i += 5) {
+        if (syncAbortRef.current) break;
+        const ids = pending.slice(i, i + 5).map((p) => p.record_id);
+        try {
+          const r = await developmentBotApi.feishuSyncPush(ids);
+          pushed += r.data?.data?.pushed ?? 0;
+          (r.data?.data?.failed || []).forEach((f: string) => failed.push(f));
+        } catch (e: any) {
+          failed.push(e?.response?.data?.detail || "批次推送失败");
+        }
+        setSyncInfo((s) => ({ ...s, pushed, failed: [...failed] }));
+      }
+      setSyncStage("done");
+      if (!syncAbortRef.current) {
+        fetchData();
+        message.success(
+          `飞书同步完成：更新 ${d.feishu_updated ?? 0} 条，新建 ${d.feishu_created ?? 0} 条，回传 ${pushed} 条${failed.length ? `，失败 ${failed.length} 条` : ""}`,
+        );
+      }
+    } catch (e: any) {
+      setSyncStage("done");
+      message.error(e?.response?.data?.detail || "飞书同步失败，请稍后重试");
+    }
+  };
+
   // 复制商品：以原记录字段生成一条新记录（开发人员为当前账号），随后可编辑修改
   const handleCopyProduct = async (record: DevelopmentProject) => {
     setCopyingId(record.record_id);
@@ -1032,6 +1090,7 @@ const ProductDevelopmentBot: React.FC = () => {
                 重置
               </Button>
               <Button icon={<RefreshCw size={15} />} onClick={() => fetchData()}>刷新</Button>
+              <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
             </Space>
             <Button type="primary" icon={<Plus size={16} />} onClick={() => navigate("/development/new")}>添加新品</Button>
           </div>
@@ -1745,6 +1804,50 @@ const ProductDevelopmentBot: React.FC = () => {
           </Popconfirm>
           <Button type="primary" loading={reviewSaving} disabled={!(reviewRecord?.designer_images || []).length} onClick={() => handleReview(true)}>审核通过</Button>
         </Space>
+      </Modal>
+
+      {/* 飞书双向同步进度弹窗：拉取（单次请求）→ 分批回传（进度条），切走页面会停止后续批次 */}
+      <Modal
+        open={syncOpen}
+        title={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><Rocket size={17} />飞书多维表同步</span>}
+        footer={syncStage === "done" ? [<Button key="ok" type="primary" onClick={() => setSyncOpen(false)}>完成</Button>] : null}
+        closable={syncStage === "done"}
+        maskClosable={false}
+        onCancel={() => setSyncOpen(false)}
+        width={460}
+      >
+        {syncStage === "pull" && (
+          <div style={{ textAlign: "center", padding: "18px 0" }}>
+            <Spin />
+            <div style={{ marginTop: 14, color: "#64748b", fontSize: 13 }}>正在拉取飞书多维表最新数据并更新本地…</div>
+          </div>
+        )}
+        {syncStage === "push" && (
+          <div style={{ padding: "8px 0" }}>
+            <div style={{ marginBottom: 10, fontSize: 13, color: "#334155" }}>
+              本地更新 <b>{syncInfo.feishu_updated}</b> 条，新建 <b>{syncInfo.feishu_created}</b> 条；正在回传新品 {syncInfo.pushed}/{syncInfo.pendingTotal}
+            </div>
+            <Progress
+              percent={syncInfo.pendingTotal ? Math.round((syncInfo.pushed / syncInfo.pendingTotal) * 100) : 100}
+              status="active"
+            />
+            {syncInfo.failed.length > 0 && (
+              <div style={{ marginTop: 10, fontSize: 12, color: "#dc2626", maxHeight: 90, overflowY: "auto" }}>
+                {syncInfo.failed.map((f, i) => <div key={i}>· {f}</div>)}
+              </div>
+            )}
+          </div>
+        )}
+        {syncStage === "done" && (
+          <div style={{ padding: "6px 0", fontSize: 13, color: "#334155" }}>
+            <div>同步完成：本地更新 <b>{syncInfo.feishu_updated}</b> 条，新建 <b>{syncInfo.feishu_created}</b> 条，回传飞书 <b>{syncInfo.pushed}/{syncInfo.pendingTotal}</b> 条。</div>
+            {syncInfo.failed.length > 0 && (
+              <div style={{ marginTop: 10, fontSize: 12, color: "#dc2626", maxHeight: 120, overflowY: "auto" }}>
+                {syncInfo.failed.map((f, i) => <div key={i}>· {f}</div>)}
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
     </div>
   );
