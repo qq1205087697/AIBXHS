@@ -181,6 +181,23 @@ class OutboundOrder(BaseModel):
     confirmed_by = Column(Integer, ForeignKey("users.id"), nullable=True, comment="确认人")
     confirmed_at = Column(DateTime, nullable=True, comment="确认时间")
 
+    # ===== 发货/出库管理扩展字段（2026-12-09）=====
+    # 审批（点出库）前必填：物流公司 / 发货渠道 / 重量公斤数（后端 confirm 接口强校验）
+    logistics_company = Column(String(100), nullable=True, comment="物流公司")
+    shipping_channel = Column(String(100), nullable=True, comment="发货渠道")
+    weight_kg = Column(DECIMAL(12, 3), nullable=True, comment="重量（公斤）")
+    # 备货信息：货已备好 + 在仓库哪个位置（照片 + 位置说明）
+    goods_location = Column(String(200), nullable=True, comment="备货位置（仓库哪个位置）")
+    goods_images = Column(Text, nullable=True, comment="备货照片URL列表（JSON数组，货已备好实拍）")
+    # RPA 附件：点出库后写飞书多维表触发RPA，发票自动开具、箱唛从亚马逊下载后回调上传
+    invoice_urls = Column(Text, nullable=True, comment="发票附件URL列表（JSON数组，可多张；RPA/人工上传追加）")
+    invoice_names = Column(Text, nullable=True, comment="发票文件名列表（JSON数组，与 invoice_urls 一一对应）")
+    invoice_status = Column(String(20), nullable=True, comment="发票RPA状态：待RPA/已完成/触发失败")
+    invoice_uploaded_at = Column(DateTime, nullable=True, comment="发票上传时间")
+    box_label_urls = Column(Text, nullable=True, comment="箱唛附件URL列表（JSON数组，RPA从亚马逊下载后上传）")
+    box_label_status = Column(String(20), nullable=True, comment="箱唛RPA状态：待RPA/已完成/触发失败")
+    rpa_triggered_at = Column(DateTime, nullable=True, comment="RPA任务写入飞书时间")
+
 
 class OutboundOrderItem(BaseModel):
     __tablename__ = "outbound_order_items"

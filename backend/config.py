@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     FEISHU_IMAGE_TABLE_ID: str = ""
     # 飞书多维表 - Ozon 视频上传留痕表（与 Amazon 表共用 FEISHU_VIDEO_BASE_TOKEN，独立数据表）
     FEISHU_OZON_VIDEO_TABLE_ID: str = ""
+    # 飞书多维表 - 出库RPA调度表（出库单审批通过后写记录触发RPA做发票/下载箱唛）
+    # 字段约定：任务类型(发票/箱唛)/出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/商品明细/触发时间
+    FEISHU_OUTBOUND_RPA_BASE_TOKEN: str = ""
+    FEISHU_OUTBOUND_RPA_TABLE_ID: str = ""
+    # RPA 回调令牌：RPA 上传发票/箱唛附件时请求头 X-Callback-Token 需与此一致
+    RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）
     ZINIAO_ACCOUNT_MAP: str = ""
     # 飞书 webhook - 邮件机器人自动化

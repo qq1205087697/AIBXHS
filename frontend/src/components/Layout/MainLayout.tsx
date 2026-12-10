@@ -67,6 +67,7 @@ import {
   X,
   Send,
   Wallet,
+  FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
@@ -267,6 +268,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     "/shipment",
     "/warehouses",
     "/suppliers",
+    "/supplier-documents",
     "/base-table",
   ];
   const systemPaths = [
@@ -515,6 +517,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <ArrowDownCircle size={18} />,
               label: '入库管理',
             }] : []),
+        ...(hasPermission('shipment:view')
+          ? [{
+              key: '/shipment',
+              icon: <Ship size={18} />,
+              label: '发货管理',
+            }] : []),
         ...(hasPermission('outbound:view')
           ? [{
               key: '/outbound',
@@ -533,12 +541,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <Layers size={18} />,
               label: '呆滞库存',
             }] : []),
-        ...(hasPermission('shipment:view')
-          ? [{
-              key: '/shipment',
-              icon: <Ship size={18} />,
-              label: '发货管理',
-            }] : []),
         ...(hasPermission('warehouse:view')
           ? [{
               key: '/warehouses',
@@ -550,6 +552,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               key: '/suppliers',
               icon: <Contact size={18} />,
               label: '供应商管理',
+            }] : []),
+        ...(hasPermission('supplier:view')
+          ? [{
+              key: '/supplier-documents',
+              icon: <FolderUp size={18} />,
+              label: '供应商资料',
             }] : []),
         ...(hasPermission('base_table:view')
           ? [{
@@ -683,6 +691,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/dead-stock": "呆滞库存",
       "/shipment": "发货管理",
       "/suppliers": "供应商管理",
+      "/supplier-documents": "供应商资料",
       "/warehouses": "仓库管理",
       '/base-table': '底表管理',
       "/operation-logs": "操作日志",

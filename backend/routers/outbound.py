@@ -1,4 +1,10 @@
-from fastapi import APIRouter, HTTPException, Depends, Query, UploadFile, File
+import asyncio
+import json
+import logging
+import os
+import uuid
+
+from fastapi import APIRouter, HTTPException, Depends, Query, UploadFile, File, Form, Header, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import List, Optional
@@ -7,15 +13,56 @@ from sqlalchemy import text
 from datetime import datetime
 from urllib.parse import quote
 
-from database.database import get_db
+from database.database import get_db, SessionLocal
+from config import get_settings
 from dependencies import get_current_user, PermissionChecker
 from models.user import User
+from services import tos_service
 from services.operation_log import log_order_create, log_order_confirm, log_order_cancel, log_order_delete, log_order_update
 from services.inventory_batch import deduce_inventory_fifo, deduce_inventory_from_specific_batch, apply_deduction, rollback_deduction, recalculate_product_local_stock
 from services.excel_helper import create_outbound_excel_template, parse_outbound_excel
-import json
+from services.feishu_outbound_rpa_service import (
+    create_outbound_rpa_records,
+    feishu_outbound_rpa_configured,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/outbound-orders", tags=["outbound_orders"])
+
+
+def _parse_json_list(raw) -> list:
+    """JSON 数组文本列 → list（脏数据兜底返回空列表）"""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+# RPA 回传附件允许的扩展名与大小上限（发票/箱唛常见为 pdf/图片/表格）
+RPA_ALLOWED_EXT = {".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+                   ".xlsx", ".xls", ".doc", ".docx", ".csv", ".zip"}
+RPA_MAX_FILE_SIZE = 50 * 1024 * 1024  # 50MB
+
+# ===== 出库附件 TOS 存储规范（2026-12-09）=====
+# 发票：uploads/outbound/invoice/{出库单号}_{时间戳}{rand4}.{ext}      （覆盖式，一票一张）
+# 箱唛：uploads/outbound/box_label/{出库单号}_{时间戳}{rand4}.{ext}    （追加式，可多张）
+# 备货照片：uploads/outbound/goods/{出库单号}_goods_{时间戳}{rand4}.{ext}
+# - 扩展名保留原始文件后缀；原始文件名统一存库（invoice_names / DB file 字段），下载展示用原名
+# - rand4 = uuid4 前 4 位，防止同一秒内多次上传对象 key 撞车（RPA 批量回传箱唛场景）
+# - RPA 回传与人工上传（/{id}/rpa-upload、/{id}/upload-attachment）共用同一套规则
+
+
+def _build_outbound_attachment_name(order_number: str, kind: str) -> str:
+    """生成出库附件自定义对象名（不含扩展名）：{出库单号}_{kind}_{时间戳}{rand4}
+
+    kind: invoice / boxlabel / goods；扩展名由 tos_service 依据原文件名自动追加。
+    """
+    safe_stem = "".join(c for c in (order_number or "outbound") if c not in '\\/:*?"<>|')[:60] or "outbound"
+    ts = int(datetime.now().timestamp())
+    return f"{safe_stem}_{kind}_{ts}{uuid.uuid4().hex[:4]}"
 
 
 class OutboundItemCreate(BaseModel):
@@ -35,6 +82,12 @@ class OutboundOrderCreate(BaseModel):
     outbound_date: Optional[str] = None
     store_group_id: Optional[int] = None
     notes: Optional[str] = None
+    # 物流/重量（审批前必填）与备货信息
+    logistics_company: Optional[str] = None
+    shipping_channel: Optional[str] = None
+    weight_kg: Optional[float] = None
+    goods_location: Optional[str] = None
+    goods_images: Optional[List[str]] = None
     items: List[OutboundItemCreate]
 
 
@@ -46,7 +99,26 @@ class OutboundOrderUpdate(BaseModel):
     outbound_date: Optional[str] = None
     store_group_id: Optional[int] = None
     notes: Optional[str] = None
+    # 物流/重量（审批前必填）与备货信息
+    logistics_company: Optional[str] = None
+    shipping_channel: Optional[str] = None
+    weight_kg: Optional[float] = None
+    goods_location: Optional[str] = None
+    goods_images: Optional[List[str]] = None
     items: Optional[List[OutboundItemCreate]] = None
+
+
+class GoodsInfoUpdate(BaseModel):
+    """备货照片/位置补充更新（追加照片不改既有附件）"""
+    goods_location: Optional[str] = None
+    append_urls: Optional[List[str]] = None
+    replace_urls: Optional[List[str]] = None
+
+
+class AttachmentDeleteRequest(BaseModel):
+    """删除发票/箱唛附件（发票无需url即清空；箱唛不传url=清空全部，传url=删指定一张）"""
+    task_type: str  # invoice | box_label
+    url: Optional[str] = None
 
 
 @router.get("/")
@@ -97,7 +169,11 @@ async def get_outbound_orders(
             SELECT oo.id, oo.order_number, oo.outbound_type, oo.warehouse,
                    oo.handler, oo.outbound_date, oo.total_quantity, oo.total_amount,
                    oo.status, oo.notes, oo.created_by, oo.confirmed_at, oo.created_at,
-                   oo.confirmed_by, oo.store_group_id, sg.name as store_group_name
+                   oo.confirmed_by, oo.store_group_id, sg.name as store_group_name,
+                   oo.logistics_company, oo.shipping_channel, oo.weight_kg,
+                   oo.goods_location, oo.goods_images,
+                   oo.invoice_urls, oo.invoice_names, oo.invoice_status,
+                   oo.box_label_urls, oo.box_label_status
             FROM outbound_orders oo
             LEFT JOIN store_groups sg ON oo.store_group_id = sg.id AND sg.deleted_at IS NULL
             WHERE {where_clause}
@@ -188,6 +264,18 @@ async def get_outbound_orders(
                 "store_group_name": row[15] or "",
                 "creator_name": user_map.get(row[10], ""),
                 "confirmer_name": user_map.get(row[13], ""),
+                # 物流/重量（审批必填）与备货信息
+                "logistics_company": row[16] or "",
+                "shipping_channel": row[17] or "",
+                "weight_kg": float(row[18]) if row[18] is not None else None,
+                "goods_location": row[19] or "",
+                "goods_images": _parse_json_list(row[20]),
+                # RPA 发票/箱唛附件（均可多张）
+                "invoice_urls": _parse_json_list(row[21]),
+                "invoice_names": _parse_json_list(row[22]),
+                "invoice_status": row[23] or "",
+                "box_label_urls": _parse_json_list(row[24]),
+                "box_label_status": row[25] or "",
                 "items": order_items,
             })
 
@@ -236,9 +324,11 @@ async def create_outbound_order(
 
         db.execute(text("""
             INSERT INTO outbound_orders (tenant_id, order_number, outbound_type,
-                warehouse, handler, outbound_date, total_quantity, total_amount, status, store_group_id, notes, created_by, created_at, updated_at)
+                warehouse, handler, outbound_date, total_quantity, total_amount, status, store_group_id, notes, created_by, created_at, updated_at,
+                logistics_company, shipping_channel, weight_kg, goods_location, goods_images)
             VALUES (:tenant_id, :order_number, :outbound_type,
-                :warehouse, :handler, :outbound_date, :total_quantity, :total_amount, 'draft', :store_group_id, :notes, :created_by, :created_at, :updated_at)
+                :warehouse, :handler, :outbound_date, :total_quantity, :total_amount, 'draft', :store_group_id, :notes, :created_by, :created_at, :updated_at,
+                :logistics_company, :shipping_channel, :weight_kg, :goods_location, :goods_images)
         """), {
             "tenant_id": current_user.tenant_id,
             "order_number": data.order_number,
@@ -253,6 +343,11 @@ async def create_outbound_order(
             "created_by": current_user.id,
             "created_at": datetime.now(),
             "updated_at": datetime.now(),
+            "logistics_company": (data.logistics_company or "").strip() or None,
+            "shipping_channel": (data.shipping_channel or "").strip() or None,
+            "weight_kg": data.weight_kg,
+            "goods_location": (data.goods_location or "").strip() or None,
+            "goods_images": json.dumps([u for u in (data.goods_images or []) if u], ensure_ascii=False) if data.goods_images else None,
         })
         order_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
 
@@ -320,11 +415,17 @@ async def update_outbound_order(
 
         updates = []
         params = {"id": order_id}
-        for field in ["order_number", "outbound_type", "warehouse", "handler", "outbound_date", "store_group_id", "notes"]:
+        for field in ["order_number", "outbound_type", "warehouse", "handler", "outbound_date", "store_group_id", "notes",
+                      "logistics_company", "shipping_channel", "weight_kg", "goods_location"]:
             val = getattr(data, field)
             if val is not None:
+                if field in ("logistics_company", "shipping_channel", "goods_location"):
+                    val = str(val).strip() or None
                 updates.append(f"{field} = :{field}")
                 params[field] = val
+        if data.goods_images is not None:
+            updates.append("goods_images = :goods_images")
+            params["goods_images"] = json.dumps([u for u in data.goods_images if u], ensure_ascii=False) or None
 
         if updates:
             db.execute(text(f"UPDATE outbound_orders SET {', '.join(updates)}, updated_at = NOW() WHERE id = :id"), params)
@@ -365,15 +466,78 @@ async def update_outbound_order(
         raise HTTPException(status_code=500, detail=f"更新出库订单失败: {str(e)}")
 
 
+def _build_outbound_snapshot(db: Session, order_id: int, row) -> dict:
+    """构建出库单快照（写飞书RPA多维表用）。
+
+    row 列序（confirm / trigger-rpa 两处 SELECT 保持一致）：
+    0=id, 1=order_number, 2=status, 3=tenant_id, 4=outbound_type, 5=store_group_id,
+    6=warehouse, 7=logistics_company, 8=shipping_channel, 9=weight_kg, 10=notes
+    """
+    sg_name = ""
+    if row[5]:
+        sg_row = db.execute(text(
+            "SELECT name FROM store_groups WHERE id = :gid AND deleted_at IS NULL"
+        ), {"gid": row[5]}).fetchone()
+        sg_name = sg_row[0] if sg_row else ""
+    items = db.execute(text("""
+        SELECT ooi.quantity, p.name as product_name, p.product_code
+        FROM outbound_order_items ooi
+        LEFT JOIN products p ON p.id = ooi.product_id
+        WHERE ooi.outbound_order_id = :oid AND ooi.deleted_at IS NULL
+    """), {"oid": order_id}).fetchall()
+    return {
+        "id": int(order_id),
+        "order_number": row[1] or "",
+        "outbound_type": str(row[4] or ""),
+        "store_group_id": row[5],
+        "store_group_name": sg_name,
+        "warehouse": row[6] or "",
+        "logistics_company": row[7] or "",
+        "shipping_channel": row[8] or "",
+        "weight_kg": float(row[9]) if row[9] is not None else None,
+        "notes": row[10] or "",
+        "items": [
+            {"quantity": int(it[0]), "product_name": it[1] or "", "product_code": it[2] or ""}
+            for it in items
+        ],
+    }
+
+
+async def _run_outbound_rpa_trigger(order_snapshot: dict):
+    """后台写飞书RPA任务；全部失败时把附件状态标记为「触发失败」（用独立DB会话）"""
+    order_id = order_snapshot.get("id")
+    try:
+        result = await create_outbound_rpa_records(order_snapshot)
+        if result.get("triggered"):
+            logger.info("出库单 %s RPA任务已写入飞书（成功 %s / 失败 %s）",
+                        order_snapshot.get("order_number"), result.get("success"), result.get("failed"))
+        else:
+            raise RuntimeError(result.get("message") or "RPA任务写入失败")
+    except Exception as e:  # noqa: BLE001
+        logger.error("出库单 %s RPA触发失败: %s", order_snapshot.get("order_number"), e)
+        try:
+            with SessionLocal() as bg_db:
+                bg_db.execute(text("""
+                    UPDATE outbound_orders
+                    SET invoice_status = '触发失败', box_label_status = '触发失败', updated_at = NOW()
+                    WHERE id = :id
+                """), {"id": order_id})
+                bg_db.commit()
+        except Exception as db_err:  # noqa: BLE001
+            logger.error("RPA触发失败状态回写失败（出库单 %s）: %s", order_id, db_err)
+
+
 @router.put("/{order_id}/confirm")
 async def confirm_outbound_order(
     order_id: int,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(PermissionChecker("outbound:confirm"))
 ):
     try:
         order = db.execute(text(
-            "SELECT id, order_number, status, tenant_id, outbound_type, store_group_id FROM outbound_orders WHERE id = :id AND deleted_at IS NULL"
+            "SELECT id, order_number, status, tenant_id, outbound_type, store_group_id, warehouse, "
+            "logistics_company, shipping_channel, weight_kg, notes FROM outbound_orders WHERE id = :id AND deleted_at IS NULL"
         ), {"id": order_id}).fetchone()
         if not order:
             raise HTTPException(status_code=404, detail="出库订单不存在")
@@ -382,6 +546,20 @@ async def confirm_outbound_order(
 
         outbound_type = order[4]
         store_group_id = order[5]  # 获取店铺分组ID
+
+        # ===== 出库前必填校验：物流公司 / 发货渠道 / 重量公斤数 =====
+        missing = []
+        if not (order[7] or "").strip():
+            missing.append("物流公司")
+        if not (order[8] or "").strip():
+            missing.append("发货渠道")
+        if order[9] is None or float(order[9]) <= 0:
+            missing.append("重量（公斤）")
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"出库前必须填写：{'、'.join(missing)}。请先编辑该出库单补充完整，再点出库"
+            )
 
         # 查询店铺分组名称
         store_group_name = None
@@ -485,10 +663,24 @@ async def confirm_outbound_order(
             recalculate_product_local_stock(db, current_user.tenant_id, item[1])
 
         before_status = order[2]
+        rpa_ready = feishu_outbound_rpa_configured()
         db.execute(text("""
-            UPDATE outbound_orders SET status = 'confirmed', confirmed_by = :uid, confirmed_at = :now, updated_at = :now WHERE id = :id
-        """), {"uid": current_user.id, "now": datetime.now(), "id": order_id})
+            UPDATE outbound_orders SET status = 'confirmed', confirmed_by = :uid, confirmed_at = :now, updated_at = :now,
+                invoice_status = :inv_status, box_label_status = :box_status, rpa_triggered_at = :rpa_time,
+                invoice_urls = NULL, invoice_names = NULL, invoice_uploaded_at = NULL, box_label_urls = NULL
+            WHERE id = :id
+        """), {
+            "uid": current_user.id, "now": datetime.now(), "id": order_id,
+            "inv_status": "待RPA" if rpa_ready else None,
+            "box_status": "待RPA" if rpa_ready else None,
+            "rpa_time": datetime.now() if rpa_ready else None,
+        })
         db.commit()
+
+        # 点出库成功后触发RPA（后台写飞书多维表：发票 + 箱唛两条任务）
+        if rpa_ready:
+            snapshot = _build_outbound_snapshot(db, order_id, order)
+            background_tasks.add_task(_run_outbound_rpa_trigger, snapshot)
 
         # 构建日志消息
         deduction_msg = "FIFO逻辑: 优先出库最早批次"
@@ -504,6 +696,10 @@ async def confirm_outbound_order(
         success_msg = "出库订单已确认，按FIFO规则自动扣减库存"
         if store_group_id:
             success_msg += f"（店铺分组#{store_group_id}）"
+        if rpa_ready:
+            success_msg += "；发票/箱唛RPA任务已写入飞书"
+        else:
+            success_msg += "；RPA未触发（请在 backend/.env 配置 FEISHU_OUTBOUND_RPA_BASE_TOKEN/TABLE_ID 后用「触发RPA」重试）"
 
         return {"success": True, "message": success_msg, "data": {"deduction_results": deduction_results}}
     except HTTPException:
@@ -657,3 +853,338 @@ async def upload_outbound_preview(
         raise HTTPException(status_code=400, detail=f"{str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"解析Excel失败: {str(e)}")
+
+
+@router.put("/{order_id}/goods")
+async def update_outbound_goods(
+    order_id: int,
+    data: GoodsInfoUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("outbound:edit"))
+):
+    """更新备货信息：货已备好照片（追加/替换）+ 仓库位置说明。
+
+    前端上传图片走 /api/upload/image 拿 URL 后调本接口；草稿单走主更新接口整体替换。
+    """
+    try:
+        row = db.execute(text(
+            "SELECT id, status, goods_images, goods_location FROM outbound_orders "
+            "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+        ), {"id": order_id, "tid": current_user.tenant_id}).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="出库订单不存在")
+        if row[1] == "cancelled":
+            raise HTTPException(status_code=400, detail="已取消的订单不允许更新备货信息")
+
+        existing = _parse_json_list(row[2])
+        final_urls = existing
+        if data.replace_urls is not None:
+            final_urls = [u for u in data.replace_urls if u]
+        if data.append_urls:
+            for u in data.append_urls:
+                if u and u not in final_urls:
+                    final_urls.append(u)
+
+        params = {"id": order_id}
+        sets = ["updated_at = NOW()"]
+        if data.replace_urls is not None or data.append_urls:
+            sets.append("goods_images = :goods_images")
+            params["goods_images"] = json.dumps(final_urls, ensure_ascii=False) or None
+        if data.goods_location is not None:
+            sets.append("goods_location = :loc")
+            params["loc"] = data.goods_location.strip() or None
+
+        db.execute(text(f"UPDATE outbound_orders SET {', '.join(sets)} WHERE id = :id"), params)
+        db.commit()
+        return {"success": True, "message": "备货信息已更新", "data": {"goods_images": final_urls}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新备货信息失败: {str(e)}")
+
+
+@router.post("/{order_id}/rpa-upload")
+async def rpa_upload_outbound_attachment(
+    order_id: int,
+    task_type: str = Form(...),  # invoice=发票 box_label=箱唛
+    file: UploadFile = File(...),
+    x_callback_token: Optional[str] = Header(default="", alias="X-Callback-Token"),
+    db: Session = Depends(get_db),
+):
+    """RPA 回调接口：发票/箱唛处理完成后上传附件（免登录，X-Callback-Token 鉴权）。
+
+    - task_type=invoice：覆盖发票附件（一票一张发票）
+    - task_type=box_label：追加箱唛附件（可多张，分次调用）
+    文件存 TOS outbound/ 目录；令牌在 backend/.env 的 RPA_UPLOAD_CALLBACK_TOKEN。
+    """
+    settings_token = (get_settings().RPA_UPLOAD_CALLBACK_TOKEN or "").strip()
+    if not settings_token:
+        raise HTTPException(status_code=503, detail="RPA_UPLOAD_CALLBACK_TOKEN 未配置，回传通道已关闭")
+    if not x_callback_token or x_callback_token != settings_token:
+        raise HTTPException(status_code=401, detail="回传令牌校验失败（X-Callback-Token）")
+
+    if task_type not in ("invoice", "box_label"):
+        raise HTTPException(status_code=400, detail="task_type 仅支持 invoice（发票）/ box_label（箱唛）")
+
+    filename = file.filename or "attachment"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext and ext not in RPA_ALLOWED_EXT:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，允许: {', '.join(sorted(RPA_ALLOWED_EXT))}")
+
+    row = db.execute(text(
+        "SELECT id, order_number, invoice_status, box_label_status FROM outbound_orders "
+        "WHERE id = :id AND deleted_at IS NULL"
+    ), {"id": order_id}).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="出库订单不存在")
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    if len(file_bytes) > RPA_MAX_FILE_SIZE:
+        raise HTTPException(status_code=400, detail="文件大小不能超过 50MB")
+
+    try:
+        subdir = "outbound/invoice" if task_type == "invoice" else "outbound/box_label"
+        kind = "invoice" if task_type == "invoice" else "boxlabel"
+        url = await asyncio.to_thread(
+            tos_service.upload_file, file_bytes, filename,
+            subdir=subdir, custom_name=_build_outbound_attachment_name(row[1], kind),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"文件上传存储失败: {str(e)}")
+
+    try:
+        _write_outbound_attachment(db, order_id, task_type, url, filename)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"附件记录写入失败: {str(e)}")
+
+    logger.info("RPA回传附件成功: 出库单 %s(%s) %s -> %s", row[1], order_id, task_type, url)
+    return {"success": True, "message": "附件已上传", "data": {"url": url, "task_type": task_type}}
+
+
+@router.post("/{order_id}/trigger-rpa")
+async def trigger_outbound_rpa(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("outbound:confirm"))
+):
+    """手动（重）触发该出库单的发票/箱唛RPA任务：写飞书多维表记录。
+
+    用于：出库RPA表配置晚了、上次写入失败、RPA丢失任务需要重跑等场景。
+    """
+    if not feishu_outbound_rpa_configured():
+        raise HTTPException(status_code=400, detail="未配置出库RPA多维表，请在 backend/.env 填写 "
+                                                    "FEISHU_OUTBOUND_RPA_BASE_TOKEN / FEISHU_OUTBOUND_RPA_TABLE_ID")
+
+    row = db.execute(text(
+        "SELECT id, order_number, status, tenant_id, outbound_type, store_group_id, warehouse, "
+        "logistics_company, shipping_channel, weight_kg, notes FROM outbound_orders "
+        "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+    ), {"id": order_id, "tid": current_user.tenant_id}).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="出库订单不存在")
+    if row[2] == "cancelled":
+        raise HTTPException(status_code=400, detail="已取消的订单不需要触发RPA")
+
+    snapshot = _build_outbound_snapshot(db, order_id, row)
+    result = await create_outbound_rpa_records(snapshot)
+
+    try:
+        if result.get("triggered"):
+            db.execute(text("""
+                UPDATE outbound_orders
+                SET invoice_status = CASE WHEN invoice_urls IS NULL OR invoice_urls = '' OR invoice_urls = '[]' THEN '待RPA' ELSE invoice_status END,
+                    box_label_status = CASE WHEN box_label_urls IS NULL OR box_label_urls = '' OR box_label_urls = '[]' THEN '待RPA' ELSE box_label_status END,
+                    rpa_triggered_at = NOW(), updated_at = NOW()
+                WHERE id = :id
+            """), {"id": order_id})
+            db.commit()
+    except Exception:
+        db.rollback()
+
+    if result.get("triggered"):
+        msg = f"RPA任务已写入飞书（成功 {result['success']} 条"
+        if result.get("failed"):
+            msg += f"，失败 {result['failed']} 条：{'；'.join(result.get('errors') or [])[:200]}"
+        msg += "）"
+        return {"success": True, "message": msg, "data": result}
+    raise HTTPException(status_code=500, detail=f"RPA任务写入失败：{'；'.join(result.get('errors') or [])[:300] or result.get('message')}")
+
+
+def _write_outbound_attachment(db: Session, order_id: int, task_type: str, url: str, filename: str) -> list:
+    """发票/箱唛附件落库：均为追加（两类都支持多张）。返回最终附件 URL 列表。"""
+    if task_type == "invoice":
+        row = db.execute(text(
+            "SELECT invoice_urls, invoice_names FROM outbound_orders WHERE id = :id"
+        ), {"id": order_id}).fetchone()
+        urls = _parse_json_list(row[0])
+        names = _parse_json_list(row[1])
+        if url not in urls:
+            urls.append(url)
+            names.append(filename)
+        db.execute(text("""
+            UPDATE outbound_orders
+            SET invoice_urls = :urls, invoice_names = :names, invoice_status = '已完成',
+                invoice_uploaded_at = NOW(), updated_at = NOW()
+            WHERE id = :id
+        """), {"urls": json.dumps(urls, ensure_ascii=False),
+               "names": json.dumps(names, ensure_ascii=False), "id": order_id})
+        return urls
+    existing = db.execute(text(
+        "SELECT box_label_urls FROM outbound_orders WHERE id = :id"
+    ), {"id": order_id}).scalar()
+    urls = _parse_json_list(existing)
+    if url not in urls:
+        urls.append(url)
+    db.execute(text("""
+        UPDATE outbound_orders
+        SET box_label_urls = :urls, box_label_status = '已完成', updated_at = NOW()
+        WHERE id = :id
+    """), {"urls": json.dumps(urls, ensure_ascii=False), "id": order_id})
+    return urls
+
+
+@router.post("/{order_id}/upload-attachment")
+async def upload_outbound_attachment(
+    order_id: int,
+    task_type: str = Form(...),  # invoice=发票 box_label=箱唛
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("outbound:edit")),
+):
+    """人工上传发票/箱唛附件（详情弹窗上传按钮；发票覆盖、箱唛追加，与 RPA 回传共用存储规则）。"""
+    if task_type not in ("invoice", "box_label"):
+        raise HTTPException(status_code=400, detail="task_type 仅支持 invoice（发票）/ box_label（箱唛）")
+
+    filename = file.filename or "attachment"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext and ext not in RPA_ALLOWED_EXT:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，允许: {', '.join(sorted(RPA_ALLOWED_EXT))}")
+
+    row = db.execute(text(
+        "SELECT id, order_number, status FROM outbound_orders "
+        "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+    ), {"id": order_id, "tid": current_user.tenant_id}).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="出库订单不存在")
+    if row[2] == "cancelled":
+        raise HTTPException(status_code=400, detail="已取消的订单不允许上传附件")
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    if len(file_bytes) > RPA_MAX_FILE_SIZE:
+        raise HTTPException(status_code=400, detail="文件大小不能超过 50MB")
+
+    try:
+        subdir = "outbound/invoice" if task_type == "invoice" else "outbound/box_label"
+        kind = "invoice" if task_type == "invoice" else "boxlabel"
+        url = await asyncio.to_thread(
+            tos_service.upload_file, file_bytes, filename,
+            subdir=subdir, custom_name=_build_outbound_attachment_name(row[1], kind),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"文件上传存储失败: {str(e)}")
+
+    try:
+        urls = _write_outbound_attachment(db, order_id, task_type, url, filename)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"附件记录写入失败: {str(e)}")
+
+    logger.info("人工上传附件: 出库单 %s(%s) %s -> %s（操作人 %s）",
+                row[1], order_id, task_type, url, current_user.nickname or current_user.username)
+    return {"success": True, "message": "附件已上传", "data": {"url": url, "urls": urls, "task_type": task_type}}
+
+
+@router.post("/{order_id}/delete-attachment")
+async def delete_outbound_attachment(
+    order_id: int,
+    data: AttachmentDeleteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("outbound:edit")),
+):
+    """删除发票/箱唛附件（TOS 对象同步清理；对象按单命名仅本单引用，删除安全）。"""
+    if data.task_type not in ("invoice", "box_label"):
+        raise HTTPException(status_code=400, detail="task_type 仅支持 invoice（发票）/ box_label（箱唛）")
+
+    row = db.execute(text(
+        "SELECT id, order_number, status, invoice_urls, invoice_names, box_label_urls FROM outbound_orders "
+        "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+    ), {"id": order_id, "tid": current_user.tenant_id}).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="出库订单不存在")
+    if row[2] == "cancelled":
+        raise HTTPException(status_code=400, detail="已取消的订单不允许操作附件")
+
+    deleted_urls: list = []
+    try:
+        if data.task_type == "invoice":
+            urls = _parse_json_list(row[3])
+            names = _parse_json_list(row[4])
+            if not urls:
+                raise HTTPException(status_code=404, detail="发票附件不存在或已删除")
+            if data.url:
+                if data.url not in urls:
+                    raise HTTPException(status_code=404, detail="发票附件不存在或已删除")
+                keep_idx = [i for i, u in enumerate(urls) if u != data.url]
+            else:
+                keep_idx = []
+            remaining = [urls[i] for i in keep_idx]
+            remaining_names = [names[i] if i < len(names) else "" for i in keep_idx]
+            deleted_urls = [u for i, u in enumerate(urls) if i not in keep_idx]
+            db.execute(text("""
+                UPDATE outbound_orders
+                SET invoice_urls = :urls, invoice_names = :names, invoice_status = :istatus,
+                    invoice_uploaded_at = :iup, updated_at = NOW()
+                WHERE id = :id
+            """), {
+                "urls": json.dumps(remaining, ensure_ascii=False) if remaining else None,
+                "names": json.dumps(remaining_names, ensure_ascii=False) if remaining else None,
+                "istatus": "已完成" if remaining else None,
+                "iup": datetime.now() if remaining else None,
+                "id": order_id,
+            })
+        else:
+            urls = _parse_json_list(row[4])
+            if not urls:
+                raise HTTPException(status_code=404, detail="箱唛附件不存在或已删除")
+            if data.url:
+                if data.url not in urls:
+                    raise HTTPException(status_code=404, detail="箱唛附件不存在或已删除")
+                remaining = [u for u in urls if u != data.url]
+            else:
+                remaining = []
+            deleted_urls = [u for u in urls if u not in remaining]
+            db.execute(text("""
+                UPDATE outbound_orders
+                SET box_label_urls = :urls, box_label_status = :bstatus, updated_at = NOW()
+                WHERE id = :id
+            """), {
+                "urls": json.dumps(remaining, ensure_ascii=False) if remaining else None,
+                "bstatus": "已完成" if remaining else None,
+                "id": order_id,
+            })
+        db.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"附件删除失败: {str(e)}")
+
+    # TOS 对象删除（尽力而为，失败不影响记录删除；孤儿对象可后续清理）
+    for u in deleted_urls:
+        try:
+            await asyncio.to_thread(tos_service.delete_file, u)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("TOS 附件对象删除失败（已解引用）: %s, %s", u, e)
+
+    logger.info("删除附件: 出库单 %s(%s) %s 删除 %s 个（操作人 %s）",
+                row[1], order_id, data.task_type, len(deleted_urls),
+                current_user.nickname or current_user.username)
+    return {"success": True, "message": "附件已删除", "data": {"urls": remaining}}

@@ -1187,6 +1187,11 @@ export const outboundOrdersApi = {
     handler?: string;
     outbound_date?: string;
     notes?: string;
+    logistics_company?: string;
+    shipping_channel?: string;
+    weight_kg?: number;
+    goods_location?: string;
+    goods_images?: string[];
     items: {
       product_id: number;
       quantity: number;
@@ -1203,10 +1208,38 @@ export const outboundOrdersApi = {
       handler?: string;
       outbound_date?: string;
       notes?: string;
+      logistics_company?: string;
+      shipping_channel?: string;
+      weight_kg?: number;
+      goods_location?: string;
+      goods_images?: string[];
     },
   ) => apiClient.put(`/outbound-orders/${id}`, data),
   confirm: (id: number) => apiClient.put(`/outbound-orders/${id}/confirm`),
   delete: (id: number) => apiClient.delete(`/outbound-orders/${id}`),
+  updateGoods: (
+    id: number,
+    data: { goods_location?: string; append_urls?: string[]; replace_urls?: string[] },
+  ) => apiClient.put(`/outbound-orders/${id}/goods`, data),
+  uploadAttachment: (id: number, taskType: "invoice" | "box_label", file: File) => {
+    const formData = new FormData();
+    formData.append("task_type", taskType);
+    formData.append("file", file);
+    return apiClient.post(`/outbound-orders/${id}/upload-attachment`, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    });
+  },
+  deleteAttachment: (
+    id: number,
+    taskType: "invoice" | "box_label",
+    url?: string,
+  ) =>
+    apiClient.post(`/outbound-orders/${id}/delete-attachment`, {
+      task_type: taskType,
+      url: url || null,
+    }),
+  triggerRpa: (id: number) => apiClient.post(`/outbound-orders/${id}/trigger-rpa`),
   downloadTemplate: () =>
     apiClient.get(`/outbound-orders/template/download`, {
       responseType: "blob",
@@ -1935,6 +1968,35 @@ export const suppliersApi = {
   delete: (id: number) => apiClient.delete(`/suppliers/${id}`),
 };
 
+// ========== Supplier Documents API（供应商资料：价格表/轨迹表/税金单/签收证明）==========
+export const supplierDocumentsApi = {
+  getList: (params?: {
+    supplier_id?: number;
+    doc_type?: string;
+    search?: string;
+    page?: number;
+    page_size?: number;
+  }) => apiClient.get("/supplier-documents/", { params }),
+  getTypeOptions: () => apiClient.get("/supplier-documents/type-options"),
+  upload: (
+    supplierId: number,
+    docType: string,
+    file: File,
+    notes?: string,
+  ) => {
+    const formData = new FormData();
+    formData.append("supplier_id", String(supplierId));
+    formData.append("doc_type", docType);
+    formData.append("file", file);
+    formData.append("notes", notes || "");
+    return apiClient.post("/supplier-documents/", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    });
+  },
+  delete: (id: number) => apiClient.delete(`/supplier-documents/${id}`),
+};
+
 // ========== Product Development Bot API ==========
 // 后端表 ad_product_info 字段映射：
 //   title            -> 标题（只填英文）
@@ -2263,6 +2325,8 @@ export interface GenerateVideoParams {
 /** 视频超分（Topaz 星光 2.6）任务 */
 export interface VideoUpscaleTask {
   id: number;
+  /** 提交人 ID（用于判断是否本人申请，仅本人可撤销） */
+  user_id?: number | null;
   title: string;
   /** 申请备注（申请人填写的满足月销量门槛的 SKU 等说明） */
   remark?: string;
@@ -2283,6 +2347,8 @@ export interface VideoUpscaleTask {
   reviewed_at?: string;
   /** 绑定状态：成片或源视频已通过审核绑定至产品（后端附加） */
   bound?: boolean;
+  /** 排队位置：前方还有几条任务（仅排队中任务，后端附加） */
+  queue_ahead?: number | null;
   created_at: string;
   cost_seconds?: number | null;
 }
@@ -2894,6 +2960,11 @@ export const aiCreationApi = {
     apiClient.get<{ success: boolean; data: AIVideoTask }>(
       `/ai-creation/video-tasks/${taskId}`,
     ),
+  /** 下载成片（后端代理 TOS，文件名：产品名称_视频类型_站点.mp4） */
+  downloadVideoTask: (taskId: number) =>
+    apiClient.get(`/ai-creation/video-tasks/${taskId}/download`, {
+      responseType: "blob",
+    }),
   /** 删除视频生成任务记录 */
   deleteVideoTask: (taskId: number) =>
     apiClient.delete<{ success: boolean }>(`/ai-creation/video-tasks/${taskId}`),
@@ -2992,6 +3063,12 @@ export const aiCreationApi = {
   cancelUpscaleTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message: string }>(
       `/ai-creation/upscale-tasks/${taskId}/cancel`,
+    ),
+  /** 超分排队任务插队（mode: interrupt=取消当前执行中任务立即执行 / wait=当前任务完成后立即执行） */
+  prioritizeUpscaleTask: (taskId: number, mode: "interrupt" | "wait") =>
+    apiClient.post<{ success: boolean; action: string; message: string }>(
+      `/ai-creation/upscale-tasks/${taskId}/prioritize`,
+      { mode },
     ),
   /** 重试失败的超分任务：在原记录上重置状态并重新入队 */
   retryUpscaleTask: (taskId: number) =>
