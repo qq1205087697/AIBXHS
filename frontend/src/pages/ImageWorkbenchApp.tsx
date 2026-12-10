@@ -20,6 +20,7 @@ import '../workbench/index.css'
 import 'streamdown/styles.css'
 import { installMobileViewportGuards } from '../workbench/lib/viewport'
 import { applyErpTheme, watchErpTheme } from '../workbench/lib/erpTheme'
+import { installPerfProbe, mark } from '../workbench/lib/perf'
 import { useTheme } from '../contexts/ThemeContext'
 
 // 隐藏工作台自带的品牌 Header，改用 ERP 左侧导航 + 顶栏（保留三视图胶囊导航）
@@ -28,12 +29,28 @@ import { useTheme } from '../contexts/ThemeContext'
 installMobileViewportGuards()
 applyErpTheme()
 watchErpTheme()
+installPerfProbe()
 
 const WorkbenchApp = lazy(() => import('../workbench/App'))
 
 export default function ImageWorkbenchApp() {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const { themeIndex } = useTheme()
+
+  // 首屏计时起点 + 预取任务列表。
+  //
+  // 为什么预取：`WorkbenchApp` 是 lazy 的，chunk 839KB，下载+解析+首渲染要 2s 以上；
+  // 而 tasks 请求是在 chunk 里的 initStoreCritical 才发出，两者串行 → 骨架 3.9s。
+  // 这里在 mount（= 用户点进来的那一刻）就用动态 import 拉起 db 模块并发请求，
+  // 等 App chunk 到位时数据通常已返回，两条链路并行。
+  useEffect(() => {
+    mark('workbench_enter')
+    void import('../workbench/lib/db')
+      .then((m) => m.prefetchTasks())
+      .catch(() => {
+        /* 预取失败不影响正常流程：App 内的 initStoreCritical 会重新请求 */
+      })
+  }, [])
 
   // ERP 切主题后立即重算 CSS 变量。
   //

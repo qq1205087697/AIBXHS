@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { initStore } from './store'
+import { initStoreBackground, initStoreCritical } from './store'
 import { useStore } from './store'
+import { mark } from './lib/perf'
 import { isStudioAdmin, loadStudioUser, useStudioAdmin } from './lib/studioUser'
 import { loadServerConfig } from './lib/serverConfig'
 import {
@@ -86,10 +87,13 @@ export default function App() {
       if (bootFinishedRef.current) return
       bootFinishedRef.current = true
       const wait = Math.max(0, MIN_BOOT_MS - (Date.now() - bootStartRef.current))
-      bootTimersRef.current.push(window.setTimeout(() => {
-        setBootLeaving(true)
-        bootTimersRef.current.push(window.setTimeout(() => setBooting(false), 220))
-      }, wait))
+        bootTimersRef.current.push(window.setTimeout(() => {
+          setBootLeaving(true)
+          bootTimersRef.current.push(window.setTimeout(() => {
+            setBooting(false)
+            mark('skeleton_hide')
+          }, 220))
+        }, wait))
     }
 
     const searchParams = new URLSearchParams(window.location.search)
@@ -122,36 +126,48 @@ export default function App() {
     const runBoot = async () => {
       try {
         await initToken()
-        await initStore()
+        // 阶段 A：只等 tasks。返回即渲染卡片，骨架可以撤。
+        // 以前这里等的是 initStore()（含 assets/ids、孤儿清理、草稿整图恢复），
+        // 那些都不是首屏必需 —— 实测把骨架拖到 3.9s。
+        await initStoreCritical()
         if (cancelled) return
-        // 任务与资产已就绪 → 立刻撤骨架。后面的用户/配置请求不阻塞首屏观感，
-        // 否则任一配置接口慢都会让骨架一直转。
         finishBoot()
-        // 用户与权限先拿到，避免管理员在首屏几百毫秒内点设置被误拦
-        // 代理请求要带 ERP 身份（Authorization 已被占位 Key 占用）
-        installProxyAuthFetch()
-        await loadStudioUser()
-        // 托管 Key 状态也要先拿到：画像选择在读它，晚到会导致首屏用错通道
-        await loadServerConfig()
-        // 普通用户拿到的是"代理视图"（只够构造请求：provider / apiMode / model / 代理地址），
-        // 管理员额外拉整份配置。两者都不含 Key，Key 只在服务端。
-        await loadStudioEntry()
-        if (isStudioAdmin()) {
-          const doc = await loadServerSettings().catch(() => null)
-          const state = useStore.getState()
-          // 启动时服务端是唯一真源：直接用服务端那份覆盖本地配置。
-          // 这时用户还没开始编辑，不存在"冲掉未保存修改"的问题。
-          if (doc?.has_server_settings && doc.settings) {
-            state.setSettings(mergeServerSettingsInto(state.settings, doc.settings))
-          }
-        }
-        // 服务端状态比首屏渲染晚到：刷一次 settings 引用，
-        // 让各组件里 useMemo([settings]) 的画像选择重新计算。
-        const initialState = useStore.getState()
-        initialState.setSettings({ ...initialState.settings })
-        useStore.getState().setAppMode('gallery')
-        void maybeImportLegacyData()
+        requestAnimationFrame(() => mark('first_frame_render'))
         attempt = 0
+
+        // 阶段 B：全部转后台。不 await、失败不触发错误页 —— 用户已经能看到页面，
+        // 配置/草稿晚到只需局部更新，不该把整页打回错误态。
+        void (async () => {
+          try {
+            installProxyAuthFetch()
+            await initStoreBackground()
+            // 用户与权限先拿到，避免管理员在首屏几百毫秒内点设置被误拦
+            await loadStudioUser()
+            // 托管 Key 状态也要先拿到：画像选择在读它，晚到会导致首屏用错通道
+            await loadServerConfig()
+            // 普通用户拿到的是"代理视图"（只够构造请求：provider / apiMode / model / 代理地址），
+            // 管理员额外拉整份配置。两者都不含 Key，Key 只在服务端。
+            await loadStudioEntry()
+            if (isStudioAdmin()) {
+              const doc = await loadServerSettings().catch(() => null)
+              const state = useStore.getState()
+              // 启动时服务端是唯一真源：直接用服务端那份覆盖本地配置。
+              // 这时用户还没开始编辑，不存在"冲掉未保存修改"的问题。
+              if (doc?.has_server_settings && doc.settings) {
+                state.setSettings(mergeServerSettingsInto(state.settings, doc.settings))
+              }
+            }
+            // 服务端状态比首屏渲染晚到：刷一次 settings 引用，
+            // 让各组件里 useMemo([settings]) 的画像选择重新计算。
+            const initialState = useStore.getState()
+            initialState.setSettings({ ...initialState.settings })
+            useStore.getState().setAppMode('gallery')
+            void maybeImportLegacyData()
+          } catch (err) {
+            // 后台失败只降级，不阻塞页面；控制台留痕便于排查
+            console.warn('[workbench] 后台初始化未完成：', err)
+          }
+        })()
       } catch (err: unknown) {
         if (cancelled) return
         const message = err instanceof Error ? err.message : String(err)

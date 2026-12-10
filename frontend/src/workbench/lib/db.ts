@@ -419,7 +419,7 @@ function stripServerFields(task: Record<string, unknown>): TaskRecord {
   return task as unknown as TaskRecord
 }
 
-export async function getAllTasks(): Promise<TaskRecord[]> {
+async function fetchAllTasks(): Promise<TaskRecord[]> {
   const all: TaskRecord[] = []
   let offset = 0
   for (;;) {
@@ -435,6 +435,32 @@ export async function getAllTasks(): Promise<TaskRecord[]> {
     if (offset > 20000) break
   }
   return all
+}
+
+// 预取与复用：工作台的 App chunk 有 800KB+，解析+首渲染要 2s 以上。
+// 如果等 chunk 就绪再发 tasks 请求，两者就是串行（实测 2.3s + 1.3s = 3.6s）。
+// 这里允许外层在 mount 时先发起请求，chunk 到位后直接复用同一个 Promise。
+let tasksInFlight: Promise<TaskRecord[]> | null = null
+let tasksCache: TaskRecord[] | null = null
+
+export function prefetchTasks(): Promise<TaskRecord[]> {
+  if (tasksCache) return Promise.resolve(tasksCache)
+  if (!tasksInFlight) {
+    tasksInFlight = fetchAllTasks()
+      .then((rows) => {
+        tasksCache = rows
+        return rows
+      })
+      .catch((err) => {
+        tasksInFlight = null // 失败允许重试
+        throw err
+      })
+  }
+  return tasksInFlight
+}
+
+export function getAllTasks(): Promise<TaskRecord[]> {
+  return prefetchTasks()
 }
 
 export async function putTask(task: TaskRecord): Promise<void> {

@@ -27,6 +27,7 @@ import { canApiProfileGenerateImages, createApiProfileRequestSettings, DEFAULT_S
 import { dismissAllTooltips } from './lib/tooltipDismiss'
 import { isStudioAdmin } from './lib/studioUser'
 import { remapImageMentionsForOrder, replaceImageMentionsForApi } from './lib/promptImageMentions'
+import { mark } from './lib/perf'
 import {
   CURRENT_THUMBNAIL_VERSION,
   getAllTasks,
@@ -258,24 +259,43 @@ export async function ensureImageCached(id: string): Promise<string | undefined>
   return undefined
 }
 
-export async function ensureImageThumbnailCached(id: string): Promise<{ dataUrl: string; width?: number; height?: number } | undefined> {
+type ThumbResult = { dataUrl: string; width?: number; height?: number } | undefined
+
+/**
+ * 缩略图 in-flight 去重：同一张图在请求进行中被多处触发（卡片 onError 回退、
+ * 详情弹窗、订阅者）时复用同一个 Promise，避免并发重复下载。
+ * key 用图片内容 id（SHA256），天然唯一，不会把 A 的缓存返回给 B。
+ * 失败/完成后立即清理，允许重试。
+ */
+const thumbInFlight = new Map<string, Promise<ThumbResult>>()
+
+export function ensureImageThumbnailCached(id: string): Promise<ThumbResult> {
   const cached = getCachedThumbnail(id)
-  if (cached) return cached
+  if (cached) return Promise.resolve(cached)
 
-  const rec = await getStoredFreshImageThumbnail(id)
-  if (!rec?.thumbnailDataUrl) {
-    scheduleThumbnailBackfill([id], 'visible')
-    return undefined
-  }
+  const running = thumbInFlight.get(id)
+  if (running) return running
 
-  const thumbnail = {
-    dataUrl: rec.thumbnailDataUrl,
-    width: rec.width,
-    height: rec.height,
-    thumbnailVersion: rec.thumbnailVersion,
-  }
-  cacheThumbnail(id, thumbnail)
-  return thumbnail
+  const task = (async (): Promise<ThumbResult> => {
+    const rec = await getStoredFreshImageThumbnail(id)
+    if (!rec?.thumbnailDataUrl) {
+      scheduleThumbnailBackfill([id], 'visible')
+      return undefined
+    }
+    const thumbnail = {
+      dataUrl: rec.thumbnailDataUrl,
+      width: rec.width,
+      height: rec.height,
+      thumbnailVersion: rec.thumbnailVersion,
+    }
+    cacheThumbnail(id, thumbnail)
+    return thumbnail
+  })().finally(() => {
+    thumbInFlight.delete(id)
+  })
+
+  thumbInFlight.set(id, task)
+  return task
 }
 
 export function subscribeImageThumbnail(id: string, callback: (thumbnail: { dataUrl: string; width?: number; height?: number }) => void) {
@@ -1853,9 +1873,11 @@ async function recoverFalTask(taskId: string) {
   }
 }
 
-/** 初始化：从 IndexedDB 加载任务，按需恢复输入图片，并清理孤立图片 */
-export async function initStore() {
+/** 阶段 A：首屏关键数据。只等 tasks，返回后 UI 即可渲染（骨架可撤）。 */
+export async function initStoreCritical() {
+  mark('tasks_request_start')
   const storedTasks = await getAllTasks()
+  mark('tasks_request_end')
   const { tasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks)
   await Promise.all(interruptedTasks.map((task) => putTask(task)))
   useStore.getState().setTasks(tasks)
@@ -1876,10 +1898,20 @@ export async function initStore() {
       scheduleCustomRecovery(task.id, 0)
     }
   }
+}
 
+/**
+ * 阶段 B：不阻塞首屏。assets/ids → 孤儿清理 → 草稿整图恢复 必须按此顺序，
+ * 后者依赖前者的 availableImageIds；草稿恢复写回前会比对当前值，
+ * 用户在这期间的新操作不会被覆盖。
+ */
+export async function initStoreBackground() {
+  mark('draft_restore_start')
   // 收集所有任务引用的图片 id
   const referencedIds = new Set<string>()
   const state = useStore.getState()
+  // 阶段 A 已 setTasks；这里从 store 读，避免把 tasks 作为跨函数状态传递
+  const tasks = state.tasks
   const persistedInputImages = state.inputImages
   const galleryInputDraft = state.galleryInputDraft
   const seedreamEditorDraft = state.seedreamEditorDraft
@@ -2025,6 +2057,13 @@ export async function initStore() {
         : {}),
     })
   }
+  mark('draft_restore_end')
+}
+
+/** 兼容入口：完整初始化（首屏会等全部完成，仅供测试/兜底）。 */
+export async function initStore() {
+  await initStoreCritical()
+  await initStoreBackground()
 }
 
 export interface SubmitTaskWithInputRequest {
