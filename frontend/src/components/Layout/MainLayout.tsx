@@ -744,6 +744,10 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     if (index === -1) return;
     const nextTabs = pageTabs.filter((tab) => tab.path !== path);
     setPageTabs(nextTabs);
+    // 立即落盘：下面可能 navigate 到别的路由，而每个路由各挂一个 MainLayout 实例，
+    // 换路由 = 旧实例卸载、新实例挂载并从 sessionStorage 恢复。若等 effect 落盘，
+    // 新实例会读回旧列表，刚关掉的页签就"复活"了（实测：关闭激活页签后页签仍在）。
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
     // 关闭的是当前页时，切到相邻页签（优先右侧，没有则左侧）
     if (location.pathname === path) {
       const fallback = nextTabs[Math.min(index, nextTabs.length - 1)];
@@ -752,16 +756,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   };
 
   const closeOtherTabs = () => {
-    setPageTabs((prev) =>
-      prev.filter(
-        (tab) =>
-          tab.path === HOME_TAB.path || tab.path === location.pathname,
-      ),
+    const nextTabs = pageTabs.filter(
+      (tab) => tab.path === HOME_TAB.path || tab.path === location.pathname,
     );
+    setPageTabs(nextTabs);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
   };
 
   const closeAllTabs = () => {
     setPageTabs([HOME_TAB]);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify([HOME_TAB]));
     if (location.pathname !== HOME_TAB.path) navigate(HOME_TAB.path);
   };
 
