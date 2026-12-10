@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react'
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import { ensureImageCached, useStore } from '../store'
 import { canvasToBlob, loadImage } from '../lib/canvasImage'
 import { storeImage } from '../lib/db'
@@ -1025,7 +1026,7 @@ export default function MaskEditorModal() {
             disabled={!isReady || isSaving}
           />
         </div>,
-        document.body,
+        getPortalRoot(),
       )}
     </>
   )

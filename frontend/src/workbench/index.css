@@ -209,6 +209,12 @@
   container-type: inline-size;
 }
 
+/* 弹层挂载点：display:contents 不产生盒子，子节点等同于直接挂在 #wb-root 下，
+   这样弹层既能吃到作用域样式，fixed 也以内容区为参照（见 lib/portalRoot.ts） */
+#wb-root #wb-portal {
+  display: contents;
+}
+
 #wb-root .wb-task-grid {
   grid-template-columns: minmax(0, 1fr);
 }

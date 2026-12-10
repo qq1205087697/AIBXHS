@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import type { AppMode } from '../types'
 import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
 import { usePreventBackgroundScroll } from '../hooks/usePreventBackgroundScroll'
@@ -144,6 +145,6 @@ export default function HelpModal({ appMode, onClose }: HelpModalProps) {
           </a>
         </div>
     </Sheet>,
-    document.body
+    getPortalRoot()
   )
 }

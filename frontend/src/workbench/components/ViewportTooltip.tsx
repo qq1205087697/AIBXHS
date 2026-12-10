@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import { onDismissTooltips } from '../lib/tooltipDismiss'
 
 interface ViewportTooltipProps {
@@ -119,7 +120,7 @@ export default function ViewportTooltip({ visible, children, className = '' }: V
             }}
           />
         </div>,
-        document.body,
+        getPortalRoot(),
       )}
     </>
   )

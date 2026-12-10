@@ -9,6 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import {
   searchProducts,
   importAssetsFromUrls,
@@ -507,6 +508,6 @@ export default function ProductLibraryPicker({ open, remainingSlots, onClose, on
         </div>
       </div>
     </div>,
-    document.body,
+    getPortalRoot(),
   )
 }

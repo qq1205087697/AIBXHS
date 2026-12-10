@@ -1,5 +1,6 @@
 import { useRef, useEffect, useCallback, useState, useMemo, useLayoutEffect, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import { useStore, submitTask, submitAgentMessage, stopAgentResponse, addImageFromFile, createInputImageFromFile, deleteImageIfUnreferenced, updateTaskInStore, removeMultipleTasks, getCachedImage, ensureImageCached, getActiveAgentRounds } from '../store'
 import { useStudioAdmin } from '../lib/studioUser'
 import { DEFAULT_PARAMS } from '../types'
@@ -1842,7 +1843,7 @@ export default function InputBar() {
           >
             <img src={touchDragPreview.src} className="h-full w-full object-cover" alt="" />
           </div>,
-          document.body,
+          getPortalRoot(),
         )}
       </div>
     )

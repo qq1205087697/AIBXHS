@@ -24,6 +24,12 @@ export default function ImageContextMenu() {
         // 忽略没有 src 或空的 img
         if (!imgTarget.src) return
 
+        // 只接管「生成结果图」：它们带 data-image-id（TaskCard / DetailModal /
+        // Lightbox / ImageEditorPage 都会打标）。产品库缩略图、参考图、风格图
+        // 这类图片没有标记，直接放行，保留浏览器原生的「复制图片地址 /
+        // 图片另存为 / 在新标签页打开」等操作。
+        if (!imgTarget.dataset.imageId) return
+
         // iOS 触控设备上，放行原生长按菜单（以支持原生保存图片）
         const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
         const isTouch = window.matchMedia('(pointer: coarse)').matches

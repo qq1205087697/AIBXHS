@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import { normalizeBaseUrl } from '../lib/api'
 import { isApiProxyAvailable, isApiProxyLocked, readClientDevProxyConfig } from '../lib/devProxy'
 import { useStore, exportData, importData, clearData, type SettingsTab } from '../store'
@@ -2458,7 +2459,7 @@ export default function SettingsModal({ scope = 'home' }: SettingsModalProps) {
                 </button>
               </div>
           </Sheet>
-          , document.body)}
+          , getPortalRoot())}
         {copyImportUrlProfile && createPortal(
           <Sheet
             rootClassName="z-[110]"
@@ -2527,7 +2528,7 @@ export default function SettingsModal({ scope = 'home' }: SettingsModalProps) {
                 </button>
               </div>
           </Sheet>,
-          document.body,
+          getPortalRoot(),
         )}
     </div>
   )

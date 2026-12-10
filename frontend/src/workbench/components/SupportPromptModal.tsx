@@ -1,4 +1,5 @@
 import { createPortal } from 'react-dom'
+import { getPortalRoot } from '../lib/portalRoot'
 import { useStore } from '../store'
 import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
 import { usePreventBackgroundScroll } from '../hooks/usePreventBackgroundScroll'
@@ -87,6 +88,6 @@ export default function SupportPromptModal() {
           </a>
         </div>
     </Sheet>,
-    document.body,
+    getPortalRoot(),
   )
 }
