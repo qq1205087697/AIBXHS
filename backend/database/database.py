@@ -166,6 +166,7 @@ def init_db():
         from models.ai_video_task import AIVideoTask
         from models.ai_image_task import AIImageTask
         from models.ai_image_layout import AIImageLayout
+        from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
         from models.admin_robot_item import AdminRobotItem
         from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
@@ -246,6 +247,24 @@ def init_db():
                 ("inventory_snapshots", "overseas_max_age",
                  "ALTER TABLE inventory_snapshots ADD COLUMN overseas_max_age FLOAT NULL "
                  "COMMENT '海外仓最大库龄（天）'"),
+                # 生图任务提示词变体（A+ 板块化构造器，真实素材合成入口专用）
+                ("ai_image_tasks", "prompt_variant",
+                 "ALTER TABLE ai_image_tasks ADD COLUMN prompt_variant VARCHAR(30) NULL "
+                 "COMMENT '提示词变体：aplus_structured=板块化构造器'"),
+                # gpt_direct 变体引用的 A+ 设计方案
+                ("ai_image_tasks", "concept_id",
+                 "ALTER TABLE ai_image_tasks ADD COLUMN concept_id VARCHAR(32) NULL "
+                 "COMMENT '引用的 A+ 设计方案 concept_id'"),
+                # A+ 设计方案后台任务化（切页恢复）
+                ("aplus_designs", "design_request_id",
+                 "ALTER TABLE aplus_designs ADD COLUMN design_request_id VARCHAR(32) NULL "
+                 "COMMENT '设计请求ID（后台任务轮询与切页恢复用）'"),
+                ("aplus_designs", "error_message",
+                 "ALTER TABLE aplus_designs ADD COLUMN error_message VARCHAR(500) NULL "
+                 "COMMENT '设计失败原因'"),
+                ("aplus_designs", "meta_json",
+                 "ALTER TABLE aplus_designs ADD COLUMN meta_json TEXT NULL "
+                 "COMMENT '设计元信息 JSON'"),
                 # 发货单表补齐 shipments 路由使用的确认流程/转出库关联列（存量库缺列导致 1054）
                 ("shipment_orders", "confirmed_by",
                  "ALTER TABLE shipment_orders ADD COLUMN confirmed_by INT NULL COMMENT '确认人'"),
@@ -280,7 +299,18 @@ def init_db():
                  "ALTER TABLE shipment_order_items ADD COLUMN sku VARCHAR(100) NULL COMMENT 'SKU'"),
             ])
             conn.commit()
-        
+            # 列属性修正（幂等 MODIFY）：早期建表遗留的 NOT NULL 约束与现模型不符
+            # aplus_designs.final_prompt：designing 阶段的预创建行允许为空（完成态回填）
+            for _modify_sql in (
+                "ALTER TABLE aplus_designs MODIFY COLUMN final_prompt TEXT NULL "
+                "COMMENT 'GPT 最终英文提示词（原文直传 Qwen；designing 阶段为空）'",
+            ):
+                try:
+                    conn.execute(text(_modify_sql))
+                except Exception:
+                    pass  # 已是可空时 MODIFY 亦无害；不支持 MODIFY 的库静默跳过
+            conn.commit()
+
         print("数据库表结构创建成功")
 
         # 通知机器人表新增 QQ 官方机器人字段
@@ -351,16 +381,18 @@ def init_db():
                     pass
             conn.commit()
 
-        # 权限种子自查：AI 生图接口全部依赖 ai_image:use（由 migrations/add_ai_image_permission.py 写入）。
-        # 这里只做只读检查 + 告警，不自动授权，避免动到既有权限矩阵。
+        # 权限种子自查：原「AI生图」权限（ai_image:use）已于 2026-12-09 退役，
+        # 页面由「图片工作台」替代（image_workbench:use / image_workbench:delete）。
+        # 这里不再检查 ai_image:use——它已被 soft delete，缺失是预期状态。
+        # 只读检查工作台权限，不自动授权，避免动到既有权限矩阵。
         try:
             with engine.connect() as conn:
-                _has_perm = conn.execute(text(
-                    "SELECT COUNT(*) FROM permissions WHERE code = 'ai_image:use' AND deleted_at IS NULL"
+                _has_wb_perm = conn.execute(text(
+                    "SELECT COUNT(*) FROM permissions WHERE code = 'image_workbench:use' AND deleted_at IS NULL"
                 )).scalar()
-            if not _has_perm:
-                print("⚠ 未找到权限 ai_image:use，AI 生图页面会返回 403；"
-                      "请在目标库执行 backend/migrations/add_ai_image_permission.py")
+            if not _has_wb_perm:
+                print("⚠ 未找到权限 image_workbench:use，图片工作台会返回 403；"
+                      "请在目标库执行 backend/migrations/add_image_workbench_permission.py")
         except Exception as _perm_err:
             print(f"权限种子自查跳过（权限表可能尚未创建）: {_perm_err}")
         
@@ -447,24 +479,65 @@ def init_db():
                     user_id INT NULL,
                     creator_name VARCHAR(100) NULL,
                     title VARCHAR(200) NULL,
+                    remark VARCHAR(500) NULL,
                     source_video_url VARCHAR(1000) NOT NULL,
                     source_width INT NULL,
                     source_height INT NULL,
                     scale FLOAT NULL,
-                    status VARCHAR(20) DEFAULT '排队中',
+                    status VARCHAR(20) DEFAULT '待审批',
                     error_message TEXT NULL,
                     video_url VARCHAR(1000) NULL,
                     comfy_prompt_id VARCHAR(64) NULL,
                     started_at DATETIME NULL,
                     finished_at DATETIME NULL,
+                    approval_status VARCHAR(20) DEFAULT 'pending',
+                    reject_reason VARCHAR(500) NULL,
+                    reviewer_id INT NULL,
+                    reviewer_name VARCHAR(100) NULL,
+                    reviewed_at DATETIME NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                     deleted_at DATETIME NULL,
                     INDEX idx_upscale_tenant (tenant_id),
-                    INDEX idx_upscale_status (status)
+                    INDEX idx_upscale_status (status),
+                    INDEX idx_upscale_approval (approval_status)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """))
             conn.commit()
+            # 已存在的 video_upscale_tasks 表补审批字段（变高清改为「提交申请 → 审批通过才执行」）
+            # 注意：approval_status 先以 NULL 默认值新增，历史记录回填为 approved 后再改默认值 pending，
+            # 否则 ALTER 会把历史任务全部填成 pending（显示成一堆待审批）。
+            _upscale_extra_columns = [
+                ("approval_status", "ALTER TABLE video_upscale_tasks ADD COLUMN approval_status VARCHAR(20) NULL COMMENT '审批状态：pending/approved/rejected' AFTER finished_at"),
+                ("reject_reason", "ALTER TABLE video_upscale_tasks ADD COLUMN reject_reason VARCHAR(500) NULL COMMENT '驳回原因' AFTER approval_status"),
+                ("reviewer_id", "ALTER TABLE video_upscale_tasks ADD COLUMN reviewer_id INT NULL COMMENT '审批人ID' AFTER reject_reason"),
+                ("reviewer_name", "ALTER TABLE video_upscale_tasks ADD COLUMN reviewer_name VARCHAR(100) NULL COMMENT '审批人姓名' AFTER reviewer_id"),
+                ("reviewed_at", "ALTER TABLE video_upscale_tasks ADD COLUMN reviewed_at DATETIME NULL COMMENT '审批时间' AFTER reviewer_name"),
+                ("remark", "ALTER TABLE video_upscale_tasks ADD COLUMN remark VARCHAR(500) NULL COMMENT '申请备注（如满足月销量门槛的 SKU 等）' AFTER title"),
+            ]
+            for _col, _sql in _upscale_extra_columns:
+                try:
+                    conn.execute(text(_sql))
+                    conn.commit()
+                except Exception:
+                    pass  # 列已存在则忽略
+            # 历史超分任务（审批功能上线前提交的）统一视为「已通过」，避免列表里全部显示待审批
+            try:
+                conn.execute(text(
+                    "UPDATE video_upscale_tasks SET approval_status = 'approved' "
+                    "WHERE approval_status IS NULL"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 回填失败不影响启动
+            # 回填完成后把新记录默认值改为 pending（ORM 层也会显式写入，这里是双保险）
+            try:
+                conn.execute(text(
+                    "ALTER TABLE video_upscale_tasks ALTER COLUMN approval_status SET DEFAULT 'pending'"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 老版本 MySQL / 权限不足时忽略
             # 媒体创作中心：需求单据表（运营提报 → 主管审核 → 美工生成 → 内容审核 → 运营确认 → 待上传 → 已上传）
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS media_requests (
@@ -486,7 +559,7 @@ def init_db():
                     plan TEXT NULL COMMENT 'AI生成的视频方案（JSON）',
                     ref_images TEXT NULL COMMENT '参考图地址（JSON 数组，1~9 张）',
                     ratio VARCHAR(10) DEFAULT '9:16' COMMENT '视频比例',
-                    resolution VARCHAR(10) DEFAULT '0.3' COMMENT '分辨率档位',
+                    resolution VARCHAR(10) DEFAULT '0.5' COMMENT '分辨率档位',
                     duration INT DEFAULT 15 COMMENT '视频时长（5/10/15）',
                     video_type VARCHAR(20) DEFAULT '口播带货' COMMENT '视频类型：口播带货/产品展示',
                     stage VARCHAR(20) NOT NULL DEFAULT '待提交' COMMENT '流转阶段',

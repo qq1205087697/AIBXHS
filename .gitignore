@@ -52,7 +52,18 @@ docs/
 
 # 前端构建产物（backend/static 是 frontend/dist 的部署拷贝，由 npm run build 生成，
 # 不入库；部署时执行：cd frontend && npm run build && cp -r dist/* ../backend/static/）
-backend/static/
+#
+# 例外：图片工作台子应用（backend/static/image-workbench/）产物入库。
+# 原因：它的源码是独立开源项目（amazon-image-studio），不在本仓库，服务器无法构建，
+# 只能靠产物随 git 一起下发，否则线上 /image-workbench/index.html 会 404 并被 SPA
+# fallback 成 ERP 外壳（表现为 iframe 内一片空白）。
+#
+# 写法注意：必须用 `backend/static/*` 而不是 `backend/static/`——目录被整体排除后，
+# git 不会进入该目录，其内部的否定规则一律不生效。
+# 另外全局的 *.png / *.jpg 规则会命中工作台图标与风格预设图，需一并放行。
+backend/static/*
+!backend/static/image-workbench/
+!backend/static/image-workbench/**
 
 # 库存导入子进程的运行时状态文件（跨进程进度同步用，不入库）
 backend/.import_status.json

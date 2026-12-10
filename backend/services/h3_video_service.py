@@ -22,7 +22,7 @@ import requests
 
 from config import get_settings
 from services.h3_prompt_optimizer import optimize_h3_prompt
-from services.video_aspect import normalize_video_aspect
+from services.video_aspect import normalize_video_aspect, has_synthetic_marker
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -55,6 +55,49 @@ NEW_IMAGE_NODE_BASE = 200     # 追加参考图时新增 LoadImage 节点的起�
 
 _running: set = set()
 _lock = threading.Lock()
+
+# 参考图上传 TOS 的扩展名/Content-Type 映射（无扩展名时按魔数补全，
+# 否则 TOS 兜底存 .bin、CDN 返回 octet-stream，历史编辑回填走 proxy-image 会被校验拒绝）
+_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+_CT_MAP = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+           ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
+
+
+def _worker_enabled() -> bool:
+    """本进程是否启用 AI 视频后台 worker（准备/轮询 ComfyUI / 下载成片 / 上传 TOS）
+
+    未启用的进程只提供 API；任务由启用 worker 的实例通过扫描器接管。
+    """
+    return bool(getattr(settings, "ENABLE_VIDEO_WORKER", False))
+
+
+def _store_reference_images(task_id: Optional[int], images: List[Tuple[str, bytes]]) -> List[str]:
+    """参考图并行上传 TOS，返回成功地址列表；task_id 提供时回写任务 images 字段。
+
+    参考图地址供前端「参考图片」展示，也供未启用 worker 的进程提交后由 worker 扫描接管时下载。
+    """
+    from services import tos_service
+
+    def _to_tos(item: Tuple[str, bytes]) -> Optional[str]:
+        name, content = item
+        try:
+            if os.path.splitext(name)[1].lower() not in _IMG_EXTS:
+                ct = tos_service.sniff_image_content_type(content[:16])
+                if ct:
+                    ext = ct.split("/")[-1]
+                    ext = "jpg" if ext == "jpeg" else ext
+                    name = (name or "image") + "." + ext
+            ct2 = _CT_MAP.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
+            return tos_service.upload_file(content, name, subdir="ai-video", content_type=ct2)
+        except Exception as e:
+            logger.warning(f"[H3视频] 参考图上传 TOS 失败: {e}")
+            return None
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        urls = [u for u in ex.map(_to_tos, images) if u]
+    if urls and task_id:
+        _update_task(task_id, images=json.dumps(urls, ensure_ascii=False))
+    return urls
 
 # 中文数字 → 序号（参考图最多 9 张）
 _CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -262,8 +305,8 @@ def _get_task_ratio(task_id: int) -> str:
         db.close()
 
 
-def _update_task(task_id: int, only_active: bool = False, **fields) -> None:
-    """独立会话更新任务记录（后台线程中使用）
+def _update_task(task_id: int, only_active: bool = False, **fields) -> bool:
+    """独立会话更新任务记录（后台线程中使用），返回是否真正写入
 
     only_active=True 时仅在任务仍处于「排队中/生成中」才写入，
     防止双后端同库场景下，本进程的迟到结果覆盖另一进程已写入的「已完成」。
@@ -280,11 +323,162 @@ def _update_task(task_id: int, only_active: bool = False, **fields) -> None:
         db.commit()
         if only_active and not updated:
             logger.info(f"[H3视频] 任务 {task_id} 状态已被其他进程更新，跳过写入 {fields.get('status')}")
+        return bool(updated)
     except Exception as e:
         logger.error(f"[H3视频] 更新任务 {task_id} 状态失败: {e}")
         db.rollback()
+        return False
     finally:
         db.close()
+
+
+def _download_url(url: str, timeout: int = 1800) -> bytes:
+    """下载公网成片到内存（并发收片自愈用）；网络中断自动重试 3 次"""
+    last_err: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(url, timeout=timeout, stream=True)
+            resp.raise_for_status()
+            buf = io.BytesIO()
+            for chunk in resp.iter_content(1 << 20):
+                buf.write(chunk)
+            return buf.getvalue()
+        except Exception as e:
+            last_err = e
+            if attempt < 3:
+                logger.warning(f"[H3视频] 成片下载中断（第 {attempt} 次），5 秒后重试: {e}")
+                threading.Event().wait(5)
+    raise last_err
+
+
+def _get_task_video_url(task_id: int) -> str:
+    """读取任务当前的成片 URL（用于判断本进程上传对象是否最终被引用）"""
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        row = db.query(AIVideoTask.video_url).filter(AIVideoTask.id == task_id).first()
+        return (row[0] if row else "") or ""
+    except Exception:
+        return ""
+    finally:
+        db.close()
+
+
+def _overwrite_if_same_prompt(task_id: int, prompt_id: str, video_url: str) -> bool:
+    """并发收片冲突兜底：同一 ComfyUI 任务的另一 worker 已抢先写「已完成」时，
+    用本进程已完成比例/音频/标记校正的成片覆盖其旧结果；归属已变（如用户重试换了
+    prompt）则不动，避免覆盖更新的结果。返回是否覆盖成功。
+    """
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIVideoTask).filter(AIVideoTask.id == task_id).first()
+        if not task:
+            return False
+        if task.status != "已完成" or (task.h3_prompt_id or "") != prompt_id:
+            logger.warning(
+                f"[H3视频] 任务 {task_id} 收片冲突但归属已变（status={task.status}），"
+                f"保留现有成片: {task.video_url}"
+            )
+            return False
+        if task.video_url == video_url:
+            return False
+        old_url = task.video_url
+        task.video_url = video_url
+        task.finished_at = datetime.now()
+        task.error_message = None
+        db.commit()
+        logger.warning(
+            f"[H3视频] 任务 {task_id} 检测到并发收片，已用本进程校正后成片覆盖旧结果: {old_url} → {video_url}"
+        )
+        # 被替换的旧对象若无任何业务引用，顺手清理，避免 TOS 堆积
+        _delete_if_unreferenced(old_url, "被覆盖的旧成片")
+        return True
+    except Exception as e:
+        logger.error(f"[H3视频] 任务 {task_id} 并发收片冲突处理失败: {e}")
+        db.rollback()
+        return False
+    finally:
+        db.close()
+
+
+def _delete_if_unreferenced(url: str, reason: str) -> None:
+    """删除没有任何业务表引用的 TOS 成片对象
+
+    多机同库并发收片时，每个进程都会各自上传一份，只有最终写入 DB 的那份被引用，
+    其余成为孤儿。用引用检查后删除，避免 TOS 桶里堆积重复的视频。
+    """
+    if not url or not url.startswith("http"):
+        return
+    from database.database import SessionLocal
+    from sqlalchemy import text
+
+    db = SessionLocal()
+    try:
+        hit = db.execute(text(
+            "SELECT 1 FROM video_upscale_tasks WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM media_requests WHERE hd_url = :u "
+            "UNION ALL SELECT 1 FROM video_binding_requests WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM ai_video_tasks WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM products WHERE video_url = :u "
+            "UNION ALL SELECT 1 FROM products WHERE videos LIKE :like "
+            "LIMIT 1"
+        ), {"u": url, "like": f"%{url}%"}).first()
+    except Exception as e:
+        logger.warning(f"[H3视频] 对象引用检查失败，保守保留 {url}: {e}")
+        return
+    finally:
+        db.close()
+    if hit:
+        logger.info(f"[H3视频] 对象仍被引用，保留（{reason}）: {url}")
+        return
+    from services import tos_service
+
+    if tos_service.delete_file(url):
+        logger.info(f"[H3视频] 已删除无引用对象（{reason}）: {url}")
+
+
+def _heal_completed_result(task_id: int, prompt_id: str) -> None:
+    """早退自愈：任务被其他进程（可能是旧代码）抢先完成时，检查其成片是否已按严格比例
+    裁剪、音频采样率校正并写入合成内容标记，若未处理则下载 → 校正 → 重新上传并覆盖，
+    保证多机同库场景下最终成片质量一致。
+    """
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIVideoTask).filter(AIVideoTask.id == task_id).first()
+        if not task or task.status != "已完成" or not task.video_url:
+            return
+        if (task.h3_prompt_id or "") != prompt_id:
+            return
+        url = task.video_url
+        ratio = task.ratio or ""
+    finally:
+        db.close()
+    try:
+        logger.info(f"[H3视频] 任务 {task_id} 被他进程完成，检查成片是否需要补处理: {url}")
+        content = _download_url(url)
+        normalized = normalize_video_aspect(content, ratio)
+        if normalized is None:
+            logger.info(f"[H3视频] 任务 {task_id} 成片已符合要求，无需补处理")
+            return
+        from services import tos_service
+
+        new_url = tos_service.upload_file(
+            normalized, f"heal-{task_id}.mp4", content_type="video/mp4", subdir="ai-video",
+        )
+        if _overwrite_if_same_prompt(task_id, prompt_id, new_url):
+            logger.warning(f"[H3视频] 任务 {task_id} 早退自愈完成：成片已替换为校正后版本 {new_url}")
+        else:
+            _delete_if_unreferenced(new_url, "自愈上传未被引用")
+    except Exception as e:
+        logger.warning(f"[H3视频] 任务 {task_id} 早退自愈失败（保留现有成片）: {e}")
 
 
 def _run_task(task_id: int, h3_prompt_id: str) -> None:
@@ -329,6 +523,9 @@ def _run_task(task_id: int, h3_prompt_id: str) -> None:
             # 取消/状态变更检查：任务已不在进行中（如被用户取消）时退出轮询
             status_now, latest_prompt_id = _get_h3_task_state(task_id)
             if status_now not in ("排队中", "生成中"):
+                # 他进程（可能跑旧代码）抢先完成时，检查其成片是否未经裁剪/音频/标记校正，若是则补处理并覆盖
+                if status_now == "已完成" and latest_prompt_id == h3_prompt_id:
+                    _heal_completed_result(task_id, h3_prompt_id)
                 logger.info(f"[H3视频] 任务 {task_id} 状态已变更，轮询退出")
                 return
             # 插队会删除旧队列条目并以新 ID 重新提交：每轮跟随 DB 中最新的 ComfyUI 任务 ID
@@ -403,6 +600,8 @@ def _run_task(task_id: int, h3_prompt_id: str) -> None:
 
                 # 防重复收片：双进程同库场景下其他进程可能已完成本任务（下载+上传耗时长，竞态窗口大）
                 if _get_h3_task_status(task_id) == "已完成":
+                    # 他进程可能跑旧代码未做裁剪/音频/标记校正，收片前补检一次
+                    _heal_completed_result(task_id, h3_prompt_id)
                     logger.info(f"[H3视频] 任务 {task_id} 已被其他进程完成，跳过重复收片")
                     return
 
@@ -414,14 +613,31 @@ def _run_task(task_id: int, h3_prompt_id: str) -> None:
                 if cropped is not None:
                     content = cropped
                     filename = os.path.splitext(filename)[0] + ".mp4"
+                logger.info(
+                    f"[H3视频] 任务 {task_id} 待上传成片: {len(content) // 1024}KB，"
+                    f"合成内容标记: {'已写入' if has_synthetic_marker(content) else '缺失'}"
+                )
                 video_url = tos_service.upload_file(
                     content, filename, content_type="video/mp4", subdir="ai-video",
                 )
-                _update_task(
+                written = _update_task(
                     task_id, only_active=True, status="已完成", video_url=video_url,
                     finished_at=datetime.now(), error_message=None,
                 )
-                logger.info(f"[H3视频] 任务 {task_id} 完成: {video_url}")
+                if written:
+                    logger.info(f"[H3视频] 任务 {task_id} 完成: {video_url}")
+                elif cropped is not None and _overwrite_if_same_prompt(task_id, h3_prompt_id, video_url):
+                    logger.warning(
+                        f"[H3视频] 任务 {task_id} 并发收片冲突：他进程先写入了原始成片，"
+                        f"已用本进程校正后成片覆盖: {video_url}"
+                    )
+                else:
+                    logger.warning(
+                        f"[H3视频] 任务 {task_id} 完成写入被跳过（他进程已完成），本进程成片未入库: {video_url}"
+                    )
+                # 本进程上传的对象若最终未被任务引用（他进程结果胜出），删除避免 TOS 堆积
+                if _get_task_video_url(task_id) != video_url:
+                    _delete_if_unreferenced(video_url, "本次上传未被任务引用")
                 return
 
             if status_str in ("error", "failed"):
@@ -461,7 +677,10 @@ def _ensure_worker(task_id: int, h3_prompt_id: Optional[str] = None, *,
 
     - prep_kwargs 提供时：先执行准备（上传参考图/提示词优化/提交工作流）再轮询
     - 否则认为工作流已提交（服务重启恢复场景），直接轮询
+    - 未启用 worker 的进程直接忽略，等启用 worker 的实例扫描接管
     """
+    if not _worker_enabled():
+        return
     with _lock:
         if task_id in _running:
             return
@@ -525,21 +744,38 @@ def submit_video_task(
     finally:
         db.close()
 
-    # 2. 立即返回任务记录；参考图上传/提示词优化/工作流提交全部移入后台线程，
-    #    避免 9 张图时前端转圈数分钟（多张 TOS 上传 + LLM 优化 + 多张 ComfyUI 上传）
-    _ensure_worker(
-        task_id,
-        prep_kwargs={
-            "title": title,
-            "prompt": prompt,
-            "images": images,
-            "duration": duration,
-            "resolution": resolution,
-            "ratio": ratio,
-            "voiceover_language": voiceover_language,
-            "video_type": video_type,
-        },
-    )
+    # 2. 未启用 worker 的进程只提供 API：参考图需同步存 TOS，供 cloud worker 扫描接管时下载
+    if _worker_enabled():
+        # 本进程即 worker：参考图上传/提示词优化/工作流提交全部移入后台线程，
+        # 避免 9 张图时前端转圈数分钟（多张 TOS 上传 + LLM 优化 + 多张 ComfyUI 上传）
+        _ensure_worker(
+            task_id,
+            prep_kwargs={
+                "title": title,
+                "prompt": prompt,
+                "images": images,
+                "duration": duration,
+                "resolution": resolution,
+                "ratio": ratio,
+                "voiceover_language": voiceover_language,
+                "video_type": video_type,
+            },
+        )
+    else:
+        stored_urls = _store_reference_images(task_id, images)
+        if len(stored_urls) != len(images):
+            # 参考图未完整保存到 TOS 时 cloud worker 无法接管，明确落失败便于用户重试
+            _update_task(
+                task_id, status="失败",
+                error_message="参考图保存失败（TOS 未配置或上传失败），无法交由视频生成 worker 处理，请检查 TOS 配置后重试",
+                finished_at=datetime.now(),
+            )
+            logger.error(f"[H3视频] 任务 {task_id} 参考图未能保存到 TOS，无法交由 worker 接管，已标记失败")
+        else:
+            logger.info(
+                f"[H3视频] 任务 {task_id} 已创建（{len(stored_urls)} 张参考图），"
+                "等待启用 AI 视频 worker 的实例接管"
+            )
 
     db = SessionLocal()
     try:
@@ -553,7 +789,9 @@ def _prepare_and_run(
     *,
     title: str,
     prompt: str,
-    images: List[Tuple[str, bytes]],
+    images: Optional[List[Tuple[str, bytes]]] = None,
+    image_urls: Optional[List[str]] = None,
+    images_stored: bool = False,
     duration: int,
     resolution: str,
     ratio: str,
@@ -563,39 +801,22 @@ def _prepare_and_run(
     """后台线程：参考图传 TOS → 提示词二次优化 → 提交工作流 → 轮询直到完成
 
     全程在后台执行，接口层只负责落库后立即返回。
+    worker 扫描接管时通过 image_urls 从 TOS 下载参考图（images_stored=True，不再重复上传）。
     """
-    from services import tos_service
-
     try:
         with _lock:
             _running.add(task_id)
 
-        # 1. 参考图存 TOS（并行上传），供前端「参考图片」展示
-        _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
-        _CT_MAP = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-                   ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
+        if images is None:
+            if not image_urls:
+                raise H3VideoError("任务缺少参考图地址，无法继续生成")
+            images = _download_reference_images(image_urls)
+            images_stored = True
 
-        def _to_tos(item: Tuple[str, bytes]) -> Optional[str]:
-            name, content = item
-            try:
-                # 无图像扩展名的文件按魔数补全，否则 TOS 兜底存 .bin、CDN 返回 octet-stream，
-                # 历史编辑回填走 proxy-image 会被 image/* 校验拒绝
-                if os.path.splitext(name)[1].lower() not in _IMG_EXTS:
-                    ct = tos_service.sniff_image_content_type(content[:16])
-                    if ct:
-                        ext = ct.split("/")[-1]
-                        ext = "jpg" if ext == "jpeg" else ext
-                        name = (name or "image") + "." + ext
-                ct2 = _CT_MAP.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
-                return tos_service.upload_file(content, name, subdir="ai-video", content_type=ct2)
-            except Exception as e:
-                logger.warning(f"[H3视频] 参考图上传 TOS 失败（不影响生成）: {e}")
-                return None
-
-        with ThreadPoolExecutor(max_workers=5) as ex:
-            urls = [u for u in ex.map(_to_tos, images) if u]
-        if urls:
-            _update_task(task_id, images=json.dumps(urls, ensure_ascii=False))
+        # 1. 参考图存 TOS（并行上传），供前端「参考图片」展示；
+        #    提交/接管时已存过的不再重复上传
+        if not images_stored:
+            _store_reference_images(task_id, images)
 
         # 2. 提示词二次优化：按 H3 官方指南改写为 Ref2VA 六段式英文提示词；失败回退原始方案文本
         person_picture = _detect_person_picture(prompt, len(images))
@@ -1467,13 +1688,111 @@ def delete_video_task(tenant_id: int, task_id: int) -> None:
             logger.warning(f"[H3视频] 删除任务 {task_id} 补发取消失败: {e}")
 
 
+_SCAN_INTERVAL = 10  # 扫描数据库进行中任务的间隔（秒）
+_scanner_started = False
+_scanner_lock = threading.Lock()
+
+
+def start_worker_scanner() -> None:
+    """启动 AI 视频任务扫描器（仅启用 worker 的进程）
+
+    与超分 worker 同款：多进程共库场景下，未启用 worker 的实例（开发机）只负责创建任务，
+    启用 worker 的实例（云服务器）周期性扫描「排队中/生成中」任务并接管处理。
+    """
+    global _scanner_started
+    if not _worker_enabled():
+        logger.info(
+            "[H3视频] 本进程未启用 AI 视频 worker（ENABLE_VIDEO_WORKER=false），"
+            "不准备/不轮询/不收片，仅提供 API"
+        )
+        return
+    with _scanner_lock:
+        if _scanner_started:
+            return
+        _scanner_started = True
+    if not settings.H3_BASE_URL:
+        logger.error("[H3视频] H3_BASE_URL 未配置，AI 视频 worker 扫描器不启动")
+        return
+    threading.Thread(target=_scan_loop, daemon=True, name="h3-video-worker-scanner").start()
+    logger.info(f"[H3视频] AI 视频 worker 扫描器已启动（每 {_SCAN_INTERVAL} 秒接管排队中/生成中任务）")
+
+
+def _scan_loop() -> None:
+    while True:
+        try:
+            _adopt_active_tasks()
+        except Exception as e:
+            logger.warning(f"[H3视频] worker 扫描异常: {e}")
+        threading.Event().wait(_SCAN_INTERVAL)
+
+
+def _adopt_active_tasks() -> None:
+    """扫描库中排队中/生成中的 AI 视频任务，补充本进程尚未接管的 worker
+
+    - 已提交 ComfyUI（有 h3_prompt_id）：接续轮询收片
+    - 未提交（等待准备）：从任务记录的参考图地址下载后走完整准备流程
+      （提交时已同步存 TOS，未启用 worker 的实例创建的任务可在此被接管）
+    """
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(AIVideoTask)
+            .filter(
+                AIVideoTask.status.in_(["排队中", "生成中"]),
+                AIVideoTask.deleted_at.is_(None),
+            )
+            .limit(50)
+            .all()
+        )
+    finally:
+        db.close()
+    for r in rows:
+        with _lock:
+            if r.id in _running:
+                continue
+        if r.h3_prompt_id:
+            _ensure_worker(r.id, r.h3_prompt_id)
+            continue
+        try:
+            urls = [u for u in json.loads(r.images or "[]") if u]
+        except Exception:
+            urls = []
+        if not urls:
+            # 参考图尚未保存到 TOS（提交中/提交失败），本轮跳过
+            continue
+        logger.info(f"[H3视频] worker 接管未提交流程的任务 {r.id}（{len(urls)} 张参考图）")
+        _ensure_worker(
+            r.id,
+            prep_kwargs={
+                "title": r.title or "视频生成任务",
+                "prompt": r.prompt or "",
+                "image_urls": urls,
+                "images_stored": True,
+                "duration": int(r.duration or 15),
+                "resolution": r.resolution or "0.5",
+                "ratio": r.ratio or "9:16",
+                "voiceover_language": r.voiceover_language or "自动",
+                "video_type": r.video_type or "口播带货",
+            },
+        )
+
+
 def resume_pending_tasks() -> Optional[int]:
     """服务启动时恢复未完成的任务：重新挂上后台轮询线程
 
-    返回值：恢复的任务数；H3_BASE_URL 未配置时返回 None（跳过恢复）。
+    返回值：恢复的任务数；未启用 worker 或 H3_BASE_URL 未配置时跳过恢复。
     配置为空的进程接手任务会因无法查询 ComfyUI 而把任务误标失败，
     因此守卫必须读取本进程启动时冻结的 settings，与轮询逻辑口径一致。
     """
+    if not _worker_enabled():
+        logger.info(
+            "[H3视频] 本进程未启用 AI 视频 worker（ENABLE_VIDEO_WORKER=false），"
+            "跳过启动恢复：进行中的任务由启用 worker 的实例接管"
+        )
+        return 0
     if not settings.H3_BASE_URL:
         logger.error(
             "[H3视频] H3_BASE_URL 未配置，跳过未完成任务恢复："
@@ -1484,6 +1803,7 @@ def resume_pending_tasks() -> Optional[int]:
 
     from database.database import SessionLocal
     from models.ai_video_task import AIVideoTask
+    from sqlalchemy import or_
 
     db = SessionLocal()
     try:
@@ -1498,11 +1818,13 @@ def resume_pending_tasks() -> Optional[int]:
         )
         pending = [(r.id, r.h3_prompt_id) for r in rows]
 
-        # 未拿到 ComfyUI 任务 ID 的记录已无法追踪，直接标记失败，避免一直停在“排队中”
+        # 已同步保存参考图的任务可被 worker 扫描器接管准备流程，不能误标失败；
+        # 仅无参考图且无 ComfyUI 任务 ID 的记录已无法追踪，标记失败避免一直停在“排队中”
         orphan = db.query(AIVideoTask).filter(
             AIVideoTask.status.in_(["排队中", "生成中"]),
             AIVideoTask.h3_prompt_id.is_(None),
             AIVideoTask.deleted_at.is_(None),
+            or_(AIVideoTask.images.is_(None), AIVideoTask.images == ""),
         )
         orphan_count = orphan.update(
             {"status": "失败", "error_message": "服务重启导致任务中断，请重新提交",
@@ -1511,7 +1833,7 @@ def resume_pending_tasks() -> Optional[int]:
         )
         db.commit()
         if orphan_count:
-            logger.warning(f"[H3视频] {orphan_count} 条未提交成功的任务已标记为失败")
+            logger.warning(f"[H3视频] {orphan_count} 条无参考图且未提交成功的任务已标记为失败")
     finally:
         db.close()
 

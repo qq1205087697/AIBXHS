@@ -700,13 +700,16 @@ async def init_default_permissions(
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
         {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
-        # AI生图
-        {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
-        {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
+        # AI生图权限（ai_image:use / media:delete_image）已于 2026-12-09 退役：
+        # 页面由「图片工作台」替代，权限管理不再提供这两个码；历史数据见 migrations/retire_ai_image_permissions.py
+        # 图片工作台（替代 AI生图 页面，2026-12-09）
+        {"name": "图片工作台", "code": "image_workbench:use", "type": "function", "module": "图片工作台", "sort_order": 1},
+        {"name": "删除记录/清空历史", "code": "image_workbench:delete", "type": "function", "module": "图片工作台", "sort_order": 2},
         # 高清处理
         {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
         {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
         {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
+        {"name": "高清处理审批", "code": "upscale:approve", "type": "function", "module": "高清处理", "sort_order": 4},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
@@ -853,13 +856,16 @@ async def add_missing_permissions(
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
         {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
-        # AI生图
-        {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "AI生图", "sort_order": 1},
-        {"name": "删除生图任务", "code": "media:delete_image", "type": "function", "module": "AI生图", "sort_order": 2},
+        # AI生图权限（ai_image:use / media:delete_image）已于 2026-12-09 退役：
+        # 页面由「图片工作台」替代，权限管理不再提供这两个码；历史数据见 migrations/retire_ai_image_permissions.py
+        # 图片工作台（替代 AI生图 页面，2026-12-09）
+        {"name": "图片工作台", "code": "image_workbench:use", "type": "function", "module": "图片工作台", "sort_order": 1},
+        {"name": "删除记录/清空历史", "code": "image_workbench:delete", "type": "function", "module": "图片工作台", "sort_order": 2},
         # 高清处理
         {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
         {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
         {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
+        {"name": "高清处理审批", "code": "upscale:approve", "type": "function", "module": "高清处理", "sort_order": 4},
         # 媒体任务中心
         {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
         {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
@@ -1066,14 +1072,15 @@ async def add_missing_permissions(
             UPDATE permissions SET deleted_at = NOW(), updated_at = NOW() WHERE id = :pid
         """), {"pid": old_approve[0]})
 
-    # 迁移旧「删除媒体」(media:delete) 的任务删除能力 → 删除视频任务 + 删除生图任务
+    # 迁移旧「删除媒体」(media:delete) 的任务删除能力 → 删除视频任务
     # media:delete 保留（改名「删除产品媒体」），继续管控产品图片/视频与 TOS 文件删除
+    # 注：media:delete_image 已于 2026-12-09 随 AI生图 退役，删除能力由 image_workbench:delete 承担
     old_delete = db.execute(text("""
         SELECT id FROM permissions
         WHERE tenant_id = :tid AND code = 'media:delete' AND deleted_at IS NULL
     """), {"tid": tenant_id}).fetchone()
     if old_delete:
-        for code in ("media:delete_video", "media:delete_image"):
+        for code in ("media:delete_video",):
             new_pid = db.execute(text("""
                 SELECT id FROM permissions
                 WHERE tenant_id = :tid AND code = :code AND deleted_at IS NULL
@@ -1089,6 +1096,8 @@ async def add_missing_permissions(
         ("ai_video:use", ("media_task:report", "media_task:generate", "ai_video:prioritize")),
         # 拆分前「高清处理」= 页面 + 变高清，老角色补齐查看页面权限，避免升级后看不到页面
         ("upscale:use", ("upscale:prioritize", "upscale:view")),
+        # 审批人必须能打开「高清处理」页面才能审批
+        ("upscale:approve", ("upscale:view",)),
     ]
     granted_count = 0
     for src_code, dst_codes in grant_map:
@@ -1123,11 +1132,12 @@ async def add_missing_permissions(
         {"code": "ai_video:use", "name": "AI视频", "module": "AI视频"},
         {"code": "media:delete_video", "name": "删除视频任务", "module": "AI视频"},
         {"code": "ai_video:prioritize", "name": "视频任务插队", "module": "AI视频"},
-        {"code": "ai_image:use", "name": "AI生图", "module": "AI生图"},
-        {"code": "media:delete_image", "name": "删除生图任务", "module": "AI生图"},
+        {"code": "image_workbench:use", "name": "图片工作台", "module": "图片工作台"},
+        {"code": "image_workbench:delete", "name": "删除记录/清空历史", "module": "图片工作台"},
         {"code": "upscale:view", "name": "查看页面", "module": "高清处理"},
         {"code": "upscale:use", "name": "变高清", "module": "高清处理"},
         {"code": "upscale:prioritize", "name": "超分任务插队", "module": "高清处理"},
+        {"code": "upscale:approve", "name": "高清处理审批", "module": "高清处理"},
         {"code": "media_task:center", "name": "媒体任务中心", "module": "媒体任务中心"},
         {"code": "media_task:report", "name": "提报", "module": "媒体任务中心"},
         {"code": "media_task:generate", "name": "生成", "module": "媒体任务中心"},

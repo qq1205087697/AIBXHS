@@ -6,7 +6,6 @@ import {
   Modal,
   Form,
   Input,
-  InputNumber,
   message,
   Space,
   Tabs,
@@ -116,6 +115,9 @@ const PermissionManagement: React.FC = () => {
   const [selectedRole, setSelectedRole] = useState<Role | null>(null);
   const [loading, setLoading] = useState(false);
   const [rolesLoading, setRolesLoading] = useState(false);
+  // 切换角色时的加载态：右侧内容（角色用户 + 功能权限）会整体换数据，
+  // 期间用遮罩+进度条挡住旧数据，避免把上一个角色的勾选误认为当前角色。
+  const [roleSwitching, setRoleSwitching] = useState(false);
   const [activeTab, setActiveTab] = useState("users");
 
   // 角色相关状态
@@ -149,12 +151,25 @@ const PermissionManagement: React.FC = () => {
   }, []);
 
   // 当选中角色变化时，加载相关数据
+  // 三个请求并发，全部结束才收起遮罩；用 alive 标记防止快速连点时
+  // 上一个角色的请求先返回、把新角色的加载态提前关掉。
   useEffect(() => {
-    if (selectedRole) {
-      fetchRolePermissions(selectedRole.id);
-      fetchRoleUsers(selectedRole.id);
-      fetchAllUsers();
+    if (!selectedRole) {
+      setRoleSwitching(false);
+      return;
     }
+    let alive = true;
+    setRoleSwitching(true);
+    Promise.all([
+      fetchRolePermissions(selectedRole.id),
+      fetchRoleUsers(selectedRole.id),
+      fetchAllUsers(),
+    ]).finally(() => {
+      if (alive) setRoleSwitching(false);
+    });
+    return () => {
+      alive = false;
+    };
   }, [selectedRole]);
 
   // 获取角色列表
@@ -440,7 +455,7 @@ const PermissionManagement: React.FC = () => {
         '供应商管理': { icon: <ContactsOutlined />, color: '#fa8c16' },
         '媒体创作中心': { icon: <VideoCameraOutlined />, color: '#722ed1' },
         'AI视频': { icon: <VideoCameraOutlined />, color: '#722ed1' },
-        'AI生图': { icon: <FileImageOutlined />, color: '#eb2f96' },
+        '图片工作台': { icon: <FileImageOutlined />, color: '#722ed1' },
         '高清处理': { icon: <RocketOutlined />, color: '#fa8c16' },
         '媒体任务中心': { icon: <ProfileOutlined />, color: '#1677ff' },
         '媒体检测中心': { icon: <FileSearchOutlined />, color: '#52c41a' },
@@ -480,7 +495,7 @@ const PermissionManagement: React.FC = () => {
       label: '媒体创作中心',
       icon: <VideoCameraOutlined />,
       color: '#722ed1',
-      modules: ['媒体创作中心', 'AI视频', 'AI生图', '高清处理', '媒体任务中心', '媒体检测中心'],
+      modules: ['媒体创作中心', 'AI视频', '图片工作台', '高清处理', '媒体任务中心', '媒体检测中心'],
     },
     {
       key: 'system',
@@ -630,7 +645,16 @@ const PermissionManagement: React.FC = () => {
       </Sider>
 
       {/* 右侧内容区 */}
-      <Content className="p-0">
+      <Content className="p-0" style={{ position: 'relative' }}>
+        {selectedRole && roleSwitching && (
+          <div className="perm-role-switch-mask">
+            <div className="perm-role-switch-bar" />
+            <Spin size="large" />
+            <div className="perm-role-switch-text">
+              正在加载「{selectedRole.name}」的角色数据…
+            </div>
+          </div>
+        )}
         {selectedRole ? (
           <div style={{ height: '100%' }}>
             <Tabs
@@ -1022,8 +1046,6 @@ const PermissionManagement: React.FC = () => {
             // 判断用户是否已有其他角色（非当前选中角色）
             const hasOtherRole = user.roles && user.roles.length > 0 &&
               user.roles.some((r: any) => r.id !== selectedRole?.id);
-            // 无任何角色的用户，或者仅属于当前角色的用户，都可以选择
-            const hasNoRole = !user.roles || user.roles.length === 0;
             return {
               key: user.id,
               title: user.username,
