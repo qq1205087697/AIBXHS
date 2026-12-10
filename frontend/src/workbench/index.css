@@ -68,11 +68,32 @@
 
 /* ERP 内嵌：不接管 html/滚动容器，交给 ERP 布局 */
 
+/* ============================================================================
+   「假视口」：#wb-root 等价于原来的浏览器窗口
+   ----------------------------------------------------------------------------
+   工作台原本按整窗运行，Header / 底部输入条 / 弹窗全是 position:fixed，
+   bottom dock 的 left:50% / right:calc(50% - …) 也按视口算。
+   嵌进 ERP 后如果不动坐标系，这些元素会贴着浏览器窗口跑，压住 ERP 的
+   面包屑和页签条（这就是「UI 差太多」的根因）。
+   这里用 contain:paint 让 #wb-root 成为 fixed 后代的包含块，
+   再把滚动交给内层 #wb-scroll —— 等价于把「窗口」缩小到 ERP 内容区。
+   注意：不要再给 #wb-root 设 transform/filter，否则滚动层定位会一起变。
+   ============================================================================ */
 #wb-root {
+  position: relative;
+  contain: paint;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   padding: 0;
-  min-height: 100vh;
-  background: hsl(var(--background));
-  color: hsl(var(--foreground));
+  /* 下面 4 行是「独立版 body」的等价物：
+     独立版 <body class="bg-gray-50 text-gray-900 min-h-screen">，字号靠浏览器默认 16px；
+     嵌进 ERP 后 antd 会把 14px / 1.5715 继承进来，导致整体小一号，这里必须写死。 */
+  font-size: 16px;
+  line-height: 1.5;
+  background: #f9f9fb; /* gray-50 */
+  color: #1c1c1e; /* gray-900 */
   font-family: var(--font-ui-sans);
   font-feature-settings: 'kern' 1, 'liga' 1, 'calt' 1;
   letter-spacing: -0.008em;
@@ -82,11 +103,79 @@
   user-select: none;
 }
 
-#wb-root button,
-#wb-root input,
-#wb-root textarea,
-#wb-root select {
-  font: inherit;
+/* ============================================================================
+   作用域 preflight
+   ----------------------------------------------------------------------------
+   Tailwind 的 preflight 是全局 reset，开了会重排 ERP 全站 antd 组件，所以关掉了；
+   但工作台的样式是按「有 preflight」写的，缺了它就会出现：
+   表单控件不继承字体、h1~h6 变大、ul 带圆点、img 是 inline、button 带系统灰底。
+   这里用 :where() 把特异性压到 0 —— 作者样式仍能压过浏览器默认值，
+   但不会抢走 Tailwind 工具类（0,1,0）的优先级。
+   ============================================================================ */
+:where(#wb-root) h1,
+:where(#wb-root) h2,
+:where(#wb-root) h3,
+:where(#wb-root) h4,
+:where(#wb-root) h5,
+:where(#wb-root) h6 {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+:where(#wb-root) ul,
+:where(#wb-root) ol {
+  list-style: none;
+}
+
+:where(#wb-root) a {
+  color: inherit;
+  text-decoration: inherit;
+}
+
+:where(#wb-root) button,
+:where(#wb-root) input,
+:where(#wb-root) optgroup,
+:where(#wb-root) select,
+:where(#wb-root) textarea {
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+}
+
+:where(#wb-root) button {
+  background-color: transparent;
+  background-image: none;
+}
+
+:where(#wb-root) img,
+:where(#wb-root) svg,
+:where(#wb-root) video,
+:where(#wb-root) canvas {
+  display: block;
+  vertical-align: middle;
+}
+
+:where(#wb-root) img,
+:where(#wb-root) video {
+  max-width: 100%;
+  height: auto;
+}
+
+:where(#wb-root) table {
+  border-collapse: collapse;
+}
+
+/* 滚动层：等价于原来 document 的滚动，fixed 后代不受它影响 */
+#wb-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 
 #wb-root button,

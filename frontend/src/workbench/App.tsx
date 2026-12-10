@@ -191,7 +191,7 @@ export default function App() {
 
   if (authError) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-gray-50 p-6 dark:bg-gray-950">
+      <div className="flex min-h-[var(--wb-vh,100vh)] items-center justify-center bg-gray-50 p-6 dark:bg-gray-950">
         <div className="max-w-md rounded-2xl border border-black/[0.06] bg-white p-6 text-center shadow-sm dark:border-white/[0.08] dark:bg-gray-900">
           <div className="mb-2 text-base font-semibold text-gray-900 dark:text-gray-100">未获取到登录态</div>
           <p className="mb-4 text-sm leading-relaxed text-gray-500 dark:text-gray-400">

@@ -1,8 +1,15 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import pkg from './package.json'
 
 export default defineConfig({
   plugins: [react()],
+  // 工作台源码里 SettingsModal / useVersionCheck 会引用 __APP_VERSION__，
+  // 独立版靠自己的 vite.config 注入；并入 ERP 后必须在这里补上，
+  // 否则打开「设置」会抛 ReferenceError → ErrorBoundary 兜底 → 整页空白。
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   server: {
     host: "0.0.0.0",
     port: 3000,

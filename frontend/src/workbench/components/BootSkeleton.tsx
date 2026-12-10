@@ -17,7 +17,7 @@ const CARD_SKELETONS = [0, 1, 2, 3, 4, 5]
 export default function BootSkeleton({ embed = false }: Props) {
   return (
     <div
-      className="min-h-screen bg-[hsl(var(--background))]"
+      className="min-h-[var(--wb-vh,100vh)] bg-[hsl(var(--background))]"
       role="status"
       aria-live="polite"
       aria-label="正在加载图片工作台"
