@@ -1,5 +1,6 @@
 """OA 员工档案：员工信息表导入 / 查询（人事管理模块 + 个人中心）"""
 import io
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
@@ -161,3 +162,72 @@ def my_profile(db: Session = Depends(get_db), user: User = Depends(get_current_u
             OaEmployeeProfile.nickname == user.nickname.strip(),
             OaEmployeeProfile.deleted_at.is_(None)).first()
     return {"success": True, "data": _serialize(p) if p else None}
+
+
+@router.get("/export")
+def export_profiles(db: Session = Depends(get_db), user: User = Depends(get_current_admin_user)):
+    """导出员工信息表（与导入模板同表头，可直接改后重新导入）"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from fastapi.responses import StreamingResponse
+    import io as _io
+    import urllib.parse as _up
+
+    headers = ["职务", "姓名", "电话", "身份号", "生日", "身份证地址", "居住地址",
+               "银行卡号", "银行名称", "开户行名称", "入职时间", "公积金", "民族", "年假", "紧急联系人"]
+    rows = db.query(OaEmployeeProfile).filter(
+        OaEmployeeProfile.deleted_at.is_(None),
+        OaEmployeeProfile.tenant_id == (getattr(user, "tenant_id", 0) or 0)).all()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "员工信息表"
+    ws.append(headers)
+    for c in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=c)
+        cell.fill = PatternFill("solid", fgColor="3370FF")
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.alignment = Alignment(horizontal="center")
+    for p in rows:
+        ws.append([p.title, p.nickname, p.phone, p.id_number, p.birthday, p.id_address,
+                   p.living_address, p.bank_card, p.bank_name, p.bank_branch,
+                   p.hire_date, p.fund, p.ethnicity, p.annual_note, p.emergency_contact])
+    for col, w in zip("ABCDEFGHIJKLMNO", [12, 10, 14, 20, 12, 30, 30, 20, 12, 18, 12, 8, 8, 8, 22]):
+        ws.column_dimensions[col].width = w
+
+    buf = _io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = _up.quote(f"员工信息表_{datetime.now().strftime('%Y%m%d')}.xlsx")
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@router.post("/profile-update")
+def profile_update(data: ProfileIn, db: Session = Depends(get_db), user: User = Depends(get_current_admin_user)):
+    """管理员修改花名册档案（按 username 定位，找不到则按昵称新建；空字段不覆盖）"""
+    uname = (data.username or "").strip()
+    nickname = (data.nickname or "").strip()
+    p = None
+    if uname:
+        p = db.query(OaEmployeeProfile).filter(
+            OaEmployeeProfile.username == uname, OaEmployeeProfile.deleted_at.is_(None)).first()
+    if not p and nickname:
+        p = db.query(OaEmployeeProfile).filter(
+            OaEmployeeProfile.nickname == nickname, OaEmployeeProfile.deleted_at.is_(None)).first()
+    payload = {"nickname": nickname or None, "username": uname or None}
+    for k in _STR_COLS:
+        v = getattr(data, k, None)
+        if v is not None:
+            payload[k] = str(v).strip()
+    if p:
+        for k, v in payload.items():
+            if v is not None:
+                setattr(p, k, v)
+    else:
+        db.add(OaEmployeeProfile(tenant_id=getattr(user, "tenant_id", 0) or 0, **{
+            k: v for k, v in payload.items() if v is not None}))
+    db.commit()
+    return {"success": True, "message": "档案已保存"}

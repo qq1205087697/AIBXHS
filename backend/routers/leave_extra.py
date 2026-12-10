@@ -36,7 +36,7 @@ class ProxyCreate(BaseModel):
 
 def _is_admin(user: User) -> bool:
     role = (getattr(user, "role", "") or "").lower()
-    return role in ("admin", "administrator")
+    return role in ("admin", "administrator", "hr")
 
 
 def _is_supervisor(user: User) -> bool:
