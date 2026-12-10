@@ -64,7 +64,7 @@ def _err(e: S.AIStudioError) -> HTTPException:
 # ============ 配置 ============
 
 @router.get("/config")
-async def get_config(
+def get_config(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -126,7 +126,7 @@ async def upload_asset(
 
 
 @router.get("/assets")
-async def list_assets(
+def list_assets(
     ids: Optional[str] = Query(None, description="逗号分隔的 client_key 列表"),
     limit: int = Query(100, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -139,7 +139,7 @@ async def list_assets(
 
 
 @router.get("/assets/ids")
-async def list_asset_ids(
+def list_asset_ids(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -149,7 +149,7 @@ async def list_asset_ids(
 
 
 @router.get("/products")
-async def search_products(
+def search_products(
     keyword: str = Query("", description="产品编码或名称模糊搜索"),
     limit: int = Query(24, ge=1, le=60),
     offset: int = Query(0, ge=0),
@@ -161,7 +161,7 @@ async def search_products(
 
 
 @router.get("/products/{product_code}/listings")
-async def product_listings(
+def product_listings(
     product_code: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -259,7 +259,7 @@ async def get_media(
 # ============ 任务 ============
 
 @router.get("/tasks")
-async def list_tasks(
+def list_tasks(
     limit: int = Query(200, ge=1, le=200),
     offset: int = Query(0, ge=0),
     workflow: Optional[str] = Query(None),
@@ -335,7 +335,7 @@ async def list_asset_tasks(
 # ============ 策划会话 ============
 
 @router.get("/projects")
-async def list_projects(
+def list_projects(
     limit: int = Query(200, ge=1, le=200),
     offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
@@ -378,7 +378,7 @@ async def delete_project(
 # ============ 统计 ============
 
 @router.get("/stats")
-async def get_stats(
+def get_stats(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -401,7 +401,7 @@ class ServerConfigBody(BaseModel):
 
 
 @router.get("/server-config")
-async def get_server_config(
+def get_server_config(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
