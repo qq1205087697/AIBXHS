@@ -893,6 +893,14 @@ export const oaApi = {
   },
   staffProfiles: () => apiClient.get("/oa-extra/staff/list"),
   myStaffProfile: () => apiClient.get("/oa-extra/staff/me"),
+  // 工作台模块可见性配置（部门×角色）
+  getModulePerms: () => apiClient.get("/oa-extra/module-perms"),
+  saveModulePerms: (items: { department_id: number; role_id: number; modules: string[] }[]) =>
+    apiClient.post("/oa-extra/module-perms", { items }),
+  // 招聘简历：按候选人ID/姓名取简历URL；我的简历（个人中心）
+  getResume: (params: { candidate_id?: number; name?: string }) =>
+    apiClient.get("/oa-extra/staff/resume", { params }),
+  myResume: () => apiClient.get("/oa-extra/staff/resume-me"),
   // 公告
   listAnnouncements: () => apiClient.get("/oa/announcements"),
   createAnnouncement: (data: { title: string; content?: string; level?: string }) =>

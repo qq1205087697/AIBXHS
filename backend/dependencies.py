@@ -111,13 +111,13 @@ async def get_current_user(
 
 async def get_current_admin_user(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
     """获取当前管理员用户"""
-    # 检查是否是管理员角色（只通过 role_id 检查）
+    # 检查是否是管理员角色（只通过 role_id 检查；HR 角色与管理员同级）
     is_admin = False
     if current_user.role_id:
         role = db.execute(text("""
             SELECT code FROM roles WHERE id = :role_id AND deleted_at IS NULL
         """), {"role_id": current_user.role_id}).fetchone()
-        if role and role[0] == "admin":
+        if role and role[0] in ("admin", "hr"):
             is_admin = True
     
     if not is_admin:

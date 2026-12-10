@@ -95,6 +95,19 @@ class OaEmployeeProfile(BaseModel):
     emergency_contact = Column(String(255), comment="紧急联系人")
 
 
+class OaModulePerm(BaseModel):
+    """OA工作台模块可见性配置（部门×角色 → 可见模块 key 列表）"""
+    __tablename__ = "oa_module_perms"
+    __table_args__ = {"comment": "OA工作台模块可见性配置"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    department_id = Column(Integer, default=0, comment="部门ID（0=全部部门）")
+    role_id = Column(Integer, default=0, comment="角色ID（0=全部角色）")
+    modules = Column(Text, comment="可见模块 key 列表（JSON 数组）")
+    updated_by = Column(String(64), comment="最后修改人")
+
+
 class OaPhoneBinding(BaseModel):
     """OA验证码手机号绑定表"""
     __tablename__ = "oa_phone_bindings"

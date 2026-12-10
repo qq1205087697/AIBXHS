@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from database.database import get_db
 from dependencies import get_current_user, get_current_admin_user
-from models.oa import OaEmployeeProfile
+from models.oa import OaEmployeeProfile, OaRecruitCandidate
 from models.user import User
 
 router = APIRouter(prefix="/oa-extra/staff", tags=["oa-extra-staff"])
@@ -126,6 +126,29 @@ def list_profiles(db: Session = Depends(get_db), _: User = Depends(get_current_a
     """管理员：全员档案（前端按姓名/账号关联到人员列表）"""
     rows = db.query(OaEmployeeProfile).filter(OaEmployeeProfile.deleted_at.is_(None)).all()
     return {"success": True, "data": [_serialize(p) for p in rows]}
+
+
+@router.get("/resume")
+def get_resume(candidate_id: Optional[int] = None, name: Optional[str] = None,
+               db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    """按候选人ID或姓名取简历附件URL（面试/背调/候选池查看简历用）"""
+    p = None
+    if candidate_id:
+        p = db.query(OaRecruitCandidate).filter(OaRecruitCandidate.id == candidate_id).first()
+    if not p and name:
+        p = db.query(OaRecruitCandidate).filter(
+            OaRecruitCandidate.name == name.strip()).order_by(OaRecruitCandidate.id.desc()).first()
+    return {"success": True, "data": {"resume_url": (p.resume_url if p else None) or None}}
+
+
+@router.get("/resume-me")
+def my_resume(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """个人中心：当前用户（按姓名匹配候选人）的简历，入职后可下载查看"""
+    p = None
+    if user.nickname:
+        p = db.query(OaRecruitCandidate).filter(
+            OaRecruitCandidate.name == user.nickname.strip()).order_by(OaRecruitCandidate.id.desc()).first()
+    return {"success": True, "data": {"resume_url": (p.resume_url if p else None) or None}}
 
 
 @router.get("/me")
