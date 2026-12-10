@@ -198,7 +198,9 @@ async function fetchMeta(keys: string[]): Promise<AssetMeta[]> {
 // ---- 单张元数据请求的合批队列 ----
 // 列表页里每张卡都会各自调 getImageMeta，直接发请求就是「一卡一请求」
 // （实测 15 张卡 17 个请求，首屏串到 6s 才铺完图）。
-// 这里把同一轮事件循环内的单张请求攒 24ms，合并成一次 /assets?ids=a,b,c。
+// 这里把短时间内的单张请求攒 150ms，合并成一次 /assets?ids=a,b,c。
+// 24ms 时实测合批从未生效：卡片是分帧挂载的，相邻两张的 getImageMeta 间隔约 100ms，
+// 每次都各自成批（首屏 5 个单 ID 请求）。150ms 能把同一屏的卡片收进一批。
 const metaQueue = new Map<string, Array<(meta: AssetMeta | undefined) => void>>()
 let metaQueueTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -223,7 +225,7 @@ function fetchMetaBatched(id: string): Promise<AssetMeta | undefined> {
     const waiters = metaQueue.get(id) ?? []
     waiters.push(resolve)
     metaQueue.set(id, waiters)
-    if (!metaQueueTimer) metaQueueTimer = setTimeout(flushMetaQueue, 24)
+    if (!metaQueueTimer) metaQueueTimer = setTimeout(flushMetaQueue, 150)
   })
 }
 

@@ -560,11 +560,13 @@ export default function TaskCard({
                 data-image-id={task.outputImages[0]}
                 data-output-image-ids={task.outputImages.join(',')}
                 className={`saveable-image ${previewImageClass}`}
-                loading="lazy"
+                loading={priority ? 'eager' : 'lazy'}
                 alt=""
                 onError={() => {
-                  // 三级回退：CDN 缩略图（需桶开通图片处理）→ CDN 原图 → 服务端 /media 回源。
-                  // 未开通图片处理时 thumb_url 会 400，这一层保证不裂图也不退回 base64 展示。
+                  // 三级回退：CDN 缩略图 → CDN 原图 → 服务端 /media 回源。
+                  // 未开通 TOS 图片处理时 thumb_url 会 400，这一层保证不裂图。
+                  // 注意「thumbSrc !== cdn.url」这个判断：若换上去的地址与当前相同，
+                  // React 不会重新渲染 <img>，onError 只触发一次，回退链会卡死。
                   const imageId = task.outputImages?.[0]
                   if (!imageId) return
                   const cdn = peekImageSource(imageId)
