@@ -17,7 +17,7 @@ import {
   Modal,
   Breadcrumb,
 } from "antd";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, Outlet } from "react-router-dom";
 import {
   Home,
   Package,
@@ -82,7 +82,8 @@ const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
 interface MainLayoutProps {
-  children: React.ReactNode;
+  /** 布局路由（<Route element={<MainLayout />}>）下不传，改用 <Outlet /> 渲染子路由 */
+  children?: React.ReactNode;
 }
 
 interface Notification {
@@ -1375,7 +1376,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           >
             {/* 页面级错误边界：单个页面崩溃不影响侧边栏/顶栏，切换路由自动重置 */}
             <ErrorBoundary resetKey={location.pathname}>
-              {children}
+              {children ?? <Outlet />}
             </ErrorBoundary>
             {/* keep-alive宿主：常驻缓存页面，切换路由仅隐藏不卸载；独立错误边界避免被页面崩溃波及 */}
             <ErrorBoundary>
