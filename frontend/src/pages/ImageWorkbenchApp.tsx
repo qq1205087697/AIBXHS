@@ -20,6 +20,7 @@ import '../workbench/index.css'
 import 'streamdown/styles.css'
 import { installMobileViewportGuards } from '../workbench/lib/viewport'
 import { applyErpTheme, watchErpTheme } from '../workbench/lib/erpTheme'
+import { useTheme } from '../contexts/ThemeContext'
 
 // 隐藏工作台自带的品牌 Header，改用 ERP 左侧导航 + 顶栏（保留三视图胶囊导航）
 ;(window as unknown as { __WB_EMBED__?: boolean }).__WB_EMBED__ = true
@@ -32,6 +33,18 @@ const WorkbenchApp = lazy(() => import('../workbench/App'))
 
 export default function ImageWorkbenchApp() {
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const { themeIndex } = useTheme()
+
+  // ERP 切主题后立即重算 CSS 变量。
+  //
+  // 为什么不能只靠 watchErpTheme 的 storage 事件：`storage` 只在**其他文档**
+  // 修改 localStorage 时触发，同一个文档里写 localStorage 不会触发自己。
+  // 工作台并入 ERP 后与主题切换同文档（不再是 iframe），所以那条路永远收不到
+  // —— 表现为「切主题不生效，刷新才变」。这里直接跟随 ThemeContext 的
+  // themeIndex，setThemeIndex 已同步写过 localStorage，applyErpTheme 读到的是新值。
+  useEffect(() => {
+    applyErpTheme()
+  }, [themeIndex])
 
   // 工作台有 3 处按窗口高度算的 min-height（100vh）。嵌入后要按内容区高度算，
   // 这里把内容区高度写进 --wb-vh，样式侧统一写 var(--wb-vh, 100vh)。
