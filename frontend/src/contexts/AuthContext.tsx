@@ -54,7 +54,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const isAdmin = user?.role === 'admin';
+  // 管理级角色（管理员/HR 同级）
+  const isAdmin = ['admin', 'administrator', 'hr'].includes(String(user?.role || '').toLowerCase());
 
   const hasPermission = (code: string): boolean => {
     if (isAdmin) return true;

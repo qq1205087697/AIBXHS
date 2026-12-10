@@ -1,13 +1,11 @@
 import React, { useState, useEffect } from 'react'
-import { Card, Table, Button, Modal, Input, Form, Select, message, Space, Tag, Tabs, Typography, Dropdown, MenuProps, Popconfirm, Pagination } from 'antd'
+import { Card, Table, Button, Modal, Input, Form, Select, message, Space, Tag, Tabs, Dropdown, MenuProps, Pagination } from 'antd'
 import { PlusOutlined, DeleteOutlined, EditOutlined, TeamOutlined, UserOutlined, LockOutlined, MoreOutlined, DownOutlined } from '@ant-design/icons'
 import { departmentsApi, permissionsApi, storeGroupsApi } from '../api'
-import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { useResponsive } from '../hooks/useResponsive'
 import type { TableProps } from 'antd'
 
-const { Title } = Typography
 
 interface Department {
   id: number
@@ -41,7 +39,6 @@ interface Role {
 }
 
 const OrgManagement: React.FC = () => {
-  const { currentTheme } = useTheme()
   const { hasPermission } = useAuth()
   const resp = useResponsive()
   const [departments, setDepartments] = useState<Department[]>([])

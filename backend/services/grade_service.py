@@ -1,27 +1,40 @@
 """产品月销量等级服务（S/A/B/C/D/E）
 
 设计文档：docs/plans/2026-11-24_产品月销量等级体系_完整实现方案.md
-口径要点（2026-11-24 用户拍板）：
-- 行级 (tenant, asin, account) 逐行评级；父汇总行（summary_flag='是'）为合并口径。
+口径要点（2026-12-07 二次拍板，替代 2026-11-24 父行-only 口径）：
+- 评级全量：父汇总行（summary_flag='是'，合并口径=Σ product_sales）与所有国家子行
+  都评级 —— 库存机器人父行/子行等级列全部显示。
+- 等级池（_load_pool_rows / _merge_eu_group）展示口径：只展示子产品行（排除父汇总行）、
+  排除国家不进池：巴西、墨西哥、欧洲小国（荷兰/瑞典/波兰/比利时/爱尔兰）；
+  德/法/意/西 共享库存组在池内**合并为 1 行**，等级按四国合计销量定档（2026-12-07）。
 - 行级销量三级归属：
     ① msku 在快照行集中唯一 → product_sales 自然月精确值
     ② 同 msku 跨行 → store 大区→站点映射认领，唯一命中才认领
     ③ 认领失败 → 该行上月末快照 sales_30d 折算（fallback_30d）
 - 六档双闭区间无缝覆盖：S[301,+∞) A[101,300] B[31,100] C[11,30] E[1,10] D[0,0]。
-- 可见性铁律：等级池查询复用 inventory_service 的可见行漏斗，禁止另写过滤。
+- 可见性铁律：等级池查询复用 inventory_service 的可见行漏斗（含共享子行），
+  禁止另写过滤。
 """
+import calendar
 import logging
 import re
+import threading
+import time as _time
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import and_, case, func, tuple_
+from sqlalchemy import and_, case, func, insert, literal, or_, select, tuple_, union_all
 from sqlalchemy.orm import Session
 
+from models.grade_pool_row import GradePoolRow
 from models.product_grade import ProductSalesGrade
 from models.product_sales import ProductSales
 from models.restock import InventorySnapshot
 
 logger = logging.getLogger("grade_service")
+
+# ===== 等级池排除国家（2026-12-07 用户拍板）：巴西、墨西哥 + 欧洲小国 =====
+# 欧洲仅保留德法意西；英国为独立站点不属于"小国家"，保留（如需剔除在此加"英国"）。
+GRADE_EXCLUDED_COUNTRIES = {"巴西", "墨西哥", "荷兰", "瑞典", "波兰", "比利时", "爱尔兰"}
 
 # ===== 等级规则（双闭区间，边界划给更低档：10→E、300→A） =====
 GRADE_RULES = [
@@ -32,7 +45,37 @@ GRADE_RULES = [
     ("E", 1, 10),
     ("D", 0, 0),
 ]
-GRADE_VERSION = "v1"
+# v3（2026-12-08 用户修正，替代 v2）：**仍按销量评级**；
+#   - 保护期内新品（首单 ≤3 自然月）仅当销量落在 E（1~10 件）时升为 D（E→D 唯一影响）
+#   - 首单缺失 → D（视为未动销）
+#   - 其余档位（S/A/B/C）、以及新品销量 ≥11 件，一律按销量定档
+GRADE_VERSION = "v3"
+NEW_PRODUCT_MONTHS = 3
+
+
+def new_product_cutoff(ref: date) -> date:
+    """上架 N 个自然月内的起点（如 2026-12-07 → 2026-09-07）。"""
+    y, m = ref.year, ref.month - NEW_PRODUCT_MONTHS
+    while m <= 0:
+        y, m = y - 1, m + 12
+    day = min(ref.day, calendar.monthrange(y, m)[1])
+    return date(y, m, day)
+
+
+def listing_anchor(first_order, created_at, cutoff: date):
+    """锚定上架时间：**首单优先，缺失回退 Listing 创建日期**（2026-12-08 用户口径）。
+
+    返回 (anchor_date, is_new)。两者都缺失 → (None, False)，即无法判定为新品。
+    """
+    anchor = first_order
+    if anchor is None and created_at is not None:
+        anchor = created_at.date() if hasattr(created_at, "date") else created_at
+    return anchor, (anchor is not None and anchor >= cutoff)
+
+
+def is_new_product(first_order, cutoff: date) -> bool:
+    """兼容旧签名：首单时间在 cutoff 之后（含）→ 新品。"""
+    return first_order is not None and first_order >= cutoff
 GRADE_RANK = {"S": 6, "A": 5, "B": 4, "C": 3, "E": 2, "D": 1}
 GRADES = ["S", "A", "B", "C", "D", "E"]
 
@@ -184,13 +227,19 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
     if not snap_date:
         return {"ok": False, "error": "无任何库存快照，无法计算等级", "period": period}
 
-    # ===== 1. 行集（普通行 + 共享子行 + 父汇总行）=====
+    # ===== 1. 行集（子产品行：普通行 + 共享子行；父汇总行与排除国家不评级）=====
+    # ===== 1. 行集（全量：普通行 + 共享子行 + 父汇总行）=====
+    # 2026-12-07 二次拍板：评级恢复全量（父行=合并口径、排除国家子行也评级），
+    # 库存机器人父行/子行等级列全部可显示；"只展示子产品行 + 排除国家"仅在
+    # 等级池查询层（_grade_base_query）过滤。
     rows = db.query(
         InventorySnapshot.summary_flag,
         func.upper(func.coalesce(InventorySnapshot.msku, "")),
         InventorySnapshot.asin,
         func.coalesce(InventorySnapshot.account, ""),
         InventorySnapshot.sales_30d,
+        InventorySnapshot.listing_first_order_at,
+        InventorySnapshot.listing_created_at,
     ).filter(
         InventorySnapshot.tenant_id == tenant_id,
         InventorySnapshot.snapshot_date == snap_date,
@@ -205,7 +254,7 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
     # msku_groups: {UPPER(msku): [行下标]}（不含父行）
     msku_groups: dict = {}
     asin_msus: dict = {}  # asin -> {UPPER(msku)}（父行合并口径用）
-    for idx, (flag, msku, asin, account, s30) in enumerate(rows):
+    for idx, (flag, msku, asin, account, s30, _lfo, _crt) in enumerate(rows):
         if (flag or "") == "是":
             continue
         if msku:
@@ -255,7 +304,7 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
                 assigned[i] = _fallback_row(rows[i][4])
 
     # ===== 3. 父汇总行：合并口径 = 该 ASIN 全部 msku 的 product_sales 合计 =====
-    for idx, (flag, msku, asin, account, s30) in enumerate(rows):
+    for idx, (flag, msku, asin, account, s30, _lfo, _crt) in enumerate(rows):
         if (flag or "") != "是":
             continue
         merged = sum(sales.get(ms, 0) for ms in asin_msus.get(asin, ()))
@@ -280,10 +329,22 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
     prev_map = {(a, acc): g for a, acc, g in prev_rows}
 
     now = datetime.now()
+    cutoff = new_product_cutoff(snap_date)
     insert_rows = []
-    for idx, (flag, msku, asin, account, s30) in enumerate(rows):
+    new_count = 0
+    no_first_order_count = 0
+    for idx, (flag, msku, asin, account, s30, first_order, created_at) in enumerate(rows):
         qty, source = assigned[idx]
-        g = classify_grade(qty)
+        _anchor, _new = listing_anchor(first_order, created_at, cutoff)
+        if first_order is None:
+            no_first_order_count += 1  # 统计：首单缺失（已回退创建日期判定）
+        band = classify_grade(qty)
+        if _new and band == "E":
+            # 保护期内新品 + 销量落在 E（1~10 件）→ 升为 D；其余档位照销量走
+            g = "D"
+            new_count += 1
+        else:
+            g = band
         insert_rows.append({
             "tenant_id": tenant_id,
             "period": period,
@@ -292,6 +353,7 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
             "grade": g,
             "monthly_sales": int(qty),
             "sales_source": source,
+            "is_new_product": _new,
             "grade_rule_version": GRADE_VERSION,
             "prev_grade": prev_map.get((asin, account or "")),
             "computed_at": now,
@@ -339,6 +401,11 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
             period, len(unmapped), dict(list(unmapped.items())[:_UNMAPPED_SAMPLE_LIMIT]),
         )
 
+    # 等级库已变：筛选候选缓存必须立即失效（池行集由 SQL 实时合并，无全量缓存）
+    _FACET_CACHE.clear()
+    _DIST_CACHE.clear()
+    _CTX_CACHE.clear()
+
     return {
         "ok": True,
         "period": period,
@@ -349,6 +416,8 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
         "prev_distribution": prev_distribution,
         "shift_warning": shift_warning,
         "source_count": source_count,
+        "new_product_rows": new_count,
+        "no_first_order_rows": no_first_order_count,
         "unmapped_count": len(unmapped),
         "unmapped_sample": dict(list(unmapped.items())[:_UNMAPPED_SAMPLE_LIMIT]),
         "multi_asin_skus": multi_asin_skus[:20],
@@ -374,9 +443,11 @@ def get_current_grade_period(db: Session, tenant_id: int):
 def _grade_base_query(db: Session, tenant_id: int, user_stores, keyword: str = None,
                       account=None, country=None, holiday_filter=None,
                       grade_filter=None):
-    """等级池基础查询：可见快照行 JOIN 当前等级。
+    """等级池基础查询：可见快照行（含共享子行）JOIN 当前等级。
 
-    复用 inventory_service 的可见行漏斗（铁律：不另写过滤）。
+    复用 inventory_service 的可见行漏斗（铁律：不另写过滤），并开启
+    include_shared_children 让有父行的共享子行也进池。
+    等级池只展示子产品行：父汇总行（多国家合并口径=总销量）与排除国家不展示。
     返回 ORM Query（InventorySnapshot, ProductSalesGrade）或 None（无可见行）。
     """
     from services.inventory_service import (
@@ -394,6 +465,7 @@ def _grade_base_query(db: Session, tenant_id: int, user_stores, keyword: str = N
     visible_subq = build_visible_snapshots(
         db, tenant_id, latest, keyword=keyword, holiday_filter=holiday_filter,
         account=account, country=country, user_stores=stores,
+        include_shared_children=True,
     )
     if visible_subq is None:
         return None, None, latest
@@ -419,6 +491,12 @@ def _grade_base_query(db: Session, tenant_id: int, user_stores, keyword: str = N
         InventorySnapshot.snapshot_date == latest,
         InventorySnapshot.id.in_(visible_subq),
         InventorySnapshot.deleted_at.is_(None),
+        # 只展示子产品行：父汇总行（多国家合并口径=总销量）不展示（NULL 安全写法）
+        or_(InventorySnapshot.summary_flag.is_(None),
+            InventorySnapshot.summary_flag != "是"),
+        # 排除国家（巴西/墨西哥/欧洲小国）不展示
+        or_(InventorySnapshot.country.is_(None),
+            InventorySnapshot.country.notin_(sorted(GRADE_EXCLUDED_COUNTRIES))),
     )
     keep_cond = build_keep_cond(db, tenant_id, holiday_filter)
     if keep_cond is not None:
@@ -428,130 +506,529 @@ def _grade_base_query(db: Session, tenant_id: int, user_stores, keyword: str = N
     return q, cur_period, latest
 
 
-_GRADE_RANK_EXPR = case(
-    {g: r for g, r in GRADE_RANK.items()}, value=ProductSalesGrade.grade, else_=0
-)
+# ===== 欧洲四国共享库存组：德/法/意/西 合计定级（2026-12-07 用户拍板）=====
+# 四国共享同一库存、销量无法按国拆分 → 池里合并为 1 行，等级按「四国合计销量」定档。
+# 仅作用于等级池展示；库存机器人仍显示各国行级等级（落库口径不变）。
+EU_GROUP_COUNTRIES = ("德国", "法国", "意大利", "西班牙")
+SOURCE_EU_GROUP = "eu_group"
+
+# 筛选候选缓存（国家 / 店铺）：只随可见范围与快照日变化
+_FACET_CACHE: dict = {}
+_FACET_TTL = 300.0
+_FACET_CACHE_MAX = 64
+
+
+def _cache_engine_key(db: Session):
+    try:
+        return db.get_bind()
+    except Exception:  # pragma: no cover - 极端情况退化为不缓存
+        return None
+
+
+_CTX_CACHE: dict = {}
+_CTX_TTL = 60.0
+
+
+def _pool_context(db: Session, tenant_id: int):
+    """(最新快照日, 当前等级期)，60s 进程缓存 —— MAX() 在远程库要 ~1s，且每请求都要用。"""
+    key = (_cache_engine_key(db), tenant_id)
+    hit = _CTX_CACHE.get(key)
+    if hit and _time.monotonic() - hit[0] < _CTX_TTL:
+        return hit[1]
+    latest = db.query(func.max(InventorySnapshot.snapshot_date)).filter(
+        InventorySnapshot.tenant_id == tenant_id).scalar()
+    period = db.query(func.max(ProductSalesGrade.period)).filter(
+        ProductSalesGrade.tenant_id == tenant_id,
+        ProductSalesGrade.deleted_at.is_(None),
+    ).scalar()
+    val = (latest, period)
+    if len(_CTX_CACHE) >= 64:
+        _CTX_CACHE.clear()
+    _CTX_CACHE[key] = (_time.monotonic(), val)
+    return val
+
+
+def _eu_cond():
+    """欧洲四国共享库存行（要合并的那些）。"""
+    return and_(
+        InventorySnapshot.country.in_(EU_GROUP_COUNTRIES),
+        InventorySnapshot.summary_flag == "共享库存",
+    )
+
+
+def _not_eu_cond():
+    """非合并行（NULL 安全：country/flag 为空的行走这支）。"""
+    return or_(
+        InventorySnapshot.country.is_(None),
+        InventorySnapshot.country.notin_(EU_GROUP_COUNTRIES),
+        InventorySnapshot.summary_flag.is_(None),
+        InventorySnapshot.summary_flag != "共享库存",
+    )
+
+
+def _like_escape(v: str) -> str:
+    return (v or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _pool_union(db: Session, tenant_id: int, stores, latest, cur_period, holiday_filter):
+    """池行集（合并后）：普通行 UNION ALL 欧洲四国共享组。
+
+    合并与分页都在 SQL 侧完成 —— 远程库带宽是瓶颈（拉 2.8 万行进 Python
+    再合并实测 15~22s），这里只回当前页。
+    可见性铁律不变：仍走 inventory_service.build_visible_snapshots。
+    """
+    from services.inventory_service import build_visible_snapshots, build_keep_cond
+    from models.restock import ReplenishmentDecision
+
+    visible_subq = build_visible_snapshots(
+        db, tenant_id, latest, user_stores=stores, include_shared_children=True,
+    )
+    if visible_subq is None:
+        return None
+
+    keep_cond = build_keep_cond(db, tenant_id, holiday_filter)
+    if keep_cond is None:
+        is_keep = literal(1)
+        decision_join = None
+    else:
+        is_keep = case((keep_cond, 1), else_=0)
+        decision_join = (ReplenishmentDecision, and_(
+            ReplenishmentDecision.snapshot_id == InventorySnapshot.id,
+            ReplenishmentDecision.snapshot_date == latest,
+            ReplenishmentDecision.tenant_id == tenant_id,
+        ))
+
+    base = (
+        InventorySnapshot.tenant_id == tenant_id,
+        InventorySnapshot.snapshot_date == latest,
+        InventorySnapshot.deleted_at.is_(None),
+        InventorySnapshot.id.in_(visible_subq),
+        or_(InventorySnapshot.summary_flag.is_(None), InventorySnapshot.summary_flag != "是"),
+        or_(InventorySnapshot.country.is_(None),
+            InventorySnapshot.country.notin_(sorted(GRADE_EXCLUDED_COUNTRIES))),
+    )
+
+    new_cutoff = new_product_cutoff(latest)
+    # 锚定上架时间：首单优先，缺失回退 Listing 创建日期（2026-12-08 口径）
+    anchor_plain = func.coalesce(
+        InventorySnapshot.listing_first_order_at,
+        func.date(InventorySnapshot.listing_created_at),
+    )
+
+    grade_join = (ProductSalesGrade, and_(
+        ProductSalesGrade.tenant_id == tenant_id,
+        ProductSalesGrade.period == cur_period,
+        ProductSalesGrade.deleted_at.is_(None),
+        ProductSalesGrade.asin == InventorySnapshot.asin,
+        ProductSalesGrade.account == InventorySnapshot.account,
+    ))
+
+    # ① 普通行（非欧洲共享组）：一行到底
+    plain = select(
+        InventorySnapshot.asin.label("asin"),
+        InventorySnapshot.sku.label("sku"),
+        InventorySnapshot.msku.label("msku"),
+        InventorySnapshot.product_name.label("product_name"),
+        InventorySnapshot.account.label("account"),
+        InventorySnapshot.country.label("country"),
+        InventorySnapshot.summary_flag.label("summary_flag"),
+        # 保护期内新品 且 销量 1~10 → D（v3；其余档位照销量，防查询期与计算期漂移）
+        case((and_(ProductSalesGrade.grade.isnot(None),
+                   anchor_plain >= new_cutoff,
+                   ProductSalesGrade.monthly_sales >= 1,
+                   ProductSalesGrade.monthly_sales <= 10), literal("D")),
+             else_=ProductSalesGrade.grade).label("grade"),
+        ProductSalesGrade.monthly_sales.label("monthly_sales"),
+        ProductSalesGrade.sales_source.label("sales_source"),
+        ProductSalesGrade.prev_grade.label("prev_grade"),
+        ProductSalesGrade.computed_at.label("computed_at"),
+        anchor_plain.label("listing_first_order_at"),
+        case((anchor_plain >= new_cutoff, 1), else_=0).label("is_new"),
+        literal(0).label("is_group"),
+        is_keep.label("is_keep"),
+        literal(1).label("group_n"),
+    ).select_from(InventorySnapshot).outerjoin(*grade_join)
+    if decision_join is not None:
+        plain = plain.outerjoin(*decision_join)
+    plain = plain.where(*base, _not_eu_cond())
+
+    # ② 欧洲共享组：按 (asin, msku) 聚合，等级由四国合计销量重新定档
+    total_sales = func.coalesce(
+        func.sum(func.coalesce(ProductSalesGrade.monthly_sales, 0)), 0)
+    has_grade = func.count(ProductSalesGrade.grade) > 0
+    group_n = func.count()
+    tier = case(
+        (total_sales >= 301, "S"), (total_sales >= 101, "A"),
+        (total_sales >= 31, "B"), (total_sales >= 11, "C"),
+        (total_sales >= 1, "E"), else_="D",
+    )
+    merged = select(
+        InventorySnapshot.asin.label("asin"),
+        func.max(InventorySnapshot.sku).label("sku"),
+        func.max(InventorySnapshot.msku).label("msku"),
+        func.max(InventorySnapshot.product_name).label("product_name"),
+        func.replace(func.group_concat(InventorySnapshot.account), ",", "、").label("account"),
+        func.replace(func.group_concat(InventorySnapshot.country), ",", "、").label("country"),
+        literal("共享库存").label("summary_flag"),
+        # 四国最早首单在 3 个月内 且 合计销量 1~10 → D；否则按合计销量定档（v3）
+        case((and_(has_grade, func.min(anchor_plain) >= new_cutoff,
+                   total_sales >= 1, total_sales <= 10), literal("D")),
+             (has_grade, tier),
+             else_=literal(None)).label("grade"),
+        case((has_grade, total_sales), else_=literal(None)).label("monthly_sales"),
+        case((has_grade, literal(SOURCE_EU_GROUP)), else_=literal(None)).label("sales_source"),
+        # 多国合计没有可比的上期口径 → 置空（前端显示「—」）；单国组保留
+        case((group_n >= 2, literal(None)),
+             else_=func.max(ProductSalesGrade.prev_grade)).label("prev_grade"),
+        func.max(ProductSalesGrade.computed_at).label("computed_at"),
+        func.min(anchor_plain).label("listing_first_order_at"),
+        case((func.min(anchor_plain) >= new_cutoff, 1), else_=0).label("is_new"),
+        literal(1).label("is_group"),
+        func.max(is_keep).label("is_keep"),
+        group_n.label("group_n"),
+    ).select_from(InventorySnapshot).outerjoin(*grade_join)
+    if decision_join is not None:
+        merged = merged.outerjoin(*decision_join)
+    merged = merged.where(*base, _eu_cond()).group_by(
+        InventorySnapshot.asin, func.coalesce(InventorySnapshot.msku, ""))
+
+    return union_all(plain, merged).subquery("pool")
+
+
+def _store_bound_conds(col, store: str):
+    """合并行店铺列的「顿号边界」精确匹配（防 F-DE 命中 F-DE2 之类越权）。"""
+    v = _like_escape(store)
+    return or_(
+        col == store,
+        col.like(f"{v}、%", escape="\\"),
+        col.like(f"%、{v}、%", escape="\\"),
+        col.like(f"%、{v}", escape="\\"),
+    )
+
+
+def _pool_filter_conds(t, keyword, grades, account, country):
+    """合并行集上的筛选条件（t = 物化表 或 union 子查询，二者列名一致）。
+
+    country/account 可能是「德国、法国…」「店A、店B」拼接串 → 包含即命中，
+    所以选中任一成员国/任一店铺都能筛出该合并行。
+    """
+    conds = []
+    if grades:
+        conds.append(t.c.grade.in_(list(grades)))
+    if country:
+        conds.append(or_(*[
+            t.c.country.like(f"%{_like_escape(v)}%", escape="\\") for v in country]))
+    if account:
+        conds.append(or_(*[
+            t.c.account.like(f"%{_like_escape(v)}%", escape="\\") for v in account]))
+    if keyword:
+        kw = f"%{_like_escape(keyword.strip())}%"
+        conds.append(or_(
+            t.c.asin.like(kw, escape="\\"),
+            t.c.product_name.like(kw, escape="\\"),
+            t.c.sku.like(kw, escape="\\"),
+            t.c.msku.like(kw, escape="\\"),
+        ))
+    return conds
+
+
+_DIST_CACHE: dict = {}
+_DIST_TTL = 600.0
+
+
+def _pool_distribution(db: Session, t, conds, cache_key=None):
+    """一次 group by (grade, is_new) 得出六档计数、各档新品数与 total。
+
+    含 grade 为空的组（保证 total 准确）；新品数用于前端把 D 的「新品/普通」分开着色。
+    """
+    if cache_key is not None:
+        hit = _DIST_CACHE.get(cache_key)
+        if hit and _time.monotonic() - hit[0] < _DIST_TTL:
+            return hit[1], hit[2], hit[3]
+    distribution = {g: 0 for g in GRADES}
+    new_by_grade = {g: 0 for g in GRADES}
+    total = 0
+    for g, nw, c in db.execute(
+        select(t.c.grade, t.c.is_new, func.count()).where(*conds)
+        .group_by(t.c.grade, t.c.is_new)
+    ).all():
+        total += c
+        if g in distribution:
+            distribution[g] += c
+            if nw:
+                new_by_grade[g] += c
+    if cache_key is not None:
+        if len(_DIST_CACHE) >= 64:
+            _DIST_CACHE.clear()
+        _DIST_CACHE[cache_key] = (_time.monotonic(), distribution, new_by_grade, total)
+    return distribution, new_by_grade, total
+
+
+def _dist_key(db: Session, tenant_id, stores, latest, cur_period, holiday_filter,
+              keyword, grades, account, country):
+    return (_cache_engine_key(db), tenant_id,
+            tuple(sorted(stores)) if stores else None, str(latest), str(cur_period),
+            str(holiday_filter), (keyword or "").strip().lower(),
+            tuple(sorted(grades or ())), tuple(sorted(account or ())),
+            tuple(sorted(country or ())))
+
+
+def _pool_item(row) -> dict:
+    order = {c: i for i, c in enumerate(EU_GROUP_COUNTRIES)}
+    # 合并行是「德国、法国…」顿号串（物化表/子查询里都用顿号拼）
+    countries = sorted({c.strip() for c in (row.country or "").split("、") if c.strip()},
+                       key=lambda c: order.get(c, 99))
+    accounts = sorted({a.strip() for a in (row.account or "").split("、") if a.strip()})
+    at = row.computed_at
+    return {
+        "snapshot_id": None,
+        "asin": row.asin,
+        "sku": row.sku,
+        "msku": row.msku,
+        "product_name": row.product_name,
+        "account": "、".join(accounts),
+        "country": "、".join(countries),
+        "summary_flag": row.summary_flag,
+        "grade": row.grade,
+        "monthly_sales": row.monthly_sales,
+        "sales_source": row.sales_source,
+        "prev_grade": row.prev_grade,
+        "computed_at": at.strftime("%Y-%m-%d %H:%M") if at else None,
+        "listing_first_order_at": row.listing_first_order_at.isoformat()
+        if getattr(row, "listing_first_order_at", None) else None,
+        "is_new": bool(getattr(row, "is_new", 0)),
+        "group_countries": countries,
+        "group_accounts": accounts,
+        "is_group": bool(row.is_group),
+    }
+
+
+def _pool_facets(db: Session, tenant_id: int, stores, latest):
+    """筛选候选（国家 / 店铺）：取池口径快照行（可见 + 非父行 + 非排除国家）的去重值。"""
+    from services.inventory_service import build_visible_snapshots
+
+    key = (_cache_engine_key(db), tenant_id,
+           tuple(sorted(stores)) if stores else None, str(latest))
+    now = _time.monotonic()
+    hit = _FACET_CACHE.get(key)
+    if hit and now - hit[0] < _FACET_TTL:
+        return hit[1]
+
+    out = {"countries": [], "accounts": []}
+    visible_subq = build_visible_snapshots(
+        db, tenant_id, latest, user_stores=stores, include_shared_children=True,
+    )
+    if visible_subq is not None:
+        pairs = db.execute(select(
+            InventorySnapshot.country, InventorySnapshot.account,
+        ).where(
+            InventorySnapshot.tenant_id == tenant_id,
+            InventorySnapshot.snapshot_date == latest,
+            InventorySnapshot.deleted_at.is_(None),
+            InventorySnapshot.id.in_(visible_subq),
+            or_(InventorySnapshot.summary_flag.is_(None), InventorySnapshot.summary_flag != "是"),
+            or_(InventorySnapshot.country.is_(None),
+                InventorySnapshot.country.notin_(sorted(GRADE_EXCLUDED_COUNTRIES))),
+        ).distinct()).all()
+        out = {
+            "countries": sorted({c for c, _a in pairs if c}),
+            "accounts": sorted({a for _c, a in pairs if a}),
+        }
+
+    if len(_FACET_CACHE) >= _FACET_CACHE_MAX:
+        _FACET_CACHE.clear()
+    _FACET_CACHE[key] = (now, out)
+    return out
+
+
+# ===== 物化池表（合并结果落地，分页/筛选变普通表查询；见 models/grade_pool_row.py）=====
+_POOL_REFRESH_LOCK = threading.Lock()
+
+
+def _pool_cache_stale(db: Session, tenant_id: int, latest, cur_period) -> bool:
+    cnt, max_at = db.query(
+        func.count(GradePoolRow.id), func.max(GradePoolRow.computed_at),
+    ).filter(
+        GradePoolRow.tenant_id == tenant_id,
+        GradePoolRow.snapshot_date == latest,
+        GradePoolRow.period == cur_period,
+        GradePoolRow.deleted_at.is_(None),
+    ).first() or (0, None)
+    if not cnt:
+        return True
+    grade_at = db.query(func.max(ProductSalesGrade.computed_at)).filter(
+        ProductSalesGrade.tenant_id == tenant_id,
+        ProductSalesGrade.period == cur_period,
+        ProductSalesGrade.deleted_at.is_(None),
+    ).scalar()
+    return max_at != grade_at
+
+
+def _ensure_pool_cache(db: Session, tenant_id: int, latest, cur_period) -> bool:
+    """确保物化池表是当前版本；返回 True 表示可用。
+
+    重建 = DELETE 该租户 + INSERT ... SELECT（服务端一次聚合，不拉数据到应用）。
+    """
+    if not _pool_cache_stale(db, tenant_id, latest, cur_period):
+        return True
+    with _POOL_REFRESH_LOCK:
+        if not _pool_cache_stale(db, tenant_id, latest, cur_period):
+            return True
+        p = _pool_union(db, tenant_id, None, latest, cur_period, "all")
+        if p is None:
+            return False
+        db.query(GradePoolRow).filter(
+            GradePoolRow.tenant_id == tenant_id).delete(synchronize_session=False)
+        cols = ["tenant_id", "snapshot_date", "period", "asin", "sku", "msku",
+                "product_name", "account", "country", "summary_flag", "grade",
+                "monthly_sales", "sales_source", "prev_grade", "computed_at",
+                "listing_first_order_at", "is_new", "is_group", "group_n"]
+        src = select(
+            literal(tenant_id), literal(latest), literal(cur_period),
+            p.c.asin, p.c.sku, p.c.msku, p.c.product_name, p.c.account, p.c.country,
+            p.c.summary_flag, p.c.grade, p.c.monthly_sales, p.c.sales_source,
+            p.c.prev_grade, p.c.computed_at, p.c.listing_first_order_at,
+            p.c.is_new, p.c.is_group, p.c.group_n,
+        )
+        db.execute(insert(GradePoolRow).from_select(cols, src))
+        db.commit()
+        logger.info("等级池物化表已重建 tenant=%s latest=%s period=%s",
+                    tenant_id, latest, cur_period)
+    return True
+
+
+def _pool_source(db: Session, tenant_id: int, stores, latest, cur_period, holiday_filter):
+    """返回 (列容器 t, 基础条件 conds, 是否可用)。
+
+    holiday_filter='all'（页面固定值）走物化表（快）；
+    其它 KEEP 语义没有落表 → 退回实时 UNION（慢但口径正确）。
+    """
+    if holiday_filter == "all" and _ensure_pool_cache(db, tenant_id, latest, cur_period):
+        conds = [
+            GradePoolRow.tenant_id == tenant_id,
+            GradePoolRow.snapshot_date == latest,
+            GradePoolRow.period == cur_period,
+            GradePoolRow.deleted_at.is_(None),
+        ]
+        if stores:
+            conds.append(or_(*[_store_bound_conds(GradePoolRow.account, s) for s in stores]))
+        return GradePoolRow.__table__, conds
+
+    p = _pool_union(db, tenant_id, stores, latest, cur_period, holiday_filter)
+    if p is None:
+        return None, None
+    return p, [p.c.is_keep > 0]
 
 
 def list_grade_pool(db: Session, tenant_id: int, user_id: int = None, user_role: str = None,
                     keyword: str = None, grades=None, account=None, country=None,
                     holiday_filter=None, sort_field: str = None, sort_order: str = None,
                     page: int = 1, page_size: int = 20) -> dict:
-    """等级池列表（含六档计数）。权限隔离由可见行漏斗内完成（user_stores）。"""
+    """等级池列表（含六档计数）。
+
+    德/法/意/西 共享库存组在池内合并为 1 行，等级 = 四国合计销量定档。
+    权限隔离：物化表在查询期按「顿号边界」匹配可见店铺；实时路径由漏斗内完成。
+    """
     from services.inventory_service import visible_store_names
 
+    empty = {"items": [], "total": 0, "page": page, "page_size": page_size,
+             "period": None, "distribution": {g: 0 for g in GRADES},
+            "distribution_new": {g: 0 for g in GRADES}, "new_total": 0,
+             "countries": [], "accounts": []}
     stores = visible_store_names(db, tenant_id, user_id, user_role)
     if stores == []:
-        return {"items": [], "total": 0, "page": page, "page_size": page_size,
-                "period": None, "distribution": {}}
+        return empty
 
-    q, cur_period, latest = _grade_base_query(
-        db, tenant_id, stores, keyword=keyword, account=account, country=country,
-        holiday_filter=holiday_filter, grade_filter=grades,
-    )
-    if q == "NO_GRADES" or q is None:
-        return {"items": [], "total": 0, "page": page, "page_size": page_size,
-                "period": cur_period, "distribution": {}}
+    latest, cur_period = _pool_context(db, tenant_id)
+    if not latest or not cur_period:
+        return {**empty, "period": cur_period}
 
-    # 分布统计（同过滤口径，单独轻量聚合）
-    dist_rows = q.with_entities(ProductSalesGrade.grade, func.count()).group_by(
-        ProductSalesGrade.grade).all()
-    distribution = {g: 0 for g in GRADES}
-    for g, c in dist_rows:
-        if g in distribution:
-            distribution[g] += c
+    t, base = _pool_source(db, tenant_id, stores, latest, cur_period, holiday_filter)
+    if t is None:
+        return {**empty, "period": cur_period}
 
-    total = q.count()
+    conds = base + _pool_filter_conds(t, keyword, grades, account, country)
+    distribution, new_by_grade, total = _pool_distribution(
+        db, t, conds,
+        cache_key=_dist_key(db, tenant_id, stores, latest, cur_period, holiday_filter,
+                            keyword, grades, account, country))
 
     desc = (sort_order != "asc")
-    if sort_field == "grade":
-        order_col = _GRADE_RANK_EXPR.desc() if desc else _GRADE_RANK_EXPR.asc()
-        q = q.order_by(order_col, InventorySnapshot.asin, InventorySnapshot.account)
-    elif sort_field == "monthly_sales":
-        order_col = func.coalesce(ProductSalesGrade.monthly_sales, 0)
-        q = q.order_by(order_col.desc() if desc else order_col.asc(),
-                       InventorySnapshot.asin, InventorySnapshot.account)
-    elif sort_field:
-        col = getattr(InventorySnapshot, sort_field, None)
-        if col is not None:
-            q = q.order_by(col.desc() if desc else col.asc(), InventorySnapshot.account)
-        else:
-            q = q.order_by(_GRADE_RANK_EXPR.desc(), InventorySnapshot.asin)
+    rank_expr = case({g: r for g, r in GRADE_RANK.items()}, value=t.c.grade, else_=0)
+    if sort_field == "monthly_sales":
+        order = [func.coalesce(t.c.monthly_sales, 0).desc() if desc
+                 else func.coalesce(t.c.monthly_sales, 0).asc(), t.c.asin, t.c.account]
+    elif sort_field and sort_field != "grade" and sort_field in t.c:
+        col = t.c[sort_field]
+        order = [col.desc() if desc else col.asc(), t.c.account]
     else:
-        q = q.order_by(_GRADE_RANK_EXPR.desc(), InventorySnapshot.asin, InventorySnapshot.account)
+        # 同档内新品（上架≤3个月，强制 D）置顶：D 段里新品优先于普通 D
+        order = [rank_expr.desc() if desc else rank_expr.asc(),
+                 t.c.is_new.desc(), t.c.asin, t.c.account]
 
-    results = q.offset((page - 1) * page_size).limit(page_size).all()
-    items = []
-    for snap, grade_row in results:
-        items.append({
-            "snapshot_id": snap.id,
-            "asin": snap.asin,
-            "sku": snap.sku,
-            "msku": snap.msku,
-            "product_name": snap.product_name,
-            "account": snap.account,
-            "country": snap.country,
-            "summary_flag": snap.summary_flag,
-            "grade": grade_row.grade if grade_row else None,
-            "monthly_sales": grade_row.monthly_sales if grade_row else None,
-            "sales_source": grade_row.sales_source if grade_row else None,
-            "prev_grade": grade_row.prev_grade if grade_row else None,
-            "computed_at": grade_row.computed_at.strftime("%Y-%m-%d %H:%M")
-            if grade_row and grade_row.computed_at else None,
-        })
-    return {"items": items, "total": total, "page": page, "page_size": page_size,
-            "period": cur_period, "distribution": distribution}
+    rows = db.execute(
+        select(t).where(*conds).order_by(*order)
+        .limit(page_size).offset((page - 1) * page_size)
+    ).all()
+    facets = _pool_facets(db, tenant_id, stores, latest)
+    return {"items": [_pool_item(r) for r in rows], "total": total,
+            "page": page, "page_size": page_size, "period": cur_period,
+            "distribution": distribution,
+            "distribution_new": new_by_grade,
+            "new_total": sum(new_by_grade.values()),
+            "countries": facets["countries"], "accounts": facets["accounts"]}
 
 
 def grade_pool_summary(db: Session, tenant_id: int, user_id: int = None,
                        user_role: str = None, keyword: str = None, grades=None,
                        account=None, country=None, holiday_filter=None) -> dict:
-    """等级池六档统计 + 数据完整性提示。"""
+    """等级池六档统计 + 数据完整性提示（与列表同一份行集，口径不会漂）。"""
     from services.inventory_service import visible_store_names
 
+    base = {"period": None, "distribution": {g: 0 for g in GRADES},
+            "distribution_new": {g: 0 for g in GRADES}, "new_total": 0,
+            "total": 0, "fallback_ratio": 0, "integrity_warning": None}
     stores = visible_store_names(db, tenant_id, user_id, user_role)
     if stores == []:
-        return {"period": None, "distribution": {g: 0 for g in GRADES},
-                "total": 0, "fallback_ratio": 0, "integrity_warning": None}
-
-    q, cur_period, latest = _grade_base_query(
-        db, tenant_id, stores, keyword=keyword, account=account, country=country,
-        holiday_filter=holiday_filter, grade_filter=grades,
-    )
-    base = {"period": cur_period, "distribution": {g: 0 for g in GRADES},
-            "total": 0, "fallback_ratio": 0, "integrity_warning": None}
-    if q == "NO_GRADES" or q is None:
         return base
 
-    dist_rows = q.with_entities(ProductSalesGrade.grade, func.count()).group_by(
-        ProductSalesGrade.grade).all()
-    distribution = {g: 0 for g in GRADES}
-    for g, c in dist_rows:
-        if g in distribution:
-            distribution[g] += c
-    total = sum(distribution.values())
+    latest, cur_period = _pool_context(db, tenant_id)
+    if not latest or not cur_period:
+        return {**base, "period": cur_period}
 
-    fb_rows = q.with_entities(func.count()).filter(
-        ProductSalesGrade.sales_source == SOURCE_FALLBACK).scalar() or 0
+    t, base_conds = _pool_source(db, tenant_id, stores, latest, cur_period, holiday_filter)
+    if t is None:
+        return {**base, "period": cur_period}
+
+    conds = base_conds + _pool_filter_conds(t, keyword, grades, account, country)
+    distribution, new_by_grade, total = _pool_distribution(
+        db, t, conds,
+        cache_key=_dist_key(db, tenant_id, stores, latest, cur_period, holiday_filter,
+                            keyword, grades, account, country))
+    fb_rows = db.execute(
+        select(func.count()).where(*conds, t.c.sales_source == SOURCE_FALLBACK)
+    ).scalar() or 0
     fallback_ratio = round(fb_rows / total, 4) if total else 0
 
     # 数据完整性：product_sales 当期天数覆盖率（全租户口径）
     integrity_warning = None
-    if cur_period:
-        start, end = _period_bounds(cur_period)
-        days = db.query(func.count(func.distinct(ProductSales.date))).filter(
-            ProductSales.tenant_id == tenant_id,
-            ProductSales.date >= start,
-            ProductSales.date <= end,
-        ).scalar() or 0
-        period_days = (end - start).days + 1
-        if days and days / period_days < 0.9:
-            integrity_warning = (
-                f"上月销量数据仅覆盖 {days}/{period_days} 天，本期等级仅供参考"
-            )
+    start, end = _period_bounds(cur_period)
+    days = db.query(func.count(func.distinct(ProductSales.date))).filter(
+        ProductSales.tenant_id == tenant_id,
+        ProductSales.date >= start,
+        ProductSales.date <= end,
+    ).scalar() or 0
+    period_days = (end - start).days + 1
+    if days and days / period_days < 0.9:
+        integrity_warning = (
+            f"上月销量数据仅覆盖 {days}/{period_days} 天，本期等级仅供参考"
+        )
 
-    return {"period": cur_period, "distribution": distribution, "total": total,
+    return {"period": cur_period, "distribution": distribution,
+            "distribution_new": new_by_grade, "new_total": sum(new_by_grade.values()),
+            "total": total,
             "fallback_ratio": fallback_ratio, "integrity_warning": integrity_warning}
+
 
 
 def attach_grades(db: Session, tenant_id: int, items: list) -> None:
@@ -574,17 +1051,18 @@ def attach_grades(db: Session, tenant_id: int, items: list) -> None:
     rows = db.query(
         ProductSalesGrade.asin, ProductSalesGrade.account, ProductSalesGrade.grade,
         ProductSalesGrade.monthly_sales, ProductSalesGrade.sales_source,
+        ProductSalesGrade.is_new_product,
     ).filter(
         ProductSalesGrade.tenant_id == tenant_id,
         ProductSalesGrade.period == cur_period,
         ProductSalesGrade.deleted_at.is_(None),
         ProductSalesGrade.asin.in_(asins),
     ).all()
-    gmap = {(a, acc or ""): (g, ms, src) for a, acc, g, ms, src in rows}
+    gmap = {(a, acc or ""): (g, ms, src, bool(nw)) for a, acc, g, ms, src, nw in rows}
     for it in items:
         hit = gmap.get((it.get("asin"), (it.get("account") or "")))
         if hit:
-            it["grade"], it["monthly_sales"], it["sales_source"] = hit
+            it["grade"], it["monthly_sales"], it["sales_source"], it["is_new"] = hit
 
 
 def notify_grade_failure(tenant_id: int, period: str, error: str) -> None:

@@ -166,6 +166,7 @@ def init_db():
         from models.ai_video_task import AIVideoTask
         from models.ai_image_task import AIImageTask
         from models.ai_image_layout import AIImageLayout
+        from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
         from models.admin_robot_item import AdminRobotItem
         from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
@@ -247,6 +248,24 @@ def init_db():
                 ("inventory_snapshots", "overseas_max_age",
                  "ALTER TABLE inventory_snapshots ADD COLUMN overseas_max_age FLOAT NULL "
                  "COMMENT '海外仓最大库龄（天）'"),
+                # 生图任务提示词变体（A+ 板块化构造器，真实素材合成入口专用）
+                ("ai_image_tasks", "prompt_variant",
+                 "ALTER TABLE ai_image_tasks ADD COLUMN prompt_variant VARCHAR(30) NULL "
+                 "COMMENT '提示词变体：aplus_structured=板块化构造器'"),
+                # gpt_direct 变体引用的 A+ 设计方案
+                ("ai_image_tasks", "concept_id",
+                 "ALTER TABLE ai_image_tasks ADD COLUMN concept_id VARCHAR(32) NULL "
+                 "COMMENT '引用的 A+ 设计方案 concept_id'"),
+                # A+ 设计方案后台任务化（切页恢复）
+                ("aplus_designs", "design_request_id",
+                 "ALTER TABLE aplus_designs ADD COLUMN design_request_id VARCHAR(32) NULL "
+                 "COMMENT '设计请求ID（后台任务轮询与切页恢复用）'"),
+                ("aplus_designs", "error_message",
+                 "ALTER TABLE aplus_designs ADD COLUMN error_message VARCHAR(500) NULL "
+                 "COMMENT '设计失败原因'"),
+                ("aplus_designs", "meta_json",
+                 "ALTER TABLE aplus_designs ADD COLUMN meta_json TEXT NULL "
+                 "COMMENT '设计元信息 JSON'"),
                 # 发货单表补齐 shipments 路由使用的确认流程/转出库关联列（存量库缺列导致 1054）
                 ("shipment_orders", "confirmed_by",
                  "ALTER TABLE shipment_orders ADD COLUMN confirmed_by INT NULL COMMENT '确认人'"),
@@ -400,16 +419,18 @@ def init_db():
                     pass
             conn.commit()
 
-        # 权限种子自查：AI 生图接口全部依赖 ai_image:use（由 migrations/add_ai_image_permission.py 写入）。
-        # 这里只做只读检查 + 告警，不自动授权，避免动到既有权限矩阵。
+        # 权限种子自查：原「AI生图」权限（ai_image:use）已于 2026-12-09 退役，
+        # 页面由「图片工作台」替代（image_workbench:use / image_workbench:delete）。
+        # 这里不再检查 ai_image:use——它已被 soft delete，缺失是预期状态。
+        # 只读检查工作台权限，不自动授权，避免动到既有权限矩阵。
         try:
             with engine.connect() as conn:
-                _has_perm = conn.execute(text(
-                    "SELECT COUNT(*) FROM permissions WHERE code = 'ai_image:use' AND deleted_at IS NULL"
+                _has_wb_perm = conn.execute(text(
+                    "SELECT COUNT(*) FROM permissions WHERE code = 'image_workbench:use' AND deleted_at IS NULL"
                 )).scalar()
-            if not _has_perm:
-                print("⚠ 未找到权限 ai_image:use，AI 生图页面会返回 403；"
-                      "请在目标库执行 backend/migrations/add_ai_image_permission.py")
+            if not _has_wb_perm:
+                print("⚠ 未找到权限 image_workbench:use，图片工作台会返回 403；"
+                      "请在目标库执行 backend/migrations/add_image_workbench_permission.py")
         except Exception as _perm_err:
             print(f"权限种子自查跳过（权限表可能尚未创建）: {_perm_err}")
         

@@ -9,6 +9,7 @@ import {
   Modal,
   Pagination,
   Select,
+  Skeleton,
   Space,
   Table,
   Tag,
@@ -17,7 +18,7 @@ import {
   message,
 } from "antd";
 import { ReloadOutlined, SearchOutlined } from "@ant-design/icons";
-import { inventoryApi, gradeApi, GradePoolItem, GradePoolResult } from "../api";
+import { gradeApi, GradePoolItem, GradePoolResult } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import GradeBadge, {
   GRADE_LABEL,
@@ -27,10 +28,24 @@ import GradeBadge, {
 
 const { Text } = Typography;
 
+/** 分页条数：常见档位 + 本地记忆（同一浏览器下次进入沿用上次选择） */
+const PAGE_SIZE_KEY = "grade_pool_page_size";
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
+const DEFAULT_PAGE_SIZE = 20;
+
 const SOURCE_LABEL: Record<string, string> = {
   product_sales: "自然月精确",
   fallback_30d: "按30天销量折算",
   no_data: "无销量记录",
+  eu_group: "欧洲四国合计",
+};
+
+/** 欧洲四国简称（合并行紧凑展示，全称放 tooltip） */
+const EU_SHORT: Record<string, string> = {
+  德国: "德",
+  法国: "法",
+  意大利: "意",
+  西班牙: "西",
 };
 
 /** 各档运营语义短名 */
@@ -51,11 +66,123 @@ const GRADE_RANGE: Record<string, string> = {
   D: "0 / 无销量",
 };
 
-/** 上期变动：↑n 绿 / ↓n 红 / - 灰 / 新 蓝 */
+/**
+ * 首次进入的加载视觉：与页面真实结构逐块同构（分布带 / 六档统计卡 / 筛选栏 / 明细表），
+ * 数据回来时是「就地填充」而不是「白屏 → 整块弹出」，避免高度跳动。
+ * 第二次以后的筛选、翻页、刷新走表格自带 loading，不重复整页骨架。
+ */
+const PoolSkeleton: React.FC = () => {
+  const COLS = [64, 120, 108, 84, 110, 240, 200, 88, 120];
+  return (
+    <div aria-busy="true" aria-live="polite">
+      {/* 分布带 */}
+      <div style={{ margin: "20px 0 14px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+          <Skeleton.Input active size="small" style={{ width: 80, height: 14 }} />
+          <Skeleton.Input active size="small" style={{ width: 68, height: 14 }} />
+        </div>
+        <Skeleton.Input active size="small" style={{ width: "100%", height: 10 }} />
+      </div>
+
+      {/* 六档统计卡 */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10 }}>
+        {GRADE_ORDER.map((g) => (
+          <div
+            key={g}
+            style={{
+              padding: "12px 14px 10px",
+              borderRadius: 10,
+              border: "1.5px solid #f0f0f0",
+              background: "#fafafa",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Skeleton.Avatar active size={22} shape="square" />
+              <Skeleton.Input active size="small" style={{ width: 48, height: 12 }} />
+              <Skeleton.Input
+                active
+                size="small"
+                style={{ width: 46, height: 10, marginLeft: "auto" }}
+              />
+            </div>
+            <div style={{ marginTop: 10, display: "flex", alignItems: "baseline", gap: 6 }}>
+              <Skeleton.Input active size="small" style={{ width: 58, height: 22 }} />
+              <Skeleton.Input active size="small" style={{ width: 34, height: 12 }} />
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <Divider style={{ margin: "16px 0 12px" }} />
+
+      {/* 筛选栏 */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+        <Skeleton.Input active size="small" style={{ width: 220, height: 32 }} />
+        <Skeleton.Input active size="small" style={{ width: 190, height: 32 }} />
+        <Skeleton.Input active size="small" style={{ width: 190, height: 32 }} />
+        <Skeleton.Input active size="small" style={{ width: 150, height: 32 }} />
+      </div>
+
+      {/* 明细表 */}
+      <div style={{ border: "1px solid #f0f0f0", borderRadius: 8, overflow: "hidden" }}>
+        <div
+          style={{
+            display: "flex",
+            gap: 16,
+            padding: "10px 12px",
+            background: "#fafafa",
+            borderBottom: "1px solid #f0f0f0",
+          }}
+        >
+          {COLS.map((w, i) => (
+            <Skeleton.Input key={i} active size="small" style={{ width: w, height: 12 }} />
+          ))}
+        </div>
+        {Array.from({ length: 8 }).map((_, r) => (
+          <div
+            key={r}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 16,
+              padding: "13px 12px",
+              borderTop: r === 0 ? "none" : "1px solid #f5f5f5",
+            }}
+          >
+            {COLS.map((w, i) => (
+              <Skeleton.Input
+                key={i}
+                active
+                size="small"
+                style={{
+                  // 宽度做轻微抖动，视觉上更像真实表格的参差文本
+                  width: Math.round(w * (0.68 + ((r * 3 + i) % 4) * 0.1)),
+                  minWidth: 24,
+                  height: 12,
+                }}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+
+      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+        <Skeleton.Input active size="small" style={{ width: 260, height: 32 }} />
+      </div>
+    </div>
+  );
+};
+
+
 const PrevDelta: React.FC<{ item: GradePoolItem }> = ({ item }) => {
   const rank: Record<string, number> = { S: 6, A: 5, B: 4, C: 3, E: 2, D: 1 };
   if (!item.grade) return <span style={{ color: "#bbb" }}>-</span>;
-  if (!item.prev_grade) return <Tag color="geekblue">新</Tag>;
+  if (!item.prev_grade) {
+    // 合并行（德法意西合计）没有上期合计口径 → 显示「—」而不是「新」
+    return item.is_group
+      ? <span style={{ color: "#bbb" }}>—</span>
+      : <Tag color="geekblue">新</Tag>;
+  }
   const delta = rank[item.grade] - rank[item.prev_grade];
   if (delta === 0) return <span style={{ color: "#bbb" }}>—</span>;
   return delta > 0 ? <Tag color="green">↑{delta}</Tag> : <Tag color="red">↓{-delta}</Tag>;
@@ -69,14 +196,11 @@ const GradePool: React.FC = () => {
   const [gradeFilter, setGradeFilter] = useState<string[]>([]);
   const [accountFilter, setAccountFilter] = useState<string[]>([]);
   const [countryFilter, setCountryFilter] = useState<string[]>([]);
-  const [accountOptions, setAccountOptions] = useState<
-    { value: string; label: string }[]
-  >([]);
-  const [countryOptions, setCountryOptions] = useState<
-    { value: string; label: string }[]
-  >([]);
   const [page, setPage] = useState(1);
-  const [pageSize] = useState(20);
+  const [pageSize, setPageSize] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(PAGE_SIZE_KEY));
+    return PAGE_SIZE_OPTIONS.includes(saved) ? saved : DEFAULT_PAGE_SIZE;
+  });
   const [sortField, setSortField] = useState<string | undefined>("grade");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
   const [recomputing, setRecomputing] = useState(false);
@@ -116,18 +240,10 @@ const GradePool: React.FC = () => {
     fetchPool();
   }, [fetchPool]);
 
-  useEffect(() => {
-    inventoryApi
-      .getFilterOptions()
-      .then((res) => {
-        const d = res.data?.data || res.data;
-        if (d) {
-          setAccountOptions(d.stores || []);
-          setCountryOptions(d.countries || []);
-        }
-      })
-      .catch(() => undefined);
-  }, []);
+  // 筛选候选一律来自等级池接口（池口径：可见范围 + 排除父行/排除国家），
+  // 不再拉库存全量表 —— 避免下拉里出现池中并不存在的国家（巴西/墨西哥/欧洲小国等）。
+  const countryOptions = (data?.countries || []).map((c) => ({ value: c, label: c }));
+  const accountOptions = (data?.accounts || []).map((a) => ({ value: a, label: a }));
 
   const handleRecompute = () => {
     Modal.confirm({
@@ -170,14 +286,23 @@ const GradePool: React.FC = () => {
   };
 
   const period = data?.period;
+  /** 首次进入（还没有任何数据）才用整页骨架；后续筛选/翻页走表格内 loading */
+  const firstLoading = loading && !data;
   const dist = data?.distribution || {};
+  const distNew = data?.distribution_new || {};
   const totalGrades = GRADE_ORDER.reduce((a, g) => a + (dist[g] || 0), 0);
+  /** D 档新品数（保护期内 + 销量 1~10 升为 D 的行）；v3 下新品 A/B/C 不计入 */
+  const newD = distNew.D || 0;
 
-  /** 分布堆叠带分段（按数量占比） */
+  /** 分布堆叠带分段（按数量占比）：一档一段，D 整段统一紫色 */
   const segments = GRADE_ORDER.map((g) => ({
     g,
+    key: g,
+    grade: g,
+    label: g,
     count: dist[g] || 0,
     pct: totalGrades ? ((dist[g] || 0) / totalGrades) * 100 : 0,
+    color: GRADE_MAIN_COLOR[g],
   }));
 
   const columns = [
@@ -189,7 +314,9 @@ const GradePool: React.FC = () => {
       sorter: true,
       sortOrder:
         sortField === "grade" ? (sortOrder === "asc" ? "ascend" : "descend") : undefined,
-      render: (_: any, record: GradePoolItem) => <GradeBadge grade={record.grade} />,
+      render: (_: any, record: GradePoolItem) => (
+        <GradeBadge grade={record.grade} isNew={record.is_new} />
+      ),
     },
     {
       title: "上月销量（件）",
@@ -231,8 +358,44 @@ const GradePool: React.FC = () => {
       ellipsis: true,
       render: (v: string | undefined) => v || "-",
     },
-    { title: "店铺", dataIndex: "account", key: "account", width: 210, ellipsis: true },
-    { title: "国家", dataIndex: "country", key: "country", width: 100, ellipsis: true },
+    { title: "店铺", dataIndex: "account", key: "account", width: 210, ellipsis: true,
+      render: (v: string | undefined, record: GradePoolItem) =>
+        v ? (
+          <Tooltip title={record.is_group ? `合并店铺：${v}` : v}>
+            <span>{v}</span>
+          </Tooltip>
+        ) : "-",
+    },
+    {
+      title: "国家",
+      dataIndex: "country",
+      key: "country",
+      width: 128,
+      ellipsis: { showTitle: false },
+      render: (v: string | undefined, record: GradePoolItem) => {
+        if (!v) return "-";
+        if (record.is_group) {
+          // 合并行：只显示「合计 德法意西」短标，完整四国放 hover ——
+          // 四国全称会把列撑到遮挡右侧「计算时间」
+          const short = (record.group_countries || [])
+            .map((c) => EU_SHORT[c] || c)
+            .join("");
+          return (
+            <Tooltip title={`共享库存合计：${record.group_countries?.join("、") || v}`}>
+              <span style={{ whiteSpace: "nowrap" }}>
+                <Tag color="blue" style={{ marginRight: 4 }}>合计</Tag>
+                {short}
+              </span>
+            </Tooltip>
+          );
+        }
+        return (
+          <Tooltip title={v}>
+            <span>{v}</span>
+          </Tooltip>
+        );
+      },
+    },
     {
       title: "计算时间",
       dataIndex: "computed_at",
@@ -291,7 +454,9 @@ const GradePool: React.FC = () => {
                 </Space>
               ) : (
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  等级池尚未生成 · 每月 3 号 06:30 自动生成
+                  {firstLoading
+                    ? "正在加载等级数据…"
+                    : "等级池尚未生成 · 每月 3 号 06:30 自动生成"}
                 </Text>
               )}
             </div>
@@ -313,6 +478,10 @@ const GradePool: React.FC = () => {
           </Space>
         </div>
 
+        {firstLoading ? (
+          <PoolSkeleton />
+        ) : (
+          <>
         {/* ===== 完整性告警 ===== */}
         {period && data?.integrity_warning ? (
           <Alert
@@ -330,13 +499,18 @@ const GradePool: React.FC = () => {
               等级分布
             </Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
+              {newD > 0 ? (
+                <span style={{ color: "#722ED1", fontWeight: 600, marginRight: 10 }}>
+                  新品 {newD.toLocaleString()} 行
+                </span>
+              ) : null}
               共 {totalGrades.toLocaleString()} 行
             </Text>
           </div>
           <Tooltip
             title={segments
               .filter((s) => s.count > 0)
-              .map((s) => `${s.g}：${s.count.toLocaleString()}（${s.pct.toFixed(1)}%）`)
+              .map((s) => `${s.label}：${s.count.toLocaleString()}（${s.pct.toFixed(1)}%）`)
               .join("\n")}
           >
             <div
@@ -353,11 +527,11 @@ const GradePool: React.FC = () => {
                 (s) =>
                   s.pct > 0 && (
                     <div
-                      key={s.g}
+                      key={s.key}
                       style={{
                         width: `${s.pct}%`,
-                        background: GRADE_MAIN_COLOR[s.g],
-                        opacity: s.g === "D" || s.g === "E" ? 0.45 : 0.9,
+                        background: s.color,
+                        opacity: s.grade === "E" ? 0.45 : 0.9,
                       }}
                     />
                   ),
@@ -374,16 +548,21 @@ const GradePool: React.FC = () => {
             gap: 10,
           }}
         >
-          {segments.map((s) => {
-            const selected = gradeFilter.includes(s.g);
-            const main = GRADE_MAIN_COLOR[s.g];
+          {GRADE_ORDER.map((g) => {
+            const selected = gradeFilter.includes(g);
+            const main = GRADE_MAIN_COLOR[g];
+            const count = dist[g] || 0;
+            const pct = totalGrades ? (count / totalGrades) * 100 : 0;
+            // 只有 D 档有「新品」语义（保护期内 + 微量动销被升为 D）
+            const nw = g === "D" ? distNew.D || 0 : 0;
+            const hasNew = nw > 0;
             return (
               <div
-                key={s.g}
+                key={g}
                 onClick={() => {
                   setPage(1);
                   setGradeFilter((prev) =>
-                    prev.includes(s.g) ? prev.filter((x) => x !== s.g) : [...prev, s.g],
+                    prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g],
                   );
                 }}
                 style={{
@@ -396,10 +575,11 @@ const GradePool: React.FC = () => {
                   transition: "all 0.18s ease",
                   overflow: "hidden",
                 }}
-                title={`${GRADE_LABEL[s.g]} · 点击${selected ? "取消" : ""}筛选该档`}
+                title={`${GRADE_LABEL[g]}${hasNew ? ` · 其中新品 ${nw.toLocaleString()} 行（上架≤3个月，一律 D）` : ""} · 点击${selected ? "取消" : ""}筛选该档`}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <GradeBadge grade={s.g} />
+                  {/* 含新品时徽章用紫色，与普通 D 的灰色区分 */}
+                  <GradeBadge grade={g} isNew={hasNew} />
                   <span
                     style={{
                       fontSize: 12,
@@ -407,28 +587,45 @@ const GradePool: React.FC = () => {
                       fontWeight: selected ? 600 : 400,
                     }}
                   >
-                    {GRADE_SHORT[s.g]}
+                    {GRADE_SHORT[g]}
                   </span>
                   <span style={{ fontSize: 11, color: "#bfbfbf", marginLeft: "auto" }}>
-                    {GRADE_RANGE[s.g]}
+                    {GRADE_RANGE[g]}
                   </span>
                 </div>
                 <div style={{ marginTop: 8, display: "flex", alignItems: "baseline", gap: 6 }}>
                   <span style={{ fontSize: 22, fontWeight: 700, lineHeight: 1 }}>
-                    {s.count.toLocaleString()}
+                    {count.toLocaleString()}
                   </span>
                   <span style={{ fontSize: 12, color: "#8c8c8c" }}>
-                    {s.pct.toFixed(1)}%
+                    {pct.toFixed(1)}%
                   </span>
+                  {hasNew ? (
+                    <span
+                      style={{
+                        marginLeft: "auto",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: "#722ED1",
+                        background: "#F9F0FF",
+                        border: "1px solid #D3ADF7",
+                        borderRadius: 8,
+                        padding: "0 6px",
+                        lineHeight: "16px",
+                      }}
+                    >
+                      新品 {nw.toLocaleString()}
+                    </span>
+                  ) : null}
                 </div>
-                {/* 占比色条 */}
+                {/* 占比色条：含新品时紫→灰渐变，体现构成 */}
                 <div
                   style={{
                     position: "absolute",
                     left: 0,
                     bottom: 0,
                     height: 3,
-                    width: `${Math.max(s.pct, 2)}%`,
+                    width: `${Math.max(pct, 2)}%`,
                     background: main,
                     opacity: 0.85,
                   }}
@@ -546,11 +743,27 @@ const GradePool: React.FC = () => {
                 current={page}
                 pageSize={pageSize}
                 total={data?.total || 0}
-                showSizeChanger={false}
+                showSizeChanger
+                pageSizeOptions={PAGE_SIZE_OPTIONS.map(String)}
                 showTotal={(t) => `共 ${t} 行`}
-                onChange={(p) => setPage(p)}
+                onChange={(p, size) => {
+                  const next = size || pageSize;
+                  if (next !== pageSize) {
+                    setPageSize(next);
+                    try {
+                      localStorage.setItem(PAGE_SIZE_KEY, String(next));
+                    } catch {
+                      /* 隐私模式下 localStorage 不可写，忽略即可 */
+                    }
+                    setPage(1); // 换条数回到第一页，避免落在越界页
+                  } else {
+                    setPage(p);
+                  }
+                }}
               />
             </div>
+          </>
+        )}
           </>
         )}
       </Card>

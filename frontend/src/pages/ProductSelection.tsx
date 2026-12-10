@@ -5,7 +5,7 @@ import { Card, Table, Button, Modal, Form, Input, Select, message, Space, Tag, A
 import {
   PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined,
   RobotOutlined, EyeOutlined, BarChartOutlined,
-  AlertOutlined, RiseOutlined, StarOutlined, StarFilled, FireOutlined, MoreOutlined, QuestionCircleOutlined,
+  AlertOutlined, RiseOutlined, StarOutlined, StarFilled, MoreOutlined, QuestionCircleOutlined,
   CheckOutlined, DownOutlined, FileTextOutlined, LinkOutlined, UndoOutlined, CloseOutlined, MinusCircleOutlined, TeamOutlined, SyncOutlined
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
@@ -146,17 +146,6 @@ const getScoreColor = (score: number | null, max: number = 100): string => {
   return '#ff4d4f'
 }
 
-const getScoreTag = (score: number | null, label: string, max: number = 100) => {
-  if (score === null) return <Tag color="default">-</Tag>
-  const ratio = score / max
-  return (
-    <Tooltip title={label}>
-      <Tag color={ratio >= 0.8 ? 'success' : ratio >= 0.6 ? 'warning' : 'error'}>
-        {score.toFixed(1)}
-      </Tag>
-    </Tooltip>
-  )
-}
 
 const getCurrencySymbol = (site: string | undefined): string => {
   if (!site) return '$'
@@ -609,11 +598,6 @@ const ProductSelection: React.FC = () => {
     setPagination(prev => ({ ...prev, current: 1 }))
   }
 
-  const handleCreate = () => {
-    setEditingItem(null)
-    form.resetFields()
-    setModalOpen(true)
-  }
 
   const handleEdit = (item: ProductSelectionItem) => {
     setEditingItem(item)

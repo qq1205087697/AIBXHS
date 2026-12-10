@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Card, Row, Col, List, Button, Alert, Tag, Statistic, Divider, Space, Avatar, Modal, Checkbox, Pagination, message, Input, Select, DatePicker, Dropdown, MenuProps, Table, Tooltip, Spin, Image } from 'antd'
 import {
-  MessageSquare,
-  AlertTriangle,
+  
+  
   Star,
   Languages,
   Bell,
   Eye,
-  CheckSquare,
-  PlayCircle,
+  
+  
   Search,
   ChevronDown,
   Store,
@@ -540,18 +540,6 @@ const ReviewBot: React.FC = () => {
     }
   }
 
-  const handleMarkAsRead = async () => {
-    if (!selectedReview) return
-    try {
-      await reviewsApi.updateStatus(selectedReview.id, 'read')
-      setReviews(prev => prev.map(r => r.id === selectedReview.id ? { ...r, status: 'read' } : r))
-      setSelectedReview(prev => prev ? { ...prev, status: 'read' } : null)
-      message.success('已标记为已读')
-      fetchStats()
-    } catch (e) {
-      message.error('标记失败')
-    }
-  }
 
   // 打开单条建议处理弹窗
   const openProcessModal = (index: number, text: string) => {

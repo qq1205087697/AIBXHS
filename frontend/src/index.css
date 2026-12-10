@@ -945,6 +945,70 @@ code {
   }
 }
 
+/* ===== 权限管理：切换角色时的加载反馈 =====
+   切换角色会整体替换右侧内容（角色用户 + 功能权限勾选状态），
+   这里用「顶部滑动进度条 + 内容轻微模糊 + 居中转圈 + 提示文字」给出明确反馈，
+   避免旧角色的权限勾选被误读成新角色的，同时挡住切换过程中的误点。 */
+@keyframes permRoleSwitchFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes permRoleSwitchBar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+@keyframes permRoleSwitchPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.perm-role-switch-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(2px);
+  animation: permRoleSwitchFadeIn 160ms ease-out both;
+}
+
+.perm-role-switch-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  overflow: hidden;
+}
+
+.perm-role-switch-bar::after {
+  content: '';
+  display: block;
+  height: 100%;
+  width: 30%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, #1677ff, transparent);
+  animation: permRoleSwitchBar 1.1s ease-in-out infinite;
+}
+
+.perm-role-switch-text {
+  font-size: 13px;
+  color: rgba(0, 0, 0, 0.55);
+  animation: permRoleSwitchPulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .perm-role-switch-mask,
+  .perm-role-switch-bar::after,
+  .perm-role-switch-text {
+    animation: none !important;
+  }
+}
+
 /* 媒体任务中心：表格高度铺满可用区域。
    antd 的 scroll.y 只设置 max-height，空数据时表格会缩到空态高度，
    横向滚动条停在半空；这里强制 body 高度，空态也撑满，滚动条固定在底部。 */
