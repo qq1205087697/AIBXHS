@@ -57,7 +57,9 @@ export default function App() {
   const setShowSettings = useStore((s) => s.setShowSettings)
   const isAdmin = useStudioAdmin()
   const [view, setView] = useState<AppView>(getAppViewFromHash)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const [bootError, setBootError] = useState<{ kind: 'auth' | 'service'; message: string } | null>(null)
+  // 手动重试入口：由下面的初始化 effect 注入，错误页的「重试」按钮调用它
+  const bootRunnerRef = useRef<(() => void) | null>(null)
   // 首屏：initToken/initStore 期间用骨架占住版式，避免「空白 → 内容突然铺满」
   const [booting, setBooting] = useState(true)
   const [bootLeaving, setBootLeaving] = useState(false)
@@ -105,9 +107,23 @@ export default function App() {
 
     // 数据层已改为服务端持久化：先拿到 ERP 登录态（iframe 内由父页面下发），
     // 再初始化 store；否则所有请求都会 401。拿不到就渲染提示，不再走本地库。
-    initToken()
-      .then(async () => {
+    //
+    // 重试策略（2026-12-10）：后端重启期间 /api/ai-studio/* 会返回 5xx 或连不上，
+    // 以前这种失败被 `.catch` 统一当成「未获取到登录态」，且不重试 —— 用户只能按
+    // F5 重新挂载组件才恢复。现在按错误性质分流：
+    //   · 401 / 拿不到 ERP 登录态 → 真鉴权问题，重试无意义，直接提示
+    //   · 其它（5xx / 网络 / 代理 ECONNREFUSED）→ 服务暂不可用，退避重试
+    // 重试期间骨架不撤，后端就绪后自动恢复，用户无感。
+    let cancelled = false
+    let retryTimer: number | null = null
+    let attempt = 0
+    const MAX_RETRY = 7
+
+    const runBoot = async () => {
+      try {
+        await initToken()
         await initStore()
+        if (cancelled) return
         // 任务与资产已就绪 → 立刻撤骨架。后面的用户/配置请求不阻塞首屏观感，
         // 否则任一配置接口慢都会让骨架一直转。
         finishBoot()
@@ -135,14 +151,31 @@ export default function App() {
         initialState.setSettings({ ...initialState.settings })
         useStore.getState().setAppMode('gallery')
         void maybeImportLegacyData()
-      })
-      .catch((err: unknown) => {
-        setAuthError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        // 兜底：登录态拿不到或 initStore 抛错时也要撤骨架，绝不能永久盖住页面
+        attempt = 0
+      } catch (err: unknown) {
+        if (cancelled) return
+        const message = err instanceof Error ? err.message : String(err)
+        // 只有真正的鉴权失败才归为 auth；5xx / 网络错误都属于"服务暂时不可用"
+        const isAuthFailure = /401|未获取到 ERP 登录态|Unauthorized/i.test(message)
+        if (!isAuthFailure && attempt < MAX_RETRY) {
+          const delay = Math.min(1000 * 2 ** attempt, 8000) // 1s → 2s → 4s → 8s → 8s
+          attempt += 1
+          retryTimer = window.setTimeout(() => { void runBoot() }, delay)
+          return
+        }
+        setBootError({ kind: isAuthFailure ? 'auth' : 'service', message })
+        // 兜底：彻底失败时也要撤骨架，绝不能永久盖住页面
         finishBoot()
-      })
+      }
+    }
+
+    bootRunnerRef.current = () => { void runBoot() }
+    void runBoot()
+
+    return () => {
+      cancelled = true
+      if (retryTimer) window.clearTimeout(retryTimer)
+    }
   }, [setSettings])
 
   useEffect(() => () => {
@@ -189,15 +222,40 @@ export default function App() {
     window.history.pushState(null, '', nextUrl)
   }
 
-  if (authError) {
+  const handleBootRetry = () => {
+    bootTimersRef.current.forEach((timer) => window.clearTimeout(timer))
+    bootTimersRef.current = []
+    setBootError(null)
+    setBootLeaving(false)
+    setBooting(true)
+    bootFinishedRef.current = false
+    bootStartRef.current = Date.now()
+    bootRunnerRef.current?.()
+  }
+
+  if (bootError) {
+    const isAuth = bootError.kind === 'auth'
     return (
       <div className="flex min-h-[var(--wb-vh,100vh)] items-center justify-center bg-gray-50 p-6 dark:bg-gray-950">
         <div className="max-w-md rounded-2xl border border-black/[0.06] bg-white p-6 text-center shadow-sm dark:border-white/[0.08] dark:bg-gray-900">
-          <div className="mb-2 text-base font-semibold text-gray-900 dark:text-gray-100">未获取到登录态</div>
+          <div className="mb-2 text-base font-semibold text-gray-900 dark:text-gray-100">
+            {isAuth ? '未获取到登录态' : '服务暂时不可用'}
+          </div>
           <p className="mb-4 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-            图片工作台的数据存在服务器上，需要用 ERP 账号身份访问。请从 ERP 左侧菜单的「图片工作台」进入。
+            {isAuth
+              ? '图片工作台的数据存在服务器上，需要用 ERP 账号身份访问。请从 ERP 左侧菜单的「图片工作台」进入。'
+              : '后端可能正在重启或网络异常。稍等片刻后点下方「重试」即可，不需要刷新页面。'}
           </p>
-          <p className="break-all text-xs text-gray-400">{authError}</p>
+          <p className="break-all text-xs text-gray-400">{bootError.message}</p>
+          {!isAuth && (
+            <button
+              type="button"
+              onClick={handleBootRetry}
+              className="mt-4 rounded-xl bg-[hsl(var(--primary))] px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+            >
+              重试
+            </button>
+          )}
         </div>
       </div>
     )
