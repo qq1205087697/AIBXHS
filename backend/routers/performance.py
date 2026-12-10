@@ -131,7 +131,8 @@ def delete_report_type(tid: int, db: Session = Depends(get_db), current_user: Us
 
 @router.get("/members")
 def list_members(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
-    users = db.query(User).filter(User.deleted_at.is_(None), User.status == "active").all()
+    users = db.query(User).filter(User.deleted_at.is_(None), User.status == "active",
+                                  User.tenant_id == current_user.tenant_id).all()
     return {"success": True, "data": [_u(x) for x in users]}
 
 
@@ -147,15 +148,17 @@ def export_performance(month: str, category: str = "考勤绩效", db: Session =
     if category not in CATS:
         raise HTTPException(400, "分类必须是 考勤绩效/业绩绩效")
     scores = db.query(PerfScore).filter(
-        PerfScore.month == month, PerfScore.category == category, PerfScore.deleted_at.is_(None)).all()
-    users = {u.id: u for u in db.query(User).filter(User.deleted_at.is_(None)).all()}
+        PerfScore.month == month, PerfScore.category == category, PerfScore.deleted_at.is_(None),
+        PerfScore.tenant_id == current_user.tenant_id).all()
+    users = {u.id: u for u in db.query(User).filter(
+        User.deleted_at.is_(None), User.tenant_id == current_user.tenant_id).all()}
     dept_map = {}
     try:
         for r in db.execute(text(
             "SELECT ud.user_id, GROUP_CONCAT(d.name SEPARATOR ', ') FROM user_departments ud "
             "LEFT JOIN departments d ON ud.department_id = d.id AND d.deleted_at IS NULL "
-            "GROUP BY ud.user_id"
-        )).all():
+            "WHERE ud.tenant_id = :t AND ud.deleted_at IS NULL GROUP BY ud.user_id"
+        ), {"t": current_user.tenant_id}).all():
             dept_map[r[0]] = r[1] or ""
     except Exception:
         pass
@@ -182,7 +185,8 @@ def export_performance(month: str, category: str = "考勤绩效", db: Session =
 
     if category == "考勤绩效":
         atts = db.query(PerfAttendance).filter(
-            PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None)).order_by(PerfAttendance.date).all()
+            PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None),
+            PerfAttendance.tenant_id == current_user.tenant_id).order_by(PerfAttendance.date).all()
         ws2 = wb.create_sheet("考勤记录")
         h2 = ["日期", "星期", "姓名", "部门", "状态", "备注"]
         ws2.append(h2)
@@ -255,7 +259,8 @@ def get_attendance(month: str, user_id: Optional[int] = None, db: Session = Depe
     except Exception:
         pass  # 自检失败不阻塞考勤查询
     q = db.query(PerfAttendance).filter(
-        PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None))
+        PerfAttendance.date.like(f"{month}-%"), PerfAttendance.deleted_at.is_(None),
+        PerfAttendance.tenant_id == current_user.tenant_id)
     if user_id:
         q = q.filter(PerfAttendance.user_id == user_id)
     recs = q.all()
@@ -273,11 +278,13 @@ def get_attendance(month: str, user_id: Optional[int] = None, db: Session = Depe
 def save_attendance(payload: AttendanceIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
     from routers.leave_extra import sync_comp_on_attendance
 
-    u = db.query(User).filter(User.id == payload.user_id).first()
+    u = db.query(User).filter(User.id == payload.user_id,
+                              User.tenant_id == current_user.tenant_id).first()
     username = u.username if u else ""
     if payload.status == "清除":
         db.query(PerfAttendance).filter(
             PerfAttendance.user_id == payload.user_id, PerfAttendance.date == payload.date,
+            PerfAttendance.tenant_id == current_user.tenant_id,
             PerfAttendance.deleted_at.is_(None)).delete()
         # 清除考勤同时撤销该日调休
         sync_comp_on_attendance(db, payload.user_id, username, payload.date, "清除")
@@ -287,13 +294,15 @@ def save_attendance(payload: AttendanceIn, db: Session = Depends(get_db), curren
         raise HTTPException(400, "状态必须是 正常/异常/清除")
     rec = db.query(PerfAttendance).filter(
         PerfAttendance.user_id == payload.user_id, PerfAttendance.date == payload.date,
+        PerfAttendance.tenant_id == current_user.tenant_id,
         PerfAttendance.deleted_at.is_(None)).first()
     if rec:
         rec.status = payload.status
         rec.remark = payload.remark
     else:
         rec = PerfAttendance(user_id=payload.user_id, date=payload.date, status=payload.status,
-                             remark=payload.remark, username=username)
+                             remark=payload.remark, username=username,
+                             tenant_id=current_user.tenant_id)
         db.add(rec)
     db.commit()
     # 调休联动：休息日/放假节点上班（正常）+1 天调休，否则撤销该日考勤产生的调休
@@ -304,17 +313,20 @@ def save_attendance(payload: AttendanceIn, db: Session = Depends(get_db), curren
 
 @router.get("/all")
 def all_performance(month: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
-    scores = db.query(PerfScore).filter(PerfScore.month == month, PerfScore.deleted_at.is_(None)).all()
-    reports = db.query(PerfMonthReport).filter(PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None)).all()
-    users = db.query(User).filter(User.deleted_at.is_(None), User.status == "active").all()
+    scores = db.query(PerfScore).filter(PerfScore.month == month, PerfScore.deleted_at.is_(None),
+                                        PerfScore.tenant_id == current_user.tenant_id).all()
+    reports = db.query(PerfMonthReport).filter(PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None),
+                                               PerfMonthReport.tenant_id == current_user.tenant_id).all()
+    users = db.query(User).filter(User.deleted_at.is_(None), User.status == "active",
+                                  User.tenant_id == current_user.tenant_id).all()
     # 部门名映射（按部门分组展示用）
     dept_map = {}
     try:
         for r in db.execute(text(
             "SELECT ud.user_id, GROUP_CONCAT(d.name SEPARATOR ', ') FROM user_departments ud "
             "LEFT JOIN departments d ON ud.department_id = d.id AND d.deleted_at IS NULL "
-            "GROUP BY ud.user_id"
-        )).all():
+            "WHERE ud.tenant_id = :t AND ud.deleted_at IS NULL GROUP BY ud.user_id"
+        ), {"t": current_user.tenant_id}).all():
             dept_map[r[0]] = r[1] or ""
     except Exception:
         pass
@@ -341,10 +353,12 @@ def all_performance(month: str, db: Session = Depends(get_db), current_user: Use
 def upsert_score(payload: ScoreIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
     if payload.category not in CATS:
         raise HTTPException(400, "分类必须是 考勤绩效/业绩绩效")
-    user = db.query(User).filter(User.id == payload.user_id).first()
+    user = db.query(User).filter(User.id == payload.user_id,
+                                 User.tenant_id == current_user.tenant_id).first()
     if not user:
         raise HTTPException(404, "用户不存在")
-    rec = PerfScore(user_id=payload.user_id, username=user.username or "", month=payload.month,
+    rec = PerfScore(tenant_id=current_user.tenant_id, user_id=payload.user_id,
+                    username=user.username or "", month=payload.month,
                     category=payload.category, score=payload.score, items=payload.items or [],
                     remark=payload.remark)
     db.add(rec)
@@ -355,7 +369,8 @@ def upsert_score(payload: ScoreIn, db: Session = Depends(get_db), current_user: 
 
 @router.delete("/score/{sid}")
 def delete_score(sid: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
-    rec = db.query(PerfScore).filter(PerfScore.id == sid, PerfScore.deleted_at.is_(None)).first()
+    rec = db.query(PerfScore).filter(PerfScore.id == sid, PerfScore.deleted_at.is_(None),
+                                     PerfScore.tenant_id == current_user.tenant_id).first()
     if not rec:
         raise HTTPException(404, "记录不存在")
     rec.deleted_at = __import__("datetime").datetime.now()
@@ -379,7 +394,8 @@ def upsert_report(payload: ReportIn, db: Session = Depends(get_db), current_user
         rec.sections = payload.sections or rec.sections
         rec.attachments = payload.attachments if payload.attachments is not None else rec.attachments
     else:
-        rec = PerfMonthReport(user_id=uid, username=(user.username if user else current_user.username) or "",
+        rec = PerfMonthReport(tenant_id=current_user.tenant_id, user_id=uid,
+                              username=(user.username if user else current_user.username) or "",
                               month=payload.month, rtype=payload.rtype, title=payload.title,
                               content=payload.content, sections=payload.sections or [], status=payload.status,
                               attachments=payload.attachments or [])
@@ -406,13 +422,14 @@ def _is_admin(db: Session, user: User) -> bool:
     from sqlalchemy import text
     role = db.execute(text("SELECT code FROM roles WHERE id = :rid AND deleted_at IS NULL"),
                       {"rid": user.role_id}).fetchone()
-    return bool(role and role[0] == "admin")
+    return bool(role and role[0] in ("admin", "administrator", "hr"))
 
 
 @router.get("/reports")
 def list_reports(month: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     if _is_admin(db, current_user):
-        recs = db.query(PerfMonthReport).filter(PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None)).all()
+        recs = db.query(PerfMonthReport).filter(PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None),
+                                                PerfMonthReport.tenant_id == current_user.tenant_id).all()
     else:
         recs = db.query(PerfMonthReport).filter(PerfMonthReport.user_id == current_user.id,
                                                 PerfMonthReport.month == month, PerfMonthReport.deleted_at.is_(None)).all()

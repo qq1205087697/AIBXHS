@@ -86,7 +86,7 @@ export const NAV_MODULE_CATALOG: { key: string; label: string; group: string }[]
   { key: "sub:recruit", label: "招聘", group: "人事管理" },
   { key: "sub:onboard", label: "入职", group: "人事管理" },
   { key: "sub:social", label: "社保公积金缴纳情况", group: "人事管理" },
-  { key: "sub:staff", label: "人员信息", group: "人事管理" },
+  { key: "sub:staff", label: "花名册", group: "人事管理" },
   { key: "sub:profile", label: "个人中心", group: "人事管理" },
   { key: "cat:外出团建", label: "外出团建", group: "行政管理" },
   { key: "cat:公司聚餐", label: "公司聚餐", group: "行政管理" },
@@ -1179,10 +1179,11 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
 // ==================== 招聘：招聘岗位 ====================
 
-function PositionModule() {
+function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
   const [positions, setPositions] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [jumpOpen, setJumpOpen] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
   // 结构化候选人：一人一行
@@ -1202,11 +1203,11 @@ function PositionModule() {
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    // 与组织管理页（OrgManagement）同源：departmentsApi.getList() → {success, data: [{id, name, ...}]}
-    departmentsApi.getList()
+    // 所属部门选项引用角色（roles）名称
+    permissionsApi.getRoles()
       .then((res: any) => {
         const list = res?.data?.data || [];
-        setDepartments(list.map((d: any) => d.name).filter(Boolean));
+        setDepartments(list.map((r: any) => r.name).filter(Boolean));
       })
       .catch(() => setDepartments([]));
   }, []);
@@ -1264,10 +1265,30 @@ function PositionModule() {
     load();
   };
 
-  const startInterview = async (pos: any) => {
-    await oaApi.createInterview(pos.id, { round: 1, result: "待面试" });
-    message.success("已开始一轮面试");
-    load();
+  const [confirmStart, setConfirmStart] = useState<any>(null);
+  const [confirmStarting, setConfirmStarting] = useState(false);
+
+  const startInterview = (pos: any) => {
+    setConfirmStart(pos);
+  };
+
+  const doStartInterview = async () => {
+    if (!confirmStart) return;
+    setConfirmStarting(true);
+    try {
+      const r: any = await oaApi.createInterview(confirmStart.id, { round: 1, result: "待面试" });
+      const n = r?.data?.data?.created ?? 0;
+      message.success(`已开始一轮面试，为 ${n} 位候选人生成待面试记录`);
+      setConfirmStart(null);
+      load();
+      // 通知面试板块立即刷新（跨组件）
+      window.dispatchEvent(new CustomEvent("oa-interviews-updated"));
+      setJumpOpen(true);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "开启面试失败");
+    } finally {
+      setConfirmStarting(false);
+    }
   };
 
   return (
@@ -1334,7 +1355,7 @@ function PositionModule() {
             <Select
               showSearch
               allowClear
-              placeholder="选择部门"
+              placeholder="选择部门（角色）"
               options={departments.map((d) => ({ value: d, label: d }))}
               filterOption={(input, option) => (option?.label as string)?.toLowerCase().includes(input.toLowerCase())}
             />
@@ -1383,6 +1404,33 @@ function PositionModule() {
           </div>
         ))}
       </Modal>
+      {/* 开始一轮面试确认弹窗 */}
+      <Modal
+        title="开始一轮面试"
+        open={!!confirmStart}
+        onOk={doStartInterview}
+        confirmLoading={confirmStarting}
+        onCancel={() => setConfirmStart(null)}
+        okText="确认开启面试"
+        cancelText="取消"
+      >
+        <Text>
+          即将为岗位 <b>{confirmStart?.position_name}</b> 下的全部候选人开启第一轮面试，
+          共 <b>{confirmStart?.candidates?.length || 0} 人</b>。
+          将为每位候选人记录开启时间并生成「待面试」记录，确定开始吗？
+        </Text>
+      </Modal>
+      {/* 开启成功后询问是否跳转到面试 */}
+      <Modal
+        title="面试已开启"
+        open={jumpOpen}
+        onOk={() => { setJumpOpen(false); onJumpInterview?.(); }}
+        onCancel={() => setJumpOpen(false)}
+        okText="跳转到面试"
+        cancelText="留在本页"
+      >
+        <Text>一轮面试已成功开启，是否立即跳转到「面试」板块查看候选人面试记录？</Text>
+      </Modal>
     </Spin>
   );
 }
@@ -1390,11 +1438,24 @@ function PositionModule() {
 // ==================== 招聘：面试 ====================
 
 function InterviewModule() {
+  const { user } = useAuth();
+  const isAdmin = isAdminRole((user as any)?.role);
   const [positions, setPositions] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
   const [resumeView, setResumeView] = useState<{ url: string | null; name?: string }>({ url: null });
+  // 面试人下拉：系统人员名单
+  const [interviewerOptions, setInterviewerOptions] = useState<{ value: string; label: string }[]>([]);
+
+  useEffect(() => {
+    departmentsApi.getAllUsers()
+      .then((r: any) => {
+        const list: any[] = r?.data?.data || r?.data || [];
+        setInterviewerOptions(list.map((u) => ({ value: u.username, label: u.nickname ? `${u.nickname}（${u.username}）` : u.username })));
+      })
+      .catch(() => setInterviewerOptions([]));
+  }, []);
 
   const viewResume = async (name: string) => {
     try {
@@ -1418,10 +1479,21 @@ function InterviewModule() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  // 招聘岗位模块「开始一轮面试」后立即刷新新候选人记录
+  useEffect(() => {
+    const h = () => { load(); };
+    window.addEventListener("oa-interviews-updated", h);
+    return () => window.removeEventListener("oa-interviews-updated", h);
+  }, [load]);
 
   const save = async () => {
     const v = await form.validateFields();
-    await oaApi.updateInterview(editing.id, { result: v.result, situation: v.situation });
+    await oaApi.updateInterview(editing.id, {
+      result: v.result,
+      situation: v.situation,
+      interview_time: v.interview_time ? v.interview_time.format("YYYY-MM-DD HH:mm") : "",
+      interviewer: v.interviewer || "",
+    });
     message.success("面试记录已更新");
     setEditing(null);
     load();
@@ -1472,17 +1544,36 @@ function InterviewModule() {
                           <Space wrap>
                             <Text strong>第 {iv.round} 轮</Text>
                             {statusTag(iv.result || "待面试")}
+                            {(iv.start_time || iv.created_at) && (
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                开启时间：{iv.start_time || iv.created_at}
+                              </Text>
+                            )}
+                            {iv.interview_time && (
+                              <Text type="secondary" style={{ fontSize: 12 }}>面试时间：{iv.interview_time}</Text>
+                            )}
+                            {iv.interviewer && (
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                面试人：{interviewerOptions.find((o) => o.value === iv.interviewer)?.label || iv.interviewer}
+                              </Text>
+                            )}
                           </Space>
                           {iv.situation && <div style={{ fontSize: 13, color: "#595959", marginTop: 4, whiteSpace: "pre-wrap" }}>{iv.situation}</div>}
                         </div>
                         <Space>
                           <Button size="small" onClick={() => {
                             setEditing(iv);
-                            form.setFieldsValue({ result: iv.result || "待面试", situation: iv.situation });
+                            form.setFieldsValue({
+                              result: iv.result || "待面试", situation: iv.situation,
+                              interviewer: iv.interviewer,
+                              interview_time: iv.interview_time && dayjs(iv.interview_time).isValid() ? dayjs(iv.interview_time) : undefined,
+                            });
                           }}>编辑</Button>
-                          <Popconfirm title="确认删除该面试记录？" onConfirm={async () => { await oaApi.deleteInterview(iv.id); message.success("已删除"); load(); }}>
-                            <Button size="small" danger icon={<Trash2 size={13} />} />
-                          </Popconfirm>
+                          {isAdmin && (
+                            <Popconfirm title="确认删除该面试记录？" onConfirm={async () => { await oaApi.deleteInterview(iv.id); message.success("已删除"); load(); }}>
+                              <Button size="small" danger icon={<Trash2 size={13} />} />
+                            </Popconfirm>
+                          )}
                         </Space>
                       </div>
                     ))}
@@ -1502,13 +1593,27 @@ function InterviewModule() {
         cancelText="取消"
       >
         <Form form={form} layout="vertical">
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Form.Item name="interview_time" label="面试时间">
+              <DatePicker showTime={{ format: "HH:mm" }} format="YYYY-MM-DD HH:mm" style={{ width: "100%" }} placeholder="选择面试时间" />
+            </Form.Item>
+            <Form.Item name="interviewer" label="面试人">
+              <Select
+                showSearch
+                allowClear
+                placeholder="选择面试人"
+                options={interviewerOptions}
+                filterOption={(input, option) => String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())}
+              />
+            </Form.Item>
+          </div>
           <Form.Item name="result" label="面试结果">
             <Select
               options={["待面试", "通过", "未通过"].map((v) => ({ value: v, label: v }))}
             />
           </Form.Item>
-          <Form.Item name="situation" label="面试情况">
-            <TextArea rows={4} />
+          <Form.Item name="situation" label="面试纪要" rules={[{ required: true, message: "请填写面试纪要" }]}>
+            <TextArea rows={4} placeholder="必填：记录面试要点与评价" />
           </Form.Item>
         </Form>
       </Modal>
@@ -1631,9 +1736,15 @@ function BackgroundCheckModule() {
 // ==================== 招聘：候选 ====================
 
 function CandidateModule() {
+  const { user } = useAuth();
+  const isAdmin = isAdminRole((user as any)?.role);
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [resumeView, setResumeView] = useState<{ url: string | null; name?: string }>({ url: null });
+  // 批量删除候选（管理员）
+  const [selectedIds, setSelectedIds] = useState<React.Key[]>([]);
+  const [delOpen, setDelOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const viewResume = async (r: any) => {
     try {
@@ -1675,11 +1786,43 @@ function CandidateModule() {
     load();
   };
 
+  // 批量彻底删除候选人（级联删除面试/背调/入职记录）
+  const doDeleteCandidates = async () => {
+    setDeleting(true);
+    try {
+      const r: any = await candidateApi.deleteCandidates(selectedIds.map(Number));
+      message.success(`已彻底删除 ${r?.data?.data?.deleted ?? selectedIds.length} 名候选人及其相关记录`);
+      setDelOpen(false);
+      setSelectedIds([]);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "删除失败");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const selectedNames = items
+    .filter((it) => selectedIds.includes(it.candidate_id))
+    .map((it) => it.name);
+
   return (
     <Spin spinning={loading}>
-      <Text type="secondary" style={{ display: "block", marginBottom: 12 }}>
-        候选池：有面试或背景调查记录的候选人；背调通过后在此定最终结果（待定/淘汰/入职），选「入职」自动在入职板块生成对应记录。
-      </Text>
+      <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <Text type="secondary">
+          候选池：有面试或背景调查记录的候选人；背调通过后在此定最终结果（待定/淘汰/入职），选「入职」自动在入职板块生成对应记录。
+        </Text>
+        {isAdmin && (
+          <Button
+            danger
+            disabled={selectedIds.length === 0}
+            icon={<Trash2 size={13} />}
+            onClick={() => setDelOpen(true)}
+          >
+            批量删除{selectedIds.length > 0 ? `（已选 ${selectedIds.length} 人）` : ""}
+          </Button>
+        )}
+      </div>
       {items.length === 0 ? (
         <Empty description="暂无候选人（需先有面试或背调记录）" />
       ) : (
@@ -1688,6 +1831,10 @@ function CandidateModule() {
           size="small"
           dataSource={items}
           pagination={{ pageSize: 10 }}
+          rowSelection={isAdmin ? {
+            selectedRowKeys: selectedIds,
+            onChange: (keys: React.Key[]) => setSelectedIds(keys),
+          } : undefined}
           columns={[
             { title: "姓名", dataIndex: "name", width: 110, render: (v) => <Text strong>{v}</Text> },
             { title: "应聘岗位", dataIndex: "position_name", width: 150, ellipsis: true, render: (v) => v || "—" },
@@ -1759,6 +1906,27 @@ function CandidateModule() {
         />
       )}
       <ResumeModal url={resumeView.url} name={resumeView.name} onClose={() => setResumeView({ url: null })} />
+      {/* 批量删除确认弹窗 */}
+      <Modal
+        title="确认移除候选人"
+        open={delOpen}
+        onOk={doDeleteCandidates}
+        confirmLoading={deleting}
+        onCancel={() => setDelOpen(false)}
+        okText="确认移除"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+      >
+        <Text>以下 <b>{selectedNames.length}</b> 位候选人将被<b style={{ color: "#e5484d" }}>彻底删除</b>（含其面试、背调、入职记录）：</Text>
+        <div style={{ marginTop: 8, maxHeight: 200, overflow: "auto", background: "#fafafa", borderRadius: 8, padding: "8px 12px" }}>
+          {selectedNames.map((n) => (
+            <div key={n}><Text>· {n}</Text></div>
+          ))}
+        </div>
+        <div style={{ marginTop: 8 }}>
+          <Text type="secondary">删除后不可恢复，请确认是否移除。</Text>
+        </div>
+      </Modal>
     </Spin>
   );
 }
@@ -1784,6 +1952,9 @@ function OnboardingModule() {
 
   useEffect(() => { load(); }, [load]);
 
+  // 选择「已入职」时显示「确定入职结果」按钮
+  const watchStatus = Form.useWatch("status", form);
+
   const uploadFile = async (file: File, field: string) => {
     setUploading(true);
     try {
@@ -1807,9 +1978,27 @@ function OnboardingModule() {
       note: v.note,
       salary: v.salary,
       ...v,
+      hire_date: v.hire_date ? v.hire_date.format("YYYY-MM-DD") : "",
     });
+    // 花名册同步：把入职填写的人员信息实时更新到员工档案（按姓名定位，无档案自动新建）
+    try {
+      await oaApi.staffProfileUpdate({
+        username: editing?.username || "",
+        nickname: editing?.name || editing?.candidate_name || "",
+        title: editing?.position_name || "",
+        phone: v.phone || "",
+        id_number: v.id_number || "",
+        ethnicity: v.ethnicity || "",
+        living_address: v.address || "",
+        bank_card: v.bank_card_no || "",
+        bank_name: v.bank_name || "",
+        hire_date: v.hire_date ? v.hire_date.format("YYYY-MM-DD") : "",
+        emergency_contact: v.emergency_contact || "",
+      });
+    } catch { /* 档案同步失败不影响入职保存 */ }
     // 入职状态改为「已入职」时，自动在系统注册账号（初始密码 123456）
     if (v.status === "已入职") {
+      message.success("入职结果已确定");
       try {
         const res: any = await candidateApi.registerOnboarding(editing.id);
         const d = res?.data?.data || {};
@@ -1861,7 +2050,8 @@ function OnboardingModule() {
             <Space wrap>
               <Text strong>{it.name || it.candidate_name}</Text>
               {it.position_name && <Tag color="blue">{it.position_name}</Tag>}
-              {it.salary && <Tag color="green">定薪：{it.salary}</Tag>}
+              {it.salary && <Tag color="green">底薪：{it.salary}</Tag>}
+              {it.commission && <Tag color="cyan">提成：{it.commission}</Tag>}
               {it.status && statusTag(it.status)}
             </Space>
           ),
@@ -1963,16 +2153,55 @@ function OnboardingModule() {
             <Form.Item name="contract_status" label="合同签署状态">
               <Select options={["未签署", "已签署"].map((v) => ({ value: v, label: v }))} />
             </Form.Item>
-            <Form.Item name="contract_url" label="合同附件URL"><Input /></Form.Item>
-            <Form.Item name="salary" label="定薪"><Input /></Form.Item>
+            <Form.Item name="salary" label="底薪"><Input /></Form.Item>
+            <Form.Item name="commission" label="提成"><Input placeholder="如：业绩 3%" /></Form.Item>
+            <Form.Item name="id_number" label="身份证号"><Input /></Form.Item>
+            <Form.Item name="ethnicity" label="民族"><Input /></Form.Item>
             <Form.Item name="hire_date" label="入职时间"><DatePicker style={{ width: "100%" }} /></Form.Item>
             <Form.Item name="address" label="住址"><Input /></Form.Item>
             <Form.Item name="phone" label="电话"><Input /></Form.Item>
+            <Form.Item name="emergency_contact" label="紧急联系人"><Input placeholder="姓名 + 电话" /></Form.Item>
             <Form.Item name="status" label="入职状态">
               <Select options={["待入职", "已入职", "已放弃"].map((v) => ({ value: v, label: v }))} />
             </Form.Item>
           </div>
+          {/* 合同附件上传（TOS） */}
+          <Form.Item label="签署合同附件" required={false}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Upload accept="image/*,.pdf" showUploadList={false} customRequest={async (opts: any) => {
+                try {
+                  const fd = new FormData();
+                  fd.append("file", opts.file as File);
+                  const r: any = await oaApi.uploadResume(opts.file as File);
+                  const url = pickUrl(r);
+                  if (!url) throw new Error("no url");
+                  form.setFieldsValue({ contract_url: url });
+                  message.success("合同上传成功");
+                  opts.onSuccess?.(url, opts.file);
+                } catch {
+                  message.error("合同上传失败");
+                  opts.onError?.(new Error("上传失败"), opts.file);
+                }
+              }}>
+                <Button size="small" icon={<UploadIcon size={13} />}>上传合同附件</Button>
+              </Upload>
+              <Form.Item name="contract_url" noStyle>
+                <Input placeholder="上传后自动填入附件地址，也可直接粘贴URL" style={{ flex: 1 }} />
+              </Form.Item>
+            </div>
+          </Form.Item>
           <Form.Item name="note" label="备注"><TextArea rows={2} /></Form.Item>
+          {watchStatus === "已入职" && (
+            <Button
+              block
+              type="primary"
+              size="large"
+              onClick={save}
+              style={{ marginTop: 4 }}
+            >
+              确定入职结果
+            </Button>
+          )}
         </Form>
       </Modal>
     </Spin>
@@ -2816,6 +3045,8 @@ function StaffModule() {
   const [roleNameMap, setRoleNameMap] = useState<Record<number, string>>({});
   const [offTarget, setOffTarget] = useState<any>(null);
   const [offConfirming, setOffConfirming] = useState(false);
+  const [profForm] = Form.useForm();
+  const [savingProfile, setSavingProfile] = useState(false);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -2860,6 +3091,42 @@ function StaffModule() {
       load();
     } finally {
       setOffConfirming(false);
+    }
+  };
+
+  // 打开花名册详情（可编辑）
+  const openProfile = (u: any) => {
+    const p = u.profile || {};
+    setViewing(u);
+    const toDate = (s: string) => (s && dayjs(s).isValid() ? dayjs(s) : null);
+    profForm.setFieldsValue({
+      nickname: u.nickname || "", title: p.title || "", phone: p.phone || "",
+      id_number: p.id_number || "", birthday: toDate(p.birthday),
+      id_address: p.id_address || "", living_address: p.living_address || "",
+      bank_card: p.bank_card || "", bank_name: p.bank_name || "", bank_branch: p.bank_branch || "",
+      hire_date: toDate(p.hire_date), fund: p.fund || "", ethnicity: p.ethnicity || "",
+      annual_note: p.annual_note || "", emergency_contact: p.emergency_contact || "",
+    });
+  };
+
+  // 保存档案修改
+  const saveProfile = async () => {
+    const v = await profForm.validateFields();
+    setSavingProfile(true);
+    try {
+      await oaApi.staffProfileUpdate({
+        username: viewing?.username || "", nickname: v.nickname || viewing?.nickname || "",
+        ...v,
+        birthday: v.birthday ? v.birthday.format("YYYY-MM-DD") : "",
+        hire_date: v.hire_date ? v.hire_date.format("YYYY-MM-DD") : "",
+      });
+      message.success("档案已保存");
+      setViewing(null);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败");
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -2956,7 +3223,7 @@ function StaffModule() {
           离职选项
         </Button>
       )}
-      <Button size="small" onClick={() => setViewing({ ...u, profile: p })}>查看</Button>
+      <Button size="small" onClick={() => openProfile({ ...u, profile: p })}>查看</Button>
     </div>
     );
   };
@@ -2965,7 +3232,7 @@ function StaffModule() {
     return (
       <div style={{ maxWidth: 720 }}>
         <Text type="secondary" style={{ display: "block", marginBottom: 12 }}>
-          人员信息板块：普通用户仅可查看本人信息，管理员可查看公司全员。
+          花名册板块：普通用户仅可查看本人信息，管理员可查看并维护公司全员。
         </Text>
         <Card size="small" title="我的信息">
           {renderUserRow(selfUser)}
@@ -2989,6 +3256,28 @@ function StaffModule() {
         <Text strong>公司全员（{users.length} 人）</Text>
         <Text type="secondary" style={{ fontSize: 12 }}>按角色分类（roles 表），行内显示部门，数据来自系统组织管理</Text>
         <div style={{ flex: 1 }} />
+        <Button
+          size="small"
+          icon={<Download size={13} />}
+          style={{ marginRight: 8 }}
+          onClick={async () => {
+            try {
+              const r: any = await oaApi.staffExport();
+              const url = URL.createObjectURL(new Blob([r.data], {
+                type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              }));
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = `员工信息表_${dayjs().format("YYYYMMDD")}.xlsx`;
+              a.click();
+              URL.revokeObjectURL(url);
+            } catch {
+              message.error("导出失败");
+            }
+          }}
+        >
+          导出员工信息表
+        </Button>
         <Upload
           accept=".xlsx,.xls"
           showUploadList={false}
@@ -3048,12 +3337,72 @@ function StaffModule() {
         />
       )}
       <Modal
-        title={`人员信息 - ${viewing?.nickname || viewing?.username || ""}`}
+        title={`花名册 - ${viewing?.nickname || viewing?.username || ""}`}
         open={!!viewing}
-        footer={null}
+        width={860}
+        onOk={saveProfile}
+        confirmLoading={savingProfile}
+        okText="保存"
+        cancelText="取消"
         onCancel={() => setViewing(null)}
       >
-        {renderProfileDetail(viewing)}
+        <Form form={profForm} layout="vertical">
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: 16 }}>
+            <Form.Item name="nickname" label="姓名" rules={[{ required: true, message: "请输入姓名" }]}>
+              <Input placeholder="姓名" />
+            </Form.Item>
+            <Form.Item name="title" label="职务">
+              <Input placeholder="如：运营专员" />
+            </Form.Item>
+            <Form.Item name="phone" label="电话">
+              <Input placeholder="手机号" />
+            </Form.Item>
+            <Form.Item name="birthday" label="生日">
+              <DatePicker style={{ width: "100%" }} placeholder="选择生日" />
+            </Form.Item>
+            <Form.Item name="id_number" label="身份证号">
+              <Input placeholder="身份证号" />
+            </Form.Item>
+            <Form.Item name="ethnicity" label="民族">
+              <Input placeholder="民族" />
+            </Form.Item>
+            <Form.Item name="id_address" label="身份证地址" >
+              <Input placeholder="身份证地址" />
+            </Form.Item>
+            <Form.Item name="living_address" label="居住地址">
+              <Input placeholder="居住地址" />
+            </Form.Item>
+            <Form.Item name="bank_card" label="银行卡号">
+              <Input placeholder="银行卡号" />
+            </Form.Item>
+            <Form.Item name="bank_name" label="银行名称">
+              <Input placeholder="如：工商银行" />
+            </Form.Item>
+            <Form.Item name="bank_branch" label="开户行名称">
+              <Input placeholder="如：北京分行营业部" />
+            </Form.Item>
+            <Form.Item name="hire_date" label="入职时间">
+              <DatePicker style={{ width: "100%" }} placeholder="选择入职日期" />
+            </Form.Item>
+            <Form.Item name="fund" label="公积金">
+              <Input placeholder="如：12%" />
+            </Form.Item>
+            <Form.Item name="annual_note" label="年假">
+              <Input placeholder="如：5 天" />
+            </Form.Item>
+            <Form.Item name="emergency_contact" label="紧急联系人" >
+              <Input placeholder="姓名 + 电话" />
+            </Form.Item>
+          </div>
+          <Descriptions column={2} size="small" bordered style={{ marginTop: 4 }}>
+            <Descriptions.Item label="部门">{viewing?.department_names || "未分配"}</Descriptions.Item>
+            <Descriptions.Item label="系统账号">{viewing?.username || "未关联"}</Descriptions.Item>
+            <Descriptions.Item label="邮箱">{viewing?.email || "—"}</Descriptions.Item>
+            <Descriptions.Item label="在职状态">
+              {viewing?.status === "active" ? <Tag color="green">在职</Tag> : <Tag color="red">已离职</Tag>}
+            </Descriptions.Item>
+          </Descriptions>
+        </Form>
       </Modal>
     </Spin>
   );
@@ -7522,6 +7871,7 @@ function OASystemInner() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [active, setActive] = useState<string>("dashboard");
+  const [recruitTab, setRecruitTab] = useState<string>("position");
   const [categories, setCategories] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ hr: true, admin: true });
 
@@ -7561,7 +7911,7 @@ function OASystemInner() {
           { key: "sub:recruit", label: "招聘" },
           { key: "sub:onboard", label: "入职" },
           { key: "sub:social", label: "社保公积金缴纳情况" },
-          { key: "sub:staff", label: "人员信息" },
+          { key: "sub:staff", label: "花名册" },
           { key: "sub:profile", label: "个人中心" },
         ],
       },
@@ -7672,9 +8022,10 @@ function OASystemInner() {
     if (active === "sub:recruit") {
       return (
         <Tabs
-          defaultActiveKey="position"
+          activeKey={recruitTab}
+          onChange={setRecruitTab}
           items={[
-            { key: "position", label: "招聘岗位", children: <PositionModule /> },
+            { key: "position", label: "招聘岗位", children: <PositionModule onJumpInterview={() => setRecruitTab("interview")} /> },
             { key: "interview", label: "面试", children: <InterviewModule /> },
             { key: "background", label: "背景调查", children: <BackgroundCheckModule /> },
             { key: "candidate", label: "候选", children: <CandidateModule /> },
