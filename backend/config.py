@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     # media-amazon.com，换 CDN 或新增图源时在此追加，无需改代码
     PROXY_IMAGE_HOST_SUFFIXES: str = ""
 
-    # 图片工作台（独立子应用 amazon-image-studio，静态托管在 static/image-workbench/）
+    # 图片工作台（已并入 ERP 前端，以下配置仍被它的图片/API 代理使用）
     # 图片下载代理白名单追加项（逗号分隔，后缀匹配）。默认已含 volces.com /
     # volcengine.com / aliyun.com / aliyuncs.com
     IMAGE_WORKBENCH_IMAGE_PROXY_HOSTS: str = ""
