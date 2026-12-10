@@ -289,7 +289,11 @@ export default function TaskGrid() {
       data-task-grid-root
       className="relative min-h-[50vh]"
     >
-      <div ref={gridRef} className="grid grid-cols-1 gap-4 pb-10 animate-fade-in sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3">
+      {/* 列数走**容器**断点（见 index.css 的 .wb-task-grid）而不是视口断点：
+          嵌入 ERP 后视口比内容区宽 ~250px，按 sm:/xl: 算会多出一列，
+          卡片被压窄、文案被截断（实测 443px → 293px）。容器断点以
+          「内容区宽度」为判断依据，与独立版同宽时列数完全一致。 */}
+      <div ref={gridRef} className="wb-task-grid grid gap-4 pb-10 animate-fade-in">
         {filteredTasks.map((task) => (
           <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
             <TaskCard

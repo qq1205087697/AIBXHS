@@ -132,6 +132,7 @@
   text-decoration: inherit;
 }
 
+/* 表单控件继承字体（低特异性，不抢 Tailwind 工具类） */
 :where(#wb-root) button,
 :where(#wb-root) input,
 :where(#wb-root) optgroup,
@@ -143,6 +144,21 @@
   line-height: inherit;
   letter-spacing: inherit;
   color: inherit;
+}
+
+/* 关键：Tailwind preflight 的 `*{border-width:0;border-style:solid;border-color:…}`
+   关掉之后，浏览器 UA 默认样式会回来 —— <button> 会带 `2px outset` 边框、
+   <input>/<select> 带 inset 边框，卡片操作按钮全变成灰方块。
+   这里按 preflight 原样补回，border-color 用 appleGray-200（与独立版一致）。
+   必须用 :where() 把特异性压到 0，否则会把 `.border` / `.border-0` 等工具类压掉。 */
+:where(#wb-root),
+:where(#wb-root) *,
+:where(#wb-root) *::before,
+:where(#wb-root) *::after {
+  box-sizing: border-box;
+  border-width: 0;
+  border-style: solid;
+  border-color: #e5e5ea;
 }
 
 :where(#wb-root) button {
@@ -176,6 +192,49 @@
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
+  /* 独立版靠 :root{scrollbar-gutter:stable} 预留滚动条宽度；这里不预留的话
+     内容区会宽出约 10px，卡片/浮动面板会整体偏移（逐像素比对可复现）。 */
+  scrollbar-gutter: stable;
+}
+
+/* ============================================================================
+   任务网格列数：用「容器宽度」判断，不用视口宽度
+   ----------------------------------------------------------------------------
+   工作台原来用 sm:/lg:/xl:/2xl: 断点，判断依据是 window 宽度。嵌入 ERP 后
+   内容区比视口窄一个侧栏（约 250px），同样的视口会多算出一列，卡片被压窄、
+   文案被截断。这里改成 container query：以网格容器自身宽度为准，
+   断点阈值与原 Tailwind 屏幕断点保持一致（640 / 1024 / 1280 / 1536）。
+   ============================================================================ */
+#wb-root [data-task-grid-root] {
+  container-type: inline-size;
+}
+
+#wb-root .wb-task-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@container (min-width: 640px) {
+  #wb-root .wb-task-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1024px) {
+  #wb-root .wb-task-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (min-width: 1280px) {
+  #wb-root .wb-task-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1536px) {
+  #wb-root .wb-task-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 #wb-root button,

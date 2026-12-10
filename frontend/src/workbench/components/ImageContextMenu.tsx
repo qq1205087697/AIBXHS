@@ -3,6 +3,7 @@ import { useStore, createInputImageFromUrl, ensureImageCached, openImageInSeedre
 import { copyImageSourceToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 import { downloadImageIds, formatExportFileTime } from '../lib/downloadImages'
 import { suppressGlobalClicks } from '../lib/clickSuppression'
+import { toFixedLocal } from '../lib/fixedViewport'
 import { CopyIcon, DownloadIcon, EditIcon } from './icons'
 
 export default function ImageContextMenu() {
@@ -174,19 +175,23 @@ export default function ImageContextMenu() {
     }
   }
 
-  // 保证菜单在视口内
-  let left = menuInfo.x
-  let top = menuInfo.y
+  // 保证菜单在包含块内：菜单是 fixed，包含块可能是 #wb-root（嵌入 ERP）而不是视口，
+  // 所以坐标要换算到包含块本地，边界也用包含块尺寸，否则会整体偏移一个侧栏的距离。
+  const local = toFixedLocal(menuInfo.x, menuInfo.y)
+  let left = local.x
+  let top = local.y
   const MENU_WIDTH = 168
   const showDownloadAll = menuInfo.outputImageIds.length > 1
   const MENU_HEIGHT = showDownloadAll ? 184 : 140
 
-  if (left + MENU_WIDTH > window.innerWidth) {
+  if (left + MENU_WIDTH > local.viewport.width) {
     left -= MENU_WIDTH
   }
-  if (top + MENU_HEIGHT > window.innerHeight) {
+  if (top + MENU_HEIGHT > local.viewport.height) {
     top -= MENU_HEIGHT
   }
+  if (left < 0) left = 0
+  if (top < 0) top = 0
 
   return (
     <div

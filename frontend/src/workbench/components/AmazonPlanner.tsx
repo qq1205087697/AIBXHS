@@ -76,6 +76,7 @@ import StyleReferenceEditorModal from './StyleReferenceEditorModal'
 import StylePaletteLegend from './StylePaletteLegend'
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, EditIcon, EyeIcon, HistoryIcon, PhotoIcon, PlusIcon, RefreshIcon, TrashIcon } from './icons'
 import { useStudioAdmin } from '../lib/studioUser'
+import { toFixedLocal } from '../lib/fixedViewport'
 
 const FIELD_CLASS = 'ios-field w-full px-3 py-2 text-sm text-gray-800 placeholder:text-gray-400 dark:text-gray-100 dark:placeholder:text-gray-500'
 const LABEL_CLASS = 'mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.07em] text-gray-500 dark:text-gray-400'
@@ -308,13 +309,17 @@ function getStylePreviewPosition(clientX: number, clientY: number) {
   if (typeof window === 'undefined') {
     return { left: clientX + STYLE_PREVIEW_OFFSET, top: clientY + STYLE_PREVIEW_OFFSET }
   }
+  // 预览层是 fixed：嵌入 ERP 后包含块是 #wb-root 而非视口，坐标与边界都要换算
+  const local = toFixedLocal(clientX, clientY)
+  const x = local.x
+  const y = local.y
   const viewportPadding = 12
-  const rightLeft = clientX + STYLE_PREVIEW_OFFSET
-  const left = rightLeft + STYLE_PREVIEW_WIDTH <= window.innerWidth - viewportPadding
+  const rightLeft = x + STYLE_PREVIEW_OFFSET
+  const left = rightLeft + STYLE_PREVIEW_WIDTH <= local.viewport.width - viewportPadding
     ? rightLeft
-    : Math.max(viewportPadding, clientX - STYLE_PREVIEW_WIDTH - STYLE_PREVIEW_OFFSET)
-  const maxTop = Math.max(viewportPadding, window.innerHeight - STYLE_PREVIEW_HEIGHT - viewportPadding)
-  const top = Math.min(Math.max(viewportPadding, clientY - 160), maxTop)
+    : Math.max(viewportPadding, x - STYLE_PREVIEW_WIDTH - STYLE_PREVIEW_OFFSET)
+  const maxTop = Math.max(viewportPadding, local.viewport.height - STYLE_PREVIEW_HEIGHT - viewportPadding)
+  const top = Math.min(Math.max(viewportPadding, y - 160), maxTop)
   return { left, top }
 }
 
