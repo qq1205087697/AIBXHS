@@ -4,6 +4,98 @@
 
 ---
 
+## 2026-12-10
+
+### [前端+后端] 出库附件列表拆分：发票/箱唛独立两列，发票支持多张
+- 出库列表原「附件」列拆为「发票」「箱唛」「备货」三列：发票/箱唛均支持多附件（单张直显链接，多张显示 ×N 悬浮列表）；备货列显示位置+实拍照片悬浮
+- 发票存储结构变更：invoice_url/invoice_name（单张，上传覆盖）→ invoice_urls/invoice_names（JSON 数组，上传追加，名称与 URL 一一对应）；init_db 自动迁移旧数据并删除旧列
+- 附件写入/删除统一为按 URL 追加/单删（发票与箱唛行为一致）；删除按 URL 精确删除并保持名称数组对齐，状态随剩余数量联动
+- 人工上传发票改为多选；详情/编辑弹窗发票逐张显示原名并可单张删除
+
+
+
+### [前端+后端] 出库附件支持删除；弹窗尺寸统一
+- **操作**：
+  1. 查看/编辑弹窗的「发票附件 / 箱唛附件」增加删除能力：发票链接旁红色删除按钮（确认弹窗），删除即清空发票字段与状态；箱唛每张链接旁可单张删除（也可后续扩展清空全部），删除后状态回「未上传」
+  2. 后端新增 `POST /api/outbound-orders/{id}/delete-attachment`（body: task_type + url(箱唛指定一张)；`outbound:edit` 鉴权；仅非已取消单可操作；TOS 对象同步删除——对象按单命名仅本单引用，删除安全）
+  3. 修复隐患：附件对象名补 `{rand4}` 随机后缀（原秒级时间戳在 RPA 同秒回传多张箱唛时对象 key 撞车互相覆盖）
+  4. 查看/编辑/新增弹窗统一 900 宽（点「编辑」原地切换不再跳变）；编辑态也显示附件分区可上传（原仅查看态）
+- **涉及文件**：`backend/routers/outbound.py`、`frontend/src/api.ts`、`frontend/src/pages/OutboundManagement.tsx`
+- **验证**：`npm run build` 通过；接口实测——删指定箱唛（DB 剩 2 张 + TOS 对象确认已删）、删发票（字段/状态清空）、删不存在 404、清空箱唛状态回 NULL；测试单已清理；后端已重启
+
+## 2026-12-10
+
+### [后端] demo 账号演示数据种子脚本（供应商/产品/采购/入库/出库）
+- **操作**：新增 `backend/scripts/seed_demo_data.py`，向主库 demo 租户（tenant 6「demo的个人公司」，用户 demo/37）灌入进销存演示数据，**幂等可重复执行**（按单号/编码/名称去重）：
+  - 供应商 ×4：金讯五金/蓝海电子/晨昊包装/优品塑胶（含联系人/电话/地址/备注）；软删占位供应商「11」
+  - 产品 ×3：D6-CP-00009 编织数据线、D6-CP-00010 车载磁吸无线充、D6-AC-00004 硅胶垫片（延续 D6 编码风格）
+  - 采购单 ×3：draft / approved / completed（明细带供应商名称，金额自动汇总）
+  - 入库单 ×2（confirmed）：一张挂 PO 完成全收、一张直入；自动生成 4 个库存批次（沿用 `B01{产品ID}-{日期}-{时间}` 批次号规范）并重算 `products.local_quantity/local_warehouse`
+  - 出库单 ×3：OB…001 草稿**缺物流三要素**（演示必填拦截）、OB…002 草稿物流齐全+备货位置（演示可直接出库）、OB…003 已审批 shipment_fba（真实扣批次 140：350→320，含 batch_details 扣减明细，local_quantity 同步 420）
+- **用途**：配合新的出库物流/重量/备货/RPA附件功能做客户演示
+- **涉及文件**：`backend/scripts/seed_demo_data.py`（新增）
+- **验证**：执行成功（4供应商/3产品/3采购/2入库/4批次/3出库）；重复执行全部跳过；批次余量与产品本地库存一致
+
+## 2026-12-09
+
+### [前端+后端] 菜单顺序调整 + 附件 TOS 存储命名规范统一
+- **操作**：
+  1. 「发货管理」菜单移至「入库管理」与「出库管理」之间（供应链管理分组）
+  2. 统一附件 TOS 存储目录与命名规范（原先备货照片/供应商资料为 UUID 裸名，无业务含义）：
+     - 发票：`uploads/outbound/invoice/{出库单号}_invoice_{时间戳}{rand4}.{ext}`（覆盖式）
+     - 箱唛：`uploads/outbound/box_label/{出库单号}_boxlabel_{时间戳}{rand4}.{ext}`（追加式）
+     - 备货照片：`uploads/outbound/goods/{出库单号}_goods_{时间戳}{rand4}.{ext}`（原 `outbound-goods/` UUID 命名废弃，前端改传 custom_name）
+     - 供应商资料：`uploads/supplier-docs/{供应商ID}_{类型码}_{时间戳}{rand4}.{ext}`，类型码=price_list/tracking/tax/receipt
+  3. `{rand4}` = uuid4 前 4 位：修复同一秒内多次上传对象 key 撞车问题（原 `{单号}_{秒级时间戳}` 在 RPA 批量回传箱唛时会互相覆盖）
+  4. 扩展名保留原始文件后缀；原始文件名统一存库（invoice_name / supplier_documents.file_name），下载展示用原名；RPA 回传与人工上传共用同一套规则（抽公共函数 `_build_outbound_attachment_name` / `_write_outbound_attachment`）
+- **涉及文件**：`backend/routers/outbound.py`、`backend/routers/supplier_documents.py`、`frontend/src/pages/OutboundManagement.tsx`、`frontend/src/components/Layout/MainLayout.tsx`
+- **验证**：`npm run build` 通过；后端重启后实测落桶 URL——`1_price_list_20261209180836_38ca.xlsx`、`OUTNAME_1_invoice_17968108931aad.pdf`、`OUTNAME_1_boxlabel_17968108965a5e.png`、`outbound/goods/OUTNAME_2_goods_1796811000ab12.jpg` 均符合规范；测试数据与 TOS 对象已清理
+
+### [前端+后端] 出库详情弹窗：发票/箱唛分区手动上传 + 底部编辑按钮；下线「触发RPA」入口
+- **操作**：按反馈调整——
+  1. 行「操作」下拉移除「触发RPA」菜单项（后端 `POST /{id}/trigger-rpa` 接口保留备用）
+  2. 查看出库订单弹窗：底部右侧新增「编辑」按钮（仅草稿/未出库 + `outbound:edit` 权限显示，footer 自定义），点击原地切换为编辑模式
+  3. 详情弹窗「发票 / 箱唛（RPA自动上传）」合并区块拆为「发票附件」「箱唛附件」两个独立分区，各带「上传发票 / 上传箱唛」按钮（`outbound:edit` 且非已取消可传；发票覆盖、箱唛可多选追加），上传成功后弹窗内容与列表即时同步；移除原「触发RPA」按钮
+- **后端**：新增 `POST /api/outbound-orders/{id}/upload-attachment`（multipart task_type=invoice|box_label + file，`outbound:edit` 鉴权，复用 TOS `outbound/invoice|box_label/` 与发票覆盖/箱唛追加落库逻辑——抽公共函数 `_write_outbound_attachment`，RPA 回传接口同步复用）
+- **涉及文件**：`backend/routers/outbound.py`、`frontend/src/api.ts`、`frontend/src/pages/OutboundManagement.tsx`
+- **验证**：`npm run build` 通过；接口实测草稿单人工上传发票（状态置已完成）+ 箱唛×2 追加 + 非法 task_type 400；测试数据已清理；后端已重启
+
+### [前端] 出库弹窗交互微调：去掉蓝色提示条，物流/渠道/重量改表单必填
+- **操作**：按反馈调整两处 UI——
+  1. 新增/编辑出库单弹窗：删除「物流公司、发货渠道、重量（公斤）为点出库必填项…」蓝色 Alert；三个字段改为 `Form.Item required`（红色星号 + 提交校验「请输入物流公司/发货渠道/重量（公斤）」），查看态不加校验
+  2. 备货照片/位置弹窗：删除顶部蓝色 Alert；「备货位置（仓库哪个位置）」标签改为「备货位置」
+- **说明**：旧草稿单缺必填字段时，编辑保存会被表单拦截强制补全；存量订单点出库仍受列表按钮禁用 + 后端 400 双重校验保护
+- **涉及文件**：`frontend/src/pages/OutboundManagement.tsx`
+- **验证**：`npm run build` 通过；已移除文案全局检索为空
+
+### [前端+后端] 供应商资料上传页 + 出库管理物流/重量/备货字段 + RPA发票/箱唛自动上传
+- **操作**：
+  1. 供应商管理新增「供应商资料」页：供应商可归档上传价格表 / 轨迹表 / 税金单 / 签收证明四类附件（TOS 存储，软删除）
+  2. 发货/出库管理：出库单新增物流公司、发货渠道、重量（公斤）三个审批必填字段 + 备货位置与备货照片；新增发票附件、箱唛附件（RPA 自动上传）
+  3. 点出库（审批）成功后自动写飞书多维表触发 RPA：一条「发票」任务（RPA 按票做发票）+ 一条「箱唛」任务（RPA 从亚马逊下载箱唛），RPA 处理完后回调上传附件
+- **供应商资料页**（新页面 `/supplier-documents`，菜单「供应链管理 → 供应商资料」，权限复用 `supplier:view/create/delete`）：
+  - 筛选：供应商下拉 / 附件类型 / 文件名·供应商·备注搜索；表格列：供应商、类型（彩色 Tag）、文件名（点击预览/下载）、备注、上传人、上传时间、操作
+  - 上传弹窗：供应商（必填）+ 类型（必填）+ 文件（多选，图片/PDF/Excel/Word/ZIP ≤20MB）+ 备注；逐文件上传并汇总成败
+  - 后端：新表 `supplier_documents`（tenant/supplier_id/doc_type/file_url/file_name/notes/uploaded_by，软删除）；接口 `GET/POST/DELETE /api/supplier-documents/`；文件存 TOS `supplier-docs/`；非法类型/超限/空文件均有明确 400
+- **出库管理（`OutboundManagement.tsx` + `routers/outbound.py`）**：
+  - 表单弹窗新增：物流公司、发货渠道、重量公斤（InputNumber, addonAfter kg）、备货位置、备货照片（picture-card 上传，view 态 Image.PreviewGroup）
+  - 必填才能点出库：列表「审批」按钮改「出库」，缺任一必填字段时禁用并 Tooltip 提示；批量审批自动跳过缺字段单并弹窗确认；后端 confirm 强校验（400：出库前必须填写：物流公司、发货渠道、重量（公斤））
+  - 表格新增列：物流公司 / 发货渠道 / 重量(kg) / 附件（发票链接或 RPA 状态 Tag、箱唛×N Popover 链接、备货照×N 悬浮预览）；详情弹窗展示全部新字段 + 发票/箱唛附件 + 「触发RPA」按钮
+  - 行菜单新增「备货照片/位置」（草稿与已审批均可补传，追加模式）与「触发RPA」（已审批单手动重触发）
+  - 新接口：`PUT /{id}/goods`（追加备货照片+位置）、`POST /{id}/trigger-rpa`（手动写飞书重触发）、`POST /{id}/rpa-upload`（RPA 免登录回调，`X-Callback-Token` 鉴权，发票覆盖 / 箱唛追加，文件存 TOS `outbound/invoice|box_label/`）
+- **RPA 调度（`services/feishu_outbound_rpa_service.py` 新增）**：
+  - confirm 成功后 BackgroundTasks 写飞书多维表两条记录（任务类型=发票/箱唛；字段：出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/店铺分组/商品明细/备注/触发时间）
+  - env 配置：`FEISHU_OUTBOUND_RPA_BASE_TOKEN` / `FEISHU_OUTBOUND_RPA_TABLE_ID`（表未创建，留空自动停用，confirm 提示未触发）；`RPA_UPLOAD_CALLBACK_TOKEN`（RPA 回传令牌，已在 .env）
+  - 写入失败自动把附件状态置「触发失败」，可「操作 → 触发RPA」重试；状态机：未触发 / 待RPA / 已完成 / 触发失败
+- **数据库**：`outbound_orders` 幂等补 12 列（logistics_company/shipping_channel/weight_kg/goods_location/goods_images/invoice_url/invoice_name/invoice_status/invoice_uploaded_at/box_label_urls/box_label_status/rpa_triggered_at），`init_db` 实跑确认 12/12 就绪 + `supplier_documents` 建表成功
+- **涉及文件**：
+  - 后端：`backend/routers/outbound.py`、`backend/routers/supplier_documents.py`（新增）、`backend/services/feishu_outbound_rpa_service.py`（新增）、`backend/models/supplier_document.py`（新增）、`backend/models/inventory_management.py`、`backend/database/database.py`、`backend/config.py`、`backend/main.py`、`backend/.env`
+  - 前端：`frontend/src/pages/OutboundManagement.tsx`、`frontend/src/pages/SupplierDocuments.tsx`（新增）、`frontend/src/api.ts`、`frontend/src/App.tsx`、`frontend/src/components/Layout/MainLayout.tsx`
+- **验证**：
+  - `npm run build` 通过；后端重启后 health 200；`init_db` 幂等补列 12/12、supplier_documents 建表成功
+  - 接口实测：创建带新字段出库单 → 缺必填 confirm 返回 400 明确提示 → 补全后进入库存扣减环节 → `PUT /goods` 追加照片成功 → 列表返回全部新字段
+  - RPA 回传实测：错令牌 401；正确令牌传发票 → TOS 落桶 + `invoice_status=已完成`；箱唛×2 追加 → `box_label_urls` 数组 + `已完成`；测试数据已清理
+  - 供应商资料实测：上传价格表/签收证明成功、非法类型 400、按类型/供应商过滤列表、软删除后 total 减少
 ## 2026-12-01
 
 ### [前端] 方案生成卡文案精简 + 主「立即生成」按钮统一出图入口

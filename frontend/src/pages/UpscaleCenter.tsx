@@ -37,7 +37,7 @@ const approvalOf = (t: VideoUpscaleTask): 'pending' | 'approved' | 'rejected' =>
   (t.approval_status as 'pending' | 'approved' | 'rejected') || 'approved'
 
 const UpscaleCenter: React.FC = () => {
-  const { hasPermission } = useAuth()
+  const { hasPermission, user } = useAuth()
   const canApprove = hasPermission('upscale:approve')
   const [tasks, setTasks] = useState<VideoUpscaleTask[]>([])
   const [loading, setLoading] = useState(false)
@@ -318,7 +318,12 @@ const UpscaleCenter: React.FC = () => {
       const url = window.URL.createObjectURL(new Blob([res.data], { type: 'video/mp4' }))
       const link = document.createElement('a')
       link.href = url
-      link.download = `${item.title || `upscale-${item.id}`}_${useTarget === 'result' ? '超分结果' : '源视频'}.mp4`
+      // 优先使用后端返回的文件名（产品名称_视频类型_站点_高清处理.mp4）
+      const disposition: string = res.headers['content-disposition'] || ''
+      const match = disposition.match(/filename\*?=(?:UTF-8'')?([^;]+)/)
+      link.download = match
+        ? decodeURIComponent(match[1].trim().replace(/^["']|["']$/g, ''))
+        : `${item.title || `upscale-${item.id}`}_${useTarget === 'result' ? '高清处理' : '源视频'}.mp4`
       document.body.appendChild(link)
       link.click()
       document.body.removeChild(link)
@@ -596,7 +601,8 @@ const UpscaleCenter: React.FC = () => {
                 </Button>
               </>
             )}
-            {pending && !canApprove && (
+            {/* 撤销申请：仅申请人本人可见（后端同样校验归属，管理员可代撤） */}
+            {pending && !canApprove && item.user_id === user?.id && (
               <Button
                 size="small"
                 icon={<StopOutlined />}
