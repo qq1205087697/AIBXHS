@@ -249,16 +249,16 @@
   transition-timing-function: var(--ios-ease) !important;
 }
 
-[role='switch'][aria-checked='true'] {
+:where(#wb-root) [role='switch'][aria-checked='true'] {
   background-color: hsl(var(--primary)) !important;
 }
 
-:focus-visible {
+:where(#wb-root) :focus-visible {
   outline: 3px solid hsl(var(--primary) / 0.28);
   outline-offset: 2px;
 }
 
-::selection {
+:where(#wb-root) ::selection {
   background: hsl(var(--primary) / 0.2);
 }
 
@@ -273,7 +273,8 @@
   -webkit-touch-callout: default;
 }
 
-#wb-root * {
+/* 用 :where() 把特异性压到 0：否则会压掉 .hide-scrollbar（卡片标签行靠它隐藏滚动条） */
+:where(#wb-root) * {
   scrollbar-width: thin;
   scrollbar-color: #cbd5e1 transparent;
 }
@@ -323,7 +324,7 @@ body.drag-selecting * {
     --ios-shadow-2: 0 20px 60px rgb(0 0 0 / 0.55), 0 2px 10px rgb(0 0 0 / 0.35);
   }
 
-  * {
+  :where(#wb-root) * {
     scrollbar-color: #3f3f46 transparent;
   }
 }
