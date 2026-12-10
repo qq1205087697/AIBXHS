@@ -17,6 +17,7 @@ from typing import List, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -203,6 +204,37 @@ async def delete_asset(
     return {"deleted": S.delete_asset(db, current_user, client_key)}
 
 
+# ---- 缩略图：本地缩放 + 进程内缓存 ----
+# 背景：TOS 图片处理未开通（TOS_IMAGE_PROCESS_ENABLED=False）时，前端请求
+# `/media/<id>?w=720` 会被忽略，直接返回原图（单张数 MB）。任务卡片一屏 8 张
+# 就是几十 MB，实测首屏图片 15s 才加载完。
+# 这里在服务端按 w 缩放并缓存：首次仍要拉原图，之后同一张图直接命中内存。
+_THUMB_CACHE: dict[str, tuple[bytes, str]] = {}
+_THUMB_CACHE_MAX = 400
+
+
+def _shrink_image(content: bytes, w: int) -> bytes:
+    """按宽度等比缩小；已经是小图则原样返回。失败时回退原图（不阻断展示）。"""
+    try:
+        import io
+
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(content))
+        if img.width <= w:
+            return content
+        ratio = w / float(img.width)
+        img = img.resize((w, max(1, int(img.height * ratio))), Image.LANCZOS)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=82, optimize=True)
+        return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[图片工作台] 缩略图生成失败，回退原图: %s", exc)
+        return content
+
+
 @router.get("/media/{client_key}")
 async def get_media(
     client_key: str,
@@ -218,6 +250,15 @@ async def get_media(
     row = S.get_asset(db, current_user, client_key)
     if row is None:
         raise HTTPException(status_code=404, detail="图片不存在或无权访问")
+
+    # 缩略图缓存命中：同一张图在有效期内不再回源 TOS
+    cache_key = f"{client_key}:{w}" if w else ""
+    if cache_key and cache_key in _THUMB_CACHE:
+        cached_body, cached_type = _THUMB_CACHE[cache_key]
+        return Response(
+            content=cached_body, media_type=cached_type,
+            headers={"Cache-Control": "private, max-age=86400", "X-AI-Studio-Media": "thumb-cache"},
+        )
 
     candidates = []
     # 桶未开通图片处理时，x-tos-process 会返回 400；开关关闭就直接取原图，避免每次多打一次失败请求
@@ -250,6 +291,13 @@ async def get_media(
         raise HTTPException(status_code=413, detail="图片过大")
     if not ctype.startswith("image/"):
         ctype = row.mime or "application/octet-stream"
+
+    # 缩略图：TOS 图片处理关闭时由服务端缩放（CPU 密集，放线程池，别阻塞事件循环）
+    if w and content:
+        content = await run_in_threadpool(_shrink_image, content, w)
+        ctype = "image/jpeg"
+        if cache_key and len(_THUMB_CACHE) < _THUMB_CACHE_MAX:
+            _THUMB_CACHE[cache_key] = (content, ctype)
     return Response(
         content=content, media_type=ctype,
         headers={"Cache-Control": "private, max-age=86400", "X-AI-Studio-Media": "1"},
