@@ -3,6 +3,7 @@ import { DEFAULT_PARAMS } from '../types'
 import type { TaskRecord } from '../types'
 import { useStore, ensureImageThumbnailCached, subscribeImageThumbnail, updateTaskInStore, retryTask } from '../store'
 import { getImageMeta, peekImageSource } from '../lib/db'
+import { useInView } from '../lib/useInView'
 import { formatImageRatio } from '../lib/size'
 import { getParamDisplay, ActualValueBadge } from '../lib/paramDisplay'
 import { DEFAULT_IMAGES_MODEL, DEFAULT_FAL_MODEL, DEFAULT_VOLCENGINE_MODEL } from '../lib/apiProfiles'
@@ -21,6 +22,8 @@ interface Props {
   onClick: (e: React.MouseEvent | React.TouchEvent) => void
   isSelected?: boolean
   disableSwipe?: boolean
+  /** 首批卡片：跳过视口判断直接加载缩略图（首屏 8 张由 TaskGrid 传入） */
+  priority?: boolean
 }
 
 const TASK_SIZE_PATTERN = /^\s*(\d+)\s*[xX×]\s*(\d+)\s*$/
@@ -87,6 +90,7 @@ export default function TaskCard({
   onClick,
   isSelected,
   disableSwipe,
+  priority,
 }: Props) {
   const [thumbSrc, setThumbSrc] = useState<string>('')
   /** CDN 缩略图加载失败过的图片 id：已换过原图就不再重复换，避免 onError 循环 */
@@ -272,14 +276,20 @@ export default function TaskCard({
   }, [task.customRecoverable, task.falRecoverable, task.status])
 
   // 加载缩略图
+  //
+  // 懒加载：首屏只让前 8 张（priority）直接取图，其余等卡片进入 #wb-scroll 视口
+  // 再取。15 张卡片同时拉 720px 缩略图会在主线程上解码，实测把首屏渲染拖到 5s+。
+  const inView = useInView(cardRef)
   useEffect(() => {
+    const imageId = task.outputImages?.[0]
+    if (imageId && !priority && !inView) return
+
     setCoverRatio('')
     setCoverSize('')
     setCoverAspectRatio(null)
     setThumbSrc('')
 
     let cancelled = false
-    const imageId = task.outputImages?.[0]
     let unsubscribe: (() => void) | undefined
 
     const applyThumbnail = (thumbnail: { dataUrl: string; width?: number; height?: number }) => {
@@ -330,7 +340,7 @@ export default function TaskCard({
       cancelled = true
       unsubscribe?.()
     }
-  }, [task.outputImages])
+  }, [task.outputImages, priority, inView])
 
   const duration = (() => {
     let seconds: number

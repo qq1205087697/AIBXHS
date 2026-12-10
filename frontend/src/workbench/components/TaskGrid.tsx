@@ -3,6 +3,7 @@ import { useStore, reuseConfig, editOutputs, removeTask } from '../store'
 import { matchesTaskHistoryFilters } from '../lib/taskHistory'
 import TaskCard from './TaskCard'
 import { useStudioCanDelete } from '../lib/studioUser'
+import { getImageMetas } from '../lib/db'
 
 export default function TaskGrid() {
   const tasks = useStore((s) => s.tasks)
@@ -13,6 +14,17 @@ export default function TaskGrid() {
   const filterWorkflow = useStore((s) => s.filterWorkflow)
   const filterAspect = useStore((s) => s.filterAspect)
   const setDetailTaskId = useStore((s) => s.setDetailTaskId)
+
+  // 首批元数据预取：一次 /assets?ids=a,b,c 取回前 8 张卡的 CDN 地址。
+  // 逐卡调 getImageMeta 时，卡片分帧挂载（实测间隔 ~100ms）永远攒不满 24ms 合批窗口，
+  // 首屏因此退化成 5 个单 ID 请求。这里在列表层一次性取完，TaskCard 直接命中缓存。
+  useEffect(() => {
+    const ids = tasks
+      .slice(0, 8)
+      .map((t) => t.outputImages?.[0])
+      .filter((id): id is string => Boolean(id))
+    if (ids.length) void getImageMetas(ids).catch(() => {})
+  }, [tasks])
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const canDelete = useStudioCanDelete()
   const selectedTaskIds = useStore((s) => s.selectedTaskIds)
@@ -294,10 +306,11 @@ export default function TaskGrid() {
           卡片被压窄、文案被截断（实测 443px → 293px）。容器断点以
           「内容区宽度」为判断依据，与独立版同宽时列数完全一致。 */}
       <div ref={gridRef} className="wb-task-grid grid gap-4 pb-10 animate-fade-in">
-        {filteredTasks.map((task) => (
+        {filteredTasks.map((task, index) => (
           <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
             <TaskCard
               task={task}
+              priority={index < 8}
               onClick={(e) => {
                 if (Date.now() < suppressClickUntil.current) {
                   e.preventDefault()
