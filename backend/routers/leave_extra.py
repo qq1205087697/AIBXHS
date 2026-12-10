@@ -93,27 +93,31 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             user_map[str(u.nickname).strip()] = u
         user_map.setdefault(str(u.username).strip(), u)
 
-    # 已通过请假单（按用户名分组），用于请假日期识别
+    # 已通过请假单（按用户名分组），用于请假日期识别（带 leave_id 以查时段扩展）
     leaves = db.query(OaLeaveRequest).filter(OaLeaveRequest.status == "已通过").all()
+    ext_map = _leave_ext_map(db)
     leave_map: dict = {}
     for lv in leaves:
-        leave_map.setdefault(lv.username, []).append((lv.leave_type, lv.start_date, lv.end_date))
+        leave_map.setdefault(lv.username, []).append((lv.leave_type, lv.start_date, lv.end_date, lv.id))
 
-    def on_leave(username: str, d: date_cls) -> Optional[str]:
-        for lv_type, s, e in leave_map.get(username, []):
+    def on_leave(username: str, d: date_cls):
+        """返回 (请假类型, 开始日期, 结束日期, 请假单ID) 或 None"""
+        for lv_type, s, e, lv_id in leave_map.get(username, []):
             try:
                 sd = s if isinstance(s, date_cls) else datetime.strptime(str(s)[:10], "%Y-%m-%d").date()
                 ed = e if isinstance(e, date_cls) else datetime.strptime(str(e)[:10], "%Y-%m-%d").date()
             except ValueError:
                 continue
             if sd <= d <= ed:
-                return lv_type
+                return lv_type, str(sd), str(ed), lv_id
         return None
 
     upserted = 0
     rest_fixed = 0
     late_count = 0
     leave_marked = 0
+    auto_leaves: list = []  # 晚到3小时内自动生成的请假申请 (user, date_str, cin)
+    auto_late_count = 0
     skipped_unknown: dict = {}
     for row in ws.iter_rows(min_row=5, values_only=True):
         if not row or not row[0]:
@@ -144,10 +148,21 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             except (ValueError, IndexError):
                 return False
 
-        lv_type = on_leave(u.username, d)
-        if lv_type:
-            # 已通过请假优先：请假时段覆盖（按日期区间）→ 记「请假·类型」
-            status, remark = "正常", f"请假·{lv_type}"
+        def _late_within_3h(cin: str) -> bool:
+            """晚到 3 小时以内：首签 09:30~12:00（30 分钟内算迟到，不算请假）"""
+            try:
+                t = datetime.strptime(cin.split(":")[0] + ":" + cin.split(":")[1], "%H:%M").time()
+                from datetime import time as time_cls
+                return time_cls(9, 30) < t <= time_cls(12, 0)
+            except (ValueError, IndexError):
+                return False
+
+        lv_hit = on_leave(u.username, d)
+        auto_late_cin = None
+        if lv_hit:
+            # 已通过请假优先：请假时段覆盖（按日期区间）→ 记「请假·类型（时段）」
+            lv_type, lv_s, lv_e, lv_id = lv_hit
+            status, remark = "正常", _leave_remark(lv_type, ext_map.get(lv_id, {}), dstr, lv_s, lv_e)
             leave_marked += 1
         elif result == "异常" and _is_rest_day(db, dstr):
             status, remark = "正常", "放假"
@@ -155,6 +170,11 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
         elif result == "异常" and _first_cin() and _is_late(_first_cin()):
             status, remark = "正常", f"迟到·{_first_cin()}"
             late_count += 1
+        elif result == "异常" and _first_cin() and _late_within_3h(_first_cin()):
+            # 晚到 3 小时以内：保持异常待审批；自动生成请假申请，通过后联动改为「请假·类型」
+            status, remark = "异常", None
+            auto_late_cin = _first_cin()
+            auto_leaves.append((u, dstr, auto_late_cin))
         elif result == "正常":
             status, remark = "正常", None
         elif result == "异常":
@@ -172,6 +192,10 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             status, remark = "异常", ("；".join(parts) or None)
         else:
             continue  # 无结果（未到日期等）跳过
+        if auto_late_cin:
+            note = f"晚到{auto_late_cin}（3小时内）→ 已自动生成请假申请，待审批"
+            remark = ((remark or "异常详情") + "；" + note)[:200]
+            auto_late_count += 1
         if len(remark or "") > 200:
             remark = (remark or "")[:200]
         # 覆盖写该日考勤（同 save_attendance 逻辑）
@@ -185,14 +209,38 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
         ))
         upserted += 1
     db.commit()
+
+    # 晚到 3 小时以内：自动生成请假申请（事假，待审批；通过后考勤联动改为「请假·类型」）
+    created_auto = 0
+    for u, dstr, cin in auto_leaves:
+        exists = db.query(OaLeaveRequest).filter(
+            OaLeaveRequest.username == u.username,
+            OaLeaveRequest.start_date == dstr, OaLeaveRequest.end_date == dstr,
+            OaLeaveRequest.reason.like("考勤晚到自动生成%")).first()
+        if exists:
+            continue
+        db.add(OaLeaveRequest(
+            tenant_id=getattr(u, "tenant_id", 0) or 0,
+            username=u.username,
+            nickname=(getattr(u, "nickname", None) or u.username),
+            leave_type="事假",
+            start_date=dstr, end_date=dstr,
+            reason=f"考勤晚到自动生成（签到 {cin}，晚到 3 小时以内）",
+            status="待审批",
+        ))
+        created_auto += 1
+    db.commit()
     wb.close()
     return {"success": True, "data": {
         "imported": upserted,
         "rest_fixed": rest_fixed,
         "late_count": late_count,
         "leave_marked": leave_marked,
+        "auto_leave_count": created_auto,
         "unknown_names": skipped_unknown,
-        "message": f"已导入 {upserted} 条考勤记录（迟到 {late_count} 条）" + (f"，放假校正 {rest_fixed} 条，请假标记 {leave_marked} 条" if (rest_fixed or leave_marked) else ""),
+        "message": f"已导入 {upserted} 条考勤记录（迟到 {late_count} 条）"
+        + (f"，放假校正 {rest_fixed} 条，请假标记 {leave_marked} 条" if (rest_fixed or leave_marked) else "")
+        + (f"，自动生成请假申请 {created_auto} 条" if created_auto else ""),
     }}
 
 # ==================== 调休日期（与年假额度对应展示） ====================
@@ -232,8 +280,96 @@ def sync_comp_on_attendance(db: Session, user_id: int, username: str, date_str: 
         db.delete(rec)
 
 
+def _leave_ext_map(db: Session) -> dict:
+    """请假时长扩展表：leave_id → {duration, unit, start_at, end_at}（oa_leave_ext 由 oa_ext.py 管理）"""
+    from sqlalchemy import text
+    try:
+        rows = db.execute(text(
+            "SELECT leave_id, duration, unit, start_at, end_at FROM oa_leave_ext")).mappings().all()
+        return {r["leave_id"]: dict(r) for r in rows}
+    except Exception:
+        return {}
+
+
+def _leave_remark(lv_type: str, ext: dict, dstr: str, s: str, e: str) -> str:
+    """请假考勤备注：请假·类型（时段）；时段来自 oa_leave_ext 的 start_at/end_at，
+    首日取实际开始时间、末日取实际结束时间，中间日按完整工作时段 09:00~18:00"""
+    start_at = (ext.get("start_at") or "")[:16]
+    end_at = (ext.get("end_at") or "")[:16]
+    if start_at and end_at and len(start_at) >= 16 and len(end_at) >= 16:
+        seg_s = start_at[11:16] if dstr == s else "09:00"
+        seg_e = end_at[11:16] if dstr == e else "18:30"
+        return f"请假·{lv_type}（{seg_s}~{seg_e}）"
+    return f"请假·{lv_type}"
+
+
+def _covers_full_day(ext: dict, dstr: str, s: str, e: str) -> bool:
+    """该日是否被请假覆盖完整工作时段（09:00~18:00）：需有时段扩展；
+    首日要求开始时间 ≤09:00，末日要求结束时间 ≥18:00，中间日视为全覆盖"""
+    start_at = (ext.get("start_at") or "")[:16]
+    end_at = (ext.get("end_at") or "")[:16]
+    if len(start_at) < 16 or len(end_at) < 16:
+        return False
+    st, et = start_at[11:16], end_at[11:16]
+    try:
+        from datetime import time as time_cls
+        s_ok = (st <= "09:00") if dstr == s else True
+        e_ok = (et >= "18:30") if dstr == e else True
+        if dstr == s and time_cls(*map(int, st.split(":"))) > time_cls(9, 0):
+            s_ok = False
+        if dstr == e and time_cls(*map(int, et.split(":"))) < time_cls(18, 30):
+            e_ok = False
+        return s_ok and e_ok
+    except (ValueError, IndexError):
+        return False
+
+
+def _apply_leave_to_attendance(db: Session, lv, month: Optional[str] = None) -> int:
+    """把单张已通过请假落到考勤：
+    1) 区间内异常考勤 → 改「请假·类型（时段）」
+    2) 区间内当天无考勤数据且请假覆盖完整时段 → 补写「请假·类型（时段）」记录"""
+    if not lv.start_date or not lv.end_date:
+        return 0
+    s, e = str(lv.start_date)[:10], str(lv.end_date)[:10]
+    ext = _leave_ext_map(db).get(lv.id, {})
+    changed = 0
+    # 1) 异常 → 请假
+    atts = db.query(PerfAttendance).filter(
+        PerfAttendance.username == lv.username,
+        PerfAttendance.date >= s, PerfAttendance.date <= e,
+        PerfAttendance.status == "异常", PerfAttendance.deleted_at.is_(None)).all()
+    for a in atts:
+        a.status = "正常"
+        a.remark = _leave_remark(lv.leave_type, ext, str(a.date)[:10], s, e)
+        changed += 1
+    # 2) 无考勤数据 → 补写请假记录（仅在查询月份范围内，避免越界写入）
+    day = datetime.strptime(s, "%Y-%m-%d").date()
+    end = datetime.strptime(e, "%Y-%m-%d").date()
+    while day <= end and (day - datetime.strptime(s, "%Y-%m-%d").date()).days < 90:
+        dstr = day.strftime("%Y-%m-%d")
+        if month and not dstr.startswith(month):
+            day = date_cls.fromordinal(day.toordinal() + 1)
+            continue
+        exists = db.query(PerfAttendance).filter(
+            PerfAttendance.username == lv.username, PerfAttendance.date == dstr,
+            PerfAttendance.deleted_at.is_(None)).first()
+        if not exists and _covers_full_day(ext, dstr, s, e):
+            u = db.query(User).filter(User.username == lv.username, User.deleted_at.is_(None)).first()
+            db.add(PerfAttendance(
+                tenant_id=(getattr(u, "tenant_id", 0) or lv.tenant_id or 0),
+                user_id=(u.id if u else 0),
+                username=lv.username, date=dstr,
+                status="正常",
+                remark=_leave_remark(lv.leave_type, ext, dstr, s, e),
+            ))
+            changed += 1
+        day = date_cls.fromordinal(day.toordinal() + 1)
+    return changed
+
+
 def sync_leave_attendance(db: Session, username: Optional[str] = None, month: Optional[str] = None) -> int:
-    """自动检测：已通过请假覆盖的日期若考勤为「异常」→ 自动改为「请假·类型」。
+    """自动检测：已通过请假覆盖的日期若考勤为「异常」→ 自动改为「请假·类型（时段）」；
+    区间内无考勤数据且请假覆盖完整时段 → 补写请假考勤记录。
     每次查看考勤/审批请假时调用，保证请假后考勤及时修正。"""
     q = db.query(OaLeaveRequest).filter(OaLeaveRequest.status == "已通过")
     if username:
@@ -244,19 +380,10 @@ def sync_leave_attendance(db: Session, username: Optional[str] = None, month: Op
     leaves = q.all()
     changed = 0
     for lv in leaves:
-        if not lv.start_date or not lv.end_date:
-            continue
         s, e = str(lv.start_date), str(lv.end_date)
         if month and (e < f"{month}-01" or s > f"{month}-31"):
             continue  # 与查询月份无交集
-        atts = db.query(PerfAttendance).filter(
-            PerfAttendance.username == lv.username,
-            PerfAttendance.date >= s, PerfAttendance.date <= e,
-            PerfAttendance.status == "异常", PerfAttendance.deleted_at.is_(None)).all()
-        for a in atts:
-            a.status = "正常"
-            a.remark = f"请假·{lv.leave_type}"
-            changed += 1
+        changed += _apply_leave_to_attendance(db, lv, month=month)
     if changed:
         db.commit()
     return changed
@@ -298,17 +425,10 @@ def comp_leave_sync(data: CompLeaveSyncIn, db: Session = Depends(get_db), user: 
         return {"success": True, "data": {"changed": False}}
     u = db.query(User).filter(User.username == leave.username, User.deleted_at.is_(None)).first()
 
-    # 考勤联动（所有请假类型）：审批通过 → 请假区间内的异常考勤改为「请假·类型」
+    # 考勤联动（所有请假类型）：审批通过 → 异常考勤改「请假·类型（时段）」+ 无考勤且覆盖完整时段则补写
     att_changed = 0
-    if data.status == "已通过" and leave.start_date and leave.end_date:
-        atts = db.query(PerfAttendance).filter(
-            PerfAttendance.username == leave.username,
-            PerfAttendance.date >= str(leave.start_date), PerfAttendance.date <= str(leave.end_date),
-            PerfAttendance.status == "异常", PerfAttendance.deleted_at.is_(None)).all()
-        for a in atts:
-            a.status = "正常"
-            a.remark = f"请假·{leave.leave_type}"
-            att_changed += 1
+    if data.status == "已通过":
+        att_changed = _apply_leave_to_attendance(db, leave)
 
     # 调休类型：扣/还调休天数
     if leave.leave_type == "调休":

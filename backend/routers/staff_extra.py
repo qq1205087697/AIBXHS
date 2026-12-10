@@ -1,0 +1,163 @@
+"""OA 员工档案：员工信息表导入 / 查询（人事管理模块 + 个人中心）"""
+import io
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from database.database import get_db
+from dependencies import get_current_user, get_current_admin_user
+from models.oa import OaEmployeeProfile, OaRecruitCandidate
+from models.user import User
+
+router = APIRouter(prefix="/oa-extra/staff", tags=["oa-extra-staff"])
+
+_STR_COLS = ("title", "phone", "id_number", "birthday", "id_address", "living_address",
+             "bank_card", "bank_name", "bank_branch", "hire_date", "fund", "ethnicity",
+             "annual_note", "emergency_contact")
+
+
+def _clean(v) -> str:
+    if v is None:
+        return ""
+    s = str(v).strip()
+    # Excel 日期对象 → 简洁文本
+    if hasattr(v, "strftime"):
+        return v.strftime("%Y-%m-%d")
+    return s
+
+
+@router.post("/import")
+async def import_profiles(file: UploadFile = File(...), db: Session = Depends(get_db),
+                          _: User = Depends(get_current_admin_user)):
+    """管理员导入员工信息表（列头：职务|姓名|电话|身份号|生日|身份证地址|居住地址|银行卡号|银行名称|开户行名称|入职时间|公积金|民族|年假|紧急联系人）"""
+    try:
+        import openpyxl
+    except ImportError:
+        raise HTTPException(500, "后端缺少 openpyxl 依赖")
+    content = await file.read()
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except Exception:
+        raise HTTPException(400, "无法解析 Excel 文件，请上传 .xlsx 员工信息表")
+    ws = wb.active
+
+    # 表头定位（前两行内找「姓名」），其余列按表头名映射（允许存在空表头列）
+    header_row = None
+    header_map: dict = {}
+    rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+    _HEAD = {"职务": "title", "电话": "phone", "身份号": "id_number", "身份证号": "id_number",
+             "生日": "birthday", "身份证地址": "id_address", "居住地址": "living_address",
+             "银行卡号": "bank_card", "银行名称": "bank_name", "开户行名称": "bank_branch",
+             "入职时间": "hire_date", "公积金": "fund", "民族": "ethnicity",
+             "年假": "annual_note", "紧急联系人": "emergency_contact"}
+    for i, row in enumerate(rows[:5]):
+        cells = [_clean(c) for c in row or []]
+        if "姓名" in cells:
+            header_row = i
+            for j, c in enumerate(cells):
+                key = _HEAD.get(c)
+                if key and j not in header_map:
+                    header_map[j] = key
+            break
+    if header_row is None:
+        raise HTTPException(400, "未找到「姓名」表头，请确认使用员工信息表模板")
+    name_col = [_clean(c) for c in rows[header_row] or []].index("姓名")
+
+    # 系统用户昵称 → username 映射
+    nick_map = {}
+    for u in db.query(User).filter(User.deleted_at.is_(None)).all():
+        if u.nickname:
+            nick_map[u.nickname.strip()] = u.username
+
+    imported, unmatched = 0, []
+    for row in rows[header_row + 1:]:
+        if not row or name_col >= len(row):
+            continue
+        name = _clean(row[name_col])
+        if not name or name == "姓名":
+            continue
+        data = {"nickname": name}
+        # 按表头名映射取值（兼容空表头/列序变化）
+        for j, key in header_map.items():
+            data[key] = _clean(row[j]) if j < len(row) else ""
+        data["username"] = nick_map.get(name, "")
+        if not data["username"]:
+            unmatched.append(name)
+        rec = db.query(OaEmployeeProfile).filter(
+            OaEmployeeProfile.nickname == name, OaEmployeeProfile.deleted_at.is_(None)).first()
+        if rec:
+            for k, v in data.items():
+                setattr(rec, k, v)
+        else:
+            db.add(OaEmployeeProfile(**data))
+        imported += 1
+    db.commit()
+    return {"success": True, "data": {"imported": imported, "unmatched": unmatched}}
+
+
+class ProfileIn(BaseModel):
+    username: Optional[str] = None
+    nickname: Optional[str] = None
+    title: Optional[str] = None
+    phone: Optional[str] = None
+    id_number: Optional[str] = None
+    birthday: Optional[str] = None
+    id_address: Optional[str] = None
+    living_address: Optional[str] = None
+    bank_card: Optional[str] = None
+    bank_name: Optional[str] = None
+    bank_branch: Optional[str] = None
+    hire_date: Optional[str] = None
+    fund: Optional[str] = None
+    ethnicity: Optional[str] = None
+    annual_note: Optional[str] = None
+    emergency_contact: Optional[str] = None
+
+
+def _serialize(p: OaEmployeeProfile) -> dict:
+    return {c: getattr(p, c) for c in ("id", "username", "nickname") + _STR_COLS}
+
+
+@router.get("/list")
+def list_profiles(db: Session = Depends(get_db), _: User = Depends(get_current_admin_user)):
+    """管理员：全员档案（前端按姓名/账号关联到人员列表）"""
+    rows = db.query(OaEmployeeProfile).filter(OaEmployeeProfile.deleted_at.is_(None)).all()
+    return {"success": True, "data": [_serialize(p) for p in rows]}
+
+
+@router.get("/resume")
+def get_resume(candidate_id: Optional[int] = None, name: Optional[str] = None,
+               db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    """按候选人ID或姓名取简历附件URL（面试/背调/候选池查看简历用）"""
+    p = None
+    if candidate_id:
+        p = db.query(OaRecruitCandidate).filter(OaRecruitCandidate.id == candidate_id).first()
+    if not p and name:
+        p = db.query(OaRecruitCandidate).filter(
+            OaRecruitCandidate.name == name.strip()).order_by(OaRecruitCandidate.id.desc()).first()
+    return {"success": True, "data": {"resume_url": (p.resume_url if p else None) or None}}
+
+
+@router.get("/resume-me")
+def my_resume(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """个人中心：当前用户（按姓名匹配候选人）的简历，入职后可下载查看"""
+    p = None
+    if user.nickname:
+        p = db.query(OaRecruitCandidate).filter(
+            OaRecruitCandidate.name == user.nickname.strip()).order_by(OaRecruitCandidate.id.desc()).first()
+    return {"success": True, "data": {"resume_url": (p.resume_url if p else None) or None}}
+
+
+@router.get("/me")
+def my_profile(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """个人中心：当前用户自己的档案（先按账号、再按昵称匹配）"""
+    p = db.query(OaEmployeeProfile).filter(
+        OaEmployeeProfile.username == user.username, OaEmployeeProfile.deleted_at.is_(None)).first()
+    if not p and user.nickname:
+        p = db.query(OaEmployeeProfile).filter(
+            OaEmployeeProfile.nickname == user.nickname.strip(),
+            OaEmployeeProfile.deleted_at.is_(None)).first()
+    return {"success": True, "data": _serialize(p) if p else None}

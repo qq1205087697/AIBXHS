@@ -10,6 +10,7 @@ import {
   Collapse,
   DatePicker,
   Descriptions,
+  Drawer,
   Empty,
   Form,
   Input,
@@ -53,10 +54,175 @@ import {
 import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
-import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, socialPriceApi, socialSecurityApi } from "../api";
+import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi } from "../api";
 
 const { TextArea } = Input;
 const { Text } = Typography;
+
+// 管理级角色（管理员/HR 同级）：前后端共用判定口径
+export const isAdminRole = (role?: string | null) =>
+  ["admin", "administrator", "hr"].includes(String(role || "").toLowerCase());
+
+// 工作台模块目录（权限设置用）
+export const WIDGET_MODULES: { key: string; label: string }[] = [
+  { key: "stats", label: "数据统计卡" },
+  { key: "todo", label: "待处理事务（汇报提醒）" },
+  { key: "approve-leave", label: "审批中心·请假" },
+  { key: "approve-overtime", label: "审批中心·加班" },
+  { key: "approve-reimb", label: "审批中心·报销" },
+  { key: "approve-hiring", label: "审批中心·招新" },
+  { key: "approve-outing", label: "审批中心·外出" },
+  { key: "price", label: "社保价目变动提醒" },
+  { key: "ss", label: "社保/公积金缴纳期提醒" },
+  { key: "hiring-notice", label: "招新通知" },
+  { key: "offboard", label: "离职通知卡" },
+  { key: "holiday-push", label: "休假推送提醒" },
+  { key: "holiday", label: "休假通知（未来四周）" },
+  { key: "my-leaves", label: "我的请假单" },
+];
+
+// 功能板块目录（左侧导航，权限设置用）
+export const NAV_MODULE_CATALOG: { key: string; label: string; group: string }[] = [
+  { key: "sub:recruit", label: "招聘", group: "人事管理" },
+  { key: "sub:onboard", label: "入职", group: "人事管理" },
+  { key: "sub:social", label: "社保公积金缴纳情况", group: "人事管理" },
+  { key: "sub:staff", label: "人员信息", group: "人事管理" },
+  { key: "sub:profile", label: "个人中心", group: "人事管理" },
+  { key: "cat:外出团建", label: "外出团建", group: "行政管理" },
+  { key: "cat:公司聚餐", label: "公司聚餐", group: "行政管理" },
+  { key: "cat:下午茶", label: "下午茶", group: "行政管理" },
+  { key: "cat:客人接待", label: "客人接待", group: "行政管理" },
+  { key: "cat:公司耗材申请", label: "公司耗材申请", group: "行政管理" },
+  { key: "sub:perf-att", label: "考勤绩效", group: "绩效板块" },
+  { key: "sub:perf-biz", label: "业绩绩效", group: "绩效板块" },
+  { key: "sub:perf-report", label: "汇报", group: "绩效板块" },
+  { key: "sub:ap-offboard", label: "离职申请", group: "审批板块" },
+  { key: "sub:ap-leave", label: "请假", group: "审批板块" },
+  { key: "sub:ap-overtime", label: "加班申请", group: "审批板块" },
+  { key: "sub:ap-outing", label: "外出", group: "审批板块" },
+  { key: "sub:ap-expense", label: "报销", group: "审批板块" },
+  { key: "sub:ap-hiring", label: "主管申请岗位招聘", group: "审批板块" },
+  { key: "sub:notif-sms", label: "验证码", group: "通知中心" },
+  { key: "sub:notif-call", label: "来电通知", group: "通知中心" },
+  { key: "sub:notif-holiday", label: "放假通知", group: "通知中心" },
+  { key: "sub:notif-custom", label: "自定义", group: "通知中心" },
+  { key: "sub:notif-ziniao", label: "紫鸟IP监控", group: "通知中心" },
+  { key: "sec:规章制度", label: "规章制度", group: "规章制度" },
+  { key: "sec:企业文化建设", label: "企业文化建设", group: "企业文化建设" },
+];
+
+// 简历在线查看/下载弹窗（面试/背调/候选/个人中心共用）
+function ResumeModal({ url, name, onClose }: { url: string | null; name?: string; onClose: () => void }) {
+  const isImg = /\.(png|jpe?g|gif|webp|bmp)(\?|#|$)/i.test(url || "");
+  const isPdf = /\.(pdf)(\?|#|$)/i.test(url || "");
+  const ext = ((url || "").split("?")[0].split("#")[0].match(/\.([a-zA-Z0-9]+)$/) || [])[1]?.toUpperCase() || "";
+  const fileType = isImg ? "图片" : isPdf ? "PDF" : ext || "附件";
+  const fileColor = isImg ? "geekblue" : isPdf ? "volcano" : "default";
+  const [pdfLoading, setPdfLoading] = useState(true);
+  // PDF 隐藏浏览器默认工具栏，打开后适配宽度
+  const pdfSrc = url ? `${url}${url.includes("#") ? "" : "#toolbar=0&navpanes=0&view=FitH"}` : undefined;
+  useEffect(() => { setPdfLoading(true); }, [url]);
+  const cardStyle: React.CSSProperties = {
+    borderRadius: 8, background: "#fff", boxShadow: "0 2px 12px rgba(0,0,0,0.08)",
+  };
+  return (
+    <Drawer
+      title={null}
+      open={!!url}
+      onClose={onClose}
+      width={820}
+      styles={{ body: { padding: 0, background: "#f5f6f8", display: "flex", flexDirection: "column" }, header: { display: "none" } }}
+    >
+      {/* 头部信息栏 */}
+      <div style={{
+        padding: "16px 24px", background: "linear-gradient(135deg, #1677ff 0%, #4096ff 100%)",
+        color: "#fff", display: "flex", alignItems: "center", gap: 14,
+      }}>
+        <div style={{
+          width: 44, height: 44, borderRadius: 10, background: "rgba(255,255,255,0.2)",
+          display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+        }}>
+          <FileText size={24} />
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: 17, fontWeight: 600, lineHeight: "22px" }}>
+            {name ? `${name} 的简历` : "简历预览"}
+          </div>
+          <div style={{ fontSize: 12, opacity: 0.85, marginTop: 4 }}>
+            {fileType} 文件{url ? ` · ${(url.split("?")[0].split("/").pop() || "").slice(0, 40)}` : ""}
+          </div>
+        </div>
+        <Tag color={fileColor} style={{ marginRight: 4 }}>{fileType}</Tag>
+      </div>
+
+      {/* 预览区 */}
+      <div style={{ flex: 1, overflow: "auto", padding: isPdf ? 0 : "20px 24px" }}>
+        {!url && <Empty description="未上传简历" />}
+        {url && isPdf && (
+          <div style={{ position: "relative", height: "100%", minHeight: "calc(100vh - 130px)" }}>
+            {pdfLoading && (
+              <div style={{
+                position: "absolute", inset: 0, display: "flex", alignItems: "center",
+                justifyContent: "center", background: "#f5f6f8",
+              }}>
+                <Spin tip="简历加载中..." ><div style={{ minHeight: 60, minWidth: 120 }} /></Spin>
+              </div>
+            )}
+            <iframe
+              src={pdfSrc}
+              title="简历"
+              onLoad={() => setPdfLoading(false)}
+              style={{
+                width: "100%", height: "100%", border: "none", display: "block",
+                background: "#fff", visibility: pdfLoading ? "hidden" : "visible",
+              }}
+            />
+          </div>
+        )}
+        {url && isImg && (
+          <div style={{ textAlign: "center" }}>
+            <Image
+              src={url}
+              alt="简历"
+              width="100%"
+              style={{ ...cardStyle, padding: 16, objectFit: "contain" }}
+            />
+          </div>
+        )}
+        {url && !isImg && !isPdf && (
+          <div style={{ ...cardStyle, textAlign: "center", padding: "80px 0" }}>
+            <div style={{
+              width: 72, height: 72, margin: "0 auto 16px", borderRadius: 16,
+              background: "#f0f5ff", display: "flex", alignItems: "center", justifyContent: "center",
+            }}>
+              <FileText size={36} color="#1677ff" />
+            </div>
+            <Text strong style={{ fontSize: 15 }}>{ext ? `${ext} 格式暂不支持在线预览` : "该格式暂不支持在线预览"}</Text>
+            <div style={{ marginTop: 6 }}><Text type="secondary">下载后使用本地软件查看</Text></div>
+          </div>
+        )}
+      </div>
+
+      {/* 底部操作栏 */}
+      <div style={{
+        padding: "12px 24px", background: "#fff", borderTop: "1px solid #f0f0f0",
+        display: "flex", justifyContent: "flex-end", gap: 12,
+      }}>
+        <Button onClick={onClose}>关闭</Button>
+        {url && (
+          <>
+            <a href={url} target="_blank" rel="noreferrer">
+              <Button icon={<Eye size={14} />}>新窗口打开</Button>
+            </a>
+            <a href={url} download target="_blank" rel="noreferrer">
+              <Button type="primary" icon={<Download size={14} />}>下载附件</Button>
+            </a>
+          </>
+        )}
+      </div>
+    </Drawer>
+  );
+}
 
 // 社保公积金缴纳单位选项
 const COMPANY_OPTIONS = ["杰温莱文特", "宝鑫华盛", "东方嘉呈", "宝华德旺", "圆瑞源", "派园贸易"];
@@ -192,7 +358,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
   // 集中审批中心：请假/加班/报销/招新申请统一展示与审批（管理员）
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
   const [pendingLeaves, setPendingLeaves] = useState<any[]>([]);
   // 请假详情查看（详情 + 事假通知部门主管截图 / 主管代请凭证）
   const [leaveDetail, setLeaveDetail] = useState<{ open: boolean; item: any; urls: string[] }>({ open: false, item: null, urls: [] });
@@ -235,6 +401,102 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     setHiringNotices(notices);
   }, [isAdmin]);
   useEffect(() => { loadPending(); }, [loadPending]);
+
+  // 权限设置：工作台模块 + 功能板块（key 与主组件导航一致，由 WIDGET/NAV 目录驱动）
+  const [myModules, setMyModules] = useState<string[] | null>(null); // null=未配置默认全部可见
+  const loadMyModules = useCallback(async () => {
+    try {
+      const r: any = await oaApi.getModulePerms();
+      setMyModules(r?.data?.data?.mine ?? null);
+    } catch {
+      setMyModules(null);
+    }
+  }, []);
+  useEffect(() => { loadMyModules(); }, [loadMyModules]);
+  const showMod = useCallback((key: string) => !myModules || myModules.includes(key), [myModules]);
+
+  // 管理员设置弹窗：部门×角色 → 可见模块
+  const [permModal, setPermModal] = useState(false);
+  const [permDept, setPermDept] = useState<number>(0);
+  const [permRole, setPermRole] = useState<number>(0);
+  const [permWidget, setPermWidget] = useState<string[]>(WIDGET_MODULES.map((m) => m.key));
+  const [permNav, setPermNav] = useState<string[]>(NAV_MODULE_CATALOG.map((m) => m.key));
+  const [permDepts, setPermDepts] = useState<any[]>([]);
+  const [permRoles, setPermRoles] = useState<any[]>([]);
+  const [permSaving, setPermSaving] = useState(false);
+  const [permSummary, setPermSummary] = useState<{ role: string; dept: string; modules: string[] }[]>([]);
+  const [permTab, setPermTab] = useState<string>("widget");
+  const openPermModal = async () => {
+    setPermModal(true);
+    if (permDepts.length === 0) {
+      try {
+        const d: any = await departmentsApi.getList();
+        setPermDepts(d?.data?.data || []);
+      } catch { /* ignore */ }
+    }
+    if (permRoles.length === 0) {
+      try {
+        const r: any = await permissionsApi.getRoles();
+        const roles: any[] = r?.data?.data || [];
+        setPermRoles(roles.slice().sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)));
+      } catch { /* ignore */ }
+    }
+    // 打开时即按当前部门×角色勾选出已配置的可见项
+    loadPermCombo(permDept, permRole);
+  };
+  // 各角色当前可见板块汇总（含部门维度，取并集展示）
+  const refreshSummary = async () => {
+    try {
+      const r: any = await oaApi.getModulePerms();
+      const all: any[] = r?.data?.data?.all || [];
+      const label = (k: string) =>
+        WIDGET_MODULES.find((m) => m.key === k)?.label || NAV_MODULE_CATALOG.find((m) => m.key === k)?.label || k;
+      setPermSummary(all.map((x) => ({
+        role: x.role_id === 0 ? "全部角色" : (permRoles.find((rr) => rr.id === x.role_id)?.name || `角色#${x.role_id}`),
+        dept: x.department_id === 0 ? "全部部门" : (permDepts.find((d) => d.id === x.department_id)?.name || `部门#${x.department_id}`),
+        modules: (x.modules || []).map(label),
+      })));
+    } catch { setPermSummary([]); }
+  };
+  const loadPermCombo = async (deptId: number, roleId: number) => {
+    const defaults = { w: WIDGET_MODULES.map((m) => m.key), n: NAV_MODULE_CATALOG.map((m) => m.key) };
+    try {
+      const r: any = await oaApi.getModulePerms();
+      const all: any[] = r?.data?.data?.all || [];
+      // 该「部门×角色」的有效可见集：兜底行(全部部门/全部角色) + 部门专属 + 角色专属 + 精确行，取并集
+      const hitMods = new Set<string>();
+      for (const x of all) {
+        const dMatch = x.department_id === 0 || x.department_id === deptId;
+        const rMatch = x.role_id === 0 || x.role_id === roleId;
+        if (dMatch && rMatch) (x.modules || []).forEach((k: string) => hitMods.add(k));
+      }
+      const hasAny = all.some((x) =>
+        (x.department_id === 0 || x.department_id === deptId) && (x.role_id === 0 || x.role_id === roleId));
+      const mods: string[] = hasAny ? Array.from(hitMods) : [...defaults.w, ...defaults.n];
+      setPermWidget(mods.filter((k) => defaults.w.includes(k)));
+      setPermNav(mods.filter((k) => defaults.n.includes(k)));
+      setPermSummary(all.map((x) => ({
+        role: x.role_id === 0 ? "全部角色" : (permRoles.find((rr) => rr.id === x.role_id)?.name || `角色#${x.role_id}`),
+        dept: x.department_id === 0 ? "全部部门" : (permDepts.find((d) => d.id === x.department_id)?.name || `部门#${x.department_id}`),
+        modules: (x.modules || []).map((k: string) =>
+          WIDGET_MODULES.find((m) => m.key === k)?.label || NAV_MODULE_CATALOG.find((m) => m.key === k)?.label || k),
+      })));
+    } catch {
+      setPermWidget(defaults.w);
+      setPermNav(defaults.n);
+    }
+  };
+  const savePermCombo = async () => {
+    setPermSaving(true);
+    try {
+      await oaApi.saveModulePerms([{ department_id: permDept, role_id: permRole, modules: [...permWidget, ...permNav] }]);
+      message.success("权限已保存");
+      await refreshSummary();
+      loadMyModules();
+    } finally {
+      setPermSaving(false);
+    }
+  };
 
   // 待处理事务：汇报提交提醒（管理员设置的截止日前 5 个工作日开始显示，按新到旧排序）
   const [todoItems, setTodoItems] = useState<{ id: string; title: string; desc: string; overdue: boolean; done?: boolean; dueMs: number; onClick?: () => void }[]>([]);
@@ -322,7 +584,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
   return (
     <Spin spinning={loading}>
-      {todoItems.length > 0 && (
+      {showMod("todo") && todoItems.length > 0 && (
         <Card
           size="small"
           style={{ marginBottom: 12 }}
@@ -354,7 +616,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           </div>
         </Card>
       )}
-      {priceChanges.length > 0 && (
+      {showMod("price") && priceChanges.length > 0 && (
         <Card
           size="small"
           style={{ marginBottom: 12, borderColor: "#ffa39e", background: "#fff1f0" }}
@@ -381,7 +643,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           </Text>
         </Card>
       )}
-      {(ssReminder || fundReminder) && (
+      {showMod("ss") && (ssReminder || fundReminder) && (
         <div style={{ marginBottom: 16, display: "grid", gap: 12 }}>
           {ssReminder && (
             <Card
@@ -420,8 +682,8 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
         </div>
       )}
 
-      {/* 集中审批中心（管理员）：请假 / 加班 / 报销 / 招新申请 */}
-      {isAdmin && (
+      {/* 集中审批中心（管理员）：请假 / 加班 / 报销 / 招新申请 —— 各子模块可按部门角色配置可见性 */}
+      {isAdmin && ["approve-leave", "approve-overtime", "approve-reimb", "approve-hiring", "approve-outing"].some(showMod) && (
         <Card
           size="small"
           style={{ marginBottom: 16 }}
@@ -433,13 +695,13 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           }
         >
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12 }}>
-            {[
-              { key: "leave" as const, title: "请假申请", list: pendingLeaves, nav: "sub:ap-leave" },
-              { key: "ot" as const, title: "加班申请", list: otPending, nav: "sub:ap-overtime" },
-              { key: "rb" as const, title: "报销申请", list: pendingReimb, nav: "sub:ap-expense" },
-              { key: "hr" as const, title: "岗位招新申请", list: pendingHiring, nav: "sub:ap-hiring" },
-              { key: "outing" as const, title: "外出申请", list: pendingOuting, nav: "sub:ap-outing" },
-            ].map((g) => (
+            {([
+              { key: "approve-leave" as const, kind: "leave" as const, title: "请假申请", list: pendingLeaves, nav: "sub:ap-leave" },
+              { key: "approve-overtime" as const, kind: "ot" as const, title: "加班申请", list: otPending, nav: "sub:ap-overtime" },
+              { key: "approve-reimb" as const, kind: "rb" as const, title: "报销申请", list: pendingReimb, nav: "sub:ap-expense" },
+              { key: "approve-hiring" as const, kind: "hr" as const, title: "岗位招新申请", list: pendingHiring, nav: "sub:ap-hiring" },
+              { key: "approve-outing" as const, kind: "outing" as const, title: "外出申请", list: pendingOuting, nav: "sub:ap-outing" },
+            ].filter((g) => showMod(g.key))).map((g) => (
               <div key={g.key} style={{ border: "1px solid #f0f0f0", borderRadius: 8, padding: "8px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                   <Text strong>{g.title}（{g.list.length}）</Text>
@@ -447,27 +709,27 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                 </div>
                 {g.list.length === 0 && <Text type="secondary" style={{ fontSize: 12 }}>暂无待审批</Text>}
                 {g.list.slice(0, 3).map((it: any) => {
-                  const on = g.key === "outing" ? parseOutingNote(it.note) : null;
-                  const st = g.key === "outing" ? outingStatusOf(it) : null;
+                  const on = g.key === "approve-outing" ? parseOutingNote(it.note) : null;
+                  const st = g.key === "approve-outing" ? outingStatusOf(it) : null;
                   return (
                   <div key={it.id} style={{ padding: "6px 0", borderTop: "1px solid #f5f5f5" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
                       <Text style={{ fontSize: 13 }}>
                         <b>{it.username || it.applicant || it.name || it.assignee || "—"}</b>
-                        {g.key === "outing" && it.group ? ` · ${it.group}` : it.leave_type ? ` · ${it.leave_type}` : it.category ? ` · ${it.category}` : it.position_name ? ` · ${it.position_name}` : ""}
+                        {g.key === "approve-outing" && it.group ? ` · ${it.group}` : it.leave_type ? ` · ${it.leave_type}` : it.category ? ` · ${it.category}` : it.position_name ? ` · ${it.position_name}` : ""}
                         {it.duration != null ? ` · ${it.duration}${it.unit || ""}` : ""}
                         {it.amount != null ? ` · ¥${it.amount}` : ""}
-                        {g.key === "outing" && <Tag style={{ marginLeft: 6 }} color={st === "已通过" ? "green" : st === "已驳回" ? "red" : "orange"}>{st}</Tag>}
+                        {g.key === "approve-outing" && <Tag style={{ marginLeft: 6 }} color={st === "已通过" ? "green" : st === "已驳回" ? "red" : "orange"}>{st}</Tag>}
                       </Text>
                       <Space size={4}>
-                        {g.key === "rb" && Array.isArray(it.details) && it.details.length > 0 && (
+                        {g.key === "approve-reimb" && Array.isArray(it.details) && it.details.length > 0 && (
                           <Button size="small" onClick={() => setRbDetail(it)}>明细</Button>
                         )}
-                        {g.key === "leave" && (
+                        {g.key === "approve-leave" && (
                           <Button size="small" onClick={() => viewLeaveDetail(it)}>查看详情</Button>
                         )}
-                        <Button size="small" type="primary" onClick={() => approveGeneric(g.key, it.id, "已通过")}>通过</Button>
-                        <Button size="small" danger onClick={() => approveGeneric(g.key, it.id, "已驳回")}>驳回</Button>
+                        <Button size="small" type="primary" onClick={() => approveGeneric(g.kind, it.id, "已通过")}>通过</Button>
+                        <Button size="small" danger onClick={() => approveGeneric(g.kind, it.id, "已驳回")}>驳回</Button>
                       </Space>
                     </div>
                     {on && (
@@ -560,7 +822,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       </Modal>
 
       {/* 招新通知（管理层/人事可见） */}
-      {hiringNotices.length > 0 && (
+      {showMod("hiring-notice") && hiringNotices.length > 0 && (
         <div style={{ marginBottom: 16, display: "grid", gap: 8 }}>
           {hiringNotices.slice(0, 5).map((n: any) => (
             <Alert
@@ -579,7 +841,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       )}
 
       {/* 离职通知卡：准备离职（可挽留） / 已离职（财务人事） */}
-      {offNotices.length > 0 && (
+      {showMod("offboard") && offNotices.length > 0 && (
         <div style={{ marginBottom: 16, display: "grid", gap: 8 }}>
           {offNotices.map((n) => (
             <Alert
@@ -630,7 +892,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       )}
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 16, marginBottom: 16 }}>
-        {statCards.map(([k, v]) => (
+        {showMod("stats") && statCards.map(([k, v]) => (
           <Card key={k as string} size="small">
             <div style={{ fontSize: 13, color: "#8c8c8c" }}>{SUMMARY_LABELS[k as string] || k}</div>
             <div style={{ fontSize: 26, fontWeight: 600, marginTop: 4 }}>{String(v)}</div>
@@ -644,7 +906,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       </div>
 
       {/* 休假通知推送提醒（每 28 天推送给管理员，点击查看跳转预发送内容） */}
-      {holidayPush.length > 0 && (
+      {showMod("holiday-push") && holidayPush.length > 0 && (
         <div style={{ marginBottom: 16, display: "grid", gap: 8 }}>
           {holidayPush.map((n: any) => (
             <Alert
@@ -664,6 +926,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       )}
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16 }}>
+        {showMod("holiday") && (
         <Card
           size="small"
           title="休假通知（通知中心）"
@@ -686,6 +949,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
             );
           })()}
         </Card>
+        )}
 
         <Card
           size="small"
@@ -705,6 +969,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           ))}
         </Card>
 
+        {showMod("my-leaves") && (
         <Card
           size="small"
           title="我的审批单"
@@ -722,7 +987,102 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
             </div>
           ))}
         </Card>
+        )}
       </div>
+
+      {/* 管理员：工作台模块可见性设置 */}
+      {isAdmin && (
+        <div style={{ marginTop: 4, textAlign: "right" }}>
+          <Button size="small" type="primary" ghost onClick={openPermModal}>权限设置</Button>
+        </div>
+      )}
+      <Modal
+        title="权限设置（部门 × 角色）"
+        open={permModal}
+        onCancel={() => setPermModal(false)}
+        width={720}
+        footer={
+          <Space>
+            <Button onClick={() => setPermModal(false)}>关闭</Button>
+            <Button type="primary" loading={permSaving} onClick={savePermCombo}>保存当前部门×角色权限</Button>
+          </Space>
+        }
+      >
+        <div style={{ display: "grid", gap: 12 }}>
+          <Space wrap>
+            <span>部门：</span>
+            <Select
+              style={{ width: 180 }}
+              value={permDept}
+              onChange={(v) => { setPermDept(v); loadPermCombo(v, permRole); }}
+              options={[{ value: 0, label: "全部部门" }, ...permDepts.map((d) => ({ value: d.id, label: d.name }))]}
+            />
+            <span>角色：</span>
+            <Select
+              style={{ width: 180 }}
+              value={permRole}
+              onChange={(v) => { setPermRole(v); loadPermCombo(permDept, v); }}
+              options={[{ value: 0, label: "全部角色" }, ...permRoles.map((r) => ({ value: r.id, label: r.name }))]}
+            />
+          </Space>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            角色按层级排列；保存后，命中「该部门 + 该角色」的用户仅可查看勾选的工作台模块与功能板块，<b>未勾选的板块在导航中隐藏且无法进入</b>；「全部部门/全部角色」为全局兜底配置，与个人配置取并集。两组分别勾选、一次保存；清空勾选保存 = 恢复默认（全部可见）。
+          </Text>
+          <div>
+            <Tabs
+              activeKey={permTab}
+              onChange={setPermTab}
+              items={[
+                {
+                  key: "widget",
+                  label: "工作台模块",
+                  children: (
+                    <Checkbox.Group
+                      value={permWidget}
+                      onChange={(v) => setPermWidget(v as string[])}
+                      style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, paddingTop: 6 }}
+                      options={WIDGET_MODULES.map((m) => ({ label: m.label, value: m.key }))}
+                    />
+                  ),
+                },
+                {
+                  key: "nav",
+                  label: "功能板块",
+                  children: (
+                    <Checkbox.Group
+                      value={permNav}
+                      onChange={(v) => setPermNav(v as string[])}
+                      style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, paddingTop: 6 }}
+                      options={NAV_MODULE_CATALOG.map((m) => ({ label: `${m.group} · ${m.label}`, value: m.key }))}
+                    />
+                  ),
+                },
+                {
+                  key: "summary",
+                  label: "当前各角色可见板块",
+                  children: (
+                    <div style={{ paddingTop: 6 }}>
+                      {permSummary.length === 0 && (
+                        <Text type="secondary" style={{ fontSize: 12 }}>暂无自定义配置（所有人均默认全部可见）</Text>
+                      )}
+                      {permSummary.map((s, i) => (
+                        <div key={i} style={{ padding: "6px 0", borderBottom: "1px dashed #f0f0f0", fontSize: 12 }}>
+                          <Space size={6} wrap>
+                            <Tag color="geekblue">{s.role}</Tag>
+                            <Tag>{s.dept}</Tag>
+                            <Text type="secondary">可见 {s.modules.length} 项：</Text>
+                            <Text style={{ fontSize: 12 }}>{s.modules.join("、") || "（空 = 恢复默认全部可见）"}</Text>
+                          </Space>
+                        </div>
+                      ))}
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          </div>
+        </div>
+      </Modal>
 
       {/* 未来四周预发送内容弹窗：可修改时段，点击「确定」确认后才可发送 */}
       <Modal
@@ -827,7 +1187,6 @@ function PositionModule() {
   const [form] = Form.useForm();
   // 结构化候选人：一人一行
   const [candidates, setCandidates] = useState<{ name: string; resume_url: string | null; id?: number }[]>([]);
-  const [uploading, setUploading] = useState(false);
   const [departments, setDepartments] = useState<string[]>([]);
 
   const load = useCallback(async () => {
@@ -867,7 +1226,6 @@ function PositionModule() {
   };
 
   const uploadResume = async (file: File, idx: number) => {
-    setUploading(true);
     try {
       const res = await oaApi.uploadResume(file);
       const url = pickUrl(res);
@@ -877,8 +1235,8 @@ function PositionModule() {
       }
       setCandidates((prev) => prev.map((c, i) => (i === idx ? { ...c, resume_url: url } : c)));
       message.success("简历上传成功");
-    } finally {
-      setUploading(false);
+    } catch {
+      message.error("简历上传失败");
     }
   };
 
@@ -1002,21 +1360,24 @@ function PositionModule() {
               onChange={(e) => setCandidates((p) => p.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
               style={{ width: 200 }}
             />
-            <label style={{ cursor: "pointer" }}>
-              <Button size="small" icon={<Download size={14} />} loading={uploading && c.name === ""}>
-                {c.resume_url ? "重新上传简历" : "上传简历"}
-              </Button>
-              <input
-                type="file"
-                style={{ display: "none" }}
-                accept=".pdf,.doc,.docx"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) uploadResume(f, i);
-                  e.target.value = "";
-                }}
-              />
-            </label>
+            <Button
+              size="small"
+              icon={<Download size={14} />}
+              onClick={() => document.getElementById(`resume-file-${i}`)?.click()}
+            >
+              {c.resume_url ? "重新上传简历" : "上传简历"}
+            </Button>
+            <input
+              id={`resume-file-${i}`}
+              type="file"
+              style={{ display: "none" }}
+              accept=".pdf,.doc,.docx"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) uploadResume(f, i);
+                e.target.value = "";
+              }}
+            />
             {c.resume_url && <a onClick={() => window.open(c.resume_url!, "_blank")}>查看</a>}
             <Button size="small" danger onClick={() => setCandidates((p) => p.filter((_, j) => j !== i))}>移除</Button>
           </div>
@@ -1033,6 +1394,18 @@ function InterviewModule() {
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
+  const [resumeView, setResumeView] = useState<{ url: string | null; name?: string }>({ url: null });
+
+  const viewResume = async (name: string) => {
+    try {
+      const r: any = await oaApi.getResume({ name });
+      const url = r?.data?.data?.resume_url || null;
+      if (!url) { message.warning(`${name} 未上传简历`); return; }
+      setResumeView({ url, name });
+    } catch {
+      message.error("获取简历失败");
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1083,6 +1456,7 @@ function InterviewModule() {
                 label: (
                   <Space wrap>
                     <Text strong>{name}</Text>
+                    <a onClick={(e) => { e.stopPropagation(); viewResume(name); }}>查看简历</a>
                     {list.map((iv) => (
                       <Tag key={iv.id} color={iv.result === "通过" ? "green" : iv.result === "未通过" ? "red" : "orange"}>
                         第{iv.round}轮 {iv.result || "待面试"}
@@ -1138,6 +1512,7 @@ function InterviewModule() {
           </Form.Item>
         </Form>
       </Modal>
+      <ResumeModal url={resumeView.url} name={resumeView.name} onClose={() => setResumeView({ url: null })} />
     </Spin>
   );
 }
@@ -1149,6 +1524,18 @@ function BackgroundCheckModule() {
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
+  const [resumeView, setResumeView] = useState<{ url: string | null; name?: string }>({ url: null });
+
+  const viewResume = async (name: string) => {
+    try {
+      const r: any = await oaApi.getResume({ name });
+      const url = r?.data?.data?.resume_url || null;
+      if (!url) { message.warning(`${name} 未上传简历`); return; }
+      setResumeView({ url, name });
+    } catch {
+      message.error("获取简历失败");
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1192,6 +1579,7 @@ function BackgroundCheckModule() {
                 {it.operator_name && <Text type="secondary" style={{ fontSize: 12 }}>操作人：{it.operator_name}</Text>}
               </Space>
               <Space>
+                <Button size="small" onClick={() => viewResume(it.candidate_name || it.name)}>查看简历</Button>
                 <Button size="small" onClick={() => {
                   setEditing(it);
                   form.setFieldsValue({
@@ -1235,6 +1623,7 @@ function BackgroundCheckModule() {
           </Form.Item>
         </Form>
       </Modal>
+      <ResumeModal url={resumeView.url} name={resumeView.name} onClose={() => setResumeView({ url: null })} />
     </Spin>
   );
 }
@@ -1244,6 +1633,18 @@ function BackgroundCheckModule() {
 function CandidateModule() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [resumeView, setResumeView] = useState<{ url: string | null; name?: string }>({ url: null });
+
+  const viewResume = async (r: any) => {
+    try {
+      const res: any = await oaApi.getResume({ candidate_id: r.candidate_id, name: r.name });
+      const url = res?.data?.data?.resume_url || null;
+      if (!url) { message.warning(`${r.name} 未上传简历`); return; }
+      setResumeView({ url, name: r.name });
+    } catch {
+      message.error("获取简历失败");
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1324,6 +1725,22 @@ function CandidateModule() {
               render: (v) => (v ? statusTag(v) : "—"),
             },
             {
+              title: "简历",
+              dataIndex: "resume",
+              width: 140,
+              render: (_, r) => (
+                <Space size={6}>
+                  <a onClick={() => viewResume(r)}>在线查看</a>
+                  <a onClick={async () => {
+                    const res: any = await oaApi.getResume({ candidate_id: r.candidate_id, name: r.name });
+                    const url = res?.data?.data?.resume_url;
+                    if (!url) { message.warning(`${r.name} 未上传简历`); return; }
+                    window.open(url, "_blank");
+                  }}>下载</a>
+                </Space>
+              ),
+            },
+            {
               title: "设置结果",
               dataIndex: "op",
               width: 130,
@@ -1341,6 +1758,7 @@ function CandidateModule() {
           ]}
         />
       )}
+      <ResumeModal url={resumeView.url} name={resumeView.name} onClose={() => setResumeView({ url: null })} />
     </Spin>
   );
 }
@@ -1963,7 +2381,7 @@ function SocialSecurityModule() {
   const [savingAll, setSavingAll] = useState(false);
   const [inheritedFrom, setInheritedFrom] = useState<string>(""); // 当前月沿用数据来源月份
   const { user } = useAuth();
-  const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
+  const isAdmin = isAdminRole((user as any)?.role);
 
   // 深圳社保价目（不预填写、不展示，仅供补交差额计算参考）
   const [prices, setPrices] = useState<Record<string, number>>({});
@@ -2390,10 +2808,12 @@ function payStatusTag(v?: string | null) {
 
 function StaffModule() {
   const { user } = useAuth();
-  const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
+  const isAdmin = isAdminRole((user as any)?.role);
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [viewing, setViewing] = useState<any>(null);
+  const [profiles, setProfiles] = useState<Record<string, any>>({});
+  const [roleNameMap, setRoleNameMap] = useState<Record<number, string>>({});
   const [offTarget, setOffTarget] = useState<any>(null);
   const [offConfirming, setOffConfirming] = useState(false);
 
@@ -2403,11 +2823,30 @@ function StaffModule() {
       .then((res: any) => setUsers(res?.data?.data || []))
       .catch(() => setUsers([]))
       .finally(() => setLoading(false));
+    // 员工档案（职务、证件、银行等详细信息），按姓名/账号索引
+    oaApi.staffProfiles()
+      .then((res: any) => {
+        const map: Record<string, any> = {};
+        (res?.data?.data || []).forEach((p: any) => {
+          if (p.nickname) map[p.nickname] = p;
+          if (p.username) map[p.username] = p;
+        });
+        setProfiles(map);
+      })
+      .catch(() => setProfiles({}));
   }, []);
 
   useEffect(() => {
     if (!isAdmin) return;
     load();
+    // 角色中文名映射（users.role 为英文 code，中文在 roles 表）
+    permissionsApi.getRoles()
+      .then((res: any) => {
+        const m: Record<number, string> = {};
+        (res?.data?.data || []).forEach((r: any) => { m[r.id] = r.name; });
+        setRoleNameMap(m);
+      })
+      .catch(() => setRoleNameMap({}));
   }, [isAdmin, load]);
 
   // 确认离职：通知财务与人事部门并停用账号
@@ -2439,27 +2878,59 @@ function StaffModule() {
     [user],
   );
 
-  // 管理员按部门分组（department_names 可能为逗号分隔多部门），无部门归入「未分配部门」
+  // 管理员按角色分类（role_id → roles 表中文名），无角色归入「未分配角色」
   const groups = useMemo(() => {
     const map = new Map<string, any[]>();
     for (const u of users) {
-      const deps = String(u.department_names || "").split(/[,，、]/).map((s: string) => s.trim()).filter(Boolean);
-      if (deps.length === 0) {
-        if (!map.has("未分配部门")) map.set("未分配部门", []);
-        map.get("未分配部门")!.push(u);
-      } else {
-        for (const d of deps) {
-          if (!map.has(d)) map.set(d, []);
-          map.get(d)!.push(u);
-        }
-      }
+      const roleName = (u.role_id != null && roleNameMap[u.role_id]) || String(u.role_name || "").trim() || String(u.role || "").trim() || "未分配角色";
+      if (!map.has(roleName)) map.set(roleName, []);
+      map.get(roleName)!.push(u);
     }
-    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0], "zh-CN"));
-  }, [users]);
+    // 「管理员」「主管」固定置顶，其余按中文名排序
+    const topOrder = ["管理员", "运营-主管"];
+    return Array.from(map.entries()).sort((a, b) => {
+      const ia = topOrder.indexOf(a[0]);
+      const ib = topOrder.indexOf(b[0]);
+      if (ia >= 0 || ib >= 0) return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      return a[0].localeCompare(b[0], "zh-CN");
+    });
+  }, [users, roleNameMap]);
 
-  const roleLabel = (r?: string | null) => r || "—";
+  // 员工档案详细信息弹窗内容（档案字段 + 系统字段）
+  const renderProfileDetail = (v: any) => {
+    const p = v?.profile || {};
+    const rows: [string, any][] = [
+      ["职务", p.title || "—"],
+      ["姓名", v?.nickname || "—"],
+      ["电话", p.phone || "—"],
+      ["身份证号", p.id_number || "—"],
+      ["生日", p.birthday || "—"],
+      ["身份证地址", p.id_address || "—"],
+      ["居住地址", p.living_address || "—"],
+      ["银行卡号", p.bank_card || "—"],
+      ["银行名称", p.bank_name || "—"],
+      ["开户行名称", p.bank_branch || "—"],
+      ["入职时间", p.hire_date || "—"],
+      ["公积金", p.fund || "—"],
+      ["民族", p.ethnicity || "—"],
+      ["年假备注", p.annual_note || "—"],
+      ["紧急联系人", p.emergency_contact || "—"],
+      ["邮箱", v?.email || "—"],
+      ["部门", v?.department_names || "未分配"],
+      ["系统账号", v?.username || "未关联"],
+    ];
+    return (
+      <Descriptions column={1} size="small" bordered>
+        {rows.map(([k, val]) => (
+          <Descriptions.Item key={k} label={k}>{val}</Descriptions.Item>
+        ))}
+      </Descriptions>
+    );
+  };
 
-  const renderUserRow = (u: any) => (
+  const renderUserRow = (u: any) => {
+    const p = profiles[u.username] || profiles[u.nickname] || {};
+    return (
     <div
       key={`${u.id}-${u.username}`}
       style={{
@@ -2475,9 +2946,9 @@ function StaffModule() {
       <Avatar size={28} style={{ background: "#3370ff", fontSize: 13 }}>
         {(u.nickname || u.username || "?").slice(0, 1)}
       </Avatar>
+      {p.title ? <Tag color="geekblue">{p.title}</Tag> : <Tag>未设职务</Tag>}
       <Text strong>{u.nickname || u.username}</Text>
-      <Text type="secondary" style={{ fontSize: 12 }}>@{u.username}</Text>
-      <Tag style={{ marginLeft: 4 }}>{roleLabel(u.role)}</Tag>
+      <Text type="secondary" style={{ fontSize: 12 }}>{u.department_names || "未分配部门"}</Text>
       {u.status === "active" ? <Tag color="green">在职</Tag> : <Tag color="red">已离职</Tag>}
       <div style={{ flex: 1 }} />
       {isAdmin && u.status === "active" && (
@@ -2485,9 +2956,10 @@ function StaffModule() {
           离职选项
         </Button>
       )}
-      <Button size="small" onClick={() => setViewing(u)}>查看</Button>
+      <Button size="small" onClick={() => setViewing({ ...u, profile: p })}>查看</Button>
     </div>
-  );
+    );
+  };
 
   if (!isAdmin) {
     return (
@@ -2504,14 +2976,7 @@ function StaffModule() {
           footer={null}
           onCancel={() => setViewing(null)}
         >
-          <Descriptions column={1} size="small" bordered>
-            <Descriptions.Item label="用户名">{viewing?.username || "—"}</Descriptions.Item>
-            <Descriptions.Item label="昵称">{viewing?.nickname || "—"}</Descriptions.Item>
-            <Descriptions.Item label="邮箱">{viewing?.email || "—"}</Descriptions.Item>
-            <Descriptions.Item label="角色">{roleLabel(viewing?.role)}</Descriptions.Item>
-            <Descriptions.Item label="部门">{viewing?.department_names || "未分配"}</Descriptions.Item>
-            <Descriptions.Item label="状态">{viewing?.status === "active" ? "在职" : viewing?.status || "—"}</Descriptions.Item>
-          </Descriptions>
+          {renderProfileDetail(viewing)}
         </Modal>
       </div>
     );
@@ -2522,7 +2987,28 @@ function StaffModule() {
       <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 8 }}>
         <Users size={16} color="#3370ff" />
         <Text strong>公司全员（{users.length} 人）</Text>
-        <Text type="secondary" style={{ fontSize: 12 }}>按部门分组，数据来自系统组织管理</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>按角色分类（roles 表），行内显示部门，数据来自系统组织管理</Text>
+        <div style={{ flex: 1 }} />
+        <Upload
+          accept=".xlsx,.xls"
+          showUploadList={false}
+          customRequest={async (opts: any) => {
+            try {
+              const r: any = await oaApi.staffImport(opts.file as File);
+              const d = r?.data?.data || {};
+              message.success(`已导入 ${d.imported || 0} 条员工档案`, 4);
+              const unk: string[] = d.unmatched || [];
+              if (unk.length) message.warning(`未关联系统账号：${unk.join("、")}`, 6);
+              opts.onSuccess?.({}, opts.file);
+              load();
+            } catch (e: any) {
+              message.error(e?.response?.data?.detail || "导入失败");
+              opts.onError?.(e, opts.file);
+            }
+          }}
+        >
+          <Button size="small" icon={<UploadIcon size={13} />}>导入员工信息表</Button>
+        </Upload>
       </div>
       {/* 离职确认弹窗 */}
       <Modal
@@ -2567,15 +3053,7 @@ function StaffModule() {
         footer={null}
         onCancel={() => setViewing(null)}
       >
-        <Descriptions column={1} size="small" bordered>
-          <Descriptions.Item label="ID">{viewing?.id ?? "—"}</Descriptions.Item>
-          <Descriptions.Item label="用户名">{viewing?.username || "—"}</Descriptions.Item>
-          <Descriptions.Item label="昵称">{viewing?.nickname || "—"}</Descriptions.Item>
-          <Descriptions.Item label="邮箱">{viewing?.email || "—"}</Descriptions.Item>
-          <Descriptions.Item label="角色">{roleLabel(viewing?.role)}</Descriptions.Item>
-          <Descriptions.Item label="部门">{viewing?.department_names || "未分配"}</Descriptions.Item>
-          <Descriptions.Item label="状态">{viewing?.status === "active" ? "在职" : viewing?.status || "—"}</Descriptions.Item>
-        </Descriptions>
+        {renderProfileDetail(viewing)}
       </Modal>
     </Spin>
   );
@@ -2588,9 +3066,12 @@ function PersonalCenterModule() {
   const [bindings, setBindings] = useState<any[]>([]);
   const [bindForm] = Form.useForm();
   const [quota, setQuota] = useState<any>(null);
+  const [profile, setProfile] = useState<any>(null);
+  const [myResumeUrl, setMyResumeUrl] = useState<string | null>(null);
+  const [resumeView, setResumeView] = useState<{ url: string | null }>({ url: null });
   const [quotaEditing, setQuotaEditing] = useState<number | null>(null);
   const [savingQuota, setSavingQuota] = useState(false);
-  const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
+  const isAdmin = isAdminRole((user as any)?.role);
 
   const load = useCallback(async () => {
     try {
@@ -2600,6 +3081,14 @@ function PersonalCenterModule() {
     } catch {
       setBindings([]);
     }
+    // 员工档案详细信息（员工信息表导入）
+    oaApi.myStaffProfile()
+      .then((r: any) => setProfile(r?.data?.data || null))
+      .catch(() => setProfile(null));
+    // 我的简历（招聘候选人档案按姓名匹配，入职后可查看下载）
+    oaApi.myResume()
+      .then((r: any) => setMyResumeUrl(r?.data?.data?.resume_url || null))
+      .catch(() => setMyResumeUrl(null));
     // 年假额度（以个人中心为准）
     try {
       const r: any = await oaApi.getLeaveQuota();
@@ -2633,6 +3122,45 @@ function PersonalCenterModule() {
           <div><Text type="secondary">邮箱：</Text><Text strong>{(user as any)?.email || "—"}</Text></div>
           <div><Text type="secondary">角色：</Text>{(user as any)?.role ? <Tag color="blue">{(user as any).role}</Tag> : <Tag>普通成员</Tag>}</div>
         </div>
+      </Card>
+
+      <Card size="small" title="我的简历" style={{ marginBottom: 16 }}>
+        {myResumeUrl ? (
+          <Space size={12}>
+            <Text type="secondary">招聘时上传的简历附件：</Text>
+            <Button size="small" type="primary" onClick={() => setResumeView({ url: myResumeUrl })}>在线查看</Button>
+            <a href={myResumeUrl} download target="_blank" rel="noreferrer">
+              <Button size="small">下载附件</Button>
+            </a>
+          </Space>
+        ) : (
+          <Text type="secondary">暂无简历记录（如已入职但未关联，请联系 HR 在招聘候选中补传简历）</Text>
+        )}
+        <ResumeModal url={resumeView.url} onClose={() => setResumeView({ url: null })} />
+      </Card>
+
+      <Card size="small" title="详细信息" style={{ marginBottom: 16 }}>
+        {profile ? (
+          <Descriptions column={1} size="small" bordered>
+            <Descriptions.Item label="职务">{profile.title || "—"}</Descriptions.Item>
+            <Descriptions.Item label="姓名">{profile.nickname || "—"}</Descriptions.Item>
+            <Descriptions.Item label="电话">{profile.phone || "—"}</Descriptions.Item>
+            <Descriptions.Item label="身份证号">{profile.id_number || "—"}</Descriptions.Item>
+            <Descriptions.Item label="生日">{profile.birthday || "—"}</Descriptions.Item>
+            <Descriptions.Item label="身份证地址">{profile.id_address || "—"}</Descriptions.Item>
+            <Descriptions.Item label="居住地址">{profile.living_address || "—"}</Descriptions.Item>
+            <Descriptions.Item label="银行卡号">{profile.bank_card || "—"}</Descriptions.Item>
+            <Descriptions.Item label="银行名称">{profile.bank_name || "—"}</Descriptions.Item>
+            <Descriptions.Item label="开户行名称">{profile.bank_branch || "—"}</Descriptions.Item>
+            <Descriptions.Item label="入职时间">{profile.hire_date || "—"}</Descriptions.Item>
+            <Descriptions.Item label="公积金">{profile.fund || "—"}</Descriptions.Item>
+            <Descriptions.Item label="民族">{profile.ethnicity || "—"}</Descriptions.Item>
+            <Descriptions.Item label="年假备注">{profile.annual_note || "—"}</Descriptions.Item>
+            <Descriptions.Item label="紧急联系人">{profile.emergency_contact || "—"}</Descriptions.Item>
+          </Descriptions>
+        ) : (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无档案信息（管理员可在人事管理导入员工信息表）" />
+        )}
       </Card>
 
       <Card size="small" title="年假额度" style={{ marginBottom: 16 }}>
@@ -2717,7 +3245,7 @@ function OvertimeModule() {
   const [mine, setMine] = useState<any[]>([]);
   const [all, setAll] = useState<any[]>([]);
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
 
   const load = useCallback(async () => {
     try { const r: any = await oaApi.listOvertimes("mine"); setMine(r?.data?.data || []); } catch { setMine([]); }
@@ -2858,7 +3386,7 @@ function ReimbursementModule() {
   const [editItem, setEditItem] = useState<any>(null);
   const [viewItem, setViewItem] = useState<any>(null);
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
 
   const load = useCallback(async () => {
     try { const r: any = await oaApi.listReimbursements("mine"); setMine(r?.data?.data || []); } catch { setMine([]); }
@@ -3052,7 +3580,7 @@ function HiringRequestModule() {
   const [mine, setMine] = useState<any[]>([]);
   const [all, setAll] = useState<any[]>([]);
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
 
   const load = useCallback(async () => {
     try { const r: any = await oaApi.listHiringRequests("mine"); setMine(r?.data?.data || []); } catch { setMine([]); }
@@ -3347,7 +3875,7 @@ ${raw.slice(0, 30000)}`;
     return items;
   };
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
 
   const loadMenus = useCallback(async () => {
     setLoading(true);
@@ -4080,7 +4608,7 @@ function parseOutingNote(note?: string) {
 
 function OutingModule() {
   const { user } = useAuth();
-  const isAdmin = String((user as any)?.role || "").toLowerCase().includes("admin");
+  const isAdmin = isAdminRole((user as any)?.role);
   const [form] = Form.useForm();
   const [records, setRecords] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -4511,7 +5039,7 @@ function LeaveRequestModule() {
   const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
   // 事假截图附件
   const [attFiles, setAttFiles] = useState<any[]>([]);
   const [attMap, setAttMap] = useState<Record<number, string[]>>({});
@@ -4534,6 +5062,14 @@ function LeaveRequestModule() {
       for (const e of extRes?.data?.data || []) {
         m[e.leave_id] = `${e.duration}${e.unit}`;
         if (e.start_at || e.end_at) tm[e.leave_id] = { start: e.start_at || "", end: e.end_at || "" };
+      }
+      // 主管代请：时段存在 attachments 的 proxy_start_at/proxy_end_at，作为时间兜底（兼容 JSON 字符串）
+      for (const r of res?.data?.data || res?.data || []) {
+        let att = r.attachments;
+        if (typeof att === "string") { try { att = JSON.parse(att); } catch { att = {}; } }
+        if (!tm[r.id] && att?.proxy_start_at) {
+          tm[r.id] = { start: att.proxy_start_at, end: att.proxy_end_at || att.proxy_start_at };
+        }
       }
       setExtMap(m);
       setTimeAtMap(tm);
@@ -4563,13 +5099,30 @@ function LeaveRequestModule() {
   const watchStart = Form.useWatch("startTime", form);
   const watchEnd = Form.useWatch("endTime", form);
   const unit = watchType ? LEAVE_UNITS[watchType] || "天" : "小时";
-  // 自动计算时长（飞书式）：小时按分钟差折算（半小时粒度）；天=按8小时/天向上取整
+  // 自动计算时长（飞书式）：按每天工作时段 09:00~18:00 的重叠折算，单日封顶 8 小时（跨 N 天最多 8N 小时）
   const autoDuration = useMemo(() => {
     if (!watchStart || !watchEnd) return null;
     const minutes = watchEnd.diff(watchStart, "minute");
     if (minutes <= 0) return null;
-    if (unit === "天") return Math.max(1, Math.ceil(minutes / 480));
-    const hours = Math.round((minutes / 60) * 2) / 2;
+    if (unit === "天") {
+      return Math.min(Math.max(1, Math.ceil(minutes / 480)), watchEnd.diff(watchStart, "day") + 1);
+    }
+    // 逐日只计工作时段 09:00~12:30 与 14:00~18:30 的重叠（合计 8 小时/天）
+    let total = 0;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const firstDay = watchStart.startOf("day");
+    const dayCount = Math.floor((watchEnd.startOf("day").valueOf() - firstDay.valueOf()) / dayMs);
+    for (let i = 0; i <= dayCount; i++) {
+      const base = firstDay.add(i, "day");
+      for (const [sh, sm, eh, em] of [[9, 0, 12, 30], [14, 0, 18, 30]] as const) {
+        const ws = base.hour(sh).minute(sm);
+        const we = base.hour(eh).minute(em);
+        const s = watchStart.isAfter(ws) ? watchStart : ws;
+        const e = watchEnd.isBefore(we) ? watchEnd : we;
+        if (e.isAfter(s)) total += e.diff(s, "minute");
+      }
+    }
+    const hours = Math.round((total / 60) * 2) / 2;
     return Math.max(0.5, hours);
   }, [watchStart, watchEnd, unit]);
 
@@ -4623,7 +5176,8 @@ function LeaveRequestModule() {
       try {
         const list: any = await oaApi.listLeaves("mine");
         const mine = list?.data?.data || list?.data || [];
-        const latest = mine.find((r: any) => r.leave_type === v.leave_type && r.start_date === start && r.end_date === end);
+        // 日期可能带时间后缀（序列化差异），统一取前 10 位比较
+        const latest = mine.find((r: any) => r.leave_type === v.leave_type && String(r.start_date || "").slice(0, 10) === start && String(r.end_date || "").slice(0, 10) === end);
         if (latest?.id) {
           await oaApi.saveLeaveExt({ leave_id: latest.id, duration: Number(duration), unit: LEAVE_UNITS[v.leave_type] || "天", start_at: startAt, end_at: endAt });
           // 事假：保存通知部门主管截图
@@ -4689,6 +5243,26 @@ function LeaveRequestModule() {
   };
 
   // 调休请假联动：通过扣调休、驳回/删除恢复（时长文本折算天数，8小时=1天）
+  // 无 ext 时长的请假单（如主管代请）：按开始/结束时段现算工作时长（每天只计 09:00~12:30 与 14:00~18:30，合计 8 小时）
+  const workDurOf = (tm?: { start: string; end: string }): string | null => {
+    if (!tm?.start || !tm?.end) return null;
+    const s = dayjs(tm.start.slice(0, 16));
+    const e = dayjs(tm.end.slice(0, 16));
+    if (!s.isValid() || !e.isValid() || !e.isAfter(s)) return null;
+    let total = 0;
+    const dayCount = e.startOf("day").diff(s.startOf("day"), "day");
+    for (let i = 0; i <= dayCount; i++) {
+      const base = s.startOf("day").add(i, "day");
+      for (const [sh, sm, eh, em] of [[9, 0, 12, 30], [14, 0, 18, 30]] as const) {
+        const ws = base.hour(sh).minute(sm);
+        const we = base.hour(eh).minute(em);
+        const os = s.isAfter(ws) ? s : ws;
+        const oe = e.isBefore(we) ? e : we;
+        if (oe.isAfter(os)) total += oe.diff(os, "minute");
+      }
+    }
+    return `${Math.max(0.5, Math.round((total / 60) * 2) / 2)}小时`;
+  };
   const extDaysOf = (id: number): number | undefined => {
     const s = extMap[id];
     const m = s?.match(/([\d.]+)(小时|天)/);
@@ -4783,7 +5357,7 @@ function LeaveRequestModule() {
         columns={[
           ...(isAdmin ? [{ title: "申请人", dataIndex: "nickname", width: 100, render: (v: string, r: any) => v || r.username }] : []),
           { title: "请假类型", dataIndex: "leave_type", width: 100, render: (v: string) => <Tag color={typeColor[v] || "default"}>{v}</Tag> },
-          { title: "时长", width: 90, render: (_: any, r: any) => extMap[r.id] ? <Text strong>{extMap[r.id]}</Text> : "—" },
+          { title: "时长", width: 90, render: (_: any, r: any) => extMap[r.id] || workDurOf(timeAtMap[r.id]) || "—" },
           { title: "开始时间", dataIndex: "start_date", width: 150, render: (v: string, r: any) => timeAtMap[r.id]?.start || v },
           { title: "结束时间", dataIndex: "end_date", width: 150, render: (v: string, r: any) => timeAtMap[r.id]?.end || v },
           { title: "事由", dataIndex: "reason", ellipsis: true, render: (v: string) => v || "—" },
@@ -5014,7 +5588,7 @@ function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (
 
 function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
   const category = panel === "att" ? "考勤绩效" : "业绩绩效";
   const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
   const [loading, setLoading] = useState(false);
@@ -5981,7 +6555,7 @@ const NOTIF_KINDS: Record<string, { category: string; title: string; types: stri
 /** 放假通知：QQ/飞书群机器人 + 模板 + 日期节点前一天自动发送 + 各群独立内容 + 后三次预发送 */
 function HolidayNotifyModule() {
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
   const [tab, setTab] = useState("bots");
   const [bots, setBots] = useState<any[]>([]);
   const [templates, setTemplates] = useState<any[]>([]);
@@ -6789,7 +7363,7 @@ function NotificationModule({ kindKey }: { kindKey: string }) {
   if (kindKey === "holiday") return <HolidayNotifyModule />;
   const kind = NOTIF_KINDS[kindKey] || NOTIF_KINDS.custom;
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin" || user?.role === "administrator";
+  const isAdmin = isAdminRole(user?.role);
   const [form] = Form.useForm();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -6951,6 +7525,18 @@ function OASystemInner() {
   const [categories, setCategories] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ hr: true, admin: true });
 
+  // 权限设置联动：我的可见板块（null=未配置默认全部可见；管理员返回 null）
+  const [myNavModules, setMyNavModules] = useState<string[] | null>(null);
+  useEffect(() => {
+    oaApi.getModulePerms()
+      .then((r: any) => setMyNavModules(r?.data?.data?.mine ?? null))
+      .catch(() => setMyNavModules(null));
+  }, []);
+  const canNav = useCallback(
+    (key: string) => !myNavModules || myNavModules.includes(key),
+    [myNavModules],
+  );
+
   useEffect(() => {
     (async () => {
       try {
@@ -7039,7 +7625,15 @@ function OASystemInner() {
         subs: [{ key: "sec:企业文化建设", label: "企业文化建设" }],
       },
     ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
+  );
+  // 权限过滤：未配置(默认)或管理员 → 全部可见；已配置 → 仅显示勾选板块
+  const visibleNavSections = useMemo(
+    () => navSections
+      .map((sec) => ({ ...sec, subs: sec.subs.filter((s) => canNav(s.key)) }))
+      .filter((sec) => sec.subs.length > 0),
+    [navSections, canNav],
   );
 
   const handleNavigate = (key: string) => {
@@ -7065,6 +7659,16 @@ function OASystemInner() {
 
   const renderContent = () => {
     if (active === "dashboard") return <DashboardModule onNavigate={handleNavigate} />;
+    // 权限守卫：无权限板块不可进入（导航已隐藏，防手动跳转）
+    if (!canNav(active)) {
+      return (
+        <Empty
+          image={Empty.PRESENTED_IMAGE_SIMPLE}
+          description="无权限访问该板块，请联系管理员在「工作台 · 权限设置」中开通"
+          style={{ marginTop: 60 }}
+        />
+      );
+    }
     if (active === "sub:recruit") {
       return (
         <Tabs
@@ -7140,8 +7744,8 @@ function OASystemInner() {
             工作台
           </div>
 
-          {/* 六大板块分组 */}
-          {navSections.map((sec) => {
+          {/* 六大板块分组（按权限设置过滤可见板块） */}
+          {visibleNavSections.map((sec) => {
             const isOpen = !!expanded[sec.key];
             const secActive = sec.subs.some((s) => s.key === active);
             const single = sec.subs.length === 1;

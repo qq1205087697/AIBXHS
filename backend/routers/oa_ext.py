@@ -243,12 +243,58 @@ def save_leave_ext(body: _LeaveExtIn, db: Session = Depends(get_db), current_use
     return {"success": True}
 
 
+def _work_hours(ps: str, pe: str) -> float:
+    """请假时长：每天只计工作时段 09:00~12:30 与 14:00~18:30 的重叠（合计 8 小时/天），跨 N 天最多 8N 小时"""
+    from datetime import datetime as _dt, time as _time, timedelta as _td
+    try:
+        s = _dt.strptime(ps, "%Y-%m-%d %H:%M")
+        e = _dt.strptime(pe, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return 8
+    if e <= s:
+        return 0.5
+    total = 0.0
+    d = s.date()
+    while d <= e.date():
+        for ws_t, we_t in ((_time(9, 0), _time(12, 30)), (_time(14, 0), _time(18, 30))):
+            ws, we = _dt.combine(d, ws_t), _dt.combine(d, we_t)
+            ov_s, ov_e = max(s, ws), min(e, we)
+            if ov_e > ov_s:
+                total += (ov_e - ov_s).total_seconds() / 60
+        d += _td(days=1)
+    return max(0.5, round(total / 60 * 2) / 2)
+
+
 @router.get("/leave-ext/list")
 def list_leave_ext(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     rows = db.execute(text(
         "SELECT leave_id, username, duration, unit, start_at, end_at FROM oa_leave_ext WHERE tenant_id = :t"
     ), {"t": current_user.tenant_id}).mappings().all()
-    return {"success": True, "data": [dict(r) for r in rows]}
+    result = [dict(r) for r in rows]
+    # 兜底：没有时长扩展的请假单，从主管代请凭证（attachments.proxy_start_at/proxy_end_at）合成时段与时长
+    existing = {r["leave_id"] for r in result}
+    lv_rows = db.execute(text(
+        "SELECT id, username, attachments FROM oa_leave_requests "
+        "WHERE tenant_id = :t AND deleted_at IS NULL"), {"t": current_user.tenant_id}).mappings().all()
+    import json as _json
+    from datetime import datetime as _dt
+    for lv in lv_rows:
+        if lv["id"] in existing:
+            continue
+        att = lv["attachments"] or {}
+        if isinstance(att, str):
+            try:
+                att = _json.loads(att)
+            except Exception:
+                att = {}
+        ps, pe = att.get("proxy_start_at"), att.get("proxy_end_at")
+        if not ps or not pe:
+            continue
+        duration = _work_hours(str(ps)[:16], str(pe)[:16])
+        result.append({"leave_id": lv["id"], "username": lv["username"],
+                       "duration": duration, "unit": "小时",
+                       "start_at": str(ps)[:16], "end_at": str(pe)[:16]})
+    return {"success": True, "data": result}
 
 
 @router.get("/leave-quota")

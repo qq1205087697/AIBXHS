@@ -70,6 +70,44 @@ class OaCompDay(BaseModel):
     note = Column(String(200), comment="备注")
 
 
+class OaEmployeeProfile(BaseModel):
+    """OA员工档案表（员工信息表导入）"""
+    __tablename__ = "oa_employee_profiles"
+    __table_args__ = {"comment": "OA员工档案表"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    username = Column(String(64), default="", comment="关联系统账号（按姓名匹配，可为空）")
+    nickname = Column(String(64), nullable=False, comment="姓名")
+    title = Column(String(128), comment="职务")
+    phone = Column(String(32), comment="电话")
+    id_number = Column(String(32), comment="身份证号")
+    birthday = Column(String(32), comment="生日")
+    id_address = Column(String(255), comment="身份证地址")
+    living_address = Column(String(255), comment="居住地址")
+    bank_card = Column(String(64), comment="银行卡号")
+    bank_name = Column(String(128), comment="银行名称")
+    bank_branch = Column(String(255), comment="开户行名称")
+    hire_date = Column(String(32), comment="入职时间")
+    fund = Column(String(16), comment="公积金（是/否）")
+    ethnicity = Column(String(32), comment="民族")
+    annual_note = Column(String(255), comment="年假备注")
+    emergency_contact = Column(String(255), comment="紧急联系人")
+
+
+class OaModulePerm(BaseModel):
+    """OA工作台模块可见性配置（部门×角色 → 可见模块 key 列表）"""
+    __tablename__ = "oa_module_perms"
+    __table_args__ = {"comment": "OA工作台模块可见性配置"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    department_id = Column(Integer, default=0, comment="部门ID（0=全部部门）")
+    role_id = Column(Integer, default=0, comment="角色ID（0=全部角色）")
+    modules = Column(Text, comment="可见模块 key 列表（JSON 数组）")
+    updated_by = Column(String(64), comment="最后修改人")
+
+
 class OaPhoneBinding(BaseModel):
     """OA验证码手机号绑定表"""
     __tablename__ = "oa_phone_bindings"
