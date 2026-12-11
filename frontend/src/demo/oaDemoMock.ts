@@ -166,22 +166,34 @@ const demoSms = [
   { id: nid(), title: "快递取件码", content: "您的取件码 8-2-3012，已存放至丰巢柜。", phone: "138****0001", read: true, sent_at: dt(-2, "14:05") },
 ]
 
-const demoRecruit = [
+// 招聘板块展示数据库灌入的真实简历（TOS 公网 URL，可直接在线查看/下载）
+interface DemoInterview {
+  id: number; position_id?: number; candidate_id?: number; candidate?: string
+  round: number; result: string; situation?: string
+  interview_time?: string; interviewer?: string; creator?: string; created_at?: string
+}
+const demoRecruit: {
+  id: number; position_name: string; requirement: string; salary: string
+  created_at: string
+  candidates: { id: number; name: string; resume_url: string; result: string }[]
+  interviews: DemoInterview[]
+}[] = [
   {
-    id: nid(), position_name: "亚马逊运营专员", requirement: "1-3 年亚马逊运营经验", salary: "8-12K",
-    created_at: dt(-10),
+    id: nid(), position_name: "跨境电商采购助理", requirement: "熟悉跨境电商采购流程，具备供应商谈判能力", salary: "5-7K",
+    created_at: dt(-1),
     candidates: [
-      { id: nid(), name: "李梦瑶", resume_url: "", result: "待定" },
-      { id: nid(), name: "王志强", resume_url: "", result: "待面试" },
+      { id: nid(), name: "欧甜甜", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/9851ee075efc41e3b5f39fb14b229754.pdf", result: "待定" },
     ],
-    interviews: [
-      { id: nid(), position_id: nid(), candidate: "王志强", round: 1, result: "待面试", interview_time: `${d(2)} 14:00`, interviewer: "张伟", situation: "" },
-    ],
+    interviews: [],
   },
   {
-    id: nid(), position_name: "行政前台", requirement: "形象气质佳，沟通能力强", salary: "6-8K",
-    created_at: dt(-6),
-    candidates: [{ id: nid(), name: "陈晓雨", resume_url: "", result: "待定" }],
+    id: nid(), position_name: "跨境电商仓库发货专员", requirement: "熟悉仓库发货与库存管理流程", salary: "5-7K",
+    created_at: dt(-1),
+    candidates: [
+      { id: nid(), name: "张明荣", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/08ef81b37ab24789b42180a91441e882.pdf", result: "待定" },
+      { id: nid(), name: "蒋金保", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/5394cbbcdad3410ca034c7e0ab3cc3ee.pdf", result: "待定" },
+      { id: nid(), name: "覃桂甜", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/6ceb42a8841e4450a07cc59949760e09.pdf", result: "待定" },
+    ],
     interviews: [],
   },
 ]
@@ -197,9 +209,10 @@ const demoOnboardings = [
 ]
 
 const demoCandidates = [
-  { id: nid(), name: "李梦瑶", position: "亚马逊运营专员", source: "BOSS直聘", result: "待定", created_at: dt(-2) },
-  { id: nid(), name: "王志强", position: "亚马逊运营专员", source: "内推", result: "待面试", created_at: dt(-4) },
-  { id: nid(), name: "陈晓雨", position: "行政前台", source: "智联招聘", result: "已入职", created_at: dt(-8) },
+  { id: nid(), name: "欧甜甜", position: "跨境电商采购助理", source: "招聘网站", result: "待定", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/9851ee075efc41e3b5f39fb14b229754.pdf", created_at: dt(-1) },
+  { id: nid(), name: "张明荣", position: "跨境电商仓库发货专员", source: "招聘网站", result: "待定", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/08ef81b37ab24789b42180a91441e882.pdf", created_at: dt(-1) },
+  { id: nid(), name: "蒋金保", position: "跨境电商仓库发货专员", source: "招聘网站", result: "待定", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/5394cbbcdad3410ca034c7e0ab3cc3ee.pdf", created_at: dt(-1) },
+  { id: nid(), name: "覃桂甜", position: "跨境电商仓库发货专员", source: "招聘网站", result: "待定", resume_url: "https://cdn.bxhsrpa.com/uploads/resumes/6ceb42a8841e4450a07cc59949760e09.pdf", created_at: dt(-1) },
 ]
 
 const demoTeaMenus = {
@@ -473,10 +486,22 @@ const getRoutes: [RegExp, (cfg: Cfg) => unknown][] = [
   [/\/oa\/onboardings$/, () => list(demoOnboardings)],
   [/\/oa\/candidates\/pool$/, () => list(demoCandidates)],
   [/\/oa\/tea-menus$/, () => demoTeaMenus],
+  [/\/oa\/leave-quota$/, () => demoLeaveQuota],
   [/\/oa\/tea-orders$/, () => list(demoTeaOrders)],
   [/\/oa\/social-security$/, () => list(demoSocialSecurity)],
   [/\/oa\/social-price$/, () => demoSocialPrice],
   [/\/oa\/offboard\/notices$/, () => list([])],
+  // 简历查看：按 candidate_id/姓名返回真实简历 URL（TOS）
+  [/\/oa-extra\/staff\/resume$/, (c) => {
+    const cid = Number(c.params?.candidate_id || 0)
+    const name = String(c.params?.name || "")
+    const all = [
+      ...demoRecruit.flatMap((p) => p.candidates.map((cd) => ({ ...cd, position: p.position_name }))),
+      ...demoCandidates,
+    ]
+    const hit = all.find((cd) => (cid && cd.id === cid) || (!cid && name && cd.name === name))
+    return { url: (hit as { resume_url?: string } | undefined)?.resume_url || "" }
+  }],
   [/\/oa-extra\/staff\/list$/, () => list(demoStaffProfiles)],
   [/\/oa-extra\/staff\/me$/, () => ({ ...me, ...me.profile })],
   [/\/oa-extra\/module-perms$/, () => ({ mine: null, all: [] })],
@@ -526,7 +551,56 @@ const demoAdapter = async (cfg: any) => {
       // 未注册的 GET 也返回空数据，避免 demo 报错
       return mockResponse(cfg, null)
     }
-    // 写操作：返回成功桩（带 id 供前端提示/刷新）
+    // 写操作：按接口做内存态处理（面试记录等，保证 demo 内刷新可见），其余返回成功桩
+    const body = (() => {
+      try { return typeof cfg.data === "string" ? JSON.parse(cfg.data || "{}") : cfg.data || {} } catch { return {} }
+    })()
+    // 开始面试：为岗位下每位候选人生成一条待面试记录（返回 created 数量，与真实接口一致）
+    const mStart = path.match(/^\/oa\/recruit\/(\d+)\/interviews$/)
+    if (method === "post" && mStart) {
+      const pos = demoRecruit.find((p) => p.id === Number(mStart[1]))
+      if (pos) {
+        const round = Number(body.round || 1)
+        const created = (pos.candidates || []).map((cd) => ({
+          id: nid(), position_id: pos.id, candidate_id: cd.id, candidate: cd.name,
+          round, result: body.result || "待面试", situation: body.situation || "",
+          interview_time: "", interviewer: "", creator: me.nickname, created_at: dt(0),
+        }))
+        pos.interviews.push(...created)
+        return mockResponse(cfg, { created: created.length })
+      }
+      return mockResponse(cfg, { created: 0 })
+    }
+    // 编辑面试记录
+    const mUpd = path.match(/^\/oa\/recruit\/interviews\/(\d+)$/)
+    if (method === "patch" && mUpd) {
+      const id = Number(mUpd[1])
+      for (const p of demoRecruit) {
+        const iv = (p.interviews || []).find((x) => x.id === id)
+        if (iv) {
+          Object.assign(iv, {
+            ...(body.result !== undefined ? { result: body.result } : {}),
+            ...(body.situation !== undefined ? { situation: body.situation } : {}),
+            ...(body.interview_time !== undefined ? { interview_time: body.interview_time } : {}),
+            ...(body.interviewer !== undefined ? { interviewer: body.interviewer } : {}),
+          })
+          return mockResponse(cfg, iv)
+        }
+      }
+      return mockResponse(cfg, {})
+    }
+    // 删除面试记录
+    if (method === "delete" && mUpd) {
+      const id = Number(mUpd[1])
+      for (const p of demoRecruit) {
+        const idx = (p.interviews || []).findIndex((x) => x.id === id)
+        if (idx >= 0) {
+          p.interviews.splice(idx, 1)
+          return mockResponse(cfg, {})
+        }
+      }
+      return mockResponse(cfg, {})
+    }
     return mockResponse(cfg, { id: nid() })
   }
   // blob 导出类接口（demo 内不下载真实文件）
