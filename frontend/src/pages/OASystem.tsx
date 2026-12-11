@@ -55,6 +55,7 @@ import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
 import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi } from "../api";
+import OaPublishTask from "./OaPublishTask";
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -79,6 +80,7 @@ export const WIDGET_MODULES: { key: string; label: string }[] = [
   { key: "holiday-push", label: "休假推送提醒" },
   { key: "holiday", label: "休假通知（未来四周）" },
   { key: "my-leaves", label: "我的请假单" },
+  { key: "publish-task", label: "发布任务" },
 ];
 
 // 功能板块目录（左侧导航，权限设置用）
@@ -106,6 +108,7 @@ export const NAV_MODULE_CATALOG: { key: string; label: string; group: string }[]
   { key: "sub:notif-call", label: "来电通知", group: "通知中心" },
   { key: "sub:notif-holiday", label: "放假通知", group: "通知中心" },
   { key: "sub:notif-custom", label: "自定义", group: "通知中心" },
+  { key: "sub:notif-task", label: "发布任务", group: "通知中心" },
   { key: "sub:notif-ziniao", label: "紫鸟IP监控", group: "通知中心" },
   { key: "sec:规章制度", label: "规章制度", group: "规章制度" },
   { key: "sec:企业文化建设", label: "企业文化建设", group: "企业文化建设" },
@@ -226,6 +229,16 @@ function ResumeModal({ url, name, onClose }: { url: string | null; name?: string
 
 // 社保公积金缴纳单位选项
 const COMPANY_OPTIONS = ["杰温莱文特", "宝鑫华盛", "东方嘉呈", "宝华德旺", "圆瑞源", "派园贸易"];
+// demo 租户使用模拟单位（见 demo/oaDemoMock.ts）
+const DEMO_COMPANY_OPTIONS = [
+  "演示科技有限公司",
+  "演示网络股份公司",
+  "演示贸易有限责任公司",
+  "演示人力资源服务有限公司",
+  "演示电子商务有限公司",
+];
+const isDemoUser = (u?: { tenant_id?: number | null; username?: string } | null) =>
+  !!u && (u.tenant_id === 6 || (u.username || "").toLowerCase() === "demo");
 
 // ==================== 通用小工具 ====================
 
@@ -926,6 +939,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       )}
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16 }}>
+        {showMod("publish-task") && <OaPublishTask compact />}
         {showMod("holiday") && (
         <Card
           size="small"
@@ -2835,7 +2849,7 @@ function SocialSecurityModule() {
                     allowClear
                     placeholder="选择单位"
                     value={v || undefined}
-                    options={COMPANY_OPTIONS.map((c) => ({ value: c, label: c }))}
+                    options={(isDemoUser(user) ? DEMO_COMPANY_OPTIONS : COMPANY_OPTIONS).map((c) => ({ value: c, label: c }))}
                     onChange={(val) => updateRow(r.username, { company: val || "" })}
                   />
                 ) : (
@@ -7959,6 +7973,7 @@ function OASystemInner() {
           { key: "sub:notif-call", label: "来电通知" },
           { key: "sub:notif-holiday", label: "放假通知" },
           { key: "sub:notif-custom", label: "自定义" },
+          { key: "sub:notif-task", label: "发布任务" },
           { key: "sub:notif-ziniao", label: "紫鸟IP监控" },
         ],
       },
@@ -8042,6 +8057,7 @@ function OASystemInner() {
     if (active === "sub:perf-biz") return <PerformanceModule panel="biz" />;
     if (active === "sub:perf-report") return <PerformanceModule panel="report" />;
     if (active === "sub:notif-sms") return <SmsModule />;
+    if (active === "sub:notif-task") return <OaPublishTask />;
     if (active?.startsWith("sub:notif-")) return <NotificationModule kindKey={active.replace("sub:notif-", "")} />;
     if (active === "sub:ap-expense") return <ReimbursementModule />;
     if (active === "sub:ap-hiring") return <HiringRequestModule />;
