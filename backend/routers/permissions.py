@@ -700,6 +700,7 @@ async def init_default_permissions(
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "媒体创作中心", "sort_order": 71},
         {"name": "审批视频绑定", "code": "ai_video:approve", "type": "function", "module": "媒体创作中心", "sort_order": 72},
         {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "媒体创作中心", "sort_order": 73},
+        {"name": "删除媒体", "code": "media:delete", "type": "function", "module": "媒体创作中心", "sort_order": 74},
         {"name": "超期采购单KPI卡片", "code": "purchase:overdue_kpi", "type": "function", "module": "采购管理", "sort_order": 52},
         {"name": "采购单状态KPI卡片", "code": "purchase:status_kpi", "type": "function", "module": "采购管理", "sort_order": 53},
         {"name": "入库差异KPI卡片", "code": "inbound:diff_kpi", "type": "function", "module": "入库管理", "sort_order": 54},
@@ -751,6 +752,11 @@ async def init_default_permissions(
         {"name": "上传产品图", "code": "development:designer_upload", "type": "function", "module": "开发机器人", "sort_order": 93},
         {"name": "审核产品图", "code": "development:review", "type": "function", "module": "开发机器人", "sort_order": 94},
         {"name": "回传飞书", "code": "development:push_feishu", "type": "function", "module": "开发机器人", "sort_order": 95},
+        # 呆滞库存
+        {"name": "查看呆滞库存", "code": "dead_stock:view", "type": "function", "module": "呆滞库存", "sort_order": 96},
+        {"name": "仓库盘存", "code": "dead_stock:count", "type": "function", "module": "呆滞库存", "sort_order": 97},
+        {"name": "分配呆滞库存", "code": "dead_stock:allocate", "type": "function", "module": "呆滞库存", "sort_order": 98},
+        {"name": "删除呆滞库存", "code": "dead_stock:delete", "type": "function", "module": "呆滞库存", "sort_order": 99},
     ]
 
     for perm in default_permissions:
@@ -829,6 +835,7 @@ async def add_missing_permissions(
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "媒体创作中心", "sort_order": 71},
         {"name": "审批视频绑定", "code": "ai_video:approve", "type": "function", "module": "媒体创作中心", "sort_order": 72},
         {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "媒体创作中心", "sort_order": 73},
+        {"name": "删除媒体", "code": "media:delete", "type": "function", "module": "媒体创作中心", "sort_order": 74},
         {"name": "超期采购单KPI卡片", "code": "purchase:overdue_kpi", "type": "function", "module": "采购管理", "sort_order": 52},
         {"name": "采购单状态KPI卡片", "code": "purchase:status_kpi", "type": "function", "module": "采购管理", "sort_order": 53},
         {"name": "入库差异KPI卡片", "code": "inbound:diff_kpi", "type": "function", "module": "入库管理", "sort_order": 54},
@@ -880,6 +887,11 @@ async def add_missing_permissions(
         {"name": "上传产品图", "code": "development:designer_upload", "type": "function", "module": "开发机器人", "sort_order": 93},
         {"name": "审核产品图", "code": "development:review", "type": "function", "module": "开发机器人", "sort_order": 94},
         {"name": "回传飞书", "code": "development:push_feishu", "type": "function", "module": "开发机器人", "sort_order": 95},
+        # 呆滞库存
+        {"name": "查看呆滞库存", "code": "dead_stock:view", "type": "function", "module": "呆滞库存", "sort_order": 96},
+        {"name": "仓库盘存", "code": "dead_stock:count", "type": "function", "module": "呆滞库存", "sort_order": 97},
+        {"name": "分配呆滞库存", "code": "dead_stock:allocate", "type": "function", "module": "呆滞库存", "sort_order": 98},
+        {"name": "删除呆滞库存", "code": "dead_stock:delete", "type": "function", "module": "呆滞库存", "sort_order": 99},
     ]
 
     # 先清理无用的旧权限码

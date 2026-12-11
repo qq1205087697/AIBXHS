@@ -4,6 +4,7 @@ import { ReloadOutlined, SearchOutlined, CheckOutlined, CloseOutlined } from '@a
 import { videoBindingApi, VideoBindingRequest, PlatformSkuEntry, OzonUploadResult, OzonTaskStatusResult } from '../api'
 import PlatformSkuSelector, { skuKey } from '../components/PlatformSkuSelector'
 import { useAuth } from '../contexts/AuthContext'
+import { confirmLanguageMismatch, confirmLanguageUnknown, getLanguageMismatch, getLanguageUnknown } from '../utils/languageMismatch'
 
 const PAGE_SIZE_OPTIONS = ['10', '20', '50', '100']
 
@@ -17,6 +18,12 @@ const sourceMeta: Record<string, { label: string; color: string }> = {
   ai_video: { label: 'AI视频', color: 'blue' },
   upscale: { label: '高清处理', color: 'purple' },
   ai_image: { label: 'AI生图', color: 'green' },
+}
+
+/** 绑定申请的全部图片地址（多版式图片为 首图 + media_urls） */
+const bindingMediaUrls = (record: VideoBindingRequest): string[] => {
+  const list = [record.media_url || record.video_url, ...(record.media_urls || [])]
+  return Array.from(new Set(list.filter(Boolean)))
 }
 
 /** 媒体绑定审核：AI视频/高清处理/AI生图「绑定至产品」申请的审核列表 */
@@ -141,7 +148,7 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
     }
   }
 
-  const handleSkuUploadSubmit = async () => {
+  const handleSkuUploadSubmit = async (languageConfirmed = false, unknownConfirmed = false) => {
     const target = skuTargetRef.current
     if (!target) return
     const allKeys = [...skuSelected, ...skuOzonSelected]
@@ -158,6 +165,8 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
           const [pp, store] = k.split('_')
           return { pp_id: Number(pp), store_id: Number(store) }
         }),
+        confirm_language_mismatch: languageConfirmed,
+        confirm_language_unknown: unknownConfirmed,
       })
       const body = res.data
       const d = body?.data || {}
@@ -169,6 +178,18 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
       setResultOpen(true)
       setSkuModalOpen(false)
     } catch (e: any) {
+      // 视频语言与目标站点语言不一致：弹警告，确认后带 confirm 标记重试
+      const mismatch = getLanguageMismatch(e)
+      if (mismatch) {
+        confirmLanguageMismatch(mismatch, () => handleSkuUploadSubmit(true, unknownConfirmed), '上传')
+        return
+      }
+      // 无法识别视频语言：提醒人工核对视频与目标站点语言是否匹配
+      const unknown = getLanguageUnknown(e)
+      if (unknown) {
+        confirmLanguageUnknown(unknown, () => handleSkuUploadSubmit(languageConfirmed, true), '上传')
+        return
+      }
       message.error(e?.response?.data?.detail || '上传失败')
     } finally {
       setSkuSubmitting(false)
@@ -240,13 +261,21 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
           objectFit: 'cover' as const,
         }
         if (record.media_type === 'image') {
+          const urls = bindingMediaUrls(record)
           return (
-            <img
-              src={src}
-              alt={record.task_title || '生成图片'}
-              onClick={() => setPreviewItem(record)}
-              style={{ ...style, objectFit: 'contain', background: '#f5f5f5' }}
-            />
+            <div style={{ position: 'relative', width: 176 }}>
+              <img
+                src={src}
+                alt={record.task_title || '生成图片'}
+                onClick={() => setPreviewItem(record)}
+                style={{ ...style, objectFit: 'contain', background: '#f5f5f5' }}
+              />
+              {urls.length > 1 && (
+                <Tag color="blue" style={{ position: 'absolute', right: 6, bottom: 6, margin: 0 }}>
+                  共 {urls.length} 张
+                </Tag>
+              )}
+            </div>
           )
         }
         return (
@@ -446,11 +475,16 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
         title={previewItem?.product_name || (previewItem?.media_type === 'image' ? '图片预览' : '视频预览')}
       >
         {previewItem && previewItem.media_type === 'image' && (
-          <img
-            src={previewItem.media_url || previewItem.video_url}
-            alt={previewItem.task_title || '生成图片'}
-            style={{ width: '100%', height: '78vh', objectFit: 'contain', display: 'block', background: '#111' }}
-          />
+          <div style={{ maxHeight: '78vh', overflowY: 'auto', background: '#111' }}>
+            {bindingMediaUrls(previewItem).map((u) => (
+              <img
+                key={u}
+                src={u}
+                alt={previewItem.task_title || '生成图片'}
+                style={{ width: '100%', maxHeight: '78vh', objectFit: 'contain', display: 'block' }}
+              />
+            ))}
+          </div>
         )}
         {previewItem && previewItem.media_type !== 'image' && (
           <video
@@ -490,7 +524,7 @@ const VideoBindingReview: React.FC<{ embedded?: boolean }> = ({ embedded = false
         okText="确定上传"
         cancelText="取消"
         confirmLoading={skuSubmitting}
-        onOk={handleSkuUploadSubmit}
+        onOk={() => handleSkuUploadSubmit()}
         onCancel={() => setSkuModalOpen(false)}
         width={760}
       >

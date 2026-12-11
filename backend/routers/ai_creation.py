@@ -9,7 +9,7 @@ import logging
 import time
 
 from fastapi.responses import Response, StreamingResponse
-from dependencies import get_current_user
+from dependencies import PermissionChecker, get_current_user
 from config import get_settings
 from models.user import User
 from services.ai_creation_service import (
@@ -22,6 +22,8 @@ from services.ai_creation_service import (
 from services.h3_video_service import (
     submit_video_task,
     list_video_tasks,
+    get_video_task_detail,
+    update_video_task,
     delete_video_task,
     cancel_video_task,
     H3VideoError,
@@ -320,16 +322,55 @@ async def list_video_tasks_endpoint(
     current_user: User = Depends(get_current_user),
 ):
     """视频生成任务列表（租户内共享，含状态与成片地址），用于生成历史与进度轮询；bind_status: all/bound/unbound"""
-    return {
-        "success": True,
-        "data": list_video_tasks(
-            current_user.tenant_id,
-            page=page,
-            page_size=page_size,
-            keyword=keyword,
-            bind_status=bind_status,
-        ),
-    }
+    # 同步查询放到线程池：避免数据库/队列查询阻塞事件循环，拖慢其他接口
+    data = await asyncio.to_thread(
+        list_video_tasks,
+        current_user.tenant_id,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        bind_status=bind_status,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/video-tasks/{task_id}")
+async def get_video_task_endpoint(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+):
+    """单个任务详情（含 H3 提示词长文本），列表接口不返回该字段以提升加载速度"""
+    task = await asyncio.to_thread(get_video_task_detail, current_user.tenant_id, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"success": True, "data": task}
+
+
+class VideoTaskUpdate(BaseModel):
+    """生成历史品名编辑：title 必填，product_name 仅在有值时随品名同步更新"""
+    title: str
+    product_name: Optional[str] = None
+
+
+@router.put("/video-tasks/{task_id}")
+async def update_video_task_endpoint(
+    task_id: int,
+    body: VideoTaskUpdate,
+    current_user: User = Depends(get_current_user),
+):
+    """更新生成历史的品名（任务标题），详情弹窗内修改品名时调用"""
+    if not (body.title or "").strip():
+        raise HTTPException(status_code=400, detail="品名不能为空")
+    task = await asyncio.to_thread(
+        update_video_task,
+        current_user.tenant_id,
+        task_id,
+        title=body.title,
+        product_name=body.product_name,
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"success": True, "data": task}
 
 
 # ============================================================
@@ -452,9 +493,9 @@ async def retry_upscale_task_endpoint(
 @router.delete("/upscale-tasks/{task_id}")
 async def delete_upscale_task_endpoint(
     task_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("media:delete")),
 ):
-    """删除超分任务（软删除）"""
+    """删除超分任务（软删除，仅管理员/已授予删除媒体权限的角色）"""
     from services.upscale_service import delete_upscale_task, UpscaleError
 
     try:
@@ -577,9 +618,9 @@ async def recover_video_task_endpoint(
 @router.delete("/video-tasks/{task_id}")
 async def delete_video_task_endpoint(
     task_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("media:delete")),
 ):
-    """删除视频生成任务记录（租户内任意账号均可删）"""
+    """删除视频生成任务记录（仅管理员/已授予删除媒体权限的角色）"""
     delete_video_task(current_user.tenant_id, task_id)
     return {"success": True}
 

@@ -3,7 +3,7 @@ import logging
 
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends
 from pydantic import BaseModel
-from dependencies import get_current_user
+from dependencies import PermissionChecker, get_current_user
 from models.user import User
 from services import tos_service
 
@@ -125,9 +125,9 @@ class DeleteFileRequest(BaseModel):
 @router.post("/delete")
 async def delete_upload_file(
     data: DeleteFileRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("media:delete")),
 ):
-    """根据 URL 删除 TOS 上的文件"""
+    """根据 URL 删除 TOS 上的文件（仅管理员/已授予删除媒体权限的角色）"""
     if not data.file_url:
         raise HTTPException(status_code=400, detail="缺少文件 URL")
     success = tos_service.delete_file(data.file_url)

@@ -445,6 +445,9 @@ export const reviewsApi = {
     keyword?: string;
     star_max?: number;
   }) => apiClient.get("/reviews/low-star-listings", { params }),
+  // 手动触发低分产品统计（后台执行8~10分钟，与每日3:30定时任务互斥）
+  runLowStarStats: () => apiClient.post("/reviews/low-star-stats/run"),
+  getLowStarStatsStatus: () => apiClient.get("/reviews/low-star-stats/status"),
 };
 
 // ========== Departments API ==========
@@ -706,6 +709,8 @@ export const productsApi = {
     main_image?: string;
     images?: string[];
     video_url?: string;
+    /** A+ 图片列表（产品详情页展示/编辑） */
+    aplus_images?: string[];
     weight?: number;
     length?: number;
     width?: number;
@@ -735,6 +740,8 @@ export const productsApi = {
       main_image?: string;
       images?: string[];
       video_url?: string;
+      /** A+ 图片列表（产品详情页展示/编辑） */
+      aplus_images?: string[];
       weight?: number;
       length?: number;
       width?: number;
@@ -824,6 +831,27 @@ export const productsApi = {
     });
   },
   batchImport: (data: any) => apiClient.post("/products/batch-import", data),
+  syncLingxingImages: (productId: number) =>
+    apiClient.post(`/products/${productId}/sync-lingxing-images`),
+  syncLingxingImagesStatus: (productId: number) =>
+    apiClient.get(`/products/${productId}/sync-lingxing-images/status`),
+  previewLingxingPlatformInfo: () =>
+    apiClient.post("/products/sync-platform-info", null, { params: { dry_run: true } }),
+  executePlatformSync: (body: {
+    create_products: boolean;
+    sync_platform: boolean;
+    selected_keys?: string[];
+  }) => apiClient.post("/products/sync-platform-info/execute", body),
+  syncLingxingPlatformInfoStatus: () =>
+    apiClient.get("/products/sync-platform-info/status"),
+  getPlatformSyncBatches: (limit = 20) =>
+    apiClient.get("/products/sync-platform-info/batches", { params: { limit } }),
+  rollbackPlatformSyncBatch: (batchId: string) =>
+    apiClient.post(`/products/sync-platform-info/batches/${batchId}/rollback`),
+  batchSyncLingxingImages: (body: { product_ids: number[]; overwrite?: boolean }) =>
+    apiClient.post("/products/sync-product-images", body),
+  batchSyncLingxingImagesStatus: () =>
+    apiClient.get("/products/sync-product-images/status"),
   getImportRecordStatus: (recordId: number) =>
     apiClient.get(`/products/import-records/${recordId}/status`),
   getIncompleteList: (params: {
@@ -914,6 +942,13 @@ export const inventoryCountApi = {
   },
   confirm: (data: { items: any[] }) =>
     apiClient.post("/inventory-count/confirm", data),
+  getUnallocated: () => apiClient.get("/inventory-count/unallocated"),
+  getRelatedProducts: (name: string) =>
+    apiClient.get("/inventory-count/related-products", { params: { name } }),
+  allocate: (itemId: number, allocations: { product_id: number; quantity: number }[]) =>
+    apiClient.post(`/inventory-count/unallocated/${itemId}/allocate`, { allocations }),
+  deleteUnallocated: (itemId: number) =>
+    apiClient.delete(`/inventory-count/unallocated/${itemId}`),
 };
 
 // ========== Store Groups API ==========
@@ -2018,7 +2053,7 @@ export type VideoMarket =
   | 'JP' | 'KR' | 'BR'
   | 'ME' | 'SEA' | 'CN';
 export type VideoDuration = 5 | 10 | 15;
-export type VideoRatio = 'auto' | '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '21:9';
+export type VideoRatio = '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '21:9';
 export type VideoModel = 'minimax-h3' | 'minimax-h3-lite';
 /** 视频分辨率档位：0.3 / 0.5 为 megapixels 档位，768P 即 0.98 满画幅 */
 export type VideoResolution = '0.3' | '0.5' | '768P';
@@ -2144,6 +2179,8 @@ export interface VideoBindingRequest {
   video_url: string;
   /** 与 video_url 同值，语义化别名（兼容图片） */
   media_url?: string;
+  /** 附加图片地址（图片多版式批量绑定） */
+  media_urls?: string[];
   /** video=视频（写 products.videos）/ image=图片（写 products.images） */
   media_type?: "video" | "image";
   media_type_label?: string;
@@ -2215,8 +2252,8 @@ export interface OzonTaskStatusResult {
 
 /** ==================== 媒体创作中心 · 视频需求流转 ==================== */
 export type MediaStage =
-  | "待提交" | "待审核" | "待生成" | "已生成" | "待确认"
-  | "待高清" | "待绑定" | "待上传" | "已上传";
+  | "待提交" | "待生成" | "已生成" | "待确认"
+  | "待高清" | "待上传" | "已上传";
 
 /** 提报时选中的目标平台 SKU（后端落库的展示字段） */
 export interface MediaPlatformItem {
@@ -2275,11 +2312,19 @@ export interface MediaRequestItem {
   resolution: string;
   duration: number;
   video_type?: string | null;
+  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+  gen_options?: {
+    aplus_layout_ids?: string[];
+    aplus_image_count?: number;
+    aplus_text_mode?: string;
+  } | null;
   stage: MediaStage;
   gen_status?: string | null;
   gen_task_id?: number | null;
   gen_time?: string | null;
   media_url?: string | null;
+  /** 成片地址列表（图片类多版式/多张生成时含全部图片） */
+  media_urls?: string[];
   /** 成片类型：video=视频 / image=图片（已有素材提报时标记） */
   media_type?: string | null;
   /** 图片素材用途：主图 / 附图 / A+ */
@@ -2350,7 +2395,7 @@ export const mediaRequestApi = {
   /** 单据详情（含操作日志时间线） */
   get: (id: number) =>
     apiClient.get<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`),
-  /** 各阶段数量（「待绑定」数量由绑定审核接口单独提供） */
+  /** 各阶段数量 */
   counts: () =>
     apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
   /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
@@ -2359,7 +2404,18 @@ export const mediaRequestApi = {
       "/media-requests/product-skus",
       { params },
     ),
-  /** 运营提报（待提交页签）；待绑定/待上传页签可传 media_url+media_kind 直接上传已有素材（落待绑定） */
+  /** 待生成页 A+ 参数：版式库（官方推荐 / 我的上传 / 收藏） */
+  getAplusLayouts: () =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        presets: AIImageLayout[];
+        mine: AIImageLayout[];
+        favorites: AIImageLayout[];
+        limit?: number;
+      };
+    }>("/media-requests/aplus-layouts"),
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传） */
   create: (data: {
     product_id: number;
     demand_types: string[];
@@ -2383,17 +2439,20 @@ export const mediaRequestApi = {
       ratio?: string;
       resolution?: string;
       duration?: number;
+      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+      gen_options?: {
+        aplus_layout_ids?: string[];
+        aplus_image_count?: number;
+        aplus_text_mode?: string;
+      };
     },
   ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
-  /** 待提交 → 待审核 */
+  /** 待提交提交生成：直接进入待生成，多需求类型自动拆单（主管审核已取消） */
   submit: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/submit`),
   /** 删除单据（软删，不可恢复）：待提交页签=「取消」，其余页签=「删除」，任意阶段可用 */
   remove: (id: number) =>
     apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}`),
-  /** 运营主管审核（通过时按需求类型拆单） */
-  review: (id: number, data: { passed: boolean; reason?: string }) =>
-    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/review`, data),
   /** 美工点击生成：提交真实 AI 视频任务 */
   generate: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
@@ -2413,20 +2472,139 @@ export const mediaRequestApi = {
   /** 运营二次审核 → 待高清 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
-  /** 待高清 → 提交超分任务（强制高清门禁，scale 1.0~4.0x），完成后自动进入待绑定 */
+  /** 待高清 → 提交超分任务（强制高清门禁，scale 仅支持 ×2 / ×3），完成后自动绑定产品进入待上传 */
   upscale: (id: number, scale?: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
       `/media-requests/${id}/upscale`,
       scale ? { scale } : undefined,
     ),
-  /** 待绑定 → 提交绑定至产品申请（上传前门禁），审核通过后进入待上传 */
-  bind: (id: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/bind`),
-  /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传 */
-  upload: (id: number) =>
+  /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
+   * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
+   * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
+  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false) =>
     apiClient.post<{ success: boolean; message: string; data?: Record<string, unknown>; item?: MediaRequestItem }>(
       `/media-requests/${id}/upload`,
+      {
+        confirm_language_mismatch: confirmLanguageMismatch,
+        confirm_language_unknown: confirmLanguageUnknown,
+      },
     ),
+};
+
+/** 媒体检测中心：检测结果 / 手动与文件检测 / 一键申请建单 */
+export interface MediaCheckResultItem {
+  id: number
+  product_code: string
+  asin: string
+  site: string
+  status: string
+  has_video: boolean
+  image_count: number
+  has_aplus: boolean
+  aplus_modules: number
+  video_state: string
+  image_state: string
+  aplus_state: string
+  /** 店铺名（多个用、连接，按 ASIN 反查） */
+  stores?: string
+  detail: string
+  checked_at: string
+}
+
+export interface MediaCheckRun {
+  id: number
+  status: string
+  scanned: number
+  total_targets: number
+  trigger_type: string
+  finished_at?: string
+  summary?: string | null
+}
+
+export const mediaCheckApi = {
+  /** 最近一次检测结果（分页） */
+  results: (params: { keyword?: string; site?: string; state?: string; page?: number; page_size?: number }) =>
+    apiClient.get<{ success: boolean; data: { items: MediaCheckResultItem[]; total: number; run: MediaCheckRun | null } }>(
+      "/media-check/results",
+      { params },
+    ),
+  /** 检测批次进度 */
+  run: (id: number) =>
+    apiClient.get<{ success: boolean; data: MediaCheckRun & { started_at?: string } }>(`/media-check/runs/${id}`),
+  /** 手动检测：all / selected / single（all 时可带店铺/状态筛选） */
+  scan: (data: {
+    mode: "all" | "selected" | "single";
+    targets?: { asin: string; site: string }[];
+    stores?: number[];
+    sites?: string[];
+    statuses?: string[];
+    /** 检测完成后自动按缺失项生成「待提交」任务 */
+    auto_create?: boolean;
+  }) =>
+    apiClient.post<{ success: boolean; data: { run_id: number; count: number } }>("/media-check/scan", data),
+  /** 上传 Excel（ASIN + 站点）检测 */
+  scanUpload: (file: File) => {
+    const fd = new FormData()
+    fd.append("file", file)
+    return apiClient.post<{ success: boolean; data: { run_id: number; count: number; invalid: { row: number; asin: string; reason: string }[] } }>(
+      "/media-check/scan-upload",
+      fd,
+      { headers: { "Content-Type": "multipart/form-data" } },
+    )
+  },
+  /** 下载「上传文件检测」Excel 模板（ASIN + 站点） */
+  downloadTemplate: () =>
+    apiClient.get("/media-check/template", { responseType: "blob" }),
+  /** 一键申请：按缺失项生成「待提交」任务（批量时每行可带各自 types） */
+  apply: (data: { rows: { asin: string; site: string; types?: string[] }[]; types?: string[] }) =>
+    apiClient.post<{ success: boolean; data: { created: any[]; skipped: any[]; messages: string[] } }>(
+      "/media-check/apply",
+      data,
+    ),
+}
+
+/** 系统设置-定时任务设置 */
+export interface SchedulerJobParamDef {
+  key: string
+  label: string
+  type: "select" | "number" | "boolean" | "text"
+  default?: any
+  options?: { value: any; label: string }[]
+  min?: number
+  max?: number
+}
+
+export interface SchedulerJobConfig {
+  id: string
+  name: string
+  group: string
+  /** 任务详细描述 */
+  desc?: string
+  enabled: boolean
+  trigger: {
+    type: "cron" | "interval"
+    hour?: number
+    minute?: number
+    day?: number | string
+    day_of_week?: string
+    month?: number | string
+    hours?: number
+    minutes?: number
+    seconds?: number
+  }
+  params: Record<string, any>
+  param_defs: SchedulerJobParamDef[]
+  next_run_time?: string | null
+  /** 自定义任务（用户自建实例，可删除） */
+  custom?: boolean
+  /** 自定义任务执行的基础任务类型 */
+  base?: string
+}
+
+export const schedulerSettingsApi = {
+  jobs: () => apiClient.get<{ success: boolean; data: SchedulerJobConfig[] }>("/scheduler/jobs"),
+  update: (jobId: string, data: { enabled?: boolean; trigger?: SchedulerJobConfig["trigger"]; params?: Record<string, any> }) =>
+    apiClient.put<{ success: boolean; data: SchedulerJobConfig }>(`/scheduler/jobs/${jobId}`, data),
 };
 
 export const videoBindingApi = {
@@ -2498,6 +2676,10 @@ export const videoBindingApi = {
     video_url?: string;
     video_urls?: string[];
     items: { pp_id: number; store_id: number }[];
+    /** 已确认「视频语言与目标站点语言不匹配」警告后重试 */
+    confirm_language_mismatch?: boolean;
+    /** 已确认「无法识别视频语言」提醒后重试 */
+    confirm_language_unknown?: boolean;
   }) =>
     apiClient.post<{
       success: boolean;
@@ -2690,9 +2872,23 @@ export const aiCreationApi = {
       "/ai-creation/video-tasks",
       { params: { page, page_size: pageSize, keyword, bind_status: bindStatus } },
     ),
+  /** 单个视频任务详情（含列表接口不返回的 H3 提示词长文本） */
+  getVideoTask: (taskId: number) =>
+    apiClient.get<{ success: boolean; data: AIVideoTask }>(
+      `/ai-creation/video-tasks/${taskId}`,
+    ),
   /** 删除视频生成任务记录 */
   deleteVideoTask: (taskId: number) =>
     apiClient.delete<{ success: boolean }>(`/ai-creation/video-tasks/${taskId}`),
+  /** 更新生成历史的品名（任务标题），product_name 有值时同步更新 */
+  updateVideoTask: (
+    taskId: number,
+    data: { title: string; product_name?: string },
+  ) =>
+    apiClient.put<{ success: boolean; data: AIVideoTask }>(
+      `/ai-creation/video-tasks/${taskId}`,
+      data,
+    ),
   /** 取消排队中/生成中的视频生成任务（同步移除/中断 ComfyUI 任务） */
   cancelVideoTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message: string }>(
@@ -2710,7 +2906,7 @@ export const aiCreationApi = {
     apiClient.post<{ success: boolean; action: "resumed" | "resubmitted"; message: string }>(
       `/ai-creation/video-tasks/${taskId}/recover`,
     ),
-  /** 提交视频超分任务（Topaz 星光 2.6，后台下载/上传/入队/轮询） */
+  /** 提交视频超分任务（Topaz 星光 2.6，倍数仅支持 ×2 / ×3，后台下载/上传/入队/轮询） */
   createUpscaleTask: (params: {
     title: string;
     source_video_url: string;

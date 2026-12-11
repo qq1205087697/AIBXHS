@@ -7,7 +7,7 @@ from database.database import get_db
 from models.product_page_info import ProductPageInfo
 from models.store import Store
 from models.restock import InventorySnapshot
-from dependencies import get_current_user
+from dependencies import PermissionChecker, get_current_user
 from services.tos_service import build_thumbnail_url
 from models.user import User
 from services.operation_log import write_log
@@ -1368,9 +1368,9 @@ async def upload_images(
 @router.post("/delete-image")
 async def delete_image(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("media:delete")),
 ):
-    """删除 TOS 存储桶中的图片"""
+    """删除 TOS 存储桶中的图片（仅管理员/已授予删除媒体权限的角色）"""
     from services.tos_service import delete_file
 
     body = await request.json()

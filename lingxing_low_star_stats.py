@@ -8,11 +8,11 @@
   python lingxing_low_star_stats.py run     # 全量分页拉取并统计，输出明细 CSV + 汇总
 """
 
-import csv
 import json
 import math
 import os
 import sys
+import tempfile
 import time
 
 from lingxing_api import BASE_URL, APP_ID, make_sign, get_access_token
@@ -23,7 +23,53 @@ PAGE = 1000          # 接口单页上限 1000
 THRESHOLD = 3.0      # last_star 阈值
 PAGE_DELAY = 0.3     # 页间隔，规避限流（令牌桶容量 1）
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
-CACHE_FILE = os.path.join(OUT_DIR, "low_star_page_cache.jsonl")
+
+
+def _pick_data_dir() -> str:
+    """选择可写的数据目录：LOW_STAR_DATA_DIR > 项目根目录 > 系统临时目录。
+
+    生产环境项目目录可能整体只读，或历史缓存文件属主是 root（曾用 root 手动跑过），
+    直接写根目录会 PermissionError。这里用真实目标文件做探针，确保选出的目录确实可写。
+    """
+    candidates = []
+    env_dir = (os.getenv("LOW_STAR_DATA_DIR") or "").strip()
+    if env_dir:
+        candidates.append(env_dir)
+    candidates.append(OUT_DIR)
+    candidates.append(os.path.join(tempfile.gettempdir(), "bxhs_low_star"))
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            for name in ("low_star_page_cache.jsonl", "asin_ratings.json"):
+                with open(os.path.join(d, name), "a", encoding="utf-8"):
+                    pass
+            return d
+        except OSError:
+            continue
+    return tempfile.gettempdir()
+
+
+DATA_DIR = _pick_data_dir()
+CACHE_FILE = os.path.join(DATA_DIR, "low_star_page_cache.jsonl")
+
+
+def _load_all_models() -> None:
+    """预加载 backend/models 下全部模型，再执行 ORM 操作。
+
+    SQLAlchemy 的 relationship 用字符串互相引用（如 Tenant → "ProductSelection"），
+    独立解释器若只注册了部分类，首次 ORM query 触发 mapper 全量配置就会抛
+    InvalidRequestError: failed to locate a name ('ProductSelection')。
+    后端主进程启动时 init_db() 已导全；本脚本是独立进程，需自行加载。
+    """
+    import importlib
+    import pkgutil
+
+    backend_dir = os.path.join(OUT_DIR, "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    import models as models_pkg
+    for info in pkgutil.iter_modules(models_pkg.__path__):
+        importlib.import_module(f"models.{info.name}")
 
 # 断点续传只需保留统计用字段
 KEEP_FIELDS = ["sid", "seller_sku", "asin", "parent_asin", "local_sku", "last_star",
@@ -114,6 +160,7 @@ def run():
     sids, sid_names = get_all_sids()
     total = call_with_retry({"sid": sids, "offset": 0, "length": 1})["total"]
     pages = math.ceil(total / PAGE)
+    print(f"数据目录: {DATA_DIR}（断点缓存与 ASIN 评分映射写入此目录）")
     print(f"总条数 {total}，{pages} 页，开始拉取...")
 
     all_listings, t_start = [], time.time()
@@ -207,21 +254,9 @@ def run():
     # 评论多的排前面（后端兜底匹配时取第一条即为全局最具代表性条目）
     for entries in asin_map.values():
         entries.sort(key=lambda e: e.get("review_num") or 0, reverse=True)
-    asin_path = os.path.join(OUT_DIR, "asin_ratings.json")
+    asin_path = os.path.join(DATA_DIR, "asin_ratings.json")
     with open(asin_path, "w", encoding="utf-8") as f:
         json.dump(asin_map, f, ensure_ascii=False, separators=(",", ":"))
-
-    # 明细 CSV（Excel 友好）
-    csv_path = os.path.join(OUT_DIR, "low_star_listings.csv")
-    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["sid", "店铺名", "seller_sku", "asin", "last_star", "price",
-                    "currency_code", "status", "item_name"])
-        for it in matched:
-            w.writerow([it.get("sid"), sid_names.get(str(it.get("sid")), ""), it.get("seller_sku"),
-                        it.get("asin"), it.get("last_star"), it.get("price"),
-                        it.get("currency_code"), it.get("status"),
-                        (it.get("item_name") or "")[:100]])
 
     # 汇总
     summary = {
@@ -238,9 +273,41 @@ def run():
             for sid, v in sorted(by_store.items(), key=lambda kv: -kv[1]["低分listing数"])
         },
     }
-    json_path = os.path.join(OUT_DIR, "low_star_summary.json")
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
+
+    # 低分统计写入数据库（按租户隔离）；接口不再读取 CSV/JSON 文件
+    tenant_id = int(os.getenv("LOW_STAR_TENANT_ID", "1"))
+    db_rows = [{
+        "sid": it.get("sid"),
+        "store_name": sid_names.get(str(it.get("sid")), ""),
+        "seller_sku": it.get("seller_sku"),
+        "asin": it.get("asin"),
+        "last_star": parse_star(it.get("last_star")),
+        "price": it.get("price"),
+        "currency_code": it.get("currency_code"),
+        "status": it.get("status"),
+        "item_name": it.get("item_name"),
+    } for it in matched]
+    try:
+        _load_all_models()
+        from datetime import datetime as _dt
+        from database.database import SessionLocal
+        from services.low_star_service import sync_low_star_snapshot
+
+        _db = SessionLocal()
+        try:
+            saved = sync_low_star_snapshot(
+                _db,
+                tenant_id=tenant_id,
+                rows=db_rows,
+                generated_at=_dt.strptime(summary["统计时间"], "%Y-%m-%d %H:%M:%S"),
+                threshold=str(THRESHOLD),
+                scanned_total=len(all_listings),
+            )
+        finally:
+            _db.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"\n[低分统计] 写入数据库失败：{e}")
+        raise
 
     print("\n" + "=" * 60)
     print(f"扫描 Listing 总数: {len(all_listings)}（其中无评分 {no_star} 条）")
@@ -251,7 +318,8 @@ def run():
     print("\n低分最多的前 10 个店铺:")
     for sid, v in top:
         print(f"  sid={sid}  {v['店铺']}  低分listing {v['低分listing数']} / ASIN {v['低分ASIN数']}")
-    print(f"\n明细: {csv_path}\n汇总: {json_path}\nASIN评分映射: {asin_path}（{len(asin_map)} 个 ASIN）")
+    print(f"\n数据库写入: 租户 {tenant_id}，{saved} 条低分 Listing")
+    print(f"ASIN评分映射: {asin_path}（{len(asin_map)} 个 ASIN）")
 
 
 if __name__ == "__main__":

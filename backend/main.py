@@ -52,7 +52,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings
 from config import get_settings
 
 settings = get_settings()
@@ -120,6 +120,8 @@ app.include_router(ai_creation.router)
 app.include_router(video_bindings.router)
 app.include_router(ai_image.router)
 app.include_router(media_requests.router)
+app.include_router(media_check.router)
+app.include_router(scheduler_settings.router)
 app.include_router(base_table.router)
 
 app.include_router(ads.router, prefix="/api")
@@ -235,12 +237,25 @@ async def startup_event():
         logger.error(f"H3 视频任务恢复失败: {e}")
 
     try:
-        from services.upscale_service import resume_pending_tasks as resume_upscale_tasks
+        from services.media_gap_service import resume_interrupted_runs
+        from config import get_settings as _gs
+        r = resume_interrupted_runs(getattr(_gs(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1)
+        if r["resumed"]:
+            logger.info(f"媒体检测中断批次已恢复续跑（run {r['resumed']}）")
+    except Exception as e:
+        logger.error(f"媒体检测批次恢复失败: {e}")
+
+    try:
+        from services.upscale_service import (
+            resume_pending_tasks as resume_upscale_tasks,
+            start_worker_scanner as start_upscale_scanner,
+        )
         resumed_upscale = resume_upscale_tasks()
         if resumed_upscale is None:
             logger.error("超分未完成任务恢复已跳过（H3_BASE_URL 未配置）")
         else:
             logger.info(f"超分未完成任务已恢复监听（{resumed_upscale} 条）")
+        start_upscale_scanner()
     except Exception as e:
         logger.error(f"超分任务恢复失败: {e}")
 
@@ -330,7 +345,11 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    if path == "/api/health":
+    # 健康检查与同步任务进度轮询不记录，避免后台任务期间控制台被轮询日志刷屏
+    if path == "/api/health" or path.endswith("/status") and (
+        path.startswith("/api/products/sync-platform-info/")
+        or path.startswith("/api/products/sync-product-images")
+    ):
         return await call_next(request)
 
     user_desc = "匿名"
