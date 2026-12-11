@@ -323,6 +323,16 @@ export const reviewsApi = {
   getSectionSubscribers: () => apiClient.get("/reviews/sections/subscribers"),
   updateSectionSubscribers: (payload: Record<string, number[]>) =>
     apiClient.put("/reviews/sections/subscribers", payload),
+  // 低分产品统计（全店铺 Listing 评分 ≤ 3 星）
+  getLowStarListings: (params?: {
+    page?: number;
+    page_size?: number;
+    sid?: number;
+    keyword?: string;
+    star_max?: number;
+  }) => apiClient.get("/reviews/low-star-listings", { params }),
+  runLowStarStats: () => apiClient.post("/reviews/low-star-stats/run"),
+  getLowStarStatsStatus: () => apiClient.get("/reviews/low-star-stats/status"),
 };
 
 // ========== Departments API ==========
@@ -1941,6 +1951,8 @@ export const baseTableApi = {
     apiClient.get(`/base-table/${productId}/purchase-orders`),
   getProductReplenishmentOrders: (productId: number) =>
     apiClient.get(`/base-table/${productId}/replenishment-orders`),
+  updateRemark: (productId: number, remark: string) =>
+    apiClient.put(`/base-table/${productId}/remark`, { remark }),
 };
 
 // ========== Suppliers API ==========

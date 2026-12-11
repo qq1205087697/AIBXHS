@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Space, Tag, Divider, Dropdown, Menu, Pagination } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Space, Tag, Divider, Dropdown, Menu, Pagination, Upload, Image } from 'antd'
+import type { UploadFile } from 'antd'
 import { PlusOutlined, DeleteOutlined, EditOutlined, CheckOutlined, SearchOutlined, DownloadOutlined, UploadOutlined, InfoCircleOutlined, DownOutlined, AppstoreOutlined, LinkOutlined, RightOutlined, CloseCircleFilled } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { inboundOrdersApi, productsApi, warehousesApi, productBindingsApi } from '../api'
+import { inboundOrdersApi, productsApi, warehousesApi, productBindingsApi, uploadApi } from '../api'
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { useNavigate } from 'react-router-dom'
@@ -77,6 +78,12 @@ interface InboundOrderItem {
   purchase_received_qty?: number
   finished_code?: string
   finished_name?: string
+  attachments?: { url: string; name: string }[]
+}
+
+interface Attachment {
+  url: string
+  name: string
 }
 
 interface Product {
@@ -95,6 +102,7 @@ interface ProductFormItem {
   shelf_number?: string
   notes?: string
   purchase_order_item_ids?: number[]  // 关联的采购单明细ID（多选）
+  attachments?: Attachment[]  // 拍照/附件（TOS）
   parentKey?: string  // 配件行关联的成品行key
   base_quantity_per_product?: number  // 每1个成品需要的配件基础数量
 }
@@ -214,6 +222,9 @@ const InboundManagement: React.FC = () => {
   const [filters, setFilters] = useState<Record<string, any>>({})
   const searchTimeoutRef = useRef<number | null>(null)
   const [formItems, setFormItems] = useState<ProductFormItem[]>([createEmptyFormItem()])
+  // 入库明细附件 Upload fileList（picture-card 显示，含上传中状态）
+  const [itemUploadFiles, setItemUploadFiles] = useState<Record<string, UploadFile[]>>({})
+  const [inboundPreview, setInboundPreview] = useState<{ open: boolean; url: string }>({ open: false, url: '' })
   const [submitting, setSubmitting] = useState(false)
   const [productsLoading, setProductsLoading] = useState(false)
   // 产品搜索关键字（用于懒加载搜索）
@@ -425,6 +436,7 @@ const InboundManagement: React.FC = () => {
       handler: handler,
     })
     setFormItems([createEmptyFormItem()])
+    setItemUploadFiles({})
     setExpandedAccessories(new Set())
     autoAddedKeysRef.current.clear()
     fetchWarehouses().then((list) => {
@@ -488,6 +500,9 @@ const InboundManagement: React.FC = () => {
         if (mergedMap.has(mapKey)) {
           const existing = mergedMap.get(mapKey)
           existing.quantity += item.quantity
+          if (item.attachments?.length) {
+            existing.attachments = [...(existing.attachments || []), ...item.attachments]
+          }
           if (item.purchase_order_item_id) {
             existing.purchase_order_item_ids.push(item.purchase_order_item_id)
           }
@@ -500,6 +515,7 @@ const InboundManagement: React.FC = () => {
             shelf_number: item.shelf_number || '',
             notes: item.notes || '',
             purchase_order_item_ids: item.purchase_order_item_id ? [item.purchase_order_item_id] : [],
+            attachments: item.attachments || [],
           })
         }
       }
@@ -509,6 +525,7 @@ const InboundManagement: React.FC = () => {
       setFormItems([createEmptyFormItem()])
       setLinkedPOMap({})
     }
+    setItemUploadFiles({})
     fetchWarehouses()
     // 加载每个产品的待收货采购单，让关联采购单下拉框能正确显示
     if (order.items && order.items.length > 0) {
@@ -573,6 +590,9 @@ const InboundManagement: React.FC = () => {
         if (mergedMap.has(mapKey)) {
           const existing = mergedMap.get(mapKey)
           existing.quantity += item.quantity
+          if (item.attachments?.length) {
+            existing.attachments = [...(existing.attachments || []), ...item.attachments]
+          }
           if (item.purchase_order_item_id) {
             existing.purchase_order_item_ids.push(item.purchase_order_item_id)
           }
@@ -585,6 +605,7 @@ const InboundManagement: React.FC = () => {
             shelf_number: item.shelf_number || '',
             notes: item.notes || '',
             purchase_order_item_ids: item.purchase_order_item_id ? [item.purchase_order_item_id] : [],
+            attachments: item.attachments || [],
           })
         }
       }
@@ -593,6 +614,7 @@ const InboundManagement: React.FC = () => {
       setFormItems([createEmptyFormItem()])
       setLinkedPOMap({})
     }
+    setItemUploadFiles({})
     // 后台异步加载完整产品列表（不阻塞弹窗打开）
     fetchProducts()
     fetchWarehouses()
@@ -629,6 +651,7 @@ const InboundManagement: React.FC = () => {
             shelf_number: item.shelf_number,
             notes: item.notes,
             purchase_order_item_id: poiIds[0] || undefined,
+            attachments: item.attachments || [],
           })
         } else {
           // 多个采购单，按剩余数量比例分配入库数量
@@ -647,6 +670,7 @@ const InboundManagement: React.FC = () => {
                 shelf_number: item.shelf_number,
                 notes: item.notes,
                 purchase_order_item_id: poiId,
+                attachments: item.attachments || [],
               })
             }
             remainingQty -= allocatedQty
@@ -2011,6 +2035,65 @@ const InboundManagement: React.FC = () => {
                           style={{ background: isAccessory ? '#fff' : '#fafafa' }}
                         />
                       </div>
+                    </div>
+
+                    {/* Row 4: 附件（picture-card 样式，参考产品管理上传图片） */}
+                    <div style={{ marginTop: 12 }}>
+                      <div style={{ marginBottom: 6, fontSize: 12, color: '#666', fontWeight: 500 }}>附件</div>
+                      <Upload
+                        listType="picture-card"
+                        fileList={itemUploadFiles[item.key] || (item.attachments || []).map((att, idx) => ({
+                          uid: `${item.key}-exist-${idx}`,
+                          name: att.name || `图片${idx + 1}`,
+                          status: 'done' as const,
+                          url: att.url,
+                        }))}
+                        accept="image/*"
+                        multiple
+                        customRequest={async (options: any) => {
+                          const { file, onSuccess, onError } = options
+                          try {
+                            // TOS 存放：inbound-attachments/{单号}_inbound_{时间戳}{rand4}.{ext}
+                            const orderNo = String(
+                              editingOrder?.order_number ||
+                              viewingOrder?.order_number ||
+                              (form.getFieldValue('order_number') as string | undefined) ||
+                              'inbound'
+                            ).replace(/[^\w-]/g, '') || 'inbound'
+                            const customName = `${orderNo}_inbound_${Date.now()}${Math.random().toString(36).slice(2, 6)}`
+                            const res = await uploadApi.uploadImage(file as File, customName, 'inbound-attachments')
+                            if (res.data.success) onSuccess?.(res.data.data)
+                            else onError?.(new Error(res.data.message || '上传失败'))
+                          } catch (err: any) {
+                            onError?.(err)
+                          }
+                        }}
+                        onChange={({ fileList }) => {
+                          setItemUploadFiles(prev => ({ ...prev, [item.key]: fileList }))
+                          // 同步已完成的文件到明细 attachments（随入库单保存）
+                          const done = fileList
+                            .filter(f => f.url || f.response?.url)
+                            .map(f => ({ url: (f.url || f.response?.url) as string, name: f.name }))
+                          handleFormItemChange(item.key, 'attachments', done)
+                        }}
+                        onPreview={(file) => {
+                          const url: string | undefined = file.url || file.response?.url || file.thumbUrl
+                          if (url) setInboundPreview({ open: true, url })
+                        }}
+                      >
+                        {!isDisabled && (itemUploadFiles[item.key] || item.attachments || []).length < 9 && (
+                          <div><PlusOutlined /><div style={{ marginTop: 4 }}>上传</div></div>
+                        )}
+                      </Upload>
+                      <Image
+                        style={{ display: 'none' }}
+                        src={inboundPreview.url}
+                        preview={{
+                          visible: inboundPreview.open,
+                          src: inboundPreview.url,
+                          onVisibleChange: (v) => setInboundPreview(prev => ({ ...prev, open: v })),
+                        }}
+                      />
                     </div>
                   </div>
                 </div>
