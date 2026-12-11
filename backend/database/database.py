@@ -220,6 +220,12 @@ def init_db():
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
             _ensure_columns(conn, [
+                # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
+                ("products", "base_table_remark",
+                 "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
+                # 入库管理：明细级附件（拍照/附件，JSON数组 [{url,name}]）
+                ("inbound_order_items", "attachments",
+                 "ALTER TABLE inbound_order_items ADD COLUMN attachments JSON NULL COMMENT '入库明细附件（拍照等，JSON数组）'"),
                 # OA请假表附件列（事假通知部门主管截图、主管代请凭证）
                 ("oa_leave_requests", "attachments",
                  "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),

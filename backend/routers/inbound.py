@@ -7,6 +7,7 @@ from sqlalchemy import text
 from datetime import datetime, date
 from decimal import Decimal
 from urllib.parse import quote
+import json
 
 from database.database import get_db
 from dependencies import get_current_user, PermissionChecker
@@ -16,6 +17,25 @@ from services.inventory_batch import create_inventory_batch, recalculate_product
 from services.excel_helper import create_inbound_excel_template, parse_inbound_excel
 
 router = APIRouter(prefix="/api/inbound-orders", tags=["inbound_orders"])
+
+
+def _parse_attachments(raw) -> list:
+    """解析入库明细附件 JSON 列（兼容 dict / JSON字符串 / 旧格式纯URL列表）"""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(data, dict):
+            data = [data]
+        if isinstance(data, list):
+            return [
+                {"url": (a.get("url") if isinstance(a, dict) else str(a)) or "",
+                 "name": (a.get("name") if isinstance(a, dict) else "") or ""}
+                for a in data if (isinstance(a, dict) and a.get("url")) or isinstance(a, str)
+            ]
+    except (TypeError, ValueError):
+        pass
+    return []
 
 
 class InboundItemCreate(BaseModel):
@@ -29,6 +49,7 @@ class InboundItemCreate(BaseModel):
     shelf_number: Optional[str] = None
     notes: Optional[str] = None
     purchase_order_item_id: Optional[int] = None  # 关联的采购单明细ID
+    attachments: Optional[List[dict]] = None  # 明细附件（拍照等）：[{url, name}]
 
 
 class InboundOrderCreate(BaseModel):
@@ -142,7 +163,8 @@ async def get_inbound_orders(
                        ioi.production_date, ioi.expiry_date, ioi.warehouse, ioi.shelf_number,
                        ioi.notes, ioi.purchase_order_item_id, po.order_number as purchase_order_number,
                        po.approved_at, poi.quantity as ordered_qty, poi.received_quantity,
-                       pp.product_code as finished_code, pp.name as finished_name
+                       pp.product_code as finished_code, pp.name as finished_name,
+                       ioi.attachments
                 FROM inbound_order_items ioi
                 LEFT JOIN products p ON p.id = ioi.product_id
                 LEFT JOIN purchase_order_items poi ON poi.id = ioi.purchase_order_item_id
@@ -174,6 +196,7 @@ async def get_inbound_orders(
                     "purchase_received_qty": int(item[17]) if item[17] else 0,
                     "finished_code": item[18] or "",
                     "finished_name": item[19] or "",
+                    "attachments": _parse_attachments(item[20]),
                 })
 
             orders.append({
@@ -276,10 +299,10 @@ async def create_inbound_order(
             db.execute(text("""
                 INSERT INTO inbound_order_items (inbound_order_id, product_id, quantity, unit_price, total_price,
                     batch_number, production_date, expiry_date, warehouse, shelf_number, notes,
-                    purchase_order_item_id, created_at, updated_at)
+                    purchase_order_item_id, attachments, created_at, updated_at)
                 VALUES (:inbound_order_id, :product_id, :quantity, :unit_price, :total_price,
                     :batch_number, :production_date, :expiry_date, :warehouse, :shelf_number, :notes,
-                    :purchase_order_item_id, :created_at, :updated_at)
+                    :purchase_order_item_id, :attachments, :created_at, :updated_at)
             """), {
                 "inbound_order_id": order_id,
                 "product_id": item.product_id,
@@ -293,6 +316,7 @@ async def create_inbound_order(
                 "shelf_number": item.shelf_number,
                 "notes": item.notes,
                 "purchase_order_item_id": item.purchase_order_item_id,
+                "attachments": json.dumps(item.attachments or [], ensure_ascii=False),
                 "created_at": datetime.now(),
                 "updated_at": datetime.now(),
             })
@@ -385,10 +409,10 @@ async def update_inbound_order(
                 db.execute(text("""
                     INSERT INTO inbound_order_items (inbound_order_id, product_id, quantity, unit_price, total_price,
                         batch_number, production_date, expiry_date, warehouse, shelf_number, notes,
-                        purchase_order_item_id, created_at, updated_at)
+                        purchase_order_item_id, attachments, created_at, updated_at)
                     VALUES (:inbound_order_id, :product_id, :quantity, :unit_price, :total_price,
                         :batch_number, :production_date, :expiry_date, :warehouse, :shelf_number, :notes,
-                        :purchase_order_item_id, :created_at, :updated_at)
+                        :purchase_order_item_id, :attachments, :created_at, :updated_at)
                 """), {
                     "inbound_order_id": order_id,
                     "product_id": item.product_id,
@@ -402,6 +426,7 @@ async def update_inbound_order(
                     "shelf_number": item.shelf_number,
                     "notes": item.notes,
                     "purchase_order_item_id": item.purchase_order_item_id,
+                    "attachments": json.dumps(item.attachments or [], ensure_ascii=False),
                     "created_at": datetime.now(),
                     "updated_at": datetime.now(),
                 })

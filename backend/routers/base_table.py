@@ -1,7 +1,9 @@
 from fastapi import APIRouter, HTTPException, Depends, Query
+from pydantic import BaseModel
 from typing import Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from datetime import datetime
 
 from database.database import get_db
 from dependencies import get_current_user, PermissionChecker
@@ -179,7 +181,7 @@ async def get_base_table_summary(
         else:
             use_all_stores = True
 
-        # 平台SKU 映射：product_id -> 可见范围内的去重 SKU 列表
+        # 平台SKU 映射：product_id -> [(sku, [store_id...])]，保留店铺归属用于主/其他SKU拆分
         sku_map: dict = {}
         sku_pids: set = set()
         pp_rows = db.execute(text("""
@@ -190,9 +192,9 @@ async def get_base_table_summary(
         for pid, sku, sid_raw in pp_rows:
             sids = set(_parse_store_ids(sid_raw))
             if use_all_stores or (sids & sku_store_ids):
-                sku_map.setdefault(pid, [])
-                if sku not in sku_map[pid]:
-                    sku_map[pid].append(sku)
+                lst = sku_map.setdefault(pid, [])
+                if sku not in {s for s, _ in lst}:
+                    lst.append((sku, sids))
                 if group_id:
                     sku_pids.add(pid)
 
@@ -285,6 +287,7 @@ async def get_base_table_summary(
                        COALESCE(t.s, 0) AS in_stock_qty,
                        COALESCE(t.r, 0) AS to_purchase_qty,
                        COALESCE(t.b, 0) AS to_inbound_qty,
+                       p.base_table_remark,
                        CASE WHEN COALESCE(t.s, 0) + COALESCE(t.b, 0) > 0
                             AND p.product_type LIKE '%finished%'
                             AND (SELECT COUNT(*) FROM platform_products pp
@@ -301,10 +304,11 @@ async def get_base_table_summary(
         # 3) 页内产品的分组明细（按 store_group 拆分，一次 UNION 查询）
         pids = [r.id for r in rows]
         gm: dict = {}
+        demand_gids: dict = {}  # 有数量（在库/补货/采购在途）的店铺分组ID，用于主SKU/其他SKU拆分
         if pids:
             id_list = ",".join(str(int(x)) for x in pids)
             detail_sql = """
-                SELECT src, product_id, COALESCE(sg.name, '未分组') AS gname, SUM(qty) AS qty
+                SELECT src, product_id, store_group_id, COALESCE(sg.name, '未分组') AS gname, SUM(qty) AS qty
                 FROM (
                     SELECT 'stock' AS src, product_id, store_group_id, SUM(current_quantity) AS qty
                     FROM inventory_batches
@@ -332,25 +336,68 @@ async def get_base_table_summary(
                 ) t
                 LEFT JOIN store_groups sg ON sg.id = t.store_group_id
                 {gwhere}
-                GROUP BY src, product_id, gname
+                GROUP BY src, product_id, store_group_id, gname
                 HAVING SUM(qty) > 0
             """.format(ids=id_list, rs=REPLENISH_PENDING_STATUS, ps=PURCHASE_PENDING_STATUS,
                        gwhere=("WHERE t.store_group_id IN (" + vph + ")" if not is_admin else ""))
             drows = db.execute(text(detail_sql), {"tid": tid, **gparams}).fetchall()
-            for src, pid, gname, qty in drows:
+            for src, pid, gid, gname, qty in drows:
                 q = int(qty or 0)
                 if q <= 0:
                     continue
                 gm.setdefault(pid, {"stock": {}, "rep": {}, "po": {}})[src][gname] = q
+                demand_gids.setdefault(pid, set()).add(gid)
+
+        # 店铺 -> 分组映射（主SKU/其他SKU拆分用）
+        store_group_map: dict = {}
+        if pids and sku_map:
+            for sid_, gid_ in db.execute(text(
+                "SELECT id, group_id FROM stores WHERE tenant_id = :tid AND deleted_at IS NULL"
+            ), {"tid": tid}).fetchall():
+                store_group_map[sid_] = gid_
+
+        # 库龄：页内产品最早入库批次（active）距今天数
+        age_map: dict = {}
+        if pids:
+            agcond, agp, _ = _visible_group_cond(db, current_user, "store_group_id")
+            arows = db.execute(text(f"""
+                SELECT product_id, MIN(inbound_date) AS first_in
+                FROM inventory_batches
+                WHERE tenant_id = :tid AND status = 'active'
+                  AND current_quantity > 0 AND deleted_at IS NULL
+                  AND product_id IN ({id_list}){agcond}
+                GROUP BY product_id
+            """), {"tid": tid, **agp}).fetchall()
+            for pid, first_in in arows:
+                if first_in:
+                    age_map[pid] = first_in
 
         def to_groups(d: dict) -> list:
             """{分组名: 数量} -> 按 qty 降序的 [{name, qty}]"""
             pairs = sorted(d.items(), key=lambda kv: kv[1], reverse=True)
             return [{"name": n, "qty": int(q)} for n, q in pairs]
 
+        def split_skus(pid: int):
+            """主SKU = 有数量分组的店铺对应SKU；其余 -> 其他平台/店铺SKU。
+            无数量或SKU店铺归属不明时归入主SKU，避免SKU被隐藏。"""
+            entries = sku_map.get(pid, [])
+            dgids = demand_gids.get(pid, set())
+            main: list = []
+            other: list = []
+            for sku, sids in entries:
+                hit = any(store_group_map.get(s) in dgids for s in sids)
+                if not dgids or hit or not sids:
+                    main.append(sku)
+                else:
+                    other.append(sku)
+            return main, other
+
+        today = datetime.now().date()
         items = []
         for row in rows:
             g = gm.get(row.id, {})
+            main_skus, other_skus = split_skus(row.id)
+            first_in = age_map.get(row.id)
             items.append({
                 "product_id": row.id,
                 "product_code": row.product_code,
@@ -361,8 +408,15 @@ async def get_base_table_summary(
                 "to_inbound_qty": int(row.to_inbound_qty or 0),
                 # 有库存但无平台SKU的成品：需要仓库添加平台信息
                 "need_sku": bool(row.need_sku),
-                # 当前登录用户所属店铺分组（或所选店铺）范围内的平台SKU
-                "skus": sku_map.get(row.id, []),
+                # 主SKU：有数量（在库/补货/采购在途）分组的店铺对应平台SKU
+                "skus": main_skus,
+                # 其他平台/店铺SKU：其余店铺的SKU
+                "other_skus": other_skus,
+                # 库龄：最早入库批次距今天数（无在库批次为 None）
+                "earliest_inbound_date": first_in.strftime("%Y-%m-%d") if first_in else None,
+                "stock_age_days": (today - first_in.date()).days if first_in else None,
+                # 底表备注（页内可编辑）
+                "base_table_remark": row.base_table_remark or "",
                 "in_stock_groups": to_groups(g.get("stock", {})),
                 "to_purchase_groups": to_groups(g.get("rep", {})),
                 "to_inbound_groups": to_groups(g.get("po", {})),
@@ -512,3 +566,33 @@ async def get_product_pending_replenishment_orders(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取补货未采购明细失败: {str(e)}")
+
+
+class BaseTableRemarkUpdate(BaseModel):
+    remark: str = ""
+
+
+@router.put("/{product_id}/remark")
+async def update_base_table_remark(
+    product_id: int,
+    payload: BaseTableRemarkUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("base_table:view")),
+):
+    """更新底表产品备注（底表管理页内编辑，存到 products.base_table_remark）"""
+    try:
+        tid = current_user.tenant_id
+        remark = (payload.remark or "").strip()[:500]
+        result = db.execute(text(
+            "UPDATE products SET base_table_remark = :rk, updated_at = NOW() "
+            "WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL"
+        ), {"rk": remark, "pid": product_id, "tid": tid})
+        db.commit()
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="产品不存在或无权限")
+        return {"success": True, "data": {"product_id": product_id, "remark": remark}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新底表备注失败: {str(e)}")
