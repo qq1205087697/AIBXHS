@@ -164,6 +164,9 @@ class OaInterview(BaseModel):
     round = Column(Integer, comment="面试轮数：1/2/3")
     result = Column(String, default="待面试", comment="面试结果：待面试/通过/未通过")
     situation = Column(Text, comment="面试情况")
+    start_time = Column(String(30), comment="面试开启时间 YYYY-MM-DD HH:MM")
+    interview_time = Column(String(30), comment="面试时间 YYYY-MM-DD HH:MM")
+    interviewer = Column(String(64), comment="面试人")
     creator = Column(String, comment="记录人")
 
 
@@ -224,3 +227,7 @@ class OaOnboarding(BaseModel):
     hire_date = Column(Date, comment="入职时间")
     address = Column(String, comment="住址")
     phone = Column(String, comment="电话")
+    commission = Column(String(30), comment="提成")
+    id_number = Column(String(30), comment="身份证号（同步花名册）")
+    ethnicity = Column(String(20), comment="民族（同步花名册）")
+    emergency_contact = Column(String(100), comment="紧急联系人（同步花名册）")

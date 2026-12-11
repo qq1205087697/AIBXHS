@@ -902,6 +902,9 @@ export const oaApi = {
     return apiClient.post("/oa-extra/staff/import", fd, { headers: { "Content-Type": "multipart/form-data" } });
   },
   staffProfiles: () => apiClient.get("/oa-extra/staff/list"),
+  staffExport: () => apiClient.get("/oa-extra/staff/export", { responseType: "blob" }),
+  staffProfileUpdate: (data: Record<string, string>) =>
+    apiClient.post("/oa-extra/staff/profile-update", data),
   myStaffProfile: () => apiClient.get("/oa-extra/staff/me"),
   // 工作台模块可见性配置（部门×角色）
   getModulePerms: () => apiClient.get("/oa-extra/module-perms"),
@@ -953,7 +956,7 @@ export const oaApi = {
   deletePosition: (id: number) => apiClient.delete(`/oa/recruit/${id}`),
   createInterview: (positionId: number, data: { round: number; result?: string; situation?: string }) =>
     apiClient.post(`/oa/recruit/${positionId}/interviews`, data),
-  updateInterview: (id: number, data: { result?: string; situation?: string }) =>
+  updateInterview: (id: number, data: { result?: string; situation?: string; interview_time?: string; interviewer?: string }) =>
     apiClient.patch(`/oa/recruit/interviews/${id}`, data),
   deleteInterview: (id: number) => apiClient.delete(`/oa/recruit/interviews/${id}`),
   uploadResume: (file: File) => {
@@ -968,7 +971,7 @@ export const oaApi = {
   passBackgroundCheck: (id: number) => apiClient.post(`/oa/background-checks/${id}/pass`),
   deleteBackgroundCheck: (id: number) => apiClient.delete(`/oa/background-checks/${id}`),
   listOnboardings: () => apiClient.get("/oa/onboardings"),
-  updateOnboarding: (id: number, data: { status?: string; note?: string; salary?: string }) =>
+  updateOnboarding: (id: number, data: Record<string, string>) =>
     apiClient.patch(`/oa/onboardings/${id}`, data),
   deleteOnboarding: (id: number) => apiClient.delete(`/oa/onboardings/${id}`),
   // 离职通知链路（主管申请 → 管理员；基层 → 主管）
@@ -1045,6 +1048,7 @@ export const candidateApi = {
   pool: () => apiClient.get("/oa/candidates/pool"),
   setResult: (id: number, result: string) => apiClient.patch(`/oa/candidates/${id}/result`, { result }),
   registerOnboarding: (id: number) => apiClient.post(`/oa/onboardings/${id}/register`),
+  deleteCandidates: (ids: number[]) => apiClient.post("/oa/recruit/candidates/delete", { ids }),
 };
 
 export const socialSecurityApi = {
