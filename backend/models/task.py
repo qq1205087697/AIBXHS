@@ -14,7 +14,8 @@ class Task(BaseModel):
     publisher_name = Column(String(50), nullable=True, comment="发布人姓名快照")
     deadline = Column(DateTime, nullable=True, comment="截止时间")
     priority = Column(String(10), nullable=False, default="普通", comment="优先级：紧急/重要/普通")
-    platforms = Column(String(500), nullable=True, comment="负责平台JSON数组（如 [\"amazon\"]）")
+    platforms = Column(String(500), nullable=True, comment="负责平台JSON数组（如 [\"amazon\"]）；人事行政版任务存事件类型")
+    scope = Column(String(20), nullable=False, default="business", comment="任务归属：business=业务版（默认）/ oa=人事行政版")
 
     __table_args__ = (
         Index("idx_tasks_publisher", "tenant_id", "publisher_id", "deleted_at"),
