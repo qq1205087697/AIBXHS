@@ -21,6 +21,7 @@ import {
   financeApi, financeCategoryApi, FinanceRecordItem, FinanceCategoryItem,
   FinanceAttachmentItem, FinancePayeeTagItem, departmentsApi, permissionsApi,
 } from '../api';
+import { useAuth } from '../contexts/AuthContext';
 
 const { Text } = Typography;
 const { RangePicker } = DatePicker;
@@ -169,6 +170,125 @@ const DEFAULT_FORMULAS: FinanceFormulaDemo[] = [
   { id: 1, name: '应发工资', categoryId: null, fields: ['基本工资', '绩效奖金', '社保扣款'], expression: '基本工资 + 绩效奖金 - 社保扣款' },
 ];
 
+// ============================================================
+// demo 账号演示数据（不走数据库）：分类/流水/收款人标签
+// 判定方式同首页：tenant_id=6 或 username=demo
+// ============================================================
+
+const DEMO_L1: [string, string, string, string][] = [
+  ["税务", "Landmark", "#cf1322", "VAT / 关税 / 申报缴费流水"],
+  ["工资", "Users", "#722ed1", "薪资发放 / 社保公积金流水"],
+  ["采购", "ShoppingBag", "#1890ff", "采购付款 / 应付账款流水"],
+  ["服务商", "Briefcase", "#13c2c2", "服务商合同费用 / 月结账单流水"],
+  ["物流商", "Truck", "#fa8c16", "头程/尾程运费 / 对账付款流水"],
+  ["收款", "Banknote", "#389e0d", "平台回款 / 到账流水"],
+  ["核查", "SearchCheck", "#faad14", "差异调整 / 异常流水冲正"],
+  ["广告费", "Megaphone", "#eb2f96", "各店铺广告花费流水"],
+  ["房租物业", "Building2", "#8c8c8c", "办公室/仓库租金 / 物业水电流水"],
+  ["平台费用", "Store", "#fa541c", "平台佣金 / FBA配送仓储费扣款流水"],
+  ["其他", "Wallet", "#d9d9d9", "其他收支流水"],
+];
+
+const DEMO_L2: Record<string, string[]> = {
+  "税务": ["VAT申报", "关税", "税务服务费", "其他税费", "其他"],
+  "工资": ["基本工资", "绩效奖金", "社保公积金", "补贴", "其他"],
+  "采购": ["采购货款", "采购定金", "样品费", "模具费", "其他"],
+  "服务商": ["财税代理", "商标专利", "系统软件", "摄影设计", "其他"],
+  "物流商": ["头程运费", "尾程派送", "海外仓费用", "退货处理", "其他"],
+  "收款": ["平台回款", "其他收入", "其他"],
+  "核查": ["差异冲正", "赔付追回", "异常调整", "其他"],
+  "广告费": ["SP广告", "SB广告", "SD广告", "秒杀费用", "其他"],
+  "房租物业": ["办公室租金", "仓库租金", "物业水电", "其他"],
+  "平台费用": ["平台佣金", "FBA配送费", "FBA仓储费", "店铺月租", "其他"],
+  "其他": ["杂项", "其他"],
+};
+
+const DEMO_PAYEE_TAGS = ['华昌电子', '顺丰速运', '深圳云仓', '李会计税务工作室', '物业服务中心', '亚马逊平台', '极兔国际', '豆豆财税'];
+
+// 各板块金额区间（元）
+const DEMO_AMOUNT_RANGE: Record<string, [number, number]> = {
+  税务: [800, 9000], 工资: [4500, 12000], 采购: [1500, 30000], 服务商: [500, 8000],
+  物流商: [300, 15000], 收款: [5000, 60000], 核查: [100, 3000], 广告费: [200, 5000],
+  房租物业: [2000, 15000], 平台费用: [1000, 20000], 其他: [50, 1200],
+};
+
+// 各板块示例描述
+const DEMO_DESC: Record<string, string[]> = {
+  税务: ['德国站 VAT 申报缴费', '美国关税缴纳', '税务服务月费'],
+  工资: ['10月工资发放', '社保公积金缴纳', '绩效奖金发放'],
+  采购: ['10月采购货款', '新品打样费', '模具开发费'],
+  服务商: ['财税代理月费', '商标注册费', 'ERP 系统年费'],
+  物流商: ['头程海运费', '尾程派送费', '海外仓仓储费'],
+  收款: ['亚马逊平台回款', 'Temu 平台回款', '线下客户货款'],
+  核查: ['库存差异冲正', '丢失赔付追回', '异常订单调整'],
+  广告费: ['美国站 SP 广告花费', '品牌 SB 广告花费', 'Prime Day 秒杀费'],
+  房租物业: ['办公室月租', '仓库月租', '物业水电费'],
+  平台费用: ['亚马逊平台佣金', 'FBA 配送费', '店铺月租扣款'],
+  其他: ['办公用品采购', '差旅报销', '杂项支出'],
+};
+
+// 确定性伪随机：同一天打开生成的数据保持稳定
+const demoRand = (seed: number): number => {
+  const x = Math.sin(seed * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+};
+
+const buildDemoCats = (): FinanceCategoryItem[] => {
+  const out: FinanceCategoryItem[] = [];
+  let id = 0;
+  DEMO_L1.forEach(([name, icon, color, remark], i) => {
+    const pid = ++id;
+    out.push({ id: pid, parentId: null, name, sort: i, isSystem: true, remark, icon, color });
+    (DEMO_L2[name] || []).forEach((s, j) => {
+      out.push({ id: ++id, parentId: pid, name: s, sort: j, isSystem: true, remark: '', icon: '', color: '' });
+    });
+  });
+  return out;
+};
+
+// 近 11 个月各板块生成 10~17 条流水（收款板块为收入，其余为支出）
+const buildDemoRecords = (): FinanceRecordItem[] => {
+  const cats = buildDemoCats();
+  const l1 = cats.filter(c => c.parentId === null);
+  const l2Of = (pid: number) => cats.filter(c => c.parentId === pid);
+  const out: FinanceRecordItem[] = [];
+  let seed = 7;
+  let id = 1000;
+  l1.forEach((cat) => {
+    const income = cat.name === '收款';
+    const count = 28 + Math.floor(demoRand(++seed) * 15); // 每板块 28~42 条
+    for (let i = 0; i < count; i++) {
+      seed += 1;
+      const dayOff = Math.floor(demoRand(seed) * 400); // 散布近 13 个月
+      const [lo, hi] = DEMO_AMOUNT_RANGE[cat.name] || [100, 5000];
+      const amount = Math.round((lo + demoRand(seed * 3.7) * (hi - lo)) * 100) / 100;
+      const subs = l2Of(cat.id);
+      const sub = subs.length ? subs[Math.floor(demoRand(seed * 5.1) * subs.length)] : null;
+      const descs = DEMO_DESC[cat.name] || [`${cat.name}流水`];
+      const desc = descs[Math.floor(demoRand(seed * 7.3) * descs.length)];
+      const payee = DEMO_PAYEE_TAGS[Math.floor(demoRand(seed * 9.7) * DEMO_PAYEE_TAGS.length)];
+      const statusPool = income ? INCOME_STATUSES : EXPENSE_STATUSES;
+      const status = statusPool[Math.floor(demoRand(seed * 11.9) * statusPool.length)];
+      const d = dayjs().subtract(dayOff, 'day');
+      out.push({
+        id: ++id,
+        category: cat.name,
+        categoryId: cat.id,
+        subCategoryId: sub?.id ?? null,
+        subCategoryName: sub?.name || '',
+        flowType: income ? '收入' : '支出',
+        status,
+        recordDate: d.format('YYYY-MM-DD'),
+        amount,
+        description: `${desc}，收款人：${payee}`,
+        createdBy: 'demo',
+        createdAt: d.hour(10).minute(30).toISOString(),
+      });
+    }
+  });
+  return out.sort((a, b) => (a.recordDate < b.recordDate ? 1 : -1));
+};
+
 // ----- 登记模板（api.ts 未封装，按后端 /finance/templates 约定本地调用） -----
 interface FinanceTemplateItem {
   id: number;
@@ -194,13 +314,20 @@ const financeTemplateApi = {
 };
 
 // ----- 表格状态单元格：彩色 Tag + Popover 内 Radio 快捷修改 -----
-const StatusCell: React.FC<{ record: FinanceRecordItem; onChanged: (id: number, status: string) => void }> = ({ record, onChanged }) => {
+const StatusCell: React.FC<{ record: FinanceRecordItem; onChanged: (id: number, status: string) => void; demo?: boolean }> = ({ record, onChanged, demo }) => {
   const [open, setOpen] = useState(false);
   const [val, setVal] = useState<string>(record.status || '');
   // 旧数据 status 为空：显示 '-'，不造假数据
   if (!record.status) return <span style={{ color: '#bfbfbf' }}>-</span>;
   const options = record.flowType === '收入' ? INCOME_STATUSES : EXPENSE_STATUSES;
   const confirmStatus = async () => {
+    if (demo) {
+      // demo 演示：仅改本地
+      onChanged(record.id, val);
+      setOpen(false);
+      message.success('状态已更新（演示模式）');
+      return;
+    }
     try {
       await financeApi.updateStatus(record.id, val);
       onChanged(record.id, val);
@@ -353,7 +480,7 @@ const netOf = (r: { base?: number; commission?: number; socialPersonal?: number;
   (r.base || 0) + (r.commission || 0) - (r.socialPersonal || 0) - (r.fundPersonal || 0) - (r.attendance || 0) - (r.other || 0);
 
 // 演示数据：8 名员工 × 2026-09/10/11 三个月 = 24 条
-const PAYROLL_MONTHS = ['2026-09', '2026-10', '2026-11'];
+const PAYROLL_MONTHS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'];
 const PAYROLL_STAFF = [
   { name: '张伟', dept: '运营', base: 8500, comm: 2600, socialP: 760, socialRatio: 2.0, fundP: 600, fundRatio: 1.7, att: 0, other: 0 },
   { name: '李娜', dept: '客服', base: 6200, comm: 1500, socialP: 480, socialRatio: 1.8, fundP: 380, fundRatio: 1.5, att: 0, other: 0 },
@@ -365,14 +492,15 @@ const PAYROLL_STAFF = [
   { name: '黄磊', dept: '仓储', base: 5800, comm: 1400, socialP: 460, socialRatio: 1.9, fundP: 400, fundRatio: 1.8, att: 0, other: 0 },
 ];
 const mockStaffByName = new Map(PAYROLL_STAFF.map(s => [s.name, s]));
-const MONTH_COMM_DELTA = [0, 300, -400];
+const MONTH_COMM_DELTA = [0, 300, -400, 200, -300, 150];
 
 const buildMockPayrolls = (): PayrollRecord[] => {
   const list: PayrollRecord[] = [];
   PAYROLL_MONTHS.forEach((month, mi) => {
     PAYROLL_STAFF.forEach((s, si) => {
-      // 9/10 月以已发放为主，11 月以待发放为主
-      const status: PayrollStatus = mi === 0 ? '已发放' : mi === 1 ? (si === 7 ? '待发放' : '已发放') : (si === 0 ? '已发放' : '待发放');
+      // 最近一个月以待发放为主，其余月份已发放
+      const isLast = mi === PAYROLL_MONTHS.length - 1;
+      const status: PayrollStatus = isLast ? (si === 0 ? '已发放' : '待发放') : '已发放';
       list.push({
         id: 900000 + mi * 100 + si,
         month,
@@ -384,7 +512,7 @@ const buildMockPayrolls = (): PayrollRecord[] => {
         socialPersonal: s.socialP,
         fundCompany: Math.round(s.fundP * s.fundRatio),
         fundPersonal: s.fundP,
-        attendance: mi === 2 && s.att > 0 ? s.att + 100 : s.att,
+        attendance: isLast && s.att > 0 ? s.att + 100 : s.att,
         other: s.other,
         status,
       });
@@ -585,6 +713,9 @@ const FinanceBot: React.FC = () => {
   const [dateRange, setDateRange] = useState<[Dayjs, Dayjs]>([dayjs().startOf('month'), dayjs()]);
   const [records, setRecords] = useState<FinanceRecordItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const { user } = useAuth();
+  // demo 账号演示模式：全部走本地测试数据，不读写数据库（判定同首页）
+  const financeDemoMode = (user as any)?.tenant_id === 6 || ((user as any)?.username || '').toLowerCase() === 'demo';
 
   // 底部数据板块筛选
   const [flowFilter, setFlowFilter] = useState<'all' | '收入' | '支出'>('all');
@@ -684,7 +815,7 @@ const FinanceBot: React.FC = () => {
   const [dragPresetId, setDragPresetId] = useState<number | null>(null);     // 拖拽排序：拖动中的条目
   const [dragOverId, setDragOverId] = useState<number | null>(null);         // 拖拽排序：悬停目标条目
   // 员工固定值档案
-  const [fixedList, setFixedList] = useState<EmpFixedVal[]>(loadFixedVals);
+  const [fixedList, setFixedList] = useState<EmpFixedVal[]>(financeDemoMode ? buildDefaultFixed : loadFixedVals);
   const [fixedOpen, setFixedOpen] = useState(false);
   const [fixedEditingId, setFixedEditingId] = useState<number | null>(null);
   const [fixedName, setFixedName] = useState('');
@@ -727,6 +858,12 @@ const FinanceBot: React.FC = () => {
   const loadRecords = useCallback(async () => {
     setLoading(true);
     try {
+      if (financeDemoMode) {
+        const s = dateRange[0].format('YYYY-MM-DD');
+        const e = dateRange[1].format('YYYY-MM-DD');
+        setRecords(buildDemoRecords().filter(r => r.recordDate >= s && r.recordDate <= e));
+        return;
+      }
       const res = await financeApi.list({
         start_date: dateRange[0].format('YYYY-MM-DD'),
         end_date: dateRange[1].format('YYYY-MM-DD'),
@@ -737,17 +874,21 @@ const FinanceBot: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [dateRange]);
+  }, [dateRange, financeDemoMode]);
 
   // ----- 加载分类（数据库，首访自动种子） -----
   const loadCategories = useCallback(async () => {
+    if (financeDemoMode) {
+      setCats(buildDemoCats());
+      return;
+    }
     try {
       const res = await financeCategoryApi.list();
       setCats(res.data.data || []);
     } catch {
       message.error('查询财务分类失败');
     }
-  }, []);
+  }, [financeDemoMode]);
 
   useEffect(() => {
     loadRecords();
@@ -759,13 +900,17 @@ const FinanceBot: React.FC = () => {
 
   // ----- 加载模板 -----
   const loadTemplates = useCallback(async () => {
+    if (financeDemoMode) {
+      setTpls([]);
+      return;
+    }
     try {
       const res = await financeTemplateApi.list();
       setTpls(res.data.data || []);
     } catch {
       message.error('查询模板失败');
     }
-  }, []);
+  }, [financeDemoMode]);
 
   useEffect(() => {
     loadTemplates();
@@ -773,13 +918,17 @@ const FinanceBot: React.FC = () => {
 
   // ----- 加载收款人常用标签 -----
   const loadPayees = useCallback(async () => {
+    if (financeDemoMode) {
+      setPayeeTags(DEMO_PAYEE_TAGS.map((n, i) => ({ id: i + 1, name: n })));
+      return;
+    }
     try {
       const res = await financeApi.listPayeeTags();
       setPayeeTags(res.data.data || []);
     } catch {
       /* 静默失败，不影响主流程 */
     }
-  }, []);
+  }, [financeDemoMode]);
 
   useEffect(() => {
     loadPayees();
@@ -989,6 +1138,33 @@ const FinanceBot: React.FC = () => {
       const payee = (values.payee || '').trim();
       const desc = payee ? `${descBase ? `${descBase}，` : ''}收款人：${payee}` : descBase;
       setSubmitting(true);
+      if (financeDemoMode) {
+        // demo 演示：仅写本地内存，不落库、不上传附件
+        const cat = cats.find(c => c.id === values.category);
+        const sub = cats.find(c => c.id === values.sub_category);
+        const rec: FinanceRecordItem = {
+          id: Math.max(0, ...records.map(r => r.id)) + 1,
+          category: cat?.name || '',
+          categoryId: values.category ?? null,
+          subCategoryId: values.sub_category ?? null,
+          subCategoryName: sub?.name || '',
+          flowType: values.flow_type,
+          status: values.status,
+          recordDate: values.record_date.format('YYYY-MM-DD'),
+          amount: values.amount,
+          description: desc,
+          createdBy: (user as any)?.username || 'demo',
+          createdAt: new Date().toISOString(),
+        };
+        setRecords(prev => [rec, ...prev]);
+        message.success('登记成功（演示模式，仅本地保存）');
+        setRegisterOpen(false);
+        setInvoiceFiles([]);
+        setOtherFiles([]);
+        setWantInvoice(false);
+        setWantOther(false);
+        return;
+      }
       const res = await financeApi.create({
         category_id: values.category,
         sub_category_id: values.sub_category || undefined,
@@ -1030,6 +1206,14 @@ const FinanceBot: React.FC = () => {
     }
     setPayeeSaving(true);
     try {
+      if (financeDemoMode) {
+        setPayeeTags(prev => [...prev, { id: Math.max(0, ...prev.map(t => t.id)) + 1, name }]);
+        message.success(`已新增收款人「${name}」（演示模式，仅本地保存）`);
+        setPayeeAddOpen(false);
+        setPayeeName('');
+        form.setFieldValue('payee', name);
+        return;
+      }
       await financeApi.addPayeeTag(name);
       message.success(`已新增收款人「${name}」`);
       setPayeeAddOpen(false);
@@ -1045,6 +1229,10 @@ const FinanceBot: React.FC = () => {
 
   // ----- 详情 / 编辑 -----
   const loadAtts = useCallback(async (recordId: number) => {
+    if (financeDemoMode) {
+      setDetailAtts([]);
+      return;
+    }
     setAttLoading(true);
     try {
       const res = await financeApi.listAttachments(recordId);
@@ -1054,7 +1242,7 @@ const FinanceBot: React.FC = () => {
     } finally {
       setAttLoading(false);
     }
-  }, []);
+  }, [financeDemoMode]);
 
   const openDetail = (r: FinanceRecordItem) => {
     setDetailRecord(r);
@@ -1062,6 +1250,11 @@ const FinanceBot: React.FC = () => {
   };
 
   const deleteRecord = async (id: number) => {
+    if (financeDemoMode) {
+      setRecords(prev => prev.filter(r => r.id !== id));
+      message.success('已删除（演示模式，仅本地生效）');
+      return;
+    }
     try {
       await financeApi.remove(id);
       message.success('已删除');
@@ -1078,6 +1271,11 @@ const FinanceBot: React.FC = () => {
   const removeAtt = async (attId: number) => {
     const rid = detailRecord?.id;
     if (!rid) return;
+    if (financeDemoMode) {
+      setDetailAtts(prev => prev.filter(a => a.id !== attId));
+      message.success('附件已删除（演示模式）');
+      return;
+    }
     try {
       await financeApi.removeAttachment(attId);
       message.success('附件已删除');
@@ -1111,6 +1309,29 @@ const FinanceBot: React.FC = () => {
     try {
       const v = await editForm.validateFields();
       setEditSaving(true);
+      if (financeDemoMode) {
+        // demo 演示：仅改本地内存
+        const cat = cats.find(c => c.id === v.category);
+        const sub = cats.find(c => c.id === v.sub_category);
+        const updated: FinanceRecordItem = {
+          ...detailRecord,
+          recordDate: v.record_date.format('YYYY-MM-DD'),
+          amount: v.amount,
+          flowType: v.flow_type,
+          category: cat?.name || detailRecord.category,
+          categoryId: v.category ?? null,
+          subCategoryId: v.sub_category ?? null,
+          subCategoryName: sub?.name || '',
+          description: (v.description || '').trim(),
+          status: v.status || detailRecord.status,
+        };
+        setRecords(prev => prev.map(r => (r.id === updated.id ? updated : r)));
+        setDetailRecord(updated);
+        setEditStaged([]);
+        setEditOpen(false);
+        message.success('已保存（演示模式，仅本地生效）');
+        return;
+      }
       const res = await financeApi.update(detailRecord.id, {
         record_date: v.record_date.format('YYYY-MM-DD'),
         amount: v.amount,
@@ -1153,6 +1374,13 @@ const FinanceBot: React.FC = () => {
       return;
     }
     try {
+      if (financeDemoMode) {
+        setCats(prev => prev.map(c => (c.id === id ? { ...c, name } : c)));
+        message.success('已重命名（演示模式）');
+        setEditingCat(null);
+        setEditingL1(null);
+        return;
+      }
       await financeCategoryApi.update(id, { name });
       message.success('已重命名');
       reloadCats();
@@ -1168,6 +1396,15 @@ const FinanceBot: React.FC = () => {
     const name = newCatName.trim();
     if (activeCat === null || !name) return;
     try {
+      if (financeDemoMode) {
+        const newId = Math.max(0, ...cats.map(c => c.id)) + 1;
+        const subItem: FinanceCategoryItem = { id: newId, parentId: activeCat, name, sort: 99, isSystem: false, remark: '', icon: '', color: '' };
+        setCats(prev => [...prev, subItem]);
+        message.success(`已添加「${name}」（演示模式）`);
+        setNewCatName('');
+        if (registerOpen) form.setFieldsValue({ sub_category: newId });
+        return;
+      }
       const res = await financeCategoryApi.create({ name, parent_id: activeCat });
       message.success(`已添加「${name}」`);
       setNewCatName('');
@@ -1183,6 +1420,11 @@ const FinanceBot: React.FC = () => {
 
   const deleteSubCat = async (id: number) => {
     try {
+      if (financeDemoMode) {
+        setCats(prev => prev.filter(c => c.id !== id));
+        message.success('已删除（演示模式）');
+        return;
+      }
       await financeCategoryApi.remove(id);
       message.success('已删除');
       reloadCats();
@@ -1225,8 +1467,21 @@ const FinanceBot: React.FC = () => {
       return;
     }
     setTplSaving(true);
-    try {
-      if (tplEditing) {
+      try {
+        if (financeDemoMode) {
+          // demo 演示：模板仅本地内存（模板接口保留但 demo 不落库）
+          const subs = tplSubIds.map(sid => ({ subCategoryId: sid, subName: cats.find(c => c.id === sid)?.name || '' }));
+          if (tplEditing) {
+            setTpls(prev => prev.map(t => (t.id === tplEditing.id ? { ...t, name: tplName.trim(), items: subs } : t)));
+            message.success('模板已更新（演示模式）');
+          } else {
+            setTpls(prev => [...prev, { id: Math.max(0, ...prev.map(t => t.id)) + 1, name: tplName.trim(), categoryId: tplCatId, items: subs }]);
+            message.success('模板已创建（演示模式）');
+          }
+          setTplOpen(false);
+          return;
+        }
+        if (tplEditing) {
         await financeTemplateApi.update(tplEditing.id, { name: tplName.trim(), sub_category_ids: tplSubIds });
         message.success('模板已更新');
       } else {
@@ -1243,6 +1498,11 @@ const FinanceBot: React.FC = () => {
   };
 
   const deleteTpl = async (id: number) => {
+    if (financeDemoMode) {
+      setTpls(prev => prev.filter(t => t.id !== id));
+      message.success('模板已删除（演示模式）');
+      return;
+    }
     try {
       await financeTemplateApi.remove(id);
       message.success('模板已删除');
@@ -1345,6 +1605,7 @@ const FinanceBot: React.FC = () => {
     // 乐观更新：本地先重排 sort 再同步后端
     const sortMap = new Map(newIds.map((id, i) => [id, i]));
     setCats(prev => prev.map(c => (sortMap.has(c.id) ? { ...c, sort: sortMap.get(c.id)! } : c)));
+    if (financeDemoMode) return; // demo 演示：排序仅本地生效
     financeCategoryApi.reorder(newIds).catch(() => {
       message.error('保存排序失败，已恢复');
       loadCategories();
@@ -1455,6 +1716,16 @@ const FinanceBot: React.FC = () => {
     setPayrollSelRows([]);
     setRowsEditing(false);
     // 拉取角色表（胶囊选项）+ 用户列表（按角色一键加人），已缓存则跳过
+    if (financeDemoMode) {
+      // demo 演示：不读真实角色/用户表，用演示员工按部门生成胶囊
+      if (payrollRoles.length === 0) {
+        const depts = Array.from(new Set(PAYROLL_STAFF.map(s => s.dept)));
+        setPayrollRoles(depts.map((d, i) => ({ id: i + 1, name: d })) as unknown as PayrollRoleItem[]);
+        setUsersList(PAYROLL_STAFF.map((s, i) => ({ id: 100 + i, nickname: s.name, role_id: depts.indexOf(s.dept) + 1 })) as unknown as PayrollUserItem[]);
+      }
+      setPayrollOpen(true);
+      return;
+    }
     if (payrollRoles.length === 0) {
       permissionsApi.getRoles()
         .then(res => { if (res.data?.success) setPayrollRoles((res.data.data || []) as PayrollRoleItem[]); })
@@ -1676,9 +1947,10 @@ const FinanceBot: React.FC = () => {
   };
 
   // ----- 员工固定值档案 -----
+  // demo 模式：初始数据用演示员工档案，不读 localStorage（避免混入真实账号存过的档案）
   const persistFixed = (list: EmpFixedVal[]) => {
     setFixedList(list);
-    saveFixedVals(list);
+    if (!financeDemoMode) saveFixedVals(list);
   };
 
   // 筛选后的档案（姓名 + 部门；一键通改作用于筛选结果，勾选了员工时优先作用于勾选）
@@ -1797,6 +2069,15 @@ const FinanceBot: React.FC = () => {
   const openUsersModal = async () => {
     setUsersOpen(true);
     setUsersSelected([]);
+    if (financeDemoMode) {
+      // demo 演示：不读真实用户/角色表，用演示员工
+      if (payrollRoles.length === 0) {
+        const depts = Array.from(new Set(PAYROLL_STAFF.map(s => s.dept)));
+        setPayrollRoles(depts.map((d, i) => ({ id: i + 1, name: d })) as unknown as PayrollRoleItem[]);
+        setUsersList(PAYROLL_STAFF.map((s, i) => ({ id: 100 + i, nickname: s.name, role_id: depts.indexOf(s.dept) + 1 })) as unknown as PayrollUserItem[]);
+      }
+      return;
+    }
     // 角色表用于把用户的角色名写进档案部门，未加载则补拉
     if (payrollRoles.length === 0) {
       permissionsApi.getRoles()
@@ -2093,7 +2374,7 @@ const FinanceBot: React.FC = () => {
                 title: '状态',
                 key: 'status',
                 width: 96,
-                render: (_: unknown, row: FinanceRecordItem) => <StatusCell record={row} onChanged={handleStatusChanged} />,
+                render: (_: unknown, row: FinanceRecordItem) => <StatusCell record={row} onChanged={handleStatusChanged} demo={financeDemoMode} />,
               },
               { title: '摘要', dataIndex: 'description', key: 'description', ellipsis: true },
               {
@@ -2557,11 +2838,11 @@ const FinanceBot: React.FC = () => {
         onCancel={() => { setPayrollOpen(false); setPayrollRows([]); setPayrollEditing(null); setPayrollSelRoleKeys([]); setPayrollSelRows([]); setRowsEditing(false); }}
         okText="保存"
         cancelText="取消"
-        width="100vw"
-        style={{ top: 10, paddingBottom: 0, maxWidth: '100vw' }}
+        width={1250}
         zIndex={1100}
         destroyOnClose
-        styles={{ body: { maxHeight: 'calc(100vh - 160px)', overflowY: 'auto', overflowX: 'hidden' } }}
+        centered
+        styles={{ body: { maxHeight: 'calc(100vh - 180px)', overflowY: 'auto', overflowX: 'hidden' } }}
       >
         {/* 月份 + 状态 */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 24, flexWrap: 'wrap', marginTop: 4, marginBottom: 12 }}>
