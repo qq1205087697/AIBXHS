@@ -926,8 +926,16 @@ export const oaApi = {
   listSms: (params?: { keyword?: string; only_unread?: boolean }) =>
     apiClient.get("/oa/sms", { params }),
   markSmsRead: (id: number) => apiClient.patch(`/oa/sms/${id}/read`),
+  confirmSms: (id: number) => apiClient.patch(`/oa/sms/${id}/confirm`),
   markAllSmsRead: () => apiClient.post("/oa/sms/read-all"),
   deleteSms: (id: number) => apiClient.delete(`/oa/sms/${id}`),
+  // 短信转发器配置（多手机号，URL 前端自定义）
+  listSmsForwarders: () => apiClient.get("/oa/sms/forwarders"),
+  createSmsForwarder: (data: { name: string; phone?: string; token?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.post("/oa/sms/forwarders", data),
+  updateSmsForwarder: (id: number, data: { name: string; phone?: string; token?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.patch(`/oa/sms/forwarders/${id}`, data),
+  deleteSmsForwarder: (id: number) => apiClient.delete(`/oa/sms/forwarders/${id}`),
   listSmsBindings: () => apiClient.get("/oa/sms/bindings"),
   bindPhone: (data: { phone: string; username?: string }) =>
     apiClient.post("/oa/sms/bindings", data),
@@ -1049,6 +1057,20 @@ export const socialSecurityApi = {
 export const socialPriceApi = {
   get: () => apiClient.get("/oa/social-price"),
   readChanges: () => apiClient.post("/oa/social-price/changes/read"),
+};
+
+// ========== 团建活动报名 ==========
+export const teamBuildingApi = {
+  list: () => apiClient.get("/oa/team-building"),
+  create: (data: Record<string, unknown>) => apiClient.post("/oa/team-building", data),
+  update: (id: number, data: Record<string, unknown>) => apiClient.put(`/oa/team-building/${id}`, data),
+  saveExpense: (id: number, data: { items: { name: string; amount: number }[]; attachments: { name: string; url: string }[] }) =>
+    apiClient.post(`/oa/team-building/${id}/expense`, data),
+  createBill: (id: number) => apiClient.post(`/oa/team-building/${id}/bill`),
+  signup: (id: number) => apiClient.post(`/oa/team-building/${id}/signup`),
+  setStatus: (id: number, data: { status: string; actual_cost?: number; photo_url?: string }) =>
+    apiClient.post(`/oa/team-building/${id}/status`, data),
+  remove: (id: number) => apiClient.delete(`/oa/team-building/${id}`),
 };
 
 // ========== Store Groups API ==========

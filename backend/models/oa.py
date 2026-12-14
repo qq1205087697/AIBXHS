@@ -120,6 +120,21 @@ class OaPhoneBinding(BaseModel):
     phone = Column(String, comment="接码手机号")
 
 
+class OaSmsForwarder(BaseModel):
+    """OA 短信转发器配置表（SmsForwarder App → 系统，支持多个手机号/多台设备）"""
+    __tablename__ = "oa_sms_forwarders"
+    __table_args__ = {"comment": "OA短信转发器配置表"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    name = Column(String(100), nullable=False, comment="转发器名称（如 前台手机/业务机1）")
+    phone = Column(String(50), default="", comment="转发手机号（SIM 卡号，可空）")
+    token = Column(String(64), nullable=False, unique=True, comment="webhook 路径令牌（URL 自定义标识）")
+    enabled = Column(Integer, default=1, comment="是否启用：0停用/1启用")
+    remark = Column(String(255), default="", comment="备注")
+    creator = Column(String(64), comment="创建人")
+
+
 class OaSmsCode(BaseModel):
     """OA验证码短信表"""
     __tablename__ = "oa_sms_codes"
@@ -133,6 +148,8 @@ class OaSmsCode(BaseModel):
     code = Column(String, comment="提取出的验证码")
     content = Column(Text, comment="短信原文")
     is_read = Column(Integer, default=0, comment="是否已读：0未读/1已读")
+    confirmed_by = Column(String, comment="确认人姓名（点击确认的用户）")
+    confirmed_at = Column(DateTime(timezone=True), comment="确认时间")
     received_at = Column(DateTime(timezone=True), server_default=func.now(), comment="短信接收时间")
 
 

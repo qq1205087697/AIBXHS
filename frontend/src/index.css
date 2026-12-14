@@ -372,6 +372,42 @@ code {
 /* OA 验证码中心未读行高亮 */
 .oa-sms-unread td { background: #fff7e6; }
 
+/* OA 工作台区块：内容过多时内部滚动（细滚动条） */
+.oa-dash-scroll {
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+.oa-dash-scroll::-webkit-scrollbar { width: 6px; }
+.oa-dash-scroll::-webkit-scrollbar-track { background: transparent; }
+.oa-dash-scroll::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 999px; }
+.oa-dash-scroll::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.28); }
+:root[data-theme="dark"] .oa-dash-scroll::-webkit-scrollbar-thumb,
+.ant-card-dark .oa-dash-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); }
+
+/* OA 工作台验证码条目：紧凑样式 */
+.oa-sms-item {
+  background: #f0f9ff;
+  border: 1px solid #d6e4ff;
+  border-radius: 6px;
+  padding: 4px 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.oa-sms-item .oa-sms-code {
+  font-weight: 600;
+  font-size: 14px;
+  color: #fa541c;
+  letter-spacing: 0.5px;
+}
+.oa-sms-item .ant-btn { height: 22px; padding: 0 7px; font-size: 12px; }
+
 /* ===== 页面优化机器人卡片（参考产品评分列表设计稿） ===== */
 /* 常态：浅灰边框 + 轻阴影；hover：阴影加深、边框轻微变化、上浮1px；红色只留给低分预警 */
 .rating-card.ant-card {

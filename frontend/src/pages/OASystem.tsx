@@ -22,6 +22,7 @@ import {
   Select,
   Space,
   Spin,
+  Switch,
   Table,
   Tabs,
   Tag,
@@ -54,7 +55,7 @@ import {
 import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
-import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi } from "../api";
+import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi, teamBuildingApi } from "../api";
 import OaPublishTask from "./OaPublishTask";
 
 const { TextArea } = Input;
@@ -68,6 +69,7 @@ export const isAdminRole = (role?: string | null) =>
 export const WIDGET_MODULES: { key: string; label: string }[] = [
   { key: "stats", label: "数据统计卡" },
   { key: "todo", label: "待处理事务（汇报提醒）" },
+  { key: "sms-verify", label: "验证码提醒" },
   { key: "approve-leave", label: "审批中心·请假" },
   { key: "approve-overtime", label: "审批中心·加班" },
   { key: "approve-reimb", label: "审批中心·报销" },
@@ -252,6 +254,417 @@ function pickList(res: any): any[] {
   const d = res?.data?.data ?? res?.data;
   if (Array.isArray(d)) return d;
   return d?.items || d?.data || [];
+}
+
+// ==================== 行政：团建活动报名 ====================
+
+const TB_STATUS_COLOR: Record<string, string> = {
+  报名中: "blue", 进行中: "orange", 已结束: "green", 已取消: "default",
+};
+
+function TeamBuildingModule() {
+  const { user } = useAuth();
+  const isAdmin = isAdminRole((user as any)?.role);
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [form] = Form.useForm();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [editingAct, setEditingAct] = useState<any>(null); // 编辑活动
+  const [expenseTarget, setExpenseTarget] = useState<any>(null); // 消费明细
+  const [expenseForm] = Form.useForm();
+  const [expenseAtts, setExpenseAtts] = useState<{ name: string; url: string }[]>([]);
+  const [finishTarget, setFinishTarget] = useState<any>(null);
+  const [finishForm] = Form.useForm();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r: any = await teamBuildingApi.list();
+      setItems(r?.data?.data || []);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const doSignup = async (a: any) => {
+    try {
+      const r: any = await teamBuildingApi.signup(a.id);
+      const d = r?.data?.data || {};
+      message.success(d.message || (d.signed ? "报名成功" : "已取消报名"));
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败");
+    }
+  };
+
+  const create = async () => {
+    const v = await form.validateFields();
+    setSubmitting(true);
+    try {
+      const payload = {
+        title: v.title,
+        description: v.description,
+        start_at: v.time?.[0]?.format("YYYY-MM-DD HH:mm"),
+        end_at: v.time?.[1]?.format("YYYY-MM-DD HH:mm"),
+        location: v.location,
+        budget: v.budget,
+        max_people: v.max_people,
+        deadline: v.deadline?.format("YYYY-MM-DD HH:mm"),
+      };
+      if (editingAct) {
+        await teamBuildingApi.update(editingAct.id, payload);
+        message.success("团建活动已更新");
+        setCreateOpen(false);
+        setEditingAct(null);
+        form.resetFields();
+        load();
+        return;
+      }
+      const created: any = await teamBuildingApi.create(payload);
+      const tbId = created?.data?.data?.id;
+      // 同步发布任务：工作台发布任务卡 + 任务板块可见，点开详情可直接报名
+      try {
+        if (tbId) {
+          const ur: any = await apiClient.get("/tasks/users");
+          const ids: number[] = (ur?.data?.data || []).map((u: any) => u.id).filter(Boolean);
+          const body = [
+            v.time ? `时间：${v.time[0].format("YYYY-MM-DD HH:mm")} ~ ${v.time[1].format("YYYY-MM-DD HH:mm")}` : "时间：待定",
+            `地点：${v.location || "待定"}`,
+            v.budget ? `预算：${v.budget} 元/人` : "",
+            v.max_people ? `人数上限：${v.max_people}` : "",
+            v.deadline ? `报名截止：${v.deadline.format("YYYY-MM-DD HH:mm")}` : "",
+            v.description || "",
+            `#TB:${tbId}#`,
+          ].filter(Boolean).join("\n");
+          await apiClient.post("/tasks", {
+            subject: `【团建】${v.title}`,
+            body,
+            deadline: (v.deadline || v.time?.[1])?.format("YYYY-MM-DD") || null,
+            priority: "普通",
+            platforms: [],
+            assignee_ids: ids,
+            scope: "oa",
+          });
+        }
+      } catch { /* 任务同步失败不影响活动发布 */ }
+      message.success("团建活动已发布，员工可开始报名");
+      setCreateOpen(false);
+      form.resetFields();
+      load();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openEdit = (a: any) => {
+    setEditingAct(a);
+    form.setFieldsValue({
+      title: a.title,
+      description: a.description,
+      time: a.start_at && a.end_at && dayjs(a.start_at).isValid() && dayjs(a.end_at).isValid() ? [dayjs(a.start_at), dayjs(a.end_at)] : undefined,
+      location: a.location,
+      budget: a.budget || undefined,
+      max_people: a.max_people || 0,
+      deadline: a.deadline && dayjs(a.deadline).isValid() ? dayjs(a.deadline) : undefined,
+    });
+    setCreateOpen(true);
+  };
+
+  // 消费明细弹窗
+  const openExpense = (a: any) => {
+    setExpenseTarget(a);
+    expenseForm.setFieldsValue({ items: (a.cost_detail || []).map((x: any) => ({ name: x.name, amount: x.amount })) });
+    setExpenseAtts(a.attachments || []);
+  };
+
+  const saveExpense = async () => {
+    const v = await expenseForm.validateFields();
+    const items = (v.items || []).filter((x: any) => x?.name).map((x: any) => ({ name: x.name, amount: Number(x.amount) || 0 }));
+    if (items.length === 0) {
+      message.warning("请至少填写一条消费明细");
+      return;
+    }
+    await teamBuildingApi.saveExpense(expenseTarget.id, { items, attachments: expenseAtts });
+    message.success(`消费明细已保存（${items.length} 项，附件 ${expenseAtts.length} 个）`);
+    setExpenseTarget(null);
+    load();
+  };
+
+  // 生成账单 → 报销流程
+  const genBill = async (a: any) => {
+    if (!a.cost_detail?.length) {
+      message.warning("请先编辑消费明细");
+      return;
+    }
+    try {
+      const r: any = await teamBuildingApi.createBill(a.id);
+      message.success(`账单已生成（¥${r?.data?.data?.total ?? a.cost_total}），报销单已提交进入审批流程`);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "生成账单失败");
+    }
+  };
+
+  const openCreateModal = () => {
+    setEditingAct(null);
+    form.resetFields();
+    setCreateOpen(true);
+  };
+
+  const finish = async () => {
+    const v = await finishForm.validateFields();
+    await teamBuildingApi.setStatus(finishTarget.id, {
+      status: "已结束",
+      actual_cost: v.actual_cost ?? undefined,
+      photo_url: v.photo_url || undefined,
+    });
+    message.success("活动已结束");
+    setFinishTarget(null);
+    finishForm.resetFields();
+    load();
+  };
+
+  const setStatus = async (a: any, status: string) => {
+    await teamBuildingApi.setStatus(a.id, { status });
+    message.success(`已${status === "已取消" ? "取消" : "更新"}活动`);
+    load();
+  };
+
+  const remove = async (a: any) => {
+    await teamBuildingApi.remove(a.id);
+    message.success("已删除活动");
+    load();
+  };
+
+  const statusTag = (s: string) => <Tag color={TB_STATUS_COLOR[s] || "blue"}>{s}</Tag>;
+
+  return (
+    <Spin spinning={loading}>
+      <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div>
+          <span style={{ fontSize: 16, fontWeight: 600 }}>外出团建</span>
+          <div style={{ fontSize: 12, color: "#8c8c8c" }}>HR/管理员发起团建活动，全员报名参加</div>
+        </div>
+        {isAdmin && (
+          <Button type="primary" icon={<Plus size={13} />} onClick={openCreateModal}>
+            发起团建活动
+          </Button>
+        )}
+      </div>
+      {items.length === 0 ? (
+        <Empty description="暂无团建活动，等待 HR/管理员发起" />
+      ) : (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(340px, 1fr))", gap: 14 }}>
+          {items.map((a) => {
+            const full = (a.max_people || 0) > 0 && a.signup_count >= a.max_people;
+            return (
+              <Card
+                key={a.id}
+                size="small"
+                title={
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, overflow: "hidden" }}>
+                    {statusTag(a.status)}
+                    <span
+                      style={{
+                        fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis",
+                        whiteSpace: "nowrap", flex: 1, minWidth: 0,
+                      }}
+                      title={a.title}
+                    >
+                      {a.title}
+                    </span>
+                  </div>
+                }
+              >
+                <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "4px 10px", fontSize: 13 }}>
+                  <Text type="secondary">时间</Text><span>{a.start_at || "待定"} ~ {a.end_at || "待定"}</span>
+                  <Text type="secondary">地点</Text><span>{a.location || "待定"}</span>
+                  <Text type="secondary">预算</Text><span>{a.budget ? `${a.budget} 元/人` : "—"}</span>
+                  <Text type="secondary">截止</Text><span>{a.deadline || "不限"}</span>
+                </div>
+                {a.description && <div style={{ marginTop: 8, fontSize: 12, color: "#595959", whiteSpace: "pre-wrap" }}>{a.description}</div>}
+                <div style={{ marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    已报名 <b style={{ color: full ? "#ff4d4f" : "#3370ff" }}>{a.signup_count}</b>
+                    {a.max_people ? ` / 上限 ${a.max_people}` : " 人"}
+                  </Text>
+                  <Button
+                    size="small"
+                    type={a.my_signed ? "default" : "primary"}
+                    danger={a.my_signed}
+                    disabled={a.status !== "报名中" || (!a.my_signed && full)}
+                    onClick={() => doSignup(a)}
+                  >
+                    {a.my_signed ? "取消报名" : full ? "已满员" : "报名参加"}
+                  </Button>
+                </div>
+                {a.signups?.length > 0 && (
+                  <div style={{ marginTop: 8, borderTop: "1px dashed #eee", paddingTop: 8 }}>
+                    {a.signups.map((s: any) => (
+                      <Tag key={s.username} style={{ marginBottom: 4 }}>{s.name || s.username}</Tag>
+                    ))}
+                  </div>
+                )}
+                {a.cost_detail?.length > 0 && (
+                  <div style={{ marginTop: 8, borderTop: "1px dashed #eee", paddingTop: 8, fontSize: 12 }}>
+                    <div style={{ marginBottom: 4 }}>
+                      <Text type="secondary">消费明细（合计 <b>¥{a.cost_total}</b>）</Text>
+                    </div>
+                    {a.cost_detail.map((c: any, i: number) => (
+                      <div key={i} style={{ display: "flex", justifyContent: "space-between" }}>
+                        <Text type="secondary">{c.name}</Text>
+                        <Text type="secondary">¥{c.amount}</Text>
+                      </div>
+                    ))}
+                    {a.attachments?.length > 0 && (
+                      <div style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 8 }}>
+                        {a.attachments.map((x: any, i: number) => (
+                          <a key={i} href={x.url} target="_blank" rel="noreferrer" style={{ fontSize: 12 }}>
+                            附件{i + 1}：{x.name}
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {a.status === "已结束" && (a.actual_cost || a.photo_url) && (
+                  <div style={{ marginTop: 8, fontSize: 12, color: "#8c8c8c" }}>
+                    {a.actual_cost ? <>实际费用：{a.actual_cost} 元<br /></> : null}
+                    {a.photo_url ? <a href={a.photo_url} target="_blank" rel="noreferrer">查看活动照片</a> : null}
+                  </div>
+                )}
+                {isAdmin && (
+                  <div style={{ marginTop: 10, borderTop: "1px solid #f0f1f5", paddingTop: 8, display: "flex", flexWrap: "wrap", gap: 2 }}>
+                    <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => openEdit(a)}>编辑</Button>
+                    <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => openExpense(a)}>消费明细{a.cost_detail?.length ? `（${a.cost_detail.length}）` : ""}</Button>
+                    {a.cost_detail?.length > 0 && <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => genBill(a)}>生成账单</Button>}
+                    {a.status === "报名中" && <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => setStatus(a, "进行中")}>开始</Button>}
+                    {a.status !== "已结束" && <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => setFinishTarget(a)}>结束</Button>}
+                    {a.status !== "已取消" && a.status !== "已结束" && <Button size="small" type="link" danger style={{ padding: "0 6px" }} onClick={() => setStatus(a, "已取消")}>取消</Button>}
+                    <Popconfirm title="删除该活动及报名记录？" onConfirm={() => remove(a)}>
+                      <Button size="small" type="link" danger style={{ padding: "0 6px" }} icon={<Trash2 size={12} />} />
+                    </Popconfirm>
+                  </div>
+                )}
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 发起/编辑团建活动 */}
+      <Modal
+        title={editingAct ? "编辑团建活动" : "发起团建活动"}
+        open={createOpen}
+        onOk={create}
+        confirmLoading={submitting}
+        onCancel={() => { setCreateOpen(false); setEditingAct(null); }}
+        okText={editingAct ? "保存修改" : "发布活动"}
+        cancelText="取消"
+      >
+        <Form form={form} layout="vertical">
+          <Form.Item name="title" label="活动主题" rules={[{ required: true, message: "请输入活动主题" }]}>
+            <Input placeholder="如：深圳湾公园徒步团建" />
+          </Form.Item>
+          <Form.Item name="time" label="活动时间">
+            <DatePicker.RangePicker showTime={{ minuteStep: 30 as any }} format="YYYY-MM-DD HH:mm" style={{ width: "100%" }} />
+          </Form.Item>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Form.Item name="location" label="活动地点"><Input placeholder="如：深圳湾公园" /></Form.Item>
+            <Form.Item name="budget" label="预算（元/人）"><InputNumber min={0} style={{ width: "100%" }} /></Form.Item>
+            <Form.Item name="max_people" label="人数上限（0=不限）"><InputNumber min={0} style={{ width: "100%" }} /></Form.Item>
+            <Form.Item name="deadline" label="报名截止时间"><DatePicker showTime={{ minuteStep: 30 as any }} format="YYYY-MM-DD HH:mm" style={{ width: "100%" }} /></Form.Item>
+          </div>
+          <Form.Item name="description" label="活动说明"><TextArea rows={3} placeholder="行程安排、注意事项等" /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 结束活动：登记实际费用与照片 */}
+      <Modal
+        title="结束活动"
+        open={!!finishTarget}
+        onOk={finish}
+        onCancel={() => setFinishTarget(null)}
+        okText="确认结束"
+        cancelText="取消"
+      >
+        <Form form={finishForm} layout="vertical">
+          <div style={{ marginBottom: 8 }}><Text type="secondary">活动「{finishTarget?.title}」结束后可登记费用与照片，也可留空稍后补充。</Text></div>
+          <Form.Item name="actual_cost" label="实际总费用（元）"><InputNumber min={0} style={{ width: "100%" }} /></Form.Item>
+          <Form.Item name="photo_url" label="活动照片链接（可选）"><Input placeholder="粘贴相册/网盘链接" /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 消费明细与附件 */}
+      <Modal
+        title={`消费明细 - ${expenseTarget?.title || ""}`}
+        open={!!expenseTarget}
+        onOk={saveExpense}
+        onCancel={() => setExpenseTarget(null)}
+        okText="保存"
+        cancelText="取消"
+        width={640}
+      >
+        <Form form={expenseForm} layout="vertical">
+          <Form.List name="items">
+            {(fields, { add, remove }) => (
+              <>
+                {fields.map(({ key, name }) => (
+                  <Space key={key} style={{ display: "flex", marginBottom: 4 }} align="baseline">
+                    <Form.Item name={[name, "name"]} rules={[{ required: true, message: "项目必填" }]} style={{ marginBottom: 0, flex: 1 }}>
+                      <Input placeholder="消费项目，如：聚餐/租车/门票" style={{ width: 320 }} />
+                    </Form.Item>
+                    <Form.Item name={[name, "amount"]} rules={[{ required: true, message: "金额必填" }]} style={{ marginBottom: 0 }}>
+                      <InputNumber min={0} placeholder="金额" style={{ width: 140 }} />
+                    </Form.Item>
+                    <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={() => remove(name)} />
+                  </Space>
+                ))}
+                <Button size="small" type="dashed" icon={<Plus size={13} />} onClick={() => add({ name: "", amount: undefined })} style={{ marginTop: 4 }}>
+                  添加消费项目
+                </Button>
+              </>
+            )}
+          </Form.List>
+          <div style={{ marginTop: 16 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>报销凭证附件（发票/收据照片，可多选）</Text>
+            <div style={{ marginTop: 6 }}>
+              <Upload
+                multiple
+                showUploadList={false}
+                beforeUpload={() => false}
+                onChange={async ({ file }: any) => {
+                  if (file.status !== "uploading" && file.originFileObj) {
+                    try {
+                      const r: any = await oaApi.uploadResume(file.originFileObj);
+                      const url = r?.data?.data?.url || r?.data?.url || "";
+                      if (url) {
+                        setExpenseAtts((prev) => [...prev, { name: file.name, url }]);
+                        message.success(`${file.name} 上传成功`);
+                      }
+                    } catch {
+                      message.error(`${file.name} 上传失败`);
+                    }
+                  }
+                }}
+              >
+                <Button size="small" icon={<UploadIcon size={13} />}>添加附件</Button>
+              </Upload>
+              <div style={{ marginTop: 6 }}>
+                {expenseAtts.map((x, i) => (
+                  <Tag key={i} closable onClose={() => setExpenseAtts((prev) => prev.filter((_, j) => j !== i))}>
+                    <a href={x.url} target="_blank" rel="noreferrer">{x.name}</a>
+                  </Tag>
+                ))}
+              </div>
+            </div>
+          </div>
+        </Form>
+      </Modal>
+    </Spin>
+  );
 }
 
 const SUMMARY_LABELS: Record<string, string> = {
@@ -595,6 +1008,23 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   // 报销明细查看（财务审批前可核对费用明细）
   const [rbDetail, setRbDetail] = useState<any>(null);
 
+  // 验证码提醒卡片：最新短信验证码 + 一键确认（记录确认人）
+  const [smsItems, setSmsItems] = useState<any[]>([]);
+  const loadSms = useCallback(async () => {
+    try {
+      const r: any = await oaApi.listSms({ only_unread: true });
+      setSmsItems((r?.data?.data?.items || r?.data?.items || []).slice(0, 5));
+    } catch {
+      setSmsItems([]);
+    }
+  }, []);
+  useEffect(() => { loadSms(); const t = setInterval(loadSms, 30000); return () => clearInterval(t); }, [loadSms]);
+  const confirmSmsItem = async (id: number) => {
+    await oaApi.confirmSms(id);
+    message.success("已确认");
+    loadSms();
+  };
+
   return (
     <Spin spinning={loading}>
       {showMod("todo") && todoItems.length > 0 && (
@@ -609,7 +1039,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           }
           extra={<Tag color={todoItems.some((it) => it.overdue) ? "red" : todoItems.every((it) => it.done) ? "green" : "orange"}>{todoItems.length} 项</Tag>}
         >
-          <div style={{ display: "grid", gap: 8 }}>
+          <div className="oa-dash-scroll" style={{ display: "grid", gap: 8 }}>
             {todoItems.map((it) => (
               <div
                 key={it.id}
@@ -707,7 +1137,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
             </Space>
           }
         >
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12 }}>
+          <div className="oa-dash-scroll" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12 }}>
             {([
               { key: "approve-leave" as const, kind: "leave" as const, title: "请假申请", list: pendingLeaves, nav: "sub:ap-leave" },
               { key: "approve-overtime" as const, kind: "ot" as const, title: "加班申请", list: otPending, nav: "sub:ap-overtime" },
@@ -943,7 +1373,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
         {showMod("holiday") && (
         <Card
           size="small"
-          title="休假通知（通知中心）"
+          title="通知中心"
         >
           {holidayPreview.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来休假安排" />}
           {holidayPreview.length > 0 && (() => {
@@ -962,6 +1392,39 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               </div>
             );
           })()}
+
+          {/* 验证码提醒：最新短信验证码 + 一键确认（记录确认人） */}
+          {showMod("sms-verify") && smsItems.length > 0 && (
+            <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid #f0f0f0" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <Space size={6}>
+                  <span style={{ fontWeight: 600 }}>验证码提醒</span>
+                  <Badge count={smsItems.length} color="#faad14" overflowCount={9} />
+                </Space>
+                <Button size="small" onClick={() => onNavigate("sub:notif-sms")}>查看全部</Button>
+              </div>
+              <div className="oa-dash-scroll" style={{ display: "grid", gap: 6 }}>
+                {smsItems.map((it) => (
+                  <div key={it.id} className="oa-sms-item">
+                    <Space wrap size={4}>
+                      <Text strong style={{ fontSize: 12 }}>{it.platform || "验证码"}</Text>
+                      <Text strong className="oa-sms-code">{it.code || "—"}</Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {it.phone || it.sender || ""} · {it.created_at ? dayjs(it.created_at).format("MM-DD HH:mm") : ""}
+                      </Text>
+                      {it.confirmed_by && <Tag color="green" style={{ fontSize: 11, lineHeight: "16px", padding: "0 6px" }}>已确认：{it.confirmed_by}</Tag>}
+                    </Space>
+                    <Space size={4}>
+                      <Button size="small" onClick={() => copyText(it.code || "")}>复制</Button>
+                      {!it.confirmed_by && (
+                        <Button size="small" type="primary" onClick={() => confirmSmsItem(it.id)}>确认</Button>
+                      )}
+                    </Space>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </Card>
         )}
 
@@ -971,6 +1434,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           extra={<a onClick={() => onNavigate("__announcement__")}>查看全部</a>}
         >
           {announcements.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无公告" />}
+          <div className="oa-dash-scroll">
           {announcements.slice(0, 5).map((it: any) => (
             <div key={it.id} style={{ padding: "8px 0", borderBottom: "1px solid #f0f0f0" }}>
               <Space wrap>
@@ -981,6 +1445,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               {it.content && <div style={{ fontSize: 13, color: "#595959", marginTop: 4, whiteSpace: "pre-wrap" }}>{it.content}</div>}
             </div>
           ))}
+          </div>
         </Card>
 
         {showMod("my-leaves") && (
@@ -990,6 +1455,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           extra={<a onClick={() => onNavigate("__leave__")}>去请假</a>}
         >
           {myLeaves.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无请假记录" />}
+          <div className="oa-dash-scroll">
           {myLeaves.slice(0, 5).map((it: any) => (
             <div key={it.id} style={{ padding: "8px 0", borderBottom: "1px solid #f0f0f0" }}>
               <Space wrap>
@@ -1000,6 +1466,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               {it.approve_note && <div style={{ fontSize: 12, color: "#8c8c8c" }}>审批备注：{it.approve_note}</div>}
             </div>
           ))}
+          </div>
         </Card>
         )}
       </div>
@@ -2370,21 +2837,29 @@ function SupplyModule() {
 // ==================== 验证码中心 ====================
 
 function SmsModule() {
+  const { isAdmin } = useAuth();
   const [items, setItems] = useState<any[]>([]);
-  const [bindings, setBindings] = useState<any[]>([]);
+  const [forwarders, setForwarders] = useState<any[]>([]);
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [keyword, setKeyword] = useState("");
-  const [bindOpen, setBindOpen] = useState(false);
-  const [bindForm] = Form.useForm();
+  const [platFilter, setPlatFilter] = useState("");
+  const [phoneFilter, setPhoneFilter] = useState("");
+  const [fwdOpen, setFwdOpen] = useState(false);
+  const [editingFwd, setEditingFwd] = useState<any>(null);
+  const [fwdForm] = Form.useForm();
+  const [lastCreatedToken, setLastCreatedToken] = useState("");
+  // 转发地址的站点部分可自定义（默认取当前浏览器地址；手机端应填局域网 IP 或域名）
+  const [siteBase, setSiteBase] = useState<string>(() => localStorage.getItem("oa_sms_site_base") || window.location.origin);
+  const [siteBaseDraft, setSiteBaseDraft] = useState<string>(siteBase.replace(/\/+$/, ""));
 
   const load = useCallback(async () => {
     try {
-      const [s, b] = await Promise.all([
-          oaApi.listSms({ keyword: keyword || undefined, only_unread: onlyUnread || undefined }),
-          oaApi.listSmsBindings().catch(() => null),
-        ]);
-        setItems(pickList(s));
-        setBindings(pickList(b));
+      const [s, f] = await Promise.all([
+        oaApi.listSms({ keyword: keyword || undefined, only_unread: onlyUnread || undefined }),
+        oaApi.listSmsForwarders().catch(() => null),
+      ]);
+      setItems(pickList(s));
+      setForwarders(pickList(f));
     } catch {
       /* 静默 */
     }
@@ -2396,26 +2871,130 @@ function SmsModule() {
     return () => clearInterval(timer);
   }, [load]);
 
+  const platforms = Array.from(new Set(items.map((i) => i.platform).filter(Boolean)));
+  const phones = Array.from(new Set(items.map((i) => i.phone).filter(Boolean)));
+  const filtered = items.filter(
+    (i) => (!platFilter || i.platform === platFilter) && (!phoneFilter || i.phone === phoneFilter)
+  );
+
+  const webhookUrl = (token: string) => `${siteBase.replace(/\/+$/, "")}/api/oa/sms/webhook/${token}`;
+
+  const openFwdModal = (row?: any) => {
+    setEditingFwd(row || null);
+    fwdForm.setFieldsValue(row ? { name: row.name, phone: row.phone, token: row.token, remark: row.remark } : { name: "", phone: "", token: "", remark: "" });
+    setFwdOpen(true);
+  };
+
+  const [savingFwd, setSavingFwd] = useState(false);
+  const saveFwd = async (v: any) => {
+    setSavingFwd(true);
+    try {
+      if (editingFwd) {
+        await oaApi.updateSmsForwarder(editingFwd.id, { ...v, enabled: editingFwd.enabled });
+        message.success("配置已保存");
+        setLastCreatedToken("");
+      } else {
+        const r: any = await oaApi.createSmsForwarder({ ...v, enabled: true });
+        const newToken = r?.data?.data?.token || "";
+        setLastCreatedToken(newToken);
+        message.success("转发器已添加，转发地址已生成");
+        fwdForm.resetFields();
+      }
+      load();
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail;
+      message.error(detail === "Not authenticated" ? "请先登录管理员账号" : detail || "保存失败，请重试");
+    } finally {
+      setSavingFwd(false);
+    }
+  };
+
   return (
     <div>
       <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <Space wrap>
           <Input.Search
-            placeholder="搜索平台 / 内容"
+            placeholder="搜索平台 / 内容 / 号码"
             allowClear
             style={{ width: 220 }}
             onSearch={(v) => setKeyword(v)}
           />
+          <Select
+            allowClear
+            placeholder="按平台分类"
+            style={{ width: 150 }}
+            value={platFilter || undefined}
+            onChange={(v) => setPlatFilter(v || "")}
+            options={platforms.map((p) => ({ label: p, value: p }))}
+          />
+          <Select
+            allowClear
+            placeholder="按转发号码分类"
+            style={{ width: 170 }}
+            value={phoneFilter || undefined}
+            onChange={(v) => setPhoneFilter(v || "")}
+            options={phones.map((p) => ({ label: p, value: p }))}
+          />
           <Checkbox checked={onlyUnread} onChange={(e) => setOnlyUnread(e.target.checked)}>仅看未读</Checkbox>
           <Button onClick={() => oaApi.markAllSmsRead().then(() => { message.success("已全部标记已读"); load(); })}>全部已读</Button>
         </Space>
-        <Button onClick={() => setBindOpen(true)}>手机号绑定管理</Button>
+        {isAdmin && <Button type="primary" onClick={() => openFwdModal()}>转发器配置</Button>}
       </div>
 
+      {/* 开放获取接口说明 */}
+      <Collapse
+        size="small"
+        style={{ marginBottom: 12 }}
+        items={[{
+          key: "openapi",
+          label: <span style={{ fontWeight: 600 }}>开放取码接口说明（RPA / 自动化脚本用）</span>,
+          children: (
+            <div style={{ fontSize: 12 }}>
+              <div style={{ marginBottom: 8 }}>
+                <Text type="secondary">
+                  无需登录系统，凭转发器 token（与转发地址同一令牌）即可拉取本租户最新验证码。每个转发器对应一个独立接口地址：
+                </Text>
+              </div>
+              {forwarders.length === 0 ? (
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无转发器，先在「转发器配置」中添加" />
+              ) : (
+                <div style={{ display: "grid", gap: 6, marginBottom: 8 }}>
+                  {forwarders.map((f) => (
+                    <Space key={f.id} size={6} wrap>
+                      <Tag color="blue">{f.name}</Tag>
+                      <Text code style={{ fontSize: 12 }}>
+                        {siteBase.replace(/\/+$/, "")}/api/oa/sms/open/latest?token={f.token}&platform=&limit=1
+                      </Text>
+                      <Button
+                        size="small"
+                        onClick={() => copyText(`${siteBase.replace(/\/+$/, "")}/api/oa/sms/open/latest?token=${f.token}&platform=&limit=1`)}
+                      >复制</Button>
+                    </Space>
+                  ))}
+                </div>
+              )}
+              <div><Text strong>参数：</Text><Text code>token</Text>（转发器令牌，必填）、<Text code>platform</Text>（平台名模糊过滤，如 amazon）、<Text code>limit</Text>（条数 1~20，默认 1）</div>
+              <div style={{ marginTop: 4 }}><Text strong>示例返回：</Text></div>
+              <pre style={{ margin: "4px 0 0", padding: 8, background: "rgba(0,0,0,0.04)", borderRadius: 6, fontSize: 12 }}>{`{
+  "success": true,
+  "data": [
+    { "id": 12, "platform": "亚马逊", "code": "864210",
+      "phone": "191****5155", "content": "【亚马逊】验证码864210...",
+      "confirmed_by": null, "received_at": "2026-12-14 16:30:02", "expired": false }
+  ]
+}`}</pre>
+              <div style={{ marginTop: 6 }}>
+                <Text type="secondary">注意：token 即访问凭证，请勿外传；转发器停用或删除后接口立即失效；跨公网使用请走 HTTPS（cpolar/域名）。</Text>
+              </div>
+            </div>
+          ),
+        }]}
+      />
+
       <div>
-        {items.length === 0 && <Empty description="暂无短信记录（安卓机 SmsForwarder 转发后自动入库）" />}
+        {filtered.length === 0 && <Empty description="暂无短信记录（在 SmsForwarder 中配置转发后自动入库）" />}
         <div style={{ display: "grid", gap: 8 }}>
-          {items.map((it) => {
+          {filtered.map((it) => {
             const isUnread = !it.is_read && !it.read_at;
             const expired = it.created_at ? dayjs(it.created_at).isBefore(dayjs().startOf("day")) : false;
             const phone = String(it.phone || it.sender || "");
@@ -2430,11 +3009,17 @@ function SmsModule() {
                 <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                   <Space wrap>
                     {isUnread && <Badge status="warning" />}
-                    <Text strong>{it.platform || it.sms_platform || "验证码"}</Text>
+                    <Text strong>{it.platform || "验证码"}</Text>
                     <Text type="secondary">{expired ? maskedPhone : phone || maskedPhone}</Text>
                     <Text type="secondary" style={{ fontSize: 12 }}>{it.created_at ? dayjs(it.created_at).format("MM-DD HH:mm:ss") : ""}</Text>
+                    {it.confirmed_by && (
+                      <Tag color="green">已确认：{it.confirmed_by}{it.confirmed_at ? ` · ${dayjs(it.confirmed_at).format("MM-DD HH:mm")}` : ""}</Tag>
+                    )}
                   </Space>
                   <Space>
+                    {isUnread && !it.confirmed_by && (
+                      <Button size="small" type="primary" onClick={async () => { await oaApi.confirmSms(it.id); message.success("已确认"); load(); }}>确认</Button>
+                    )}
                     {isUnread && (
                       <Button size="small" onClick={async () => { await oaApi.markSmsRead(it.id); load(); }}>标为已读</Button>
                     )}
@@ -2456,51 +3041,138 @@ function SmsModule() {
         </div>
       </div>
 
-      <Modal title="手机号绑定管理" open={bindOpen} onCancel={() => setBindOpen(false)} footer={null} width={640}>
-        <Form
-          form={bindForm}
-          layout="inline"
+      <Modal
+        title="短信转发器配置（多手机号）"
+        open={fwdOpen}
+        onCancel={() => { setFwdOpen(false); setLastCreatedToken(""); }}
+        footer={null}
+        width={760}
+      >
+        <Alert
+          type="info"
+          showIcon
           style={{ marginBottom: 12 }}
-          onFinish={async (v) => {
-            await oaApi.bindPhone(v);
-            message.success("绑定成功");
-            bindForm.resetFields();
-            load();
-          }}
-        >
-          <Form.Item name="phone" rules={[{ required: true, message: "请输入手机号" }, { pattern: /^\d{11}$/, message: "请输入11位手机号" }]}>
-            <Input placeholder="手机号" style={{ width: 160 }} />
+          message="每条配置生成一个独立转发地址，SmsForwarder 中分别配置即可接入多个手机号/多台设备"
+        />
+        <div style={{ marginBottom: 12, padding: 10, background: "rgba(22,119,255,0.06)", borderRadius: 8, fontSize: 12 }}>
+          <Text strong>URL 编写规则：</Text>
+          <div style={{ marginTop: 4 }}><Text code>{webhookUrl("<标识>")}</Text>（站点地址 + /api/oa/sms/webhook/ + 标识）</div>
+          <div style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span>站点地址：</span>
+            <Input
+              size="small"
+              value={siteBaseDraft}
+              onChange={(e) => setSiteBaseDraft(e.target.value)}
+              placeholder="如 http://192.168.4.242:8002 或 https://oa.xxx.com"
+              style={{ width: 300 }}
+            />
+            <Button
+              size="small"
+              type="primary"
+              onClick={() => {
+                const base = siteBaseDraft.trim().replace(/\/+$/, "") || window.location.origin;
+                setSiteBase(base);
+                setSiteBaseDraft(base);
+                localStorage.setItem("oa_sms_site_base", base);
+                message.success("站点地址已保存，转发地址已更新");
+              }}
+            >保存地址</Button>
+            <Button size="small" onClick={() => { const base = window.location.origin; setSiteBase(base); setSiteBaseDraft(base); localStorage.removeItem("oa_sms_site_base"); }}>恢复默认</Button>
+          </div>
+          <div style={{ marginTop: 4 }}>
+            · 手机端请填<b>电脑局域网 IP</b>（如 http://192.168.4.242:8002）或线上域名，<b>不要用 localhost</b>（localhost 只代表手机自己）
+          </div>
+          <div>· 标识仅限<b>字母、数字、连字符（-）</b>，建议 3~64 位，如 <Text code>fwd-front-desk-01</Text>；留空自动生成 32 位随机标识</div>
+          <div>· 同一标识不可重复，修改标识后旧地址立即失效</div>
+        </div>
+        <Form form={fwdForm} layout="inline" style={{ marginBottom: 12 }} onFinish={saveFwd}>
+          <Form.Item name="name" label="名称" rules={[{ required: true, message: "请输入名称" }]}>
+            <Input placeholder="如 前台手机" style={{ width: 140 }} />
           </Form.Item>
-          <Form.Item name="username">
-            <Input placeholder="绑定人账号（可选，默认自己）" style={{ width: 200 }} />
+          <Form.Item name="phone" label="手机号">
+            <Input placeholder="转发手机号（可空）" style={{ width: 140 }} />
+          </Form.Item>
+          <Form.Item name="token" label="URL 标识" rules={[{ pattern: /^[A-Za-z0-9-]{3,64}$/, message: "仅限字母/数字/连字符，3~64 位" }]}>
+            <Input placeholder="留空自动生成" style={{ width: 160 }} />
+          </Form.Item>
+          <Form.Item name="remark" label="备注">
+            <Input placeholder="备注" style={{ width: 110 }} />
           </Form.Item>
           <Form.Item>
-            <Button type="primary" htmlType="submit">绑定</Button>
+            <Button type="primary" htmlType="submit" loading={savingFwd}>{editingFwd ? "保存配置" : "保存"}</Button>
+            {editingFwd && <Button style={{ marginLeft: 8 }} onClick={() => { setEditingFwd(null); fwdForm.resetFields(); }}>取消编辑</Button>}
           </Form.Item>
         </Form>
-        {bindings.length === 0 ? (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无绑定" />
+        {lastCreatedToken && (
+          <Alert
+            type="success"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={
+              <Space size={6} wrap>
+                <span>已生成的转发地址：</span>
+                <Text code style={{ fontSize: 12 }}>{webhookUrl(lastCreatedToken)}</Text>
+                <Button size="small" onClick={() => copyText(webhookUrl(lastCreatedToken))}>复制地址</Button>
+              </Space>
+            }
+          />
+        )}
+        {forwarders.length === 0 ? (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无转发器，添加后在 SmsForwarder 中配置对应地址" />
         ) : (
           <Table
             rowKey="id"
             size="small"
-            dataSource={bindings}
+            dataSource={forwarders}
             pagination={false}
             columns={[
-              { title: "手机号", dataIndex: "phone" },
-              { title: "绑定人", dataIndex: "username", render: (v) => v || "—" },
+              { title: "名称", dataIndex: "name", width: 120 },
+              { title: "手机号", dataIndex: "phone", width: 120, render: (v) => v || "—" },
+              {
+                title: "转发地址",
+                dataIndex: "token",
+                render: (token: string) => (
+                  <Space size={4}>
+                    <Text code style={{ fontSize: 12 }}>{webhookUrl(token)}</Text>
+                    <Button size="small" onClick={() => copyText(webhookUrl(token))}>复制</Button>
+                  </Space>
+                ),
+              },
+              {
+                title: "启用",
+                dataIndex: "enabled",
+                width: 70,
+                render: (v: boolean, record) => (
+                  <Switch
+                    checked={v}
+                    onChange={async (c) => {
+                      await oaApi.updateSmsForwarder(record.id, { name: record.name, phone: record.phone, token: record.token, remark: record.remark, enabled: c });
+                      load();
+                    }}
+                  />
+                ),
+              },
               {
                 title: "操作",
-                width: 80,
+                width: 110,
                 render: (_, record) => (
-                  <Popconfirm title="确认解绑？" onConfirm={async () => { await oaApi.unbindPhone(record.id); message.success("已解绑"); load(); }}>
-                    <Button size="small" danger>解绑</Button>
-                  </Popconfirm>
+                  <Space>
+                    <Button size="small" onClick={() => openFwdModal(record)}>编辑</Button>
+                    <Popconfirm title="删除后该地址立即失效，确认？" onConfirm={async () => { await oaApi.deleteSmsForwarder(record.id); message.success("已删除"); load(); }}>
+                      <Button size="small" danger>删除</Button>
+                    </Popconfirm>
+                  </Space>
                 ),
               },
             ]}
           />
         )}
+        <div style={{ marginTop: 12, padding: 10, background: "rgba(0,0,0,0.03)", borderRadius: 8, fontSize: 12 }}>
+          <Text strong>SmsForwarder 配置方法：</Text>
+          <div>1. 转发方式选择「Webhook」，地址填上方复制的转发地址</div>
+          <div>2. 请求体模板：{'{"phone":"[from]","content":"[msg]","timestamp":[ts]"}'}</div>
+          <div>3. 建议开启过滤：只转发含「验证码」的短信</div>
+        </div>
       </Modal>
     </div>
   );
@@ -3099,10 +3771,12 @@ function StaffModule() {
     if (!offTarget) return;
     setOffConfirming(true);
     try {
-      await oaApi.offboardConfirm(offTarget.username);
+      await oaApi.offboardConfirm({ username: offTarget.username });
       message.success(`已确认 ${offTarget.nickname || offTarget.username} 离职，已通知财务部与人事部`);
       setOffTarget(null);
       load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "离职确认失败");
     } finally {
       setOffConfirming(false);
     }
@@ -8073,6 +8747,7 @@ function OASystemInner() {
       if (kind === "sms") return <SmsModule />;
       if (kind === "leave") return <LeaveModule />;
       if (category === "下午茶") return <TeaModule />;
+      if (category === "外出团建") return <TeamBuildingModule />;
       return <GenericChecklistModule category={category} />;
     }
     return <Empty description="请选择左侧板块" />;
