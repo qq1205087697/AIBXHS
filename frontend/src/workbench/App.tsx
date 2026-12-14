@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { initStoreBackground, initStoreCritical } from './store'
+import { ensureIdentityMatchesStore, initStoreBackground, initStoreCritical } from './store'
 import { useStore } from './store'
 import { mark } from './lib/perf'
 import { isStudioAdmin, loadStudioUser, useStudioAdmin } from './lib/studioUser'
@@ -28,7 +28,7 @@ import Toast from './components/Toast'
 import MaskEditorModal from './components/MaskEditorModal'
 import ImageContextMenu from './components/ImageContextMenu'
 import { useGlobalClickSuppression } from './lib/clickSuppression'
-import { initToken } from './lib/aiStudioAuth'
+import { initToken, onAccountChange, startAccountWatcher } from './lib/aiStudioAuth'
 import { maybeImportLegacyData } from './lib/legacyImport'
 import { SettingsIcon } from './components/icons'
 import { Button } from './components/Button'
@@ -42,6 +42,22 @@ export type AppView = 'home' | 'editor' | 'tagger'
 const isEmbedMode =
   new URLSearchParams(window.location.search).get('embed') === '1' ||
   Boolean((window as unknown as { __WB_EMBED__?: boolean }).__WB_EMBED__)
+
+// ERP 媒体任务中心图片业务线（V1.1 P2）：媒体任务中心「生成」按钮跳转过来时携带
+// ?media_request_id=..，先捕获到 sessionStorage；策划组件（AmazonPlanner）后续用它
+// 拉取单据上下文（文案/站点/张数/分辨率/风格）并自动策划——关联落库由后端
+// upsert_tasks 从 TaskRecord.category.mediaRequestId 读取核验。独立使用工作台时
+// 无该参数，行为不变。
+try {
+  const mreqParam = new URLSearchParams(window.location.search).get('media_request_id')
+  if (mreqParam && /^\d+$/.test(mreqParam)) {
+    window.sessionStorage.setItem('wb_media_request_id', mreqParam)
+  } else if (!mreqParam) {
+    window.sessionStorage.removeItem('wb_media_request_id')
+  }
+} catch {
+  /* sessionStorage 不可用（隐私模式等）时忽略 */
+}
 
 /** 首屏骨架最短停留时间：太短会「闪一下」，太长会拖慢感知 */
 const MIN_BOOT_MS = 320
@@ -64,6 +80,9 @@ export default function App() {
   // 首屏：initToken/initStore 期间用骨架占住版式，避免「空白 → 内容突然铺满」
   const [booting, setBooting] = useState(true)
   const [bootLeaving, setBootLeaving] = useState(false)
+  // 换账号后 +1：让内容区整棵子树重挂（策划分页、编辑器草稿等组件级状态随之清空），
+  // 同时触发下面的初始化 effect 用新身份重新取数。
+  const [bootKey, setBootKey] = useState(0)
   const bootTimersRef = useRef<number[]>([])
   const bootStartRef = useRef(Date.now())
   const bootFinishedRef = useRef(false)
@@ -78,6 +97,20 @@ export default function App() {
     splash.classList.add('boot-splash-out')
     const timer = window.setTimeout(() => splash.remove(), 260)
     return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    // 账号/租户切换：就地清空上一个账号的缓存与 store，再换 key 重挂内容并重新取数。
+    // 不再整页重载 —— 重载会把整个 ERP 文档打回白屏重新下载 chunk，用户看到的就是
+    // 「点一下菜单整页刷」。就地切换的覆盖范围见 store.ts 的 applyIdentitySwitch。
+    const stopWatch = startAccountWatcher()
+    const offAccountChange = onAccountChange(() => {
+      if (ensureIdentityMatchesStore()) setBootKey((key) => key + 1)
+    })
+    return () => {
+      stopWatch()
+      offAccountChange()
+    }
   }, [])
 
   useEffect(() => {
@@ -126,6 +159,10 @@ export default function App() {
     const runBoot = async () => {
       try {
         await initToken()
+        // 拿到登录态后立刻校验：内存里这份 store（模块单例，ERP 路由切换不会重建）
+        // 和本地缓存是否属于当前账号。换了账号就地切换（清缓存 + 重置 store），
+        // 不整页重载，随后照常按新身份初始化。
+        ensureIdentityMatchesStore()
         // 阶段 A：只等 tasks。返回即渲染卡片，骨架可以撤。
         // 以前这里等的是 initStore()（含 assets/ids、孤儿清理、草稿整图恢复），
         // 那些都不是首屏必需 —— 实测把骨架拖到 3.9s。
@@ -192,7 +229,7 @@ export default function App() {
       cancelled = true
       if (retryTimer) window.clearTimeout(retryTimer)
     }
-  }, [setSettings])
+  }, [setSettings, bootKey])
 
   useEffect(() => () => {
     bootTimersRef.current.forEach((timer) => window.clearTimeout(timer))
@@ -350,7 +387,7 @@ export default function App() {
         data-drag-select-surface
         className={view === 'home' ? 'home-main-with-dock pb-48 lg:pb-10' : 'pb-10'}
       >
-        <div className={`safe-area-x mx-auto lg:!px-6 ${view === 'editor' ? 'max-w-[96rem]' : 'max-w-7xl'}`}>
+        <div key={bootKey} className={`safe-area-x mx-auto lg:!px-6 ${view === 'editor' ? 'max-w-[96rem]' : 'max-w-7xl'}`}>
           {view === 'editor' ? (
             <ImageEditorPage />
           ) : view === 'tagger' ? (

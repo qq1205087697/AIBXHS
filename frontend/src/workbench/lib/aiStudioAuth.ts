@@ -15,12 +15,91 @@ let token: string | null = null
 let pending: Promise<string> | null = null
 let notifyMissingAuth: (() => void) | null = null
 
+/** 当前 token 归属：`tenant:user`。账号切换检测的唯一依据。 */
+let tokenOwner = 'anon'
+
+/** 账号变化回调（换账号 / 换租户登录时触发，用于清空上一个账号的本地状态） */
+type AccountChangeHandler = (from: string, to: string) => void
+const accountChangeHandlers = new Set<AccountChangeHandler>()
+
+/** 从 JWT payload 解出 `tenant:user`。只做正则取两个数字，避免 payload 里的中文破坏 JSON.parse。 */
+export function decodeTokenOwner(jwt: string | null | undefined): string {
+  if (!jwt) return 'anon'
+  try {
+    const seg = jwt.split('.')[1]
+    if (!seg) return 'anon'
+    const text = atob(seg.replace(/-/g, '+').replace(/_/g, '/'))
+    const tid = /"tid"\s*:\s*(-?\d+)/.exec(text)?.[1] ?? '0'
+    const uid = /"uid"\s*:\s*(-?\d+)/.exec(text)?.[1] ?? '0'
+    return `${tid}:${uid}`
+  } catch {
+    return 'anon'
+  }
+}
+
+/** 当前会话的身份键（供本地缓存分桶使用） */
+export function currentAccountKey(): string {
+  return tokenOwner
+}
+
+export function onAccountChange(handler: AccountChangeHandler): () => void {
+  accountChangeHandlers.add(handler)
+  return () => {
+    accountChangeHandlers.delete(handler)
+  }
+}
+
+function publishAccountChange(from: string, to: string) {
+  if (!from || from === 'anon' || from === to) return
+  accountChangeHandlers.forEach((handler) => {
+    try {
+      handler(from, to)
+    } catch {
+      /* 单个回调异常不影响其它订阅者 */
+    }
+  })
+}
+
 function applyToken(next: string) {
+  const prevOwner = tokenOwner
   token = next
   pending = null
+  tokenOwner = decodeTokenOwner(next)
+  publishAccountChange(prevOwner, tokenOwner)
+}
+
+/**
+ * 把内存 token 与本机 ERP 登录态对齐。
+ *
+ * 必须做这件事的原因：同一浏览器换账号（或另一个标签页重新登录）时，
+ * ERP 只改写 localStorage.token，工作台模块级缓存的 token 不会自动失效，
+ * 于是新账号的页面会继续用旧账号 token 请求，看到上一个账号的数据。
+ */
+function syncTokenWithStorage(): boolean {
+  const erp = readErpToken()
+  if (!erp || erp === token) return false
+  applyToken(erp)
+  return true
+}
+
+/** 轮询检测账号变化（同文档内 storage 事件不会触发，只能主动比对） */
+export function startAccountWatcher(intervalMs = 3000): () => void {
+  if (typeof window === 'undefined' || intervalMs <= 0) return () => {}
+  const timer = window.setInterval(() => {
+    syncTokenWithStorage()
+  }, intervalMs)
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === 'token') syncTokenWithStorage()
+  }
+  window.addEventListener('storage', onStorage)
+  return () => {
+    window.clearInterval(timer)
+    window.removeEventListener('storage', onStorage)
+  }
 }
 
 export function getToken(): string | null {
+  syncTokenWithStorage()
   return token
 }
 
@@ -55,6 +134,8 @@ function readErpToken(): string | null {
 
 /** 取 token：优先内存 → ERP localStorage → 地址栏 → 向父页面索要（10s 超时） */
 export function initToken(timeoutMs = 10000): Promise<string> {
+  // 每次取 token 都先与本机登录态比对，避免持有上一个账号的旧 token
+  syncTokenWithStorage()
   if (token) return Promise.resolve(token)
   if (pending) return pending
 
@@ -110,6 +191,8 @@ export function initToken(timeoutMs = 10000): Promise<string> {
 
 /** 带鉴权的 fetch；401 时清空 token 并让上层决定是否重新索要 */
 export async function authorizedFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  // 请求发出前再对齐一次：长驻页面里换账号后，第一笔请求就必须用新身份
+  syncTokenWithStorage()
   const t = await initToken()
   const headers = new Headers(init.headers || {})
   headers.set('Authorization', `Bearer ${t}`)

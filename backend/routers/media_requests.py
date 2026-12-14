@@ -22,7 +22,7 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
 from database.database import get_db, SessionLocal
-from dependencies import PermissionChecker
+from dependencies import PermissionChecker, get_current_user
 from models.user import User
 from routers.products import _parse_json_images
 from routers.video_bindings import (
@@ -38,11 +38,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/media-requests", tags=["media_requests"])
 
 STAGES = ["待提交", "待生成", "已生成", "待确认", "待高清", "待上传", "已上传"]
-# 图片类需求类型：与 AI 生图模块（ai_image_service.GEN_TYPES / APLUS_SPECS）对齐
+# 旧 AI 生图链路的需求类型（ai_image_tasks / generate-image）：仅作存量单据的兼容判断，
+# 新提报不再提供这些选项（V1.1：需求类型只保留视频两类 + 新版图片业务线两类）
 IMAGE_TYPES = ["白底图", "场景图（不带人物）", "场景图（带人物）", "特写图", "特写白底图", "卖点图", "高级A+图", "普通A+图", "手机A+图"]
-DEMAND_TYPES = ["口播带货视频", "产品展示视频"] + IMAGE_TYPES
+# 新版图片业务线对应的需求类型选项（待提交行内下拉选择，提交拆单时映射到 image_business_type）
+IMAGE_BIZ_DEMANDS = ["Listing 图片", "普通 A+ 图片"]
+DEMAND_TO_IBT = {"Listing 图片": "listing", "普通 A+ 图片": "aplus_standard"}
+DEMAND_TYPES = ["口播带货视频", "产品展示视频"] + IMAGE_BIZ_DEMANDS
 # 已有素材图片提报的用途类型（写图片上传多维表「类型」字段）
 IMAGE_STYLES = ["主图", "附图", "A+"]
+# 新版图片业务线（V1.1 P1）：走 Image Studio 新链路的整条业务线，与 demand_type（单张图需求类型）不同义。
+# image_business_type 非空的单据：不写视频参数、不走需求类型拆单，提交时直接进入「待生成」由工作台生产。
+IMAGE_BUSINESS_TYPES = ["listing", "aplus_standard"]
+IMAGE_BUSINESS_LABEL = {"listing": "Listing 图片", "aplus_standard": "普通A+图片"}
 VIDEO_TYPES = ["口播带货视频", "产品展示视频"]
 VIDEO_TYPE_MAP = {"口播带货视频": "口播带货", "产品展示视频": "产品展示"}
 RATIOS = ["9:16", "16:9", "1:1", "3:4"]
@@ -129,7 +137,11 @@ def _serialize(row) -> Dict[str, Any]:
 
 
 def _defaults_for(demand_type: str) -> Dict[str, Any]:
-    # 图片类需求不走视频生成管线，video_type 留空；生成方式为美工在待生成页直接上传成片
+    # 新版图片业务线（Listing/普通A+）与旧图片类需求不走视频生成管线，video_type 留空；
+    # 图片业务线连视频参数一起留空（生成配置由 Image Studio 工作台决定）
+    if demand_type in IMAGE_BIZ_DEMANDS:
+        return {"ratio": None, "resolution": None, "duration": None, "video_type": ""}
+    # 旧图片类需求（存量兼容）：美工在待生成页直接上传成片
     return {
         "ratio": "9:16",
         "resolution": "0.5",
@@ -508,6 +520,9 @@ class MediaRequestCreate(BaseModel):
     media_url: Optional[str] = None
     media_kind: Optional[str] = None  # video / image
     media_style: Optional[str] = None  # 图片用途：主图 / 附图 / A+（写图片表「类型」字段）
+    # 新版图片业务线（V1.1 P1）：listing / aplus_standard；非空走 Image Studio 新链路，
+    # 创建时按站点分组拆单，demand_types 留空、不写视频参数，仅支持 Amazon 平台 SKU
+    image_business_type: Optional[str] = None
 
 
 class MediaRequestUpdate(BaseModel):
@@ -758,6 +773,11 @@ async def create_media_request(
     """运营提报：选产品 + 目标平台 SKU；需求类型/描述可在添加后逐条填写（提交前必填）。"""
     demand_types = [t for t in dict.fromkeys(body.demand_types or []) if t in DEMAND_TYPES]
 
+    # 新版图片业务线（V1.1 P1）：listing / aplus_standard，仅 Amazon 平台，与外部素材提报互斥
+    ibt = (body.image_business_type or "").strip().lower() or None
+    if ibt and ibt not in IMAGE_BUSINESS_TYPES:
+        raise HTTPException(status_code=400, detail="图片业务类型只支持 listing / aplus_standard")
+
     ref_images = [u.strip() for u in (body.ref_images or []) if u and u.strip()]
     if len(ref_images) > 9:
         raise HTTPException(status_code=400, detail="参考图最多 9 张")
@@ -771,6 +791,10 @@ async def create_media_request(
     )
     if not entries:
         raise HTTPException(status_code=400, detail="所选平台 SKU 不存在或已删除")
+    if ibt:
+        non_amazon = [e for e in entries if (e.get("platform") or "").lower() != "amazon"]
+        if non_amazon:
+            raise HTTPException(status_code=400, detail="Listing / 普通 A+ 图片业务仅支持 Amazon 平台 SKU")
 
     product_row = db.execute(text("""
         SELECT main_image, images FROM products
@@ -808,65 +832,101 @@ async def create_media_request(
             media_style_val = (body.media_style or "附图").strip()
             if media_style_val not in IMAGE_STYLES:
                 raise HTTPException(status_code=400, detail="图片类型只支持：主图 / 附图 / A+")
+    if ibt and external:
+        raise HTTPException(status_code=400, detail="新版图片业务线暂不支持已有素材提报")
 
-    result = db.execute(text("""
-        INSERT INTO media_requests
-            (tenant_id, no, seq, product_id, product_code, product_name, product_image,
-             platform, platform_items, demand_types, description, prompt, ref_images,
-             ratio, resolution, duration, video_type, stage,
-             media_url, media_type, media_style, hd_url,
-             submitter_id, submitter_name, created_at, updated_at)
-        VALUES
-            (:tid, :no, :seq, :pid, :pcode, :pname, :pimg,
-             :platform, :items, :types, :desc, :prompt, :refs,
-             :ratio, :resolution, :duration, :vtype, :stage,
-             :media_url, :media_type, :media_style, :hd_url,
-             :uid, :uname, NOW(), NOW())
-    """), {
-        "tid": current_user.tenant_id,
-        "no": int(next_no),
-        "seq": str(next_no),
-        "pid": body.product_id,
-        "pcode": product[1] or "",
-        "pname": product[2] or "",
-        "pimg": product_image,
-        "platform": (safe_items[0]["platform"] or "").lower(),
-        "items": _dumps(safe_items),
-        "types": _dumps(demand_types),
-        "desc": (body.description or "").strip(),
-        "prompt": (body.prompt or "").strip(),
-        "refs": _dumps(ref_images),
-        # 已有素材不写视频参数（那是 AI 生成链的参数，对现成素材无意义）
-        "ratio": None if external else "9:16",
-        "resolution": None if external else "0.5",
-        "duration": None if external else 15,
-        "vtype": VIDEO_TYPE_MAP.get(demand_types[0], "") if demand_types else "",
-        "stage": "待提交",
-        "media_url": media_url_val,
-        "media_type": media_kind if external else None,
-        "media_style": media_style_val,
-        "hd_url": media_url_val if (external and media_kind == "video") else None,
-        "uid": current_user.id,
-        "uname": current_user.nickname or current_user.username,
-    })
-    request_id = result.lastrowid
-    if external:
-        kind_label = "图片" if media_kind == "image" else "视频"
-        style_label = f"（{media_style_val}）" if media_style_val else ""
-        _add_log(db, current_user.tenant_id, request_id, current_user, "创建提报（已有素材）",
-                 f"运营上传已有{kind_label}{style_label}，跳过生成/审核/高清；目标 SKU {len(safe_items)} 个")
-        _auto_bind_and_advance(db, current_user.tenant_id, request_id,
-                               is_image=(media_kind == "image"),
-                               note=f"已有素材提报，{kind_label}自动写入产品并进入「待上传」")
-        message = "素材提报已创建，已自动绑定产品并进入「待上传」"
+    # 站点分组拆单（V1.1 P1）：新版图片业务线按 stores.site 分组，一个站点一张单；
+    # 首张 seq=no，其余 seq=no-i 并以首张为父单；旧流程（ibt 为空）保持单张单不变。
+    site_groups: Dict[str, List[dict]] = {}
+    if ibt:
+        for it in safe_items:
+            site_groups.setdefault((it.get("site") or "").strip() or "未指定站点", []).append(it)
     else:
-        _add_log(db, current_user.tenant_id, request_id, current_user, "创建提报",
-                 f"需求类型：{'、'.join(demand_types)}；目标 SKU {len(safe_items)} 个")
-        message = "提报已创建"
+        site_groups[""] = safe_items
+
+    ibt_label = IMAGE_BUSINESS_LABEL.get(ibt) if ibt else None
+    created_ids: List[int] = []
+    first_id: Optional[int] = None
+    for gi, (site, group_items) in enumerate(site_groups.items()):
+        result = db.execute(text("""
+            INSERT INTO media_requests
+                (tenant_id, no, seq, parent_id, product_id, product_code, product_name, product_image,
+                 platform, platform_items, demand_types, description, prompt, ref_images,
+                 ratio, resolution, duration, video_type, stage,
+                 image_business_type, image_workflow_version,
+                 media_url, media_type, media_style, hd_url,
+                 submitter_id, submitter_name, created_at, updated_at)
+            VALUES
+                (:tid, :no, :seq, :parent_id, :pid, :pcode, :pname, :pimg,
+                 :platform, :items, :types, :desc, :prompt, :refs,
+                 :ratio, :resolution, :duration, :vtype, :stage,
+                 :ibt, :wfver,
+                 :media_url, :media_type, :media_style, :hd_url,
+                 :uid, :uname, NOW(), NOW())
+        """), {
+            "tid": current_user.tenant_id,
+            "no": int(next_no),
+            "seq": str(next_no) if gi == 0 else f"{next_no}-{gi + 1}",
+            "parent_id": None if gi == 0 else first_id,
+            "pid": body.product_id,
+            "pcode": product[1] or "",
+            "pname": product[2] or "",
+            "pimg": product_image,
+            "platform": (group_items[0]["platform"] or "").lower(),
+            "items": _dumps(group_items),
+            "types": _dumps(demand_types),
+            "desc": (body.description or "").strip(),
+            "prompt": (body.prompt or "").strip(),
+            "refs": _dumps(ref_images),
+            # 已有素材 / 新版图片业务线不写视频参数（那是 AI 视频生成链的参数）
+            "ratio": None if (external or ibt) else "9:16",
+            "resolution": None if (external or ibt) else "0.5",
+            "duration": None if (external or ibt) else 15,
+            "vtype": VIDEO_TYPE_MAP.get(demand_types[0], "") if demand_types else "",
+            "stage": "待提交",
+            "ibt": ibt,
+            "wfver": "v1" if ibt else None,
+            "media_url": media_url_val,
+            "media_type": media_kind if external else None,
+            "media_style": media_style_val,
+            "hd_url": media_url_val if (external and media_kind == "video") else None,
+            "uid": current_user.id,
+            "uname": current_user.nickname or current_user.username,
+        })
+        rid = result.lastrowid
+        created_ids.append(rid)
+        if gi == 0:
+            first_id = rid
+            if external:
+                kind_label = "图片" if media_kind == "image" else "视频"
+                style_label = f"（{media_style_val}）" if media_style_val else ""
+                _add_log(db, current_user.tenant_id, rid, current_user, "创建提报（已有素材）",
+                         f"运营上传已有{kind_label}{style_label}，跳过生成/审核/高清；目标 SKU {len(group_items)} 个")
+                _auto_bind_and_advance(db, current_user.tenant_id, rid,
+                                       is_image=(media_kind == "image"),
+                                       note=f"已有素材提报，{kind_label}自动写入产品并进入「待上传」")
+                message = "素材提报已创建，已自动绑定产品并进入「待上传」"
+            elif ibt:
+                _add_log(db, current_user.tenant_id, rid, current_user, "创建提报（图片业务线）",
+                         f"业务线：{ibt_label}；目标 SKU {len(group_items)} 个")
+            else:
+                _add_log(db, current_user.tenant_id, rid, current_user, "创建提报",
+                         f"需求类型：{'、'.join(demand_types)}；目标 SKU {len(group_items)} 个")
+                message = "提报已创建"
+        elif ibt:
+            _add_log(db, current_user.tenant_id, rid, current_user, "站点拆单",
+                     f"按站点拆为第 {gi + 1} 张单（站点：{site}）；目标 SKU {len(group_items)} 个")
     db.commit()
 
-    row = _load_row(db, current_user.tenant_id, request_id)
-    return {"success": True, "message": message, "data": _serialize(row)}
+    if ibt and len(site_groups) > 1:
+        sites_label = "、".join(site_groups.keys())
+        message = f"{ibt_label}提报已按站点拆为 {len(site_groups)} 张单（{sites_label}），请逐张填写需求后提交"
+    elif ibt:
+        message = f"{ibt_label}提报已创建，请填写需求后提交"
+
+    row = _load_row(db, current_user.tenant_id, created_ids[0])
+    return {"success": True, "message": message, "data": _serialize(row),
+            "created_ids": created_ids}
 
 
 @router.patch("/{request_id}")
@@ -910,28 +970,55 @@ async def update_media_request(
                 raise HTTPException(status_code=400, detail="视频时长仅支持 5 / 10 / 15 秒")
             fields["duration"] = body.duration
         if body.gen_options is not None:
-            if (row.demand_type or "") not in IMAGE_TYPES:
-                raise HTTPException(status_code=400, detail="只有图片类需求可以设置生图参数")
             current = _json(row.gen_options, {})
             incoming = body.gen_options
-            if "aplus_layout_ids" in incoming:
-                raw_ids = incoming.get("aplus_layout_ids") or []
-                if not isinstance(raw_ids, list):
-                    raise HTTPException(status_code=400, detail="A+ 版式参数格式不正确")
-                current["aplus_layout_ids"] = [
-                    str(x).strip() for x in raw_ids if str(x).strip()
-                ][:8]
-            if "aplus_image_count" in incoming:
-                try:
-                    count = int(incoming.get("aplus_image_count") or 1)
-                except (TypeError, ValueError):
-                    raise HTTPException(status_code=400, detail="A+ 生成张数格式不正确")
-                current["aplus_image_count"] = max(1, min(4, count))
-            if "aplus_text_mode" in incoming:
-                mode = str(incoming.get("aplus_text_mode") or "").strip()
-                if mode not in ("no_text", "with_text"):
-                    raise HTTPException(status_code=400, detail="A+ 文字模式仅支持 no_text / with_text")
-                current["aplus_text_mode"] = mode
+            row_ibt = (row.image_business_type or "").strip().lower()
+            if (row.demand_type or "") in IMAGE_BIZ_DEMANDS or row_ibt:
+                # 新版图片业务线（V1.1）：与图片工作台同步的策划输入与生成参数。
+                # title_bullets/brand_note 是智能策划输入文案；brand_name 仅 A+ 必填（生成时校验）；
+                # resolution/style/image_count 与工作台生图参数一致
+                if "title_bullets" in incoming:
+                    current["title_bullets"] = str(incoming.get("title_bullets") or "").strip()[:8000]
+                if "brand_note" in incoming:
+                    current["brand_note"] = str(incoming.get("brand_note") or "").strip()[:2000]
+                if "brand_name" in incoming:
+                    current["brand_name"] = str(incoming.get("brand_name") or "").strip()[:200]
+                if "resolution" in incoming:
+                    res = str(incoming.get("resolution") or "").strip().upper()
+                    if res and res not in ("2K", "4K"):
+                        raise HTTPException(status_code=400, detail="图片分辨率仅支持 2K / 4K")
+                    current["resolution"] = res or None
+                if "style" in incoming:
+                    current["style"] = str(incoming.get("style") or "").strip()[:64] or None
+                if "image_count" in incoming:
+                    try:
+                        count = int(incoming.get("image_count") or 0)
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail="图片张数格式不正确")
+                    if count and not (1 <= count <= 10):
+                        raise HTTPException(status_code=400, detail="图片张数仅支持 1-10")
+                    current["image_count"] = count or None
+            elif (row.demand_type or "") in IMAGE_TYPES:
+                if "aplus_layout_ids" in incoming:
+                    raw_ids = incoming.get("aplus_layout_ids") or []
+                    if not isinstance(raw_ids, list):
+                        raise HTTPException(status_code=400, detail="A+ 版式参数格式不正确")
+                    current["aplus_layout_ids"] = [
+                        str(x).strip() for x in raw_ids if str(x).strip()
+                    ][:8]
+                if "aplus_image_count" in incoming:
+                    try:
+                        count = int(incoming.get("aplus_image_count") or 1)
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail="A+ 生成张数格式不正确")
+                    current["aplus_image_count"] = max(1, min(4, count))
+                if "aplus_text_mode" in incoming:
+                    mode = str(incoming.get("aplus_text_mode") or "").strip()
+                    if mode not in ("no_text", "with_text"):
+                        raise HTTPException(status_code=400, detail="A+ 文字模式仅支持 no_text / with_text")
+                    current["aplus_text_mode"] = mode
+            else:
+                raise HTTPException(status_code=400, detail="只有图片类需求可以设置生图参数")
             fields["gen_options"] = _dumps(current)
     else:
         raise HTTPException(status_code=400, detail="当前阶段不可编辑")
@@ -960,6 +1047,24 @@ async def submit_media_request(
     types = [t for t in (_json(row.demand_types, []) or []) if t in DEMAND_TYPES]
     if not (row.description or "").strip():
         raise HTTPException(status_code=400, detail="请先填写需求描述")
+
+    # 新版图片业务线（V1.1 P1）：业务类型即拆单维度（创建时已按站点拆分），
+    # 无需求类型、不拆单，直接进入「待生成」由 Image Studio 生产
+    ibt = (row.image_business_type or "").strip().lower()
+    if ibt:
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '待生成', submit_time = NOW(), submitter_id = :uid,
+                submitter_name = :uname, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
+               "id": request_id, "tid": current_user.tenant_id})
+        _add_log(db, current_user.tenant_id, request_id, current_user, "提交需求",
+                 f"图片业务线（{IMAGE_BUSINESS_LABEL.get(ibt, ibt)}）进入图片生产")
+        db.commit()
+        return {"success": True, "message": "已提交至「待生成」",
+                "data": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
     if not types:
         raise HTTPException(status_code=400, detail="请先选择需求类型")
 
@@ -974,24 +1079,29 @@ async def submit_media_request(
 
     if len(types) > 1:
         # 按需求类型拆成 N 条子单：父子同 no，子单 seq = 主单号-序号（原主管审核的拆单逻辑，
-        # 主管审核取消后移到提交时执行）
+        # 主管审核取消后移到提交时执行）。图片业务线子单（Listing/普通A+）同步写入 image_business_type
         created = 0
         for idx, demand_type in enumerate(types):
             defaults = _defaults_for(demand_type)
+            child_ibt = DEMAND_TO_IBT.get(demand_type)
             child = db.execute(text("""
                 INSERT INTO media_requests
                     (tenant_id, no, seq, parent_id, product_id, product_code, product_name, product_image,
                      platform, platform_items, demand_types, demand_type, description, prompt, ref_images,
                      ratio, resolution, duration, video_type, stage,
+                     image_business_type, image_workflow_version,
                      submitter_id, submitter_name, submit_time)
                 SELECT tenant_id, no, :seq, :parent_id, product_id, product_code, product_name, product_image,
                        platform, platform_items, demand_types, :demand_type, description, prompt, ref_images,
                        :ratio, :resolution, :duration, :video_type, '待生成',
+                       :ibt, :wfver,
                        submitter_id, submitter_name, submit_time
                 FROM media_requests WHERE id = :src AND tenant_id = :tid
             """), {
                 "seq": f"{row.no}-{idx + 1}", "parent_id": row.parent_id or row.id,
-                "demand_type": demand_type, **defaults, "src": request_id, "tid": current_user.tenant_id,
+                "demand_type": demand_type, **defaults,
+                "ibt": child_ibt, "wfver": "v1" if child_ibt else None,
+                "src": request_id, "tid": current_user.tenant_id,
             })
             _add_log(db, current_user.tenant_id, child.lastrowid, current_user, "提交拆单",
                      f"按需求类型拆分为子单 {row.no}-{idx + 1}（{demand_type}）")
@@ -1006,14 +1116,73 @@ async def submit_media_request(
 
     demand_type = types[0]
     defaults = _defaults_for(demand_type)
+    single_ibt = DEMAND_TO_IBT.get(demand_type)
+
+    # 图片业务线跨站点拆单（V1.1 文档 §2.2）：单据目标条目跨多个 stores.site 时，
+    # 提交时按站点拆成多张子单，站点之间不混单；单站点维持原单直接进入「待生成」
+    if single_ibt:
+        items = _json(row.platform_items, []) or []
+        site_groups: Dict[str, List[dict]] = {}
+        for it in items:
+            site_groups.setdefault((it.get("site") or "").strip() or "未指定站点", []).append(it)
+        if len(site_groups) > 1:
+            created = 0
+            for idx, (site, group_items) in enumerate(site_groups.items()):
+                child = db.execute(text("""
+                    INSERT INTO media_requests
+                        (tenant_id, no, seq, parent_id, product_id, product_code, product_name, product_image,
+                         platform, platform_items, demand_types, demand_type, description, prompt, ref_images,
+                         ratio, resolution, duration, video_type, stage,
+                         image_business_type, image_workflow_version,
+                         submitter_id, submitter_name, submit_time, created_at, updated_at)
+                    VALUES (:tid, :no, :seq, :parent_id, :pid, :pcode, :pname, :pimg,
+                            :platform, :items, :types, :demand_type, :desc, :prompt, :refs,
+                            :ratio, :resolution, :duration, :vtype, '待生成',
+                            :ibt, 'v1',
+                            :uid, :uname, NOW(), NOW(), NOW())
+                """), {
+                    "tid": current_user.tenant_id,
+                    "no": row.no,
+                    "seq": f"{row.no}-{idx + 1}",
+                    "parent_id": row.parent_id or row.id,
+                    "pid": row.product_id,
+                    "pcode": row.product_code,
+                    "pname": row.product_name,
+                    "pimg": row.product_image,
+                    "platform": (group_items[0].get("platform") or "").lower(),
+                    "items": _dumps(group_items),
+                    "types": _dumps([demand_type]),
+                    "demand_type": demand_type,
+                    "desc": row.description,
+                    "prompt": row.prompt,
+                    "refs": row.ref_images,
+                    "ratio": defaults["ratio"], "resolution": defaults["resolution"],
+                    "duration": defaults["duration"], "vtype": defaults["video_type"],
+                    "ibt": single_ibt,
+                    "uid": current_user.id, "uname": current_user.nickname or current_user.username,
+                })
+                _add_log(db, current_user.tenant_id, child.lastrowid, current_user, "站点拆单",
+                         f"按站点拆为子单 {row.no}-{idx + 1}（站点：{site}）；需求类型：{demand_type}")
+                created += 1
+            db.execute(text("""
+                UPDATE media_requests SET deleted_at = NOW(), updated_at = NOW()
+                WHERE id = :id AND tenant_id = :tid
+            """), {"id": request_id, "tid": current_user.tenant_id})
+            db.commit()
+            sites_label = "、".join(site_groups.keys())
+            return {"success": True,
+                    "message": f"已提交，按站点拆成 {created} 张图片单（{sites_label}），每张单据独立执行生成与审核"}
+
     db.execute(text("""
         UPDATE media_requests
         SET stage = '待生成', demand_type = :demand_type, demand_types = :types,
             ratio = :ratio, resolution = :resolution, duration = :duration,
             video_type = :video_type, gen_status = NULL, gen_task_id = NULL,
-            media_url = NULL, media_urls = NULL, gen_time = NULL, updated_at = NOW()
+            media_url = NULL, media_urls = NULL, gen_time = NULL,
+            image_business_type = :ibt, image_workflow_version = :wfver, updated_at = NOW()
         WHERE id = :id AND tenant_id = :tid
     """), {"demand_type": demand_type, "types": _dumps([demand_type]), **defaults,
+           "ibt": single_ibt, "wfver": "v1" if single_ibt else None,
            "id": request_id, "tid": current_user.tenant_id})
     _add_log(db, current_user.tenant_id, request_id, current_user, "提交需求",
              f"需求明确，进入美工生成（需求类型：{demand_type}）")
@@ -1363,6 +1532,79 @@ class UploadMediaBody(BaseModel):
     media_url: str
 
 
+class WorkbenchCallbackBody(BaseModel):
+    """图片工作台自动编排回写参数（V1.1 P2/P3）"""
+    event: str  # start=开始生成 / complete=全部完成 / fail=失败
+    media_urls: Optional[List[str]] = None
+
+
+@router.post("/{request_id}/workbench-callback")
+async def workbench_callback(
+    request_id: int,
+    body: WorkbenchCallbackBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """图片工作台自动编排的状态回写（新版图片业务线专用）。
+
+    start：工作台载入单据上下文开始自动策划/生图 → gen_status=生成中
+           （登记 gen_user_id，防止他人重复发起）；
+    complete：全部生图完成，成片地址写入 media_urls 并流转「已生成」，
+           衔接既有 gen-review 美工审核；绝不写 products 图集；
+    fail：策划或生成失败 → gen_status=失败，单据留在「待生成」可重新点生成。
+
+    仅 image_business_type 非空且 stage=待生成 的单据可回调；
+    旧 AI 生图链路（ai_image_tasks / generate-image）不受影响。
+    """
+    row = _load_row(db, current_user.tenant_id, request_id)
+    if not (row.image_business_type or "").strip():
+        raise HTTPException(status_code=400, detail="仅新版图片业务线（Listing/普通A+）单据支持工作台回调")
+    if row.stage != "待生成":
+        raise HTTPException(status_code=400, detail=f"单据当前状态为「{row.stage}」，仅「待生成」可回调")
+
+    event = (body.event or "").strip().lower()
+    if event == "start":
+        if row.gen_status == "生成中" and (row.gen_user_id or 0) not in (0, current_user.id):
+            raise HTTPException(status_code=409, detail="该单据正在由其他用户生成，请勿重复发起")
+        db.execute(text("""
+            UPDATE media_requests
+            SET gen_status = '生成中', gen_kind = 'image', gen_user_id = :uid,
+                gen_time = NOW(), media_url = NULL, media_urls = NULL, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {"uid": current_user.id, "id": request_id, "tid": current_user.tenant_id})
+        _add_log(db, current_user.tenant_id, request_id, current_user, "工作台开始生成",
+                 "图片工作台已载入单据上下文，开始自动策划与生图")
+    elif event == "complete":
+        if row.gen_status == "生成中" and (row.gen_user_id or 0) not in (0, current_user.id):
+            raise HTTPException(status_code=409, detail="该单据正在由其他用户生成，无权回写成片")
+        urls = [u.strip() for u in (body.media_urls or []) if u and u.strip()]
+        if not urls:
+            raise HTTPException(status_code=400, detail="成片地址不能为空")
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '已生成', media_url = :url, media_urls = :urls,
+                gen_status = NULL, gen_time = NOW(), updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {"url": urls[0], "urls": _dumps(urls), "id": request_id, "tid": current_user.tenant_id})
+        _add_log(db, current_user.tenant_id, request_id, current_user, "工作台生成完成",
+                 f"工作台自动生成 {len(urls)} 张成片，进入「已生成」审核")
+    elif event == "fail":
+        if row.gen_status == "生成中" and (row.gen_user_id or 0) not in (0, current_user.id):
+            raise HTTPException(status_code=409, detail="该单据正在由其他用户生成，无权标记失败")
+        db.execute(text("""
+            UPDATE media_requests
+            SET gen_status = '失败', gen_time = NOW(), updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {"id": request_id, "tid": current_user.tenant_id})
+        _add_log(db, current_user.tenant_id, request_id, current_user, "工作台生成失败",
+                 "工作台自动策划/生成失败，单据留在「待生成」，可重新点生成")
+    else:
+        raise HTTPException(status_code=400, detail="event 只支持 start / complete / fail")
+
+    db.commit()
+    return {"success": True, "data": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
+
 @router.post("/{request_id}/upload-media")
 async def upload_media_for_request(
     request_id: int,
@@ -1447,6 +1689,24 @@ async def confirm_media_request(
         raise HTTPException(status_code=400, detail="只有「待确认」的单据可以二次审核")
 
     if body.passed:
+        row_ibt = (row.image_business_type or "").strip().lower()
+        if row_ibt:
+            # 新版图片业务线（V1.1 文档 §5.6）：确认通过只做状态流转与最终确认留痕，
+            # 绝不调用自动绑定（不写 products.images/aplus_images），也不进「待高清」
+            db.execute(text("""
+                UPDATE media_requests
+                SET stage = '待上传', reviewer_id = :uid, reviewer_name = :uname,
+                    reviewer_at = NOW(),
+                    image_final_confirmed_at = NOW(), image_final_confirmed_by = :uid,
+                    updated_at = NOW()
+                WHERE id = :id AND tenant_id = :tid
+            """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
+                   "id": request_id, "tid": current_user.tenant_id})
+            _add_log(db, current_user.tenant_id, request_id, current_user, "运营确认通过",
+                     f"图片业务线（{IMAGE_BUSINESS_LABEL.get(row_ibt, row_ibt)}）最终确认通过，"
+                     "进入「待上传」；不自动写入产品图集")
+            db.commit()
+            return {"success": True, "message": "二次审核通过，已进入「待上传」（图片业务线不自动绑定产品）"}
         if (row.demand_type or "") in IMAGE_TYPES:
             # 图片类需求免高清（Topaz 超分仅针对视频）：确认通过后自动绑定产品并进入「待上传」
             db.execute(text("""

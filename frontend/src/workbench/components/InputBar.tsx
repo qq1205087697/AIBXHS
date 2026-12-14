@@ -17,7 +17,6 @@ import { createMaskPreviewDataUrl } from '../lib/canvasImage'
 import { dismissAllTooltips } from '../lib/tooltipDismiss'
 import { getSafeBoundingClientRect } from '../lib/domRect'
 import { collectAgentRoundOutputImageSlots } from '../lib/agentImageReferences'
-import { matchesTaskHistoryFilters } from '../lib/taskHistory'
 import { useHintTooltip } from '../hooks/useHintTooltip'
 import { downloadImageIds, formatExportFileTime } from '../lib/downloadImages'
 import Select from './Select'
@@ -418,25 +417,8 @@ export default function InputBar() {
   const tasks = useStore((s) => s.tasks)
   const agentConversations = useStore((s) => s.agentConversations)
   const activeAgentConversationId = useStore((s) => s.activeAgentConversationId)
-  const filterStatus = useStore((s) => s.filterStatus)
-  const filterFavorite = useStore((s) => s.filterFavorite)
-  const searchQuery = useStore((s) => s.searchQuery)
-  const filterProductTitle = useStore((s) => s.filterProductTitle)
-  const filterWorkflow = useStore((s) => s.filterWorkflow)
-  const filterAspect = useStore((s) => s.filterAspect)
-
-  const filteredTasks = useMemo(() => {
-    const sorted = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
-    
-    return sorted.filter((task) => matchesTaskHistoryFilters(task, {
-      searchQuery,
-      filterStatus,
-      filterFavorite,
-      filterProductTitle,
-      filterWorkflow,
-      filterAspect,
-    }))
-  }, [tasks, searchQuery, filterStatus, filterFavorite, filterProductTitle, filterWorkflow, filterAspect])
+  // 当前页即筛选结果（服务端已过滤），前端不再二次过滤
+  const filteredTasks = tasks
 
   const handleSelectAllToggle = useCallback(() => {
     if (selectedTaskIds.length === filteredTasks.length && filteredTasks.length > 0) {

@@ -33,6 +33,9 @@ __pycache__/
 *.png
 *.jpg
 *.jpeg
+# 例外：前端 public 下的静态图片是运行时资源（品牌头像、风格预设参考板），
+# 必须进仓库，否则部署后 style-presets 404、内置风格无法选用。
+!frontend/public/**/*.png
 
 # Backup files
 backup_*.csv

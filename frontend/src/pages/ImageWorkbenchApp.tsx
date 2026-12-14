@@ -46,7 +46,7 @@ export default function ImageWorkbenchApp() {
   useEffect(() => {
     mark('workbench_enter')
     void import('../workbench/lib/db')
-      .then((m) => m.prefetchTasks())
+      .then((m) => m.prefetchFirstPage())
       .catch(() => {
         /* 预取失败不影响正常流程：App 内的 initStoreCritical 会重新请求 */
       })

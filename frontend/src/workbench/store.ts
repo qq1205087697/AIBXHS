@@ -25,12 +25,21 @@ import type {
 import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_PARAMS } from './types'
 import { canApiProfileGenerateImages, createApiProfileRequestSettings, DEFAULT_SETTINGS, getActiveApiProfile, getAmazonPlannerProfile, getCustomProviderDefinition, getHomeApiProfile, getSeedreamEditorProfile, isImageStreamingEnabled, isVolcengineSeedreamProModel, mergeImportedSettings, normalizeSettings, validateApiProfile } from './lib/apiProfiles'
 import { dismissAllTooltips } from './lib/tooltipDismiss'
-import { isStudioAdmin } from './lib/studioUser'
+import { isStudioAdmin, resetStudioUser } from './lib/studioUser'
+import { resetServerConfig } from './lib/serverConfig'
+import { resetStudioSettingsSync } from './lib/studioSettingsSync'
+import { resetImageSourceResolver } from './lib/imageSourceResolver'
 import { remapImageMentionsForOrder, replaceImageMentionsForApi } from './lib/promptImageMentions'
 import { mark } from './lib/perf'
 import {
   CURRENT_THUMBNAIL_VERSION,
   getAllTasks,
+  getReferencedImageIds,
+  fetchTasksPage,
+  fetchTaskFacets,
+  prefetchFirstPage,
+  type TaskFacets,
+  type TaskScope,
   putTask,
   deleteTask as dbDeleteTask,
   clearTasks as dbClearTasks,
@@ -47,6 +56,8 @@ import {
   deleteImage,
   clearImages,
   storeImage,
+  currentIdentity,
+  invalidateAllCaches,
 } from './lib/db'
 import { callImageApi } from './lib/api'
 import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments, type AgentApiResultImage, type BatchImageCallResult } from './lib/agentApi'
@@ -617,6 +628,9 @@ export function getPersistedState(state: AppState) {
   const settings = normalizeSettings(state.settings)
   const galleryInputDraft = getPersistableGalleryInputDraft(state)
   return {
+    // 身份戳：标明这份**内存状态**属于哪个账号（不是当前 token 属于谁）。
+    // 换账号到重载之间的短暂窗口里，写入仍打旧账号的戳，避免把别人的历史洗成自己的。
+    _identity: boundIdentity,
     settings,
     params: state.params,
     ...(settings.persistInputOnRestart && (state.appMode === 'gallery' || galleryInputDraft)
@@ -656,10 +670,134 @@ function normalizePersistedParams(value: unknown): TaskParams {
   return isLegacyPngDefault ? { ...DEFAULT_PARAMS } : params
 }
 
+/** 本地缓存备份键前缀：丢弃他人缓存前先落一份，避免原账号历史被直接销毁 */
+const PERSIST_BACKUP_PREFIX = 'amazon-image-studio.bak@'
+
+function persistedIdentityOf(state: unknown): string {
+  const value = (state as { _identity?: unknown } | null | undefined)?._identity
+  return typeof value === 'string' ? value : ''
+}
+
+/** 本地缓存主键（zustand persist name），身份戳写入与备份都围绕它 */
+const PERSIST_KEY = 'amazon-image-studio'
+
+/**
+ * 内存里这一份 store 状态属于哪个账号。
+ *
+ * 只在模块加载时绑定，整页重载才会改变。换账号后、重载前若仍用 `currentIdentity()`
+ * 打戳，会把上一个账号的会话重新标成新账号，重载后反而被当成「自己的」继承下来
+ * —— 这就是「切到 K 还是 demo 的策划/图片」的直接成因。
+ */
+let boundIdentity = currentIdentity()
+
+export function getBoundIdentity(): string {
+  return boundIdentity
+}
+
+/** 读主键缓存里记录的身份戳；没有缓存或解析失败返回 '' */
+export function readPersistedCacheOwner(): string {
+  try {
+    const raw = window.localStorage.getItem(PERSIST_KEY)
+    if (!raw) return ''
+    return persistedIdentityOf((JSON.parse(raw) as { state?: unknown })?.state)
+  } catch {
+    return ''
+  }
+}
+
+/** 读主键缓存里的 state 部分（不含 zustand 的 version 包装）；解析失败返回 null */
+function readMainCacheState(): unknown {
+  try {
+    const raw = window.localStorage.getItem(PERSIST_KEY)
+    if (!raw) return null
+    return (JSON.parse(raw) as { state?: unknown })?.state ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 就地切到新账号：清空全部进程内缓存并把 store 重置成「刚登录这个账号」的样子。
+ *
+ * 为什么不再整页重载：重载会把整个 ERP 文档打回白屏、重新下载 chunk（dev 下 5s+），
+ * 用户视角就是「点一下菜单整页刷」。下面这些点覆盖了跨账号会残留的全部状态：
+ *   1. localStorage 主键缓存 → 备份给上一个账号、恢复本账号自己的那份
+ *   2. 任务首屏页 / 图片 / 元数据 / 缩略图 / CDN 地址解析缓存
+ *   3. 用户与权限（is_admin、can_delete）、托管配置、服务端设置与代理视图
+ *   4. zustand store：会话、任务、草稿、设置、弹窗等全部回到初始值
+ * 组件级状态（策划分页、编辑器草稿）由调用方换 key 重挂解决。
+ */
+function applyIdentitySwitch(current: string): void {
+  restoreOwnPersistedCache()
+  boundIdentity = current
+
+  invalidateAllCaches()
+  resetImageSourceResolver()
+  resetStudioUser()
+  resetServerConfig()
+  resetStudioSettingsSync()
+
+  const base = useStore.getInitialState()
+  const own = readMainCacheState()
+  // 主键里若仍是别人的缓存，mergePersistedState 的身份门禁会先备份再整份丢弃
+  useStore.setState(own ? mergePersistedState(own, base) : base)
+}
+
+/**
+ * 校验「内存状态 / 本地缓存」与当前登录账号是否一致，不一致就地切换。
+ *
+ * 返回 true = 已经切换（缓存与 store 都换成新账号了），调用方需要重挂组件并重新取数。
+ *
+ * 为什么必须有这一步：store 是模块单例，ERP 是 SPA + 原生路由（换账号只清 token、
+ * 不刷新页面），路由进出不会重新导入模块，内存里始终是上一个账号的数据。
+ */
+export function ensureIdentityMatchesStore(): boolean {
+  if (typeof window === 'undefined') return false
+  const current = currentIdentity()
+  if (!current || current === 'anon') return false
+  if (boundIdentity === current) return false
+
+  const cacheOwner = readPersistedCacheOwner()
+  // 内存状态属于别人（bound 已是真实身份），或缓存里躺着别人的会话 → 就地切换
+  const foreign =
+    boundIdentity !== 'anon' ||
+    (cacheOwner !== '' && cacheOwner !== 'anon' && cacheOwner !== current)
+  if (!foreign) {
+    // 首次拿到真实身份、缓存本来为空或是自己的：直接绑定，不动用户数据
+    boundIdentity = current
+    return false
+  }
+
+  applyIdentitySwitch(current)
+  return true
+}
+
 export function mergePersistedState(persistedState: unknown, currentState: AppState): AppState {
   if (!persistedState || typeof persistedState !== 'object') return currentState
 
   const persisted = persistedState as Partial<AppState>
+  const current = currentIdentity()
+  const persistedIdentity = persistedIdentityOf(persisted)
+  // 账号隔离硬门禁：本地缓存带的是别的账号的身份戳时，一个字段都不合并
+  // （settings 里可能含有上一个账号的 API Key / 中转站地址，session 里是它的会话与图片）。
+  // 同一浏览器换账号登录就是这么串数据的，必须在合并前拦掉。
+  const foreignCache =
+    persistedIdentity !== '' &&
+    persistedIdentity !== 'anon' &&
+    current !== 'anon' &&
+    persistedIdentity !== current
+  if (foreignCache) {
+    try {
+      window.localStorage.setItem(
+        `${PERSIST_BACKUP_PREFIX}${persistedIdentity}`,
+        JSON.stringify({ state: persisted, version: 0 }),
+      )
+    } catch {
+      /* 隐私模式 / 容量满时忽略：丢弃优先于串号 */
+    }
+    return currentState
+  }
+
   const settings = normalizeSettings(persisted.settings ?? currentState.settings)
   const params = normalizePersistedParams(persisted.params)
   const agentConversations = normalizeAgentConversations(persisted.agentConversations)
@@ -771,6 +909,21 @@ interface AppState {
   // 任务列表
   tasks: TaskRecord[]
   setTasks: (t: TaskRecord[]) => void
+  /** 任务可见范围：mine=只看本人（默认）；tenant=管理员看整租户 */
+  taskScope: TaskScope
+  setTaskScope: (s: TaskScope) => void
+  /** 传统分页状态：tasks 只持有当前页 */
+  taskPage: { page: number; pageSize: number; total: number; loading: boolean }
+  setTaskPage: (patch: Partial<AppState['taskPage']>) => void
+  /** 筛选候选值（服务端全量统计） */
+  taskFacets: TaskFacets | null
+  setTaskFacets: (f: TaskFacets | null) => void
+  /** 运行中的任务（跨页常驻，翻页不中断状态更新） */
+  runningTasks: Record<string, TaskRecord>
+  upsertRunningTask: (task: TaskRecord) => void
+  /** 有比当前页更新的记录（不自动插入，显示刷新提示） */
+  hasNewTasks: boolean
+  setHasNewTasks: (v: boolean) => void
   streamPreviews: Record<string, string>
   streamPreviewSlots: Record<string, Record<string, string>>
   setTaskStreamPreview: (taskId: string, image?: string, requestIndex?: number) => void
@@ -788,6 +941,9 @@ interface AppState {
   setFilterWorkflow: (workflow: HistoryWorkflowFilter) => void
   filterAspect: HistoryAspectFilter
   setFilterAspect: (aspect: HistoryAspectFilter) => void
+  /** 时间范围快捷区间（服务端按 created_at 过滤） */
+  filterRange: 'all' | 'today' | '7d' | '30d' | '90d'
+  setFilterRange: (range: AppState['filterRange']) => void
   pendingTaskCategory: PendingTaskCategory | null
   setPendingTaskCategory: (category: PendingTaskCategory | null) => void
 
@@ -1069,6 +1225,48 @@ function getPersistableAgentInputDrafts(state: AppState) {
   }
   return persistable
 }
+
+/**
+ * 恢复「自己的」本地缓存。
+ *
+ * 场景：一台电脑上 A 用完换 B，B 的合并门禁把 A 的缓存挤到备份键并写了自己的。
+ * A 再回来时必须能拿回自己的会话历史，否则等于每次换账号就永久丢一次本地历史。
+ * 规则：主键为空、或主键里存的是别人的身份戳时，用本账号的备份键覆盖主键。
+ */
+function restoreOwnPersistedCache(): void {
+  if (typeof window === 'undefined') return
+  const identity = currentIdentity()
+  if (!identity || identity === 'anon') return
+  try {
+    const backup = window.localStorage.getItem(`${PERSIST_BACKUP_PREFIX}${identity}`)
+    if (!backup) return
+    const mainRaw = window.localStorage.getItem(PERSIST_KEY)
+    let mainOwner = ''
+    if (mainRaw) {
+      try {
+        mainOwner = persistedIdentityOf((JSON.parse(mainRaw) as { state?: unknown })?.state)
+      } catch {
+        mainOwner = ''
+      }
+    }
+    if (!mainRaw || (mainOwner && mainOwner !== identity)) {
+      // 覆盖主键前先把别人那份挪进他自己的备份键：否则 A→B→A 之后 B 的最新
+      // 缓存会被直接冲掉（B 的备份只是他上次被挤走时的快照，不是最新的）。
+      if (mainRaw && mainOwner && mainOwner !== identity) {
+        try {
+          window.localStorage.setItem(`${PERSIST_BACKUP_PREFIX}${mainOwner}`, mainRaw)
+        } catch {
+          /* 容量满时忽略：优先保证自己能恢复到本账号数据 */
+        }
+      }
+      window.localStorage.setItem(PERSIST_KEY, backup)
+    }
+  } catch {
+    /* localStorage 不可用时跳过 */
+  }
+}
+
+restoreOwnPersistedCache()
 
 export const useStore = create<AppState>()(
   persist(
@@ -1352,6 +1550,24 @@ export const useStore = create<AppState>()(
 
       // Tasks
       tasks: [],
+      taskScope: 'mine',
+      setTaskScope: (taskScope) => set({ taskScope }),
+      taskPage: { page: 1, pageSize: 20, total: 0, loading: false },
+      setTaskPage: (patch) => set((s) => ({ taskPage: { ...s.taskPage, ...patch } })),
+      taskFacets: null,
+      setTaskFacets: (taskFacets) => set({ taskFacets }),
+      runningTasks: {},
+      upsertRunningTask: (task) => set((s) => {
+        if (task.status !== 'running') {
+          if (!s.runningTasks[task.id]) return {}
+          const next = { ...s.runningTasks }
+          delete next[task.id]
+          return { runningTasks: next }
+        }
+        return { runningTasks: { ...s.runningTasks, [task.id]: task } }
+      }),
+      hasNewTasks: false,
+      setHasNewTasks: (hasNewTasks) => set({ hasNewTasks }),
       setTasks: (tasks) => set(() => ({
         tasks,
         ...(countSuccessfulOutputImages(tasks) <= SUPPORT_PROMPT_IMAGE_THRESHOLD
@@ -1395,6 +1611,8 @@ export const useStore = create<AppState>()(
       setFilterWorkflow: (filterWorkflow) => set({ filterWorkflow }),
       filterAspect: 'all',
       setFilterAspect: (filterAspect) => set({ filterAspect }),
+      filterRange: 'all',
+      setFilterRange: (filterRange) => set({ filterRange }),
       pendingTaskCategory: null,
       setPendingTaskCategory: (pendingTaskCategory) => set({ pendingTaskCategory }),
 
@@ -1874,13 +2092,142 @@ async function recoverFalTask(taskId: string) {
 }
 
 /** 阶段 A：首屏关键数据。只等 tasks，返回后 UI 即可渲染（骨架可撤）。 */
+/**
+ * 新任务写入后的列表处理（分页一致性）。
+ *
+ * 用户正在浏览历史页时**不**把新任务插进当前页数组 —— 否则 offset 会整体错位，
+ * 下一页出现重复记录。第 1 页且无筛选时直接插头部（保持页容量）；
+ * 其余情况只置「有新记录」标记，由用户点刷新重新读第 1 页。
+ */
+export function insertNewTask(task: TaskRecord): void {
+  const st = useStore.getState()
+  st.upsertRunningTask(task)
+  const page = st.taskPage
+  const noFilter =
+    !st.searchQuery.trim() &&
+    st.filterStatus === 'all' &&
+    !st.filterFavorite &&
+    !st.filterProductTitle &&
+    st.filterWorkflow === 'all' &&
+    st.filterAspect === 'all' &&
+    st.filterRange === 'all'
+  if (page.page === 1 && noFilter) {
+    st.setTasks([task, ...st.tasks].slice(0, page.pageSize))
+    st.setTaskPage({ total: page.total + 1 })
+  } else {
+    st.setHasNewTasks(true)
+  }
+}
+
+/** YYYY-MM-DD（本地时区），用于服务端 created_from */
+function formatDay(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * 加载指定页（传统 offset 分页）。tasks 只持有当前页。
+ * 所有筛选都下推到服务端；前端不再对列表做二次过滤。
+ */
+// 请求序号：快速翻页/连续改筛选时会有多个请求在飞，
+// 只允许**最后发出的那个**写入结果，否则旧响应会把新页覆盖回去（实测 offset 错位）。
+let loadTasksSeq = 0
+
+export async function loadTasks(page = 1): Promise<void> {
+  const seq = ++loadTasksSeq
+  const st = useStore.getState()
+  const { pageSize } = st.taskPage
+  const range = st.filterRange
+  let createdFrom: string | undefined
+  if (range !== 'all') {
+    const now = new Date()
+    if (range === 'today') {
+      now.setHours(0, 0, 0, 0)
+    } else {
+      const days = range === '7d' ? 7 : range === '30d' ? 30 : 90
+      now.setTime(now.getTime() - days * 86400000)
+    }
+    createdFrom = formatDay(now)
+  }
+
+  st.setTaskPage({ loading: true })
+  try {
+    const res = await fetchTasksPage({
+      page,
+      pageSize,
+      scope: st.taskScope,
+      status: st.filterStatus,
+      workflow: st.filterWorkflow,
+      productTitle: st.filterProductTitle || undefined,
+      favorite: st.filterFavorite ? true : undefined,
+      aspect: st.filterAspect,
+      keyword: st.searchQuery.trim() || undefined,
+      createdFrom,
+    })
+    if (seq !== loadTasksSeq) return // 已有更新的请求，丢弃这次结果
+    const state = useStore.getState()
+    state.setTasks(res.items)
+    state.setTaskPage({ page, total: res.total, loading: false })
+    for (const t of res.items) state.upsertRunningTask(t)
+    if (page === 1) state.setHasNewTasks(false)
+  } catch (err) {
+    if (seq === loadTasksSeq) useStore.getState().setTaskPage({ loading: false })
+    throw err
+  }
+}
+
+/**
+ * 统一筛选入口：改条件 → 回到第 1 页重新请求。
+ * 页码/筛选变化都会重新请求，避免 offset 因数据变化产生重复或漏项。
+ */
+/** 拉取筛选候选值（失败不阻塞列表：候选为空只影响下拉，不影响当前页数据） */
+export async function loadFacets(): Promise<void> {
+  try {
+    const f = await fetchTaskFacets(useStore.getState().taskScope)
+    useStore.getState().setTaskFacets(f)
+  } catch {
+    /* 忽略：候选值不是首屏必需 */
+  }
+}
+
+/** 删除后按当前页重新请求（当前页删空则回上一页），防止 offset 错位导致重复/漏项 */
+export async function reloadAfterDelete(): Promise<void> {
+  const { page } = useStore.getState().taskPage
+  await loadTasks(page)
+  if (useStore.getState().tasks.length === 0 && page > 1) {
+    await loadTasks(page - 1)
+  }
+}
+
+export async function updateTaskFilters(patch: Partial<Pick<AppState,
+  'searchQuery' | 'filterStatus' | 'filterFavorite' | 'filterProductTitle'
+  | 'filterWorkflow' | 'filterAspect' | 'filterRange'
+>>): Promise<void> {
+  useStore.setState(patch)
+  await loadTasks(1)
+}
+
+/** 切换可见范围：清选中 → 回第 1 页 */
+export async function switchTaskScope(scope: TaskScope): Promise<void> {
+  const st = useStore.getState()
+  if (st.taskScope === scope) return
+  st.setTaskScope(scope)
+  st.clearSelection()
+  await Promise.all([loadTasks(1), loadFacets()])
+}
+
 export async function initStoreCritical() {
   mark('tasks_request_start')
-  const storedTasks = await getAllTasks()
+  const st = useStore.getState()
+  const first = await prefetchFirstPage(st.taskScope, st.taskPage.pageSize)
   mark('tasks_request_end')
-  const { tasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks)
+  const { tasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(first.items)
   await Promise.all(interruptedTasks.map((task) => putTask(task)))
-  useStore.getState().setTasks(tasks)
+  st.setTasks(tasks)
+  st.setTaskPage({ page: 1, total: first.total, loading: false })
+  for (const t of tasks) st.upsertRunningTask(t)
   showSupportPromptForExistingLocalData(tasks)
   for (const task of tasks) {
     if (
@@ -1935,16 +2282,25 @@ export async function initStoreBackground() {
   }
 
   // 只枚举 key 清理孤立图片，避免启动时把所有 4K 原图读进内存。
+  //
+  // 分页后 tasks 只有当前页，**不能**再用「已加载任务」判断引用集合，
+  // 否则其他页/历史任务引用的图片会被当成孤儿删掉。这里以服务端全量引用
+  // （/assets/referenced-ids，只读 input_ids/output_ids 两列）为准，
+  // 本地草稿/会话里的引用再并进去。
+  const referencedSet = new Set(referencedIds)
+  for (const id of await getReferencedImageIds()) referencedSet.add(id)
   const imageIds = await getAllImageIds()
   const referencedImageIds: string[] = []
   for (const imgId of imageIds) {
-    if (referencedIds.has(imgId)) {
+    if (referencedSet.has(imgId)) {
       referencedImageIds.push(imgId)
     } else {
       await deleteImage(imgId)
     }
   }
   scheduleThumbnailBackfill(referencedImageIds)
+  // 筛选候选值后台加载，失败也不影响列表
+  void loadFacets()
 
   const availableImageIds = new Set(imageIds)
   const restoredSeedreamDraft = normalizeSeedreamEditorDraft({
@@ -2163,7 +2519,7 @@ export async function submitTaskWithInput(request: SubmitTaskWithInputRequest): 
     imageEditContext,
   }
 
-  useStore.getState().setTasks([task, ...useStore.getState().tasks])
+  insertNewTask(task)
   await putTask(task)
   useStore.getState().showToast('任务已提交', 'success')
   void executeTask(taskId)
@@ -3334,7 +3690,7 @@ async function executeAgentRound(
       }
 
       taskIdByToolCallId.set(toolCallId, task.id)
-      useStore.getState().setTasks([task, ...useStore.getState().tasks])
+      insertNewTask(task)
       attachTaskToAgentRound(task.id)
       await putTask(task)
       return task.id
@@ -3640,7 +3996,7 @@ async function executeAgentRound(
           agentToolCallId: image.toolCallId,
           agentToolAction: image.action,
         }
-        useStore.getState().setTasks([task, ...useStore.getState().tasks])
+        insertNewTask(task)
         attachTaskToAgentRound(task.id)
         await putTask(task)
       }
@@ -4045,14 +4401,27 @@ async function executeTask(taskId: string) {
 }
 
 export function updateTaskInStore(taskId: string, patch: Partial<TaskRecord>) {
-  const { tasks, setTasks } = useStore.getState()
-  const updated = tasks.map((t) =>
-    t.id === taskId ? { ...t, ...patch } : t,
-  )
-  setTasks(updated)
-  maybeOpenSupportPrompt(tasks, updated, taskId)
-  const task = updated.find((t) => t.id === taskId)
-  if (task) putTask(task)
+  const { tasks, setTasks, runningTasks, upsertRunningTask } = useStore.getState()
+  const inPage = tasks.some((t) => t.id === taskId)
+  if (inPage) {
+    const updated = tasks.map((t) => (t.id === taskId ? { ...t, ...patch } : t))
+    setTasks(updated)
+    maybeOpenSupportPrompt(tasks, updated, taskId)
+    const task = updated.find((t) => t.id === taskId)
+    if (task) {
+      upsertRunningTask(task)
+      putTask(task)
+    }
+    return
+  }
+  // 不在当前页（用户翻到别的页了）：走 running 集合更新并落库，
+  // 否则运行中任务的状态会停在翻页那一刻，永远不结束。
+  const offPage = runningTasks[taskId]
+  if (offPage) {
+    const next = { ...offPage, ...patch }
+    upsertRunningTask(next)
+    putTask(next)
+  }
 }
 
 /** 重试失败的任务：创建新任务并执行 */
@@ -4132,8 +4501,7 @@ export async function retryTask(task: TaskRecord) {
       } : undefined,
     }
 
-    const latestTasks = useStore.getState().tasks
-    useStore.getState().setTasks([newTask, ...latestTasks])
+    insertNewTask(newTask)
     await putTask(newTask)
 
     if (isImageEdit) useStore.getState().setSeedreamEditorDraft({ engine: editorEngine, latestTaskId: taskId })
@@ -4364,6 +4732,7 @@ export async function removeMultipleTasks(taskIds: string[]) {
   }
 
   setTasks(remaining)
+  void reloadAfterDelete()
   if (toDelete.has(useStore.getState().seedreamEditorDraft.latestTaskId ?? '')) {
     useStore.getState().setSeedreamEditorDraft({ latestTaskId: null })
   }
@@ -4410,6 +4779,7 @@ export async function removeTask(task: TaskRecord) {
   // 从列表移除
   const remaining = await scrubAgentOutputPayloadsForDeletedTasks([task], tasks.filter((t) => t.id !== task.id))
   setTasks(remaining)
+  void reloadAfterDelete()
   if (useStore.getState().seedreamEditorDraft.latestTaskId === task.id) {
     useStore.getState().setSeedreamEditorDraft({ latestTaskId: null })
   }

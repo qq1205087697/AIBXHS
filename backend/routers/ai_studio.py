@@ -149,6 +149,20 @@ def list_asset_ids(
     return {"ids": ids, "count": len(ids)}
 
 
+@router.get("/assets/referenced-ids")
+def list_referenced_ids(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """本人全部有效任务引用到的图片 id 并集（孤儿清理的判断依据）。
+
+    分页后前端只加载前 N 条任务，不能再拿「已加载任务」推断引用集合，
+    否则未加载任务引用的图片会被误删。这里一次性给出完整集合。
+    """
+    ids = S.list_referenced_asset_ids(db, current_user)
+    return {"ids": ids, "count": len(ids)}
+
+
 @router.get("/products")
 def search_products(
     keyword: str = Query("", description="产品编码或名称模糊搜索"),
@@ -308,16 +322,49 @@ async def get_media(
 
 @router.get("/tasks")
 def list_tasks(
-    limit: int = Query(200, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=200, description="每页条数"),
+    offset: int = Query(0, ge=0, description="偏移量 = (页码-1) * limit"),
     workflow: Optional[str] = Query(None),
     project_id: Optional[int] = Query(None),
+    status: Optional[str] = Query(None, description="running/done/error"),
+    product_code: Optional[str] = Query(None),
+    product_title: Optional[str] = Query(None, description="商品标题（精确匹配，来自 facets.product_titles）"),
+    favorite: Optional[bool] = Query(None),
+    aspect: Optional[str] = Query(None, description="square/landscape/portrait"),
+    keyword: Optional[str] = Query(None, description="提示词模糊搜索"),
+    created_from: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD"),
+    created_to: Optional[str] = Query(None, description="结束日期 YYYY-MM-DD"),
+    scope: str = Query("mine", pattern="^(mine|tenant)$",
+                       description="mine=只看本人（默认，管理员同样适用）；tenant=管理员看整租户"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    items = S.list_tasks(db, current_user, limit=limit, offset=offset,
-                         workflow=workflow, project_id=project_id)
-    return {"items": items, "count": len(items), "total": S.count_tasks(db, current_user)}
+    """任务分页列表（传统 offset 分页，稳定排序 created_at DESC, id DESC）。"""
+    kw = dict(
+        scope=scope, workflow=workflow, project_id=project_id, status=status,
+        product_code=product_code, product_title=product_title,
+        favorite=favorite, aspect=aspect,
+        keyword=keyword, created_from=created_from, created_to=created_to,
+    )
+    items = S.list_tasks(db, current_user, limit=limit, offset=offset, **kw)
+    return {
+        "items": items,
+        "count": len(items),
+        "total": S.count_tasks(db, current_user, **kw),
+        "limit": limit,
+        "offset": offset,
+        "scope": scope,
+    }
+
+
+@router.get("/tasks/facets")
+def task_facets(
+    scope: str = Query("mine", pattern="^(mine|tenant)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """筛选候选值：同 scope 全量统计，不随已选条件变化（不能拿当前页推导）。"""
+    return S.task_facets(db, current_user, scope=scope)
 
 
 @router.post("/tasks")
@@ -384,13 +431,33 @@ async def list_asset_tasks(
 
 @router.get("/projects")
 def list_projects(
-    limit: int = Query(200, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=200, description="每页条数"),
+    offset: int = Query(0, ge=0, description="偏移量 = (页码-1) * limit"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """策划历史（分页 + 摘要卡片）：同租户按角色自动决定范围，不需要切换。"""
     items = S.list_projects(db, current_user, limit=limit, offset=offset)
-    return {"items": items, "count": len(items)}
+    return {
+        "items": items,
+        "count": len(items),
+        "total": S.count_projects(db, current_user),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/projects/{client_id}")
+def get_project(
+    client_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """策划详情（完整内容）：点击卡片后才请求。同租户可读，跨租户 404。"""
+    item = S.get_project(db, current_user, client_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="策划不存在或无权访问")
+    return item
 
 
 @router.post("/projects")
