@@ -3245,12 +3245,6 @@ export const aiCreationApi = {
       { mode },
     ),
   /** 重试失败的超分任务：在原记录上重置状态并重新入队 */
-  prioritizeUpscaleTask: (taskId: number, mode: "interrupt" | "wait") =>
-    apiClient.post<{ success: boolean; action: string; message: string }>(
-      `/ai-creation/upscale-tasks/${taskId}/prioritize`,
-      { mode },
-    ),
-  /** 重试失败的超分任务：在原记录上重置状态并重新入队 */
   retryUpscaleTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message: string; data: VideoUpscaleTask }>(
       `/ai-creation/upscale-tasks/${taskId}/retry`,
