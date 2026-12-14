@@ -274,6 +274,8 @@ export interface TaskRecord {
     aPlusType?: 'standard' | 'standard-large' | 'premium' | 'mobile'
     marketplaceId?: AmazonMarketplaceId
     styleReferenceImageId?: string
+    /** 媒体任务中心图片业务线单据 ID：工作台自动编排生成时随任务落库，服务端关联 ai_studio_tasks */
+    mediaRequestId?: number
   }
   /**
    * 管理员视角才有值：该任务属于其他用户时，服务端补上的归属人用户名。

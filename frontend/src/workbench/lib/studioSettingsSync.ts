@@ -31,6 +31,13 @@ export function setServerSettingsCache(next: StudioSettingsResponse | null): voi
   settingsCache = next
 }
 
+/** 换账号时清空：管理员的配置里带明文 Key，代理视图也是按账号下发的，都不能跨人复用。 */
+export function resetStudioSettingsSync(): void {
+  settingsCache = null
+  entryCache = null
+  settingsInflight = null
+}
+
 export function getStudioEntryCache(): StudioEntryResponse | null {
   return entryCache
 }

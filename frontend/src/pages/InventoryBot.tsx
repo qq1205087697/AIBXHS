@@ -3794,7 +3794,7 @@ const InventoryBot: React.FC = () => {
                 borderRadius: 4,
                 padding: "3px 10px",
               }}
-              title="数据日期为库存快照的业务日期；时间为该批次最后一次导入落库时刻（精确到分钟）"
+              title="数据日期为库存快照的业务日期；时间为该批次最后一次写入时刻（导入或同步，精确到分钟）"
             >
               数据日期: <b>{snapshotDate}{importedTime ? ` ${importedTime}` : ""}</b>
             </span>

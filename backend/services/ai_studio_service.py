@@ -12,10 +12,11 @@
 """
 import json
 import logging
+from datetime import datetime
 from io import BytesIO
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from config import get_settings
@@ -281,6 +282,45 @@ def list_asset_ids(db: Session, user, limit: int = 50000) -> List[str]:
     return [r[0] for r in rows]
 
 
+def list_referenced_asset_ids(db: Session, user, limit: int = 200000) -> List[str]:
+    """本人**全部有效任务**引用到的图片 client_key 并集（孤儿清理专用）。
+
+    为什么需要它：前端启动时会把「本地 IndexedDB 有、但没有任何任务引用」的图片删掉。
+    分页之后 tasks 只加载前 N 条，若仍用「已加载任务」判断引用集合，其余任务的图片
+    会被误判为孤儿删除。因此必须由服务端给出完整引用集合。
+
+    口径固定为**本人**（own_only），即使管理员也不放大：清理的是本机 IndexedDB，
+    别人任务的图片不会落到本地。只读 input_ids / output_ids 两列，不解析 payload。
+    """
+    tid = getattr(user, "tenant_id", 0) or 0
+    uid = getattr(user, "id", 0)
+    rows = (
+        db.query(AIStudioTask.input_ids, AIStudioTask.output_ids)
+        .filter(
+            AIStudioTask.deleted_at.is_(None),
+            AIStudioTask.tenant_id == tid,
+            AIStudioTask.user_id == uid,
+        )
+        .order_by(AIStudioTask.id.asc())
+        .limit(limit)
+        .all()
+    )
+    out: set = set()
+    for raw_in, raw_out in rows:
+        for raw in (raw_in, raw_out):
+            if not raw:
+                continue
+            try:
+                vals = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(vals, list):
+                for v in vals:
+                    if isinstance(v, str) and v:
+                        out.add(v)
+    return sorted(out)
+
+
 def delete_asset(db: Session, user, client_key: str) -> int:
     """软删除（不动物体存储：TOS 对象按内容寻址，可能被他人共享）"""
     from datetime import datetime
@@ -436,15 +476,42 @@ def upsert_tasks(db: Session, user, items: List[Dict[str, Any]]) -> List[str]:
         row.status = (str(it.get("status") or "")[:16]) or None
         row.prompt = (str(it.get("prompt") or "")[:20000]) or None
         row.product_code = (str(it.get("_product_code") or it.get("productCode") or "")[:64]) or None
+        # 商品标题物化：筛选候选与过滤都读这一列，payload 仍是唯一真源。
+        # 历史任务由 scripts/migrate_task_product_title.py 回填过，这里是增量维护。
+        row.product_title = (str(category.get("productTitle") or "")[:255]) or None
         row.input_ids = json.dumps(in_ids, ensure_ascii=False)[:60000] if in_ids else None
         row.output_ids = json.dumps(out_ids, ensure_ascii=False)[:60000] if out_ids else None
         row.payload = payload
         if isinstance(finished_ms, (int, float)) and finished_ms > 0:
-            from datetime import datetime
             row.finished_at = datetime.fromtimestamp(finished_ms / 1000)
         pid = it.get("_project_id")
         if isinstance(pid, int) and pid > 0:
             row.project_id = pid
+        # ERP 媒体任务中心图片业务线（V1.1 P2）：任务所属提报单关联。
+        # 前端在 category.mediaRequestId（或顶层 mediaRequestId）携带；核验同租户且
+        # 是图片业务线单据（image_business_type 非空或 demand_type 为 Listing/普通A+）后才写入，
+        # 防止任意传 ID 关联他人/无关单据；独立使用工作台时不携带该字段，保持为空。
+        mreq_raw = category.get("mediaRequestId") or it.get("mediaRequestId")
+        if mreq_raw is not None:
+            try:
+                mreq_id = int(mreq_raw)
+            except (TypeError, ValueError):
+                mreq_id = 0
+            if mreq_id > 0:
+                mreq = db.execute(text(
+                    "SELECT id, image_business_type, demand_type FROM media_requests "
+                    "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+                ), {"id": mreq_id, "tid": tid}).fetchone()
+                biz_demands = ("Listing 图片", "普通 A+ 图片")
+                if mreq is not None and (
+                    str(mreq[1] or "").strip() or str(mreq[2] or "") in biz_demands
+                ):
+                    row.media_request_id = mreq_id
+                else:
+                    logger.warning(
+                        "[图片工作台] 拒绝关联媒体提报单 task=%s mreq=%s（不存在/租户不符/非图片业务线）",
+                        cid[:12], mreq_id,
+                    )
         # 新建任务时 row.id 要 flush 后才拿得到，关联表需要它
         db.flush()
         try:
@@ -470,15 +537,92 @@ def _owner_names(db: Session, user_ids: Iterable[int]) -> Dict[int, str]:
     return {r[0]: r[1] for r in rows}
 
 
-def list_tasks(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0,
-               workflow: Optional[str] = None, project_id: Optional[int] = None) -> List[Dict[str, Any]]:
-    q = _scope(db, AIStudioTask, user, own_only=False)
+def _parse_day(value: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
+    """'YYYY-MM-DD' → datetime；非法值忽略（不因筛选参数写错而 500）。"""
+    if not value:
+        return None
+    try:
+        d = datetime.strptime(value[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    return d.replace(hour=23, minute=59, second=59, microsecond=999999) if end_of_day else d
+
+
+def _task_query(
+    db: Session,
+    user,
+    *,
+    scope: str = "mine",
+    workflow: Optional[str] = None,
+    project_id: Optional[int] = None,
+    status: Optional[str] = None,
+    product_code: Optional[str] = None,
+    product_title: Optional[str] = None,
+    favorite: Optional[bool] = None,
+    aspect: Optional[str] = None,
+    keyword: Optional[str] = None,
+    created_from: Optional[str] = None,
+    created_to: Optional[str] = None,
+):
+    """任务查询的唯一构造点：列表与计数共用，保证 total 与 items 永远同口径。
+
+    筛选全部下推到 SQL（status/workflow/product_code 有独立列与索引；
+    favorite/aspect/product_title 是迁移出来的物化列；keyword 走 prompt LIKE）。
+    排序固定 created_at DESC, id DESC —— 同一秒内多条也能稳定分页。
+    """
+    q = _scope(db, AIStudioTask, user, own_only=scope != "tenant")
     if workflow:
         q = q.filter(AIStudioTask.workflow == workflow)
     if project_id:
         q = q.filter(AIStudioTask.project_id == project_id)
-    rows = q.order_by(AIStudioTask.id.desc()).offset(max(0, offset)).limit(
-        min(max(1, limit), PAGE_MAX)).all()
+    if status:
+        q = q.filter(AIStudioTask.status == status)
+    if product_code:
+        q = q.filter(AIStudioTask.product_code == product_code)
+    if product_title:
+        if product_title == UNCATEGORIZED_PRODUCT:
+            # 前端「未识别商品」：标题为空的记录（与 facets 口径一致）
+            q = q.filter(or_(AIStudioTask.product_title.is_(None),
+                             AIStudioTask.product_title == ""))
+        else:
+            q = q.filter(AIStudioTask.product_title == product_title)
+    if favorite is not None:
+        q = q.filter(AIStudioTask.is_favorite.is_(bool(favorite)))
+    if aspect:
+        q = q.filter(AIStudioTask.aspect == aspect)
+    if keyword:
+        kw = f"%{keyword.strip()[:100]}%"
+        q = q.filter(AIStudioTask.prompt.like(kw))
+    day_from = _parse_day(created_from)
+    day_to = _parse_day(created_to, end_of_day=True)
+    if day_from:
+        q = q.filter(AIStudioTask.created_at >= day_from)
+    if day_to:
+        q = q.filter(AIStudioTask.created_at <= day_to)
+    return q
+
+
+def list_tasks(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0,
+               workflow: Optional[str] = None, project_id: Optional[int] = None,
+               scope: str = "mine", status: Optional[str] = None,
+               product_code: Optional[str] = None, product_title: Optional[str] = None,
+               favorite: Optional[bool] = None,
+               aspect: Optional[str] = None, keyword: Optional[str] = None,
+               created_from: Optional[str] = None,
+               created_to: Optional[str] = None) -> List[Dict[str, Any]]:
+    """任务列表（传统 offset 分页）。
+
+    scope="mine"（默认）：只看本人，管理员也一样；scope="tenant"：管理员看整租户，
+    普通用户仍被 _scope 强制收窄（后端拦截，不依赖前端）。
+    """
+    q = _task_query(
+        db, user, scope=scope, workflow=workflow, project_id=project_id,
+        status=status, product_code=product_code, product_title=product_title,
+        favorite=favorite,
+        aspect=aspect, keyword=keyword, created_from=created_from, created_to=created_to,
+    )
+    rows = q.order_by(AIStudioTask.created_at.desc(), AIStudioTask.id.desc()).offset(
+        max(0, offset)).limit(min(max(1, limit), PAGE_MAX)).all()
 
     my_id = getattr(user, "id", 0)
     others = [r.user_id for r in rows if r.user_id != my_id]
@@ -492,8 +636,67 @@ def list_tasks(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0,
     return out
 
 
-def count_tasks(db: Session, user) -> int:
-    return _scope(db, AIStudioTask, user, own_only=False).count()
+def count_tasks(db: Session, user, *, scope: str = "mine",
+                workflow: Optional[str] = None, project_id: Optional[int] = None,
+                status: Optional[str] = None, product_code: Optional[str] = None,
+                product_title: Optional[str] = None,
+                favorite: Optional[bool] = None, aspect: Optional[str] = None,
+                keyword: Optional[str] = None, created_from: Optional[str] = None,
+                created_to: Optional[str] = None) -> int:
+    """与 list_tasks 完全同口径（同一 _task_query），否则总页数会算错。"""
+    q = _task_query(
+        db, user, scope=scope, workflow=workflow, project_id=project_id,
+        status=status, product_code=product_code, product_title=product_title,
+        favorite=favorite,
+        aspect=aspect, keyword=keyword, created_from=created_from, created_to=created_to,
+    )
+    return q.count()
+
+
+def task_facets(db: Session, user, *, scope: str = "mine") -> Dict[str, Any]:
+    """筛选候选值（服务端算，不能拿当前页推导）。
+
+    口径：同 scope 的**全部**记录，**不带**已选条件（否则选了一个状态后
+    其他状态就从候选里消失，用户无法切回）。与等级池 _pool_facets 同一思路。
+    """
+    from sqlalchemy import func
+
+    base = _scope(db, AIStudioTask, user, own_only=scope != "tenant")
+
+    def _group(col):
+        rows = base.with_entities(col, func.count(AIStudioTask.id)).group_by(col).all()
+        return [{"value": v, "count": c} for v, c in rows if v not in (None, "")]
+
+    fav_rows = base.with_entities(
+        AIStudioTask.is_favorite, func.count(AIStudioTask.id)
+    ).group_by(AIStudioTask.is_favorite).all()
+    favorite = {("true" if v else "false"): c for v, c in fav_rows}
+
+    owners: List[Dict[str, Any]] = []
+    if scope == "tenant":
+        owner_rows = base.with_entities(
+            AIStudioTask.user_id, func.count(AIStudioTask.id)
+        ).group_by(AIStudioTask.user_id).all()
+        names = _owner_names(db, [r[0] for r in owner_rows])
+        owners = [{"id": uid, "name": names.get(uid) or f"用户{uid}", "count": c}
+                  for uid, c in owner_rows]
+
+    return {
+        "status": _group(AIStudioTask.status),
+        "workflow": _group(AIStudioTask.workflow),
+        "aspect": _group(AIStudioTask.aspect),
+        # 商品筛选按**标题**维度：product_code 列历史上从未写入（全 NULL），
+        # 用它做候选只会剩一个「全部商品」。标题已物化为独立列，可走索引。
+        # TRIM 分组：避免尾随空格把同一商品拆成两个候选。
+        "product_titles": _group(func.trim(AIStudioTask.product_title)),
+        "uncategorized_count": base.filter(or_(
+            AIStudioTask.product_title.is_(None),
+            func.trim(AIStudioTask.product_title) == "",
+        )).count(),
+        "favorite": favorite,
+        "owners": owners,
+        "total": base.count(),
+    }
 
 
 def _asset_meta_map(db: Session, task_owner_id: int, keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -662,6 +865,12 @@ def upsert_projects(db: Session, user, items: List[Dict[str, Any]]) -> List[str]
         row.title = title or None
         row.product_code = (str(it.get("_product_code") or "")[:64]) or None
         row.payload = _dump_payload(it)
+        # 摘要必须与 payload 同步落库：列表接口只读摘要，
+        # 漏写会让新保存的策划在历史列表里只剩一个标题（卡片其余信息全空）。
+        try:
+            row.summary_json = json.dumps(_build_project_summary(it), ensure_ascii=False)
+        except (TypeError, ValueError):
+            row.summary_json = None
         saved.append(cid)
 
     if saved:
@@ -669,20 +878,105 @@ def upsert_projects(db: Session, user, items: List[Dict[str, Any]]) -> List[str]
     return saved
 
 
+SUMMARY_PREVIEW_CHARS = 140
+
+# 「未识别商品」哨兵值：前端选它表示「没有商品标题的记录」。
+# 与前端 taskHistory.ts 的 UNCATEGORIZED_PRODUCT_FILTER 保持一致。
+UNCATEGORIZED_PRODUCT = "__uncategorized_product__"
+
+
+def _build_project_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """从完整策划 payload 生成列表摘要（写入 summary_json）。
+
+    列表只读这个摘要，不反序列化 9.5KB 的完整 payload。字段刻意与前端卡片
+    一一对应：标题 / 站点 / A+ 或 Listing 模式 / A+ 类型 / 计划张数 / Listing 预览。
+
+    注意：不再产出 completed_count / slot_statuses / first_thumb_url —— 它们依赖
+    任务与策划的关联（project_id），而历史数据该列全为 NULL，产出恒为 0/空，
+    展示出来只会误导。等关联方案落地后再加。
+    """
+    draft = payload.get("draft") or {}
+    if not isinstance(draft, dict):
+        draft = {}
+    plans = payload.get("imagePlans") or []
+    preview_src = payload.get("listingText") or draft.get("sellingPoints") or ""
+    preview = str(preview_src).replace("\n", " ").strip()[:SUMMARY_PREVIEW_CHARS]
+    return {
+        "title": str(draft.get("productTitle") or payload.get("title") or "")[:255],
+        "marketplaceId": payload.get("marketplaceId") or None,
+        "mode": payload.get("mode") or None,
+        "aPlusType": payload.get("aPlusType") or None,
+        "plannedCount": len(plans) if isinstance(plans, list) else 0,
+        "listingPreview": preview,
+    }
+
+
+def _project_summary(row: AIStudioProject) -> Dict[str, Any]:
+    """列表摘要：优先读 summary_json；缺失时（老数据/漏写）回退解析 payload 现算。
+
+    回退分支保证「新保存的策划」不会出现只剩标题的空卡片 —— 摘要写入是
+    upsert 的附带动作，任何历史遗漏都不该表现为界面缺失。
+    """
+    data: Dict[str, Any] = {}
+    if row.summary_json:
+        try:
+            parsed = json.loads(row.summary_json)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (TypeError, ValueError):
+            data = {}
+    if not data:
+        try:
+            payload = json.loads(row.payload or "{}")
+            if isinstance(payload, dict):
+                data = _build_project_summary(payload)
+        except (TypeError, ValueError):
+            data = {}
+    data["id"] = row.client_id
+    data["title"] = row.title or data.get("title") or ""
+    data["productCode"] = row.product_code
+    data["updatedAt"] = int(row.updated_at.timestamp() * 1000) if row.updated_at else 0
+    return data
+
+
 def list_projects(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0) -> List[Dict[str, Any]]:
+    """策划会话列表（分页 + 摘要）：按角色自动决定范围，不需要前端切换。
+
+    - 管理员：本租户全部成员的策划（团队资产，便于复用）
+    - 普通用户：只看自己的
+    跨租户始终硬隔离。列表只返回摘要，完整内容走 get_project（点击时才拉）。
+    """
     rows = _scope(db, AIStudioProject, user, own_only=False).order_by(
-        AIStudioProject.updated_at.desc()).offset(max(0, offset)).limit(
-        min(max(1, limit), PAGE_MAX)).all()
+        AIStudioProject.updated_at.desc(), AIStudioProject.id.desc()).offset(
+        max(0, offset)).limit(min(max(1, limit), PAGE_MAX)).all()
     my_id = getattr(user, "id", 0)
     others = [r.user_id for r in rows if r.user_id != my_id]
     names = _owner_names(db, others) if others else {}
     out = []
     for r in rows:
-        item = _project_to_dict(r)
+        item = _project_summary(r)
         if r.user_id != my_id:
             item["_owner"] = names.get(r.user_id) or f"用户{r.user_id}"
         out.append(item)
     return out
+
+
+def count_projects(db: Session, user) -> int:
+    """与 list_projects 同口径（管理员全租户、普通本人）。"""
+    return _scope(db, AIStudioProject, user, own_only=False).count()
+
+
+def get_project(db: Session, user, client_id: str) -> Optional[Dict[str, Any]]:
+    """策划详情（完整 payload）。同租户可读，跨租户不可见。"""
+    row = _scope(db, AIStudioProject, user, own_only=False).filter(
+        AIStudioProject.client_id == client_id).first()
+    if row is None:
+        return None
+    item = _project_to_dict(row)
+    if row.user_id != getattr(user, "id", 0):
+        names = _owner_names(db, [row.user_id])
+        item["_owner"] = names.get(row.user_id) or f"用户{row.user_id}"
+    return item
 
 
 def delete_project(db: Session, user, client_id: str) -> int:

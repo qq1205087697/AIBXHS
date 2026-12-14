@@ -358,16 +358,13 @@ async def serve_static_middleware(request: Request, call_next):
     path = request.url.path
 
     # 图片工作台已并入 ERP 前端（原生页面，路由 /image-workbench 由 ERP 的 SPA 渲染），
-    # 这里**不能**再返回旧子应用的 index.html，否则会劫持 ERP 路由、把整页顶掉。
-    # 子应用产物（backend/static/image-workbench/）仅作为回滚保留，不再对外提供入口。
+    # 这里**不能**再返回任何子应用入口，否则会劫持 ERP 路由、把整页顶掉。
+    # 旧子应用产物 backend/static/image-workbench/ 已随本次改动删除。
     # 注意：nginx 侧也不能再有 location ^~ /image-workbench/ 的反代，否则同样会绕过 SPA。
 
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），
     # Swagger UI 解析失败并报 “does not specify a valid version field”。
-    # 图片工作台：/image-workbench 已改为 ERP 内的真实路由（iframe 内嵌子应用），
-    # 不能重定向，否则会把 ERP 页面顶掉。真正的子应用入口是 /image-workbench/index.html，
-    # 该文件存在，会被下面的静态分支直接直出。
     if path.startswith(("/api/", "/image-proxy/", "/api-proxy/", "/docs", "/redoc", "/openapi.json")):
         return await call_next(request)
     

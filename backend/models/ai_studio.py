@@ -8,7 +8,7 @@ payload 列存前端对象的原始 JSON（TaskRecord / AmazonPlannerSession）�
 目的是让前端读回来的结构与写进去时逐字节一致，业务代码零改动；
 少量抽出成独立列的字段（workflow/status/product_code 等）只用于筛选和排序。
 """
-from sqlalchemy import Column, DateTime, Integer, String, Text, UniqueConstraint, Index
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, UniqueConstraint, Index
 
 from models.base import BaseModel
 
@@ -27,6 +27,9 @@ class AIStudioProject(BaseModel):
     title = Column(String(255), nullable=True, comment="标题（商品名/品类，便于列表展示）")
     product_code = Column(String(64), nullable=True, index=True, comment="关联产品编码（可空）")
     payload = Column(Text, nullable=True, comment="会话原文 JSON（MEDIUMTEXT）")
+    # 列表摘要（title/marketplace/planned_count/completed_count/slot_statuses/first_thumb_url）。
+    # 列表接口只读这一列，不再为 20 条卡片反序列化 9.5KB 的完整 payload。
+    summary_json = Column(Text, nullable=True, comment="列表摘要 JSON（不含 prompt / base64）")
 
     __table_args__ = (
         UniqueConstraint("tenant_id", "client_id", name="uk_ai_studio_project_client"),
@@ -52,10 +55,29 @@ class AIStudioTask(BaseModel):
     output_ids = Column(Text, nullable=True, comment="输出图 client_key 列表（JSON）")
     payload = Column(Text, nullable=True, comment="TaskRecord 原文 JSON（MEDIUMTEXT）")
     finished_at = Column(DateTime(timezone=True), nullable=True, comment="任务完成时间（前端毫秒时间戳转换）")
+    # 从 payload 抽出的两个筛选列（分页下沉服务端筛选用；payload 仍是唯一真源）
+    is_favorite = Column(Boolean, nullable=False, default=False, server_default="0",
+                         comment="是否收藏（payload.isFavorite 的物化列）")
+    aspect = Column(String(16), nullable=True,
+                    comment="画幅：square/landscape/portrait（由 params.size 派生）")
+    # 商品标题物化列：筛选候选与过滤都要走它（标题只存在于 payload JSON，
+    # MySQL 5.7 无法为 TEXT 里的 JSON 建索引，所以抽成独立列）。
+    product_title = Column(String(255), nullable=True,
+                           comment="商品标题（category.productTitle 的物化列）")
+    # ERP 媒体任务中心图片业务线（V1.1 P0）：任务所属提报单。
+    # 从媒体任务中心进入工作台时由后端核验租户/权限后写入；独立使用工作台时为空。
+    # 业务审批状态仍在 media_requests.stage，此处只做任务↔提报单的追溯关联。
+    media_request_id = Column(Integer, nullable=True, index=True,
+                              comment="关联媒体提报单ID media_requests.id（独立使用工作台时为空）")
 
     __table_args__ = (
         UniqueConstraint("tenant_id", "client_id", name="uk_ai_studio_task_client"),
         Index("idx_ai_studio_task_owner", "tenant_id", "user_id", "created_at"),
+        # keyset 游标分页 (created_at,id) 的四个覆盖索引，见 scripts/migrate_ai_studio_paging.py
+        Index("idx_task_scope_created", "tenant_id", "user_id", "created_at", "id"),
+        Index("idx_task_status_created", "tenant_id", "status", "created_at", "id"),
+        Index("idx_task_workflow_created", "tenant_id", "workflow", "created_at", "id"),
+        Index("idx_task_product_created", "tenant_id", "product_code", "created_at", "id"),
     )
 
 
