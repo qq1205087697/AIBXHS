@@ -2062,6 +2062,7 @@ def media_gap_scan_job():
     from database.database import SessionLocal
     from services import media_gap_service as gap
     from config import get_settings
+    from sqlalchemy import text
 
     LOCK_KEY = "media_gap_scan"
     tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
@@ -2074,6 +2075,28 @@ def media_gap_scan_job():
         if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=2880):
             logger.info("其他进程正在执行媒体缺失检测，跳过")
             return
+        # 任务级防重：多实例（正式 + 开发环境）连同一库时，分布式锁竞态可能失效，
+        # 已有 running 的整批检测就不再新建批次，避免双批次并发爬 Amazon 互相触发验证码。
+        # 僵尸批次（结果 10 分钟未推进）不算，仍允许新建，旧批次由人工补测兜底。
+        running = db.execute(text("""
+            SELECT r.id, r.trigger_type,
+                   (SELECT MAX(c.checked_at) FROM media_check_results c
+                    WHERE c.run_id = r.id) AS last_at
+            FROM media_check_runs r
+            WHERE r.tenant_id = :tid AND r.status = 'running'
+              AND r.trigger_type <> 'manual_patch'
+            ORDER BY r.id DESC LIMIT 1
+        """), {"tid": tenant_id}).fetchone()
+        if running:
+            from datetime import datetime, timedelta
+            last_at = running[2] or db.execute(text(
+                "SELECT started_at FROM media_check_runs WHERE id = :rid"
+            ), {"rid": running[0]}).scalar()
+            progressing = bool(last_at and last_at >= datetime.now() - timedelta(minutes=10))
+            if progressing:
+                logger.info(f"媒体缺失检测：批次 {running[0]}（{running[1]}）仍在进行中，跳过本次触发")
+                return
+            logger.warning(f"媒体缺失检测：发现僵尸批次 {running[0]}（最后推进 {last_at}），跳过本次触发，请人工处理")
         targets = gap.build_targets(db, tenant_id, cfg.get("scope", "active"))
         if not targets:
             logger.info("媒体缺失检测：没有可检测的目标")

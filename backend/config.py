@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     OVERSEAS_SYNC_HOUR: int = 8
     # 海外仓定时同步写入的租户（单租户部署保持 1；多租户可按需改成对应租户 ID）
     OVERSEAS_SYNC_TENANT_ID: int = 1
+    # 定时任务调度器开关：默认 false（开发环境不跑定时任务）。仅正式环境在 .env
+    # 设 ENABLE_SCHEDULER=true。多套环境连同一个正式库时，各自的调度器会同时触发
+    # 定时任务（如每周媒体检测），造成重复批次/并发爬虫
+    ENABLE_SCHEDULER: bool = False
     # 飞书多维表 - AI视频首绑SKU上传表（产品首条视频绑定后可选直传SKU）
     FEISHU_VIDEO_BASE_TOKEN: str = ""
     FEISHU_VIDEO_TABLE_ID: str = ""

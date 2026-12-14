@@ -272,9 +272,13 @@ async def startup_event():
         logger.info("使用现有数据库表结构")
     
     try:
-        from services.scheduler import init_scheduler
-        init_scheduler()
-        logger.info("定时任务调度器已启动")
+        from config import get_settings
+        if not get_settings().ENABLE_SCHEDULER:
+            logger.info("ENABLE_SCHEDULER=false，本实例跳过定时任务调度器（默认关闭，正式环境需在 .env 设 true）")
+        else:
+            from services.scheduler import init_scheduler
+            init_scheduler()
+            logger.info("定时任务调度器已启动")
     except Exception as e:
         logger.error(f"定时任务调度器启动失败: {e}")
 
