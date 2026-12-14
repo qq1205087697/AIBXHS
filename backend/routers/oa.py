@@ -5,6 +5,8 @@
 """
 import logging
 import re
+import secrets
+from urllib.parse import parse_qs
 from datetime import date, datetime
 from typing import List, Optional
 
@@ -14,10 +16,10 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from config import get_settings
-from database.database import get_db
+from database.database import get_db, engine
 from dependencies import get_current_user, get_current_admin_user
 from models.oa import (
-    OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode,
+    OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaSmsForwarder,
     OaRecruitPosition, OaInterview, OaRecruitCandidate, OaBackgroundCheck, OaOnboarding,
 )
 from models.user import User
@@ -341,26 +343,101 @@ class SmsWebhookPayload(BaseModel):
     timestamp: Optional[int] = None
 
 
+def _ensure_sms_schema():
+    """幂等迁移：oa_sms_codes 增加 confirmed_by/confirmed_at 列，创建 oa_sms_forwarders 表"""
+    from sqlalchemy import text
+    try:
+        OaSmsForwarder.__table__.create(engine, checkfirst=True)
+    except Exception:
+        pass
+    for ddl in (
+        "ALTER TABLE oa_sms_codes ADD COLUMN confirmed_by VARCHAR(64) NULL COMMENT '确认人姓名'",
+        "ALTER TABLE oa_sms_codes ADD COLUMN confirmed_at DATETIME NULL COMMENT '确认时间'",
+    ):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text(ddl))
+                conn.commit()
+        except Exception:
+            pass
+
+
+_ensure_sms_schema()
+
+
+def ensure_sms_schema():
+    """应用启动后再次执行（避免 router 导入阶段模型未加载全导致建表跳过）"""
+    _ensure_sms_schema()
+
+
+def _gen_forwarder_token() -> str:
+    return secrets.token_hex(16)
+
+
 @router.post("/sms/webhook")
-async def sms_webhook(payload: SmsWebhookPayload, request: Request,
+@router.post("/sms/webhook/{token}")
+@router.get("/sms/webhook/{token}")
+async def sms_webhook(payload: Optional[SmsWebhookPayload] = None, request: Request = None,
+                      token: Optional[str] = None,
                       x_oa_key: Optional[str] = Header(None, alias="X-OA-Key"),
                       db: Session = Depends(get_db)):
-    """SmsForwarder 转发入口：密钥鉴权（.env OA_SMS_WEBHOOK_KEY），无需登录态"""
+    """SmsForwarder 转发入口（支持多手机号多配置）
+
+    鉴权二选一：
+    1. 路径令牌 /sms/webhook/{token}（推荐，前端转发器配置生成，多手机号各自独立）
+    2. 兼容旧密钥：query ?key= 或请求头 X-OA-Key（.env OA_SMS_WEBHOOK_KEY）
+    短信为租户级共享，不归属个人。
+
+    兼容 SmsForwarder 附录1 的三种提交方式：
+    - webParams 以 { 开头的 JSON 报文（application/json）
+    - webParams 为空时的 form 表单（application/x-www-form-urlencoded，from/content/timestamp/sign）
+    - GET 方式（from/content 追加在 URL query 上）
+    """
     settings = get_settings()
-    key = request.query_params.get("key") or x_oa_key
-    if not getattr(settings, "OA_SMS_WEBHOOK_KEY", "") or key != settings.OA_SMS_WEBHOOK_KEY:
-        raise HTTPException(status_code=401, detail="webhook 密钥无效")
-    content = (payload.content or (payload.text or "")).strip()
+    forwarder = None
+    if token:
+        forwarder = db.query(OaSmsForwarder).filter(
+            OaSmsForwarder.token == token, OaSmsForwarder.enabled == 1
+        ).first()
+        if not forwarder:
+            raise HTTPException(status_code=404, detail="转发器配置不存在或已停用")
+    else:
+        key = request.query_params.get("key") or x_oa_key
+        if not getattr(settings, "OA_SMS_WEBHOOK_KEY", "") or key != settings.OA_SMS_WEBHOOK_KEY:
+            raise HTTPException(status_code=401, detail="webhook 密钥无效")
+
+    # form 表单 / GET query 兜底解析（webParams 留空时 App 以表单提交 from/content/timestamp/sign）
+    fields: dict = {}
+    ct = (request.headers.get("content-type") or "").lower()
+    try:
+        if "application/x-www-form-urlencoded" in ct:
+            parsed = parse_qs((await request.body()).decode("utf-8", "ignore"))
+            fields = {k: v[0] for k, v in parsed.items() if v}
+        elif request.method == "GET":
+            fields = {k: request.query_params.get(k, "") for k in ("from", "content", "msg", "text", "phone", "sender") if request.query_params.get(k)}
+    except Exception:
+        fields = {}
+
+    def pick(*names: str) -> str:
+        for n in names:
+            if n in fields and fields[n].strip():
+                return fields[n].strip()
+        return ""
+
+    content = ((payload.content if payload else "") or (payload.text if payload else "") or "").strip() \
+        or pick("content", "msg", "text")
     if not content:
         raise HTTPException(status_code=400, detail="短信内容为空")
-    phone = (payload.phone or payload.sender or "")[:50]
+    phone = ((payload.phone if payload else "") or (payload.sender if payload else "") or "").strip() \
+        or pick("phone", "from") or pick("sender")
+    phone = phone[:50]
+    sender = pick("sender", "from") or None
     platform, code = _extract_platform_code(content)
-    binding = db.query(OaPhoneBinding).filter(OaPhoneBinding.phone == phone).first()
-    tenant_id = binding.tenant_id if binding else 1
+    tenant_id = forwarder.tenant_id if forwarder else 1
     row = OaSmsCode(
         tenant_id=tenant_id,
         phone=phone,
-        sender=payload.sender,
+        sender=sender,
         platform=platform,
         code=code,
         content=content,
@@ -369,9 +446,9 @@ async def sms_webhook(payload: SmsWebhookPayload, request: Request,
     db.commit()
     db.refresh(row)
     # 飞书推送提醒（可选）
-    target = (binding.nickname or binding.username) if binding else "管理员"
+    owner = forwarder.name if forwarder else "转发短信"
     text = (
-        f"🔐 验证码提醒（{target}）\n平台：{platform or '未知'}\n"
+        f"🔐 验证码提醒（{owner}）\n平台：{platform or '未知'}\n"
         f"验证码：{code or '未识别'}\n内容：{content[:120]}"
     )
     feishu_url = getattr(settings, "OA_SMS_FEISHU_WEBHOOK_URL", "")
@@ -387,6 +464,133 @@ async def sms_webhook(payload: SmsWebhookPayload, request: Request,
 class PhoneBindPayload(BaseModel):
     phone: str
     username: Optional[str] = None
+
+
+@router.get("/sms/open/latest")
+def sms_open_latest(token: str = "", platform: str = "", limit: int = 1, db: Session = Depends(get_db)):
+    """开放取码接口：无需登录，凭转发器 token 鉴权（与 webhook 同一 token）
+
+    用途：RPA / 自动化脚本直接拉取最新验证码。
+    参数：
+    - token: 转发器令牌（必填，转发器配置生成）
+    - platform: 平台名模糊过滤（可选，如 amazon）
+    - limit: 返回条数 1~20，默认 1（最新一条）
+    """
+    if not token.strip():
+        raise HTTPException(status_code=400, detail="缺少 token 参数")
+    forwarder = db.query(OaSmsForwarder).filter(
+        OaSmsForwarder.token == token.strip(), OaSmsForwarder.enabled == 1
+    ).first()
+    if not forwarder:
+        raise HTTPException(status_code=404, detail="token 无效或转发器已停用")
+    q = db.query(OaSmsCode).filter(OaSmsCode.tenant_id == forwarder.tenant_id)
+    pf = (platform or "").strip()
+    if pf:
+        q = q.filter(OaSmsCode.platform.like(f"%{pf}%"))
+    rows = q.order_by(OaSmsCode.received_at.desc(), OaSmsCode.id.desc()).limit(max(1, min(limit, 20))).all()
+    now = date.today()
+    return {"success": True, "data": [{
+        "id": r.id,
+        "platform": r.platform,
+        "code": r.code,
+        "phone": r.phone,
+        "content": r.content,
+        "confirmed_by": r.confirmed_by,
+        "received_at": str(r.received_at) if r.received_at else None,
+        "expired": bool(r.received_at and r.received_at.date() < now),
+    } for r in rows]}
+
+
+class ForwarderPayload(BaseModel):
+    """短信转发器配置（多手机号/多设备，URL 由 token 自定义）"""
+    name: str
+    phone: Optional[str] = ""
+    token: Optional[str] = None
+    remark: Optional[str] = ""
+    enabled: bool = True
+
+
+@router.get("/sms/forwarders")
+def list_forwarders(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(OaSmsForwarder).filter(
+        OaSmsForwarder.tenant_id == current_user.tenant_id,
+        OaSmsForwarder.deleted_at.is_(None),
+    ).order_by(OaSmsForwarder.id.desc()).all()
+    return {"success": True, "data": [{
+        "id": r.id,
+        "name": r.name,
+        "phone": r.phone or "",
+        "token": r.token,
+        "enabled": bool(r.enabled),
+        "remark": r.remark or "",
+        "creator": r.creator,
+        "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]}
+
+
+@router.post("/sms/forwarders")
+def create_forwarder(payload: ForwarderPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写转发器名称")
+    token = (payload.token or "").strip() or _gen_forwarder_token()
+    exists = db.query(OaSmsForwarder).filter(OaSmsForwarder.token == token, OaSmsForwarder.deleted_at.is_(None)).first()
+    if exists:
+        raise HTTPException(status_code=400, detail="URL 标识已存在，请换一个")
+    row = OaSmsForwarder(
+        tenant_id=current_user.tenant_id,
+        name=name,
+        phone=(payload.phone or "").strip(),
+        token=token,
+        remark=(payload.remark or "").strip(),
+        enabled=1 if payload.enabled else 0,
+        creator=current_user.nickname or current_user.username,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id, "token": row.token}}
+
+
+@router.patch("/sms/forwarders/{forwarder_id}")
+def update_forwarder(forwarder_id: int, payload: ForwarderPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaSmsForwarder).filter(
+        OaSmsForwarder.id == forwarder_id,
+        OaSmsForwarder.tenant_id == current_user.tenant_id,
+        OaSmsForwarder.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="转发器配置不存在")
+    if (payload.name or "").strip():
+        row.name = payload.name.strip()
+    if payload.token is not None and payload.token.strip():
+        dup = db.query(OaSmsForwarder).filter(
+            OaSmsForwarder.token == payload.token.strip(),
+            OaSmsForwarder.id != forwarder_id,
+            OaSmsForwarder.deleted_at.is_(None),
+        ).first()
+        if dup:
+            raise HTTPException(status_code=400, detail="URL 标识已存在，请换一个")
+        row.token = payload.token.strip()
+    row.phone = (payload.phone or "").strip()
+    row.remark = (payload.remark or "").strip()
+    row.enabled = 1 if payload.enabled else 0
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/sms/forwarders/{forwarder_id}")
+def delete_forwarder(forwarder_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaSmsForwarder).filter(
+        OaSmsForwarder.id == forwarder_id,
+        OaSmsForwarder.tenant_id == current_user.tenant_id,
+        OaSmsForwarder.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="转发器配置不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
 
 
 @router.get("/sms/bindings")
@@ -443,23 +647,15 @@ def unbind_phone(binding_id: int, db: Session = Depends(get_db), current_user: U
 
 @router.get("/sms")
 def list_sms(keyword: str = "", only_unread: bool = False, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """验证码列表：管理员看全租户，普通用户只看绑定到自己账号的手机号；验证码/号码脱敏"""
-    b = db.query(OaPhoneBinding).filter(OaPhoneBinding.tenant_id == current_user.tenant_id)
-    if not _is_admin_like(current_user):
-        b = b.filter(OaPhoneBinding.username == current_user.username)
-    my_phones = [x.phone for x in b.all() if x.phone]
+    """验证码列表：租户级共享，所有人可见；验证码/号码脱敏（管理员可看全文）"""
     q = db.query(OaSmsCode).filter(OaSmsCode.tenant_id == current_user.tenant_id)
-    if my_phones:
-        q = q.filter(OaSmsCode.phone.in_(my_phones))
-    else:
-        q = q.filter(OaSmsCode.phone == "")
     if only_unread:
         q = q.filter(OaSmsCode.is_read == 0)
     kw = (keyword or "").strip()
     if kw:
         like = f"%{kw}%"
-        q = q.filter(OaSmsCode.content.like(like) | OaSmsCode.platform.like(like) | OaSmsCode.sender.like(like))
-    rows = q.order_by(OaSmsCode.received_at.desc(), OaSmsCode.id.desc()).limit(100).all()
+        q = q.filter(OaSmsCode.content.like(like) | OaSmsCode.platform.like(like) | OaSmsCode.sender.like(like) | OaSmsCode.phone.like(like))
+    rows = q.order_by(OaSmsCode.received_at.desc(), OaSmsCode.id.desc()).limit(200).all()
     is_admin = _is_admin_like(current_user)
     now = date.today()
     data = []
@@ -473,6 +669,8 @@ def list_sms(keyword: str = "", only_unread: bool = False, db: Session = Depends
             "code": _mask_code(r.code or ""),
             "content": r.content,
             "is_read": bool(r.is_read),
+            "confirmed_by": r.confirmed_by,
+            "confirmed_at": str(r.confirmed_at) if r.confirmed_at else None,
             "received_at": str(r.received_at) if r.received_at else None,
             "expired": expired,
             "can_view_full": is_admin,
@@ -494,15 +692,25 @@ def mark_sms_read(sms_id: int, db: Session = Depends(get_db), current_user: User
     return {"success": True}
 
 
+@router.patch("/sms/{sms_id}/confirm")
+def confirm_sms(sms_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """确认验证码：记录确认人与时间（谁点击了确认）"""
+    row = db.query(OaSmsCode).filter(
+        OaSmsCode.id == sms_id,
+        OaSmsCode.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    row.confirmed_by = current_user.nickname or current_user.username
+    row.confirmed_at = datetime.now()
+    row.is_read = 1
+    db.commit()
+    return {"success": True, "data": {"confirmed_by": row.confirmed_by, "confirmed_at": str(row.confirmed_at)}}
+
+
 @router.post("/sms/read-all")
 def mark_all_read(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    b = db.query(OaPhoneBinding).filter(OaPhoneBinding.tenant_id == current_user.tenant_id)
-    if not _is_admin_like(current_user):
-        b = b.filter(OaPhoneBinding.username == current_user.username)
-    my_phones = [x.phone for x in b.all() if x.phone]
     q = db.query(OaSmsCode).filter(OaSmsCode.tenant_id == current_user.tenant_id, OaSmsCode.is_read == 0)
-    if my_phones:
-        q = q.filter(OaSmsCode.phone.in_(my_phones))
     q.update({"is_read": True}, synchronize_session=False)
     db.commit()
     return {"success": True}
