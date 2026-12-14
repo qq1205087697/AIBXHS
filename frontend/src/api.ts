@@ -176,7 +176,12 @@ export const inventoryApi = {
     apiClient.put(`/inventory/${id}`, data),
 
   // ========== Restock (补货) API ==========
-  getOverview: () => apiClient.get("/restock/overview"),
+  getOverview: (params?: {
+    keyword?: string;
+    holiday_filter?: string;
+    account?: string[];
+    country?: string[];
+  }) => apiClient.get("/restock/overview", { params }),
   calculate: (params?: { snapshot_ids?: string }) =>
     apiClient.post("/restock/calculate", params),
   getCalculateStatus: (taskId: string) =>
@@ -200,7 +205,13 @@ export const inventoryApi = {
     risk_level?: string[];
     account?: string[];
     country?: string[];
+    /** 节日/产品状态筛选（必须与列表同口径转发，否则导出与页面不一致） */
+    holiday_filter?: string;
     fields?: string[];
+    product_lib_filter?: "all" | "missing";
+    sales_window?: number;
+    min_sales?: number;
+    exclude_summary?: boolean;
   }) => {
     const searchParams = new URLSearchParams();
     if (params?.keyword) searchParams.append("keyword", params.keyword);
@@ -210,20 +221,39 @@ export const inventoryApi = {
       params.account.forEach((a) => searchParams.append("account", a));
     if (params?.country)
       params.country.forEach((c) => searchParams.append("country", c));
+    if (params?.holiday_filter)
+      searchParams.append("holiday_filter", params.holiday_filter);
     if (params?.fields)
       params.fields.forEach((f) => searchParams.append("fields", f));
+    if (params?.product_lib_filter)
+      searchParams.append("product_lib_filter", params.product_lib_filter);
+    if (params?.sales_window !== undefined)
+      searchParams.append("sales_window", String(params.sales_window));
+    if (params?.min_sales !== undefined)
+      searchParams.append("min_sales", String(params.min_sales));
+    if (params?.exclude_summary !== undefined)
+      searchParams.append("exclude_summary", String(params.exclude_summary));
     return apiClient.get(`/restock/export?${searchParams.toString()}`, {
       responseType: "blob",
     });
   },
   syncFeishuInbound: () => apiClient.post("/restock/sync-feishu-inbound"),
   getSyncFeishuStatus: () => apiClient.get("/restock/sync-feishu-status"),
+  // 海外仓：飞书多维表 → 数据库（按 SKU+品名 去重覆盖，回写主行）
+  syncOverseasInventory: () => apiClient.post("/restock/sync-overseas"),
+  getSyncOverseasStatus: () => apiClient.get("/restock/sync-overseas-status"),
+  getOverseasSummary: () => apiClient.get("/restock/overseas-summary"),
   updateInspectionQuantity: (snapshotId: number, quantity: number) =>
     apiClient.put("/restock/inspection-quantity", null, {
       params: { snapshot_id: snapshotId, inspection_quantity: quantity },
     }),
   getSummaryChildren: (asin: string, account?: string) =>
     apiClient.get("/restock/summary-children", { params: { asin, account } }),
+  autoReplenishment: (data: { force?: boolean; group_ids?: number[] | null; skip_existing?: boolean }) =>
+    apiClient.post("/restock/auto-replenishment", data),
+  // 自动补货预检（只读）：可见分组/行数/跳过数/预计单数（网络抖动时 60s 内失败可重试）
+  autoReplenishmentPreview: (data: { group_ids?: number[] | null; skip_existing?: boolean }) =>
+    apiClient.post("/restock/auto-replenishment/preview", data, { timeout: 60000 }),
   markHoliday: (snapshotIds: number[], isHoliday: boolean) =>
     apiClient.post("/restock/mark-holiday", {
       snapshot_ids: snapshotIds,
@@ -323,6 +353,17 @@ export const reviewsApi = {
   getSectionSubscribers: () => apiClient.get("/reviews/sections/subscribers"),
   updateSectionSubscribers: (payload: Record<string, number[]>) =>
     apiClient.put("/reviews/sections/subscribers", payload),
+  // 低分产品统计（全店铺 Listing 评分 ≤ 3 星）
+  getLowStarListings: (params?: {
+    page?: number;
+    page_size?: number;
+    sid?: number;
+    keyword?: string;
+    star_max?: number;
+  }) => apiClient.get("/reviews/low-star-listings", { params }),
+  // 手动触发低分产品统计（后台执行8~10分钟，与每日3:30定时任务互斥）
+  runLowStarStats: () => apiClient.post("/reviews/low-star-stats/run"),
+  getLowStarStatsStatus: () => apiClient.get("/reviews/low-star-stats/status"),
 };
 
 // ========== Departments API ==========
@@ -468,6 +509,7 @@ export const productPageInfoApi = {
     store_filter?: string | null;
     rating_status?: number | null;
     low_score?: boolean | null;
+    rated_no_video?: boolean | null;
   }) => apiClient.get("/product-page-info/", { params: params }),
   getById: (id: number) => apiClient.get(`/product-page-info/${id}`),
   getStoreOptions: () => apiClient.get("/product-page-info/stores/options"),
@@ -523,6 +565,8 @@ export const storesApi = {
     name_search?: string;
     site_search?: string;
     search?: string;
+    platform?: string;
+    site?: string;
     assignment_fallback?: boolean;
   }) => apiClient.get("/stores/", { params }),
   getAll: () => apiClient.get("/stores/all"),
@@ -1094,6 +1138,7 @@ export const storeGroupsApi = {
     apiClient.get(`/store-groups/${groupId}/members`),
   setMembers: (groupId: number, data: { user_ids: number[] }) =>
     apiClient.put(`/store-groups/${groupId}/members`, data),
+  getPlatformOwners: () => apiClient.get("/store-groups/platform-owners"),
 };
 
 // ========== Tenants API ==========
@@ -1613,7 +1658,7 @@ export const productBindingsApi = {
 
 // ========== Product Selection API ==========
 export const productSelectionApi = {
-  getTypes: () => apiClient.get("/product-selection/types"),
+  getTypes: (site?: string) => apiClient.get("/product-selection/types", { params: site ? { site } : {} }),
   getDates: (site?: string) => apiClient.get("/product-selection/dates", { params: site ? { site } : {} }),
   getSites: () => apiClient.get("/product-selection/sites"),
   getList: (params?: {
@@ -1623,6 +1668,8 @@ export const productSelectionApi = {
     product_type?: string;
     site?: string;
     date_filter?: string;
+    start_date?: string;
+    end_date?: string;
     status?: string[];
     sort_by?: string;
     sort_order?: string;
@@ -1631,6 +1678,7 @@ export const productSelectionApi = {
   getById: (id: number) => apiClient.get(`/product-selection/${id}`),
   submitForApproval: (id: number, data?: {
     ali_1688_url?: string;
+    ali_1688_urls?: string[];
     purchase_price?: number;
     purchase_quantity?: number;
     store_group_id?: number;
@@ -1641,6 +1689,8 @@ export const productSelectionApi = {
     moq?: number;
   }) =>
     apiClient.post(`/product-selection/${id}/submit-for-approval`, data || {}),
+  groupBuy: (id: number, quantity: number) =>
+    apiClient.post(`/product-selection/${id}/group-buy`, { quantity }),
   getProfitSettings: () => apiClient.get("/product-selection/profit-settings"),
   saveProfitSettings: (data: {
     site: string;
@@ -1683,6 +1733,8 @@ export const productSelectionApi = {
     traffic_trend?: string;
     category?: string[];
   }) => apiClient.post("/product-selection/", data),
+  importFromAmazon: (data: { site: string; asins: string[] }) =>
+    apiClient.post("/product-selection/import-from-amazon", data, { timeout: 300000 }),
   update: (
     id: number,
     data: {
@@ -1712,8 +1764,10 @@ export const productSelectionApi = {
     apiClient.post("/product-selection/batch-analyze", ids, { timeout: 30000 }),
   batchAnalyzeProgress: (batchId: string) =>
     apiClient.get(`/product-selection/batch-analyze/progress/${batchId}`),
-  recalcScores: () =>
-    apiClient.post("/product-selection/recalc-scores", {}, { timeout: 60000 }),
+  recalcScores: (ids?: number[]) =>
+    apiClient.post("/product-selection/recalc-scores", ids && ids.length > 0 ? { ids } : {}, { timeout: 60000 }),
+  rescrapeFbaFees: (ids?: number[]) =>
+    apiClient.post("/product-selection/rescrape-fba-fees", ids && ids.length > 0 ? { ids } : {}, { timeout: 30000 }),
   switchRate: (useRealtime: boolean) =>
     apiClient.post(
       "/product-selection/switch-rate",
@@ -1963,6 +2017,8 @@ export const baseTableApi = {
     apiClient.get(`/base-table/${productId}/purchase-orders`),
   getProductReplenishmentOrders: (productId: number) =>
     apiClient.get(`/base-table/${productId}/replenishment-orders`),
+  updateRemark: (productId: number, remark: string) =>
+    apiClient.put(`/base-table/${productId}/remark`, { remark }),
 };
 
 // ========== Suppliers API ==========
@@ -2117,6 +2173,8 @@ export const developmentBotApi = {
     seasonality?: string;
     developer?: string;
     date?: string;
+    date_start?: string;
+    date_end?: string;
     status?: string;
     missing?: string;
   }) => apiClient.get("/product-development/projects", { params }),
@@ -2142,6 +2200,13 @@ export const developmentBotApi = {
     const form = new FormData();
     form.append("file", file);
     return apiClient.post("/product-development/import-projects", form, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+  },
+  parseImportProjects: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return apiClient.post("/product-development/import-projects/parse", form, {
       headers: { "Content-Type": "multipart/form-data" },
     });
   },
@@ -2514,11 +2579,24 @@ export interface MediaRequestItem {
   resolution: string;
   duration: number;
   video_type?: string | null;
-  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式；
+   *  新版图片业务线（Listing/普通A+）另存：策划文案与工作台同步的生成参数 */
   gen_options?: {
     aplus_layout_ids?: string[];
     aplus_image_count?: number;
     aplus_text_mode?: string;
+    /** 标题/五点描述文案（图片业务线智能策划输入） */
+    title_bullets?: string;
+    /** 品牌说明（普通 A+ 选填） */
+    brand_note?: string;
+    /** 品牌名（普通 A+ 生成时必填） */
+    brand_name?: string;
+    /** 生图分辨率：2K / 4K（与工作台一致） */
+    resolution?: string;
+    /** 视觉风格预设 id（workbench STYLE_PRESETS：clean-tech/natural-warm/premium-contrast/bright-retail） */
+    style?: string;
+    /** 图片张数（Listing，默认 7） */
+    image_count?: number;
   } | null;
   stage: MediaStage;
   gen_status?: string | null;
@@ -2531,6 +2609,14 @@ export interface MediaRequestItem {
   media_type?: string | null;
   /** 图片素材用途：主图 / 附图 / A+ */
   media_style?: string | null;
+  /** 新版图片业务线：listing=Amazon Listing 图片 / aplus_standard=Amazon 普通 A+ 图片（空=旧流程） */
+  image_business_type?: string | null;
+  /** 新版图片流程版本标识（如 v1） */
+  image_workflow_version?: string | null;
+  /** 最终图片确认时间（新版图片业务线） */
+  image_final_confirmed_at?: string | null;
+  /** 最终确认人姓名（列表展示用） */
+  image_final_confirmed_by?: number | null;
   hd_status?: string | null;
   hd_task_id?: number | null;
   hd_url?: string | null;
@@ -2617,7 +2703,8 @@ export const mediaRequestApi = {
         limit?: number;
       };
     }>("/media-requests/aplus-layouts"),
-  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传） */
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传）。
+   *  传 image_business_type（listing/aplus_standard）走新版图片业务线：按站点拆单、不写视频参数 */
   create: (data: {
     product_id: number;
     demand_types: string[];
@@ -2629,7 +2716,16 @@ export const mediaRequestApi = {
     media_kind?: 'video' | 'image';
     /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
     media_style?: string;
-  }) => apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>("/media-requests", data),
+    /** 新版图片业务线：listing=Amazon Listing 图片 / aplus_standard=Amazon 普通 A+ 图片 */
+    image_business_type?: 'listing' | 'aplus_standard';
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      message: string;
+      data: MediaRequestItem;
+      /** 站点拆单时返回全部新建单据 ID（含首张） */
+      created_ids?: number[];
+    }>("/media-requests", data),
   /** 待提交改需求描述/类型；待生成改提示词/参考图/参数 */
   update: (
     id: number,
@@ -2641,11 +2737,18 @@ export const mediaRequestApi = {
       ratio?: string;
       resolution?: string;
       duration?: number;
-      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式；
+       *  新版图片业务线（Listing/普通A+）：策划文案与工作台同步的生成参数 */
       gen_options?: {
         aplus_layout_ids?: string[];
         aplus_image_count?: number;
         aplus_text_mode?: string;
+        title_bullets?: string;
+        brand_note?: string;
+        brand_name?: string;
+        resolution?: string;
+        style?: string;
+        image_count?: number;
       };
     },
   ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
@@ -2674,6 +2777,12 @@ export const mediaRequestApi = {
   /** 运营二次审核 → 待高清 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
+  /** 图片工作台自动编排状态回写（新版图片业务线）：start=开始生成 / complete=全部完成（带成片地址） / fail=失败 */
+  workbenchCallback: (id: number, event: 'start' | 'complete' | 'fail', media_urls?: string[]) =>
+    apiClient.post<{ success: boolean; data: MediaRequestItem }>(
+      `/media-requests/${id}/workbench-callback`,
+      { event, ...(media_urls ? { media_urls } : {}) },
+    ),
   /** 待高清 → 提交超分任务（强制高清门禁；scale 按 0.3 档高清输出档换算，完成后自动绑定产品进入待上传） */
   upscale: (id: number, scale?: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
@@ -2811,7 +2920,7 @@ export const schedulerSettingsApi = {
 
 export const videoBindingApi = {
   /** 提交绑定申请（ai_video:use） */
-  submit: (data: { product_id: number; video_url: string; source?: string; task_title?: string }) =>
+  submit: (data: { product_id: number; video_url: string; source?: string; media_type?: "video" | "image"; task_title?: string }) =>
     apiClient.post<{ success: boolean; message: string }>("/video-bindings", data),
   /** 申请列表（media_task:center 媒体任务中心），status 不传查全部；status_counts 为各状态计数（页签括号展示） */
   getList: (params: { status?: string; search?: string; page?: number; page_size?: number }) =>
@@ -2835,6 +2944,64 @@ export const videoBindingApi = {
   /** 拒绝申请（可带原因） */
   reject: (id: number, reason?: string) =>
     apiClient.post<{ success: boolean; message: string }>(`/video-bindings/${id}/reject`, { reason }),
+  getAmazonSkus: (productId: number) =>
+    apiClient.get<{ success: boolean; data: { items: AmazonSkuEntry[] } }>(
+      "/video-bindings/amazon-skus",
+      { params: { product_id: productId } },
+    ),
+  /** 视频直传飞书多维表 SKU 记录（记录数=视频数×SKU数；video_urls 多视频或 video_url 单视频） */
+  uploadSkuToFeishu: (data: {
+    product_id: number;
+    video_url?: string;
+    video_urls?: string[];
+    items: { pp_id: number; store_id: number }[];
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      message: string;
+      data?: { success: number; failed: number; errors: string[] };
+    }>("/video-bindings/feishu-sku-upload", data),
+  /** 产品 AMAZON+OZON 平台 SKU×店铺列表（视频统一上传数据源，分平台返回） */
+  getPlatformSkus: (productId: number) =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        amazon: PlatformSkuEntry[];
+        ozon: PlatformSkuEntry[];
+        feishu_video_configured: boolean;
+        ozon_trace_configured: boolean;
+      };
+    }>("/video-bindings/platform-skus", { params: { product_id: productId } }),
+  /** 视频统一上传：按勾选 SKU 平台自动路由（amazon→飞书RPA，ozon→attributes/update+飞书留痕） */
+  uploadSkuVideos: (data: {
+    product_id: number;
+    video_url?: string;
+    video_urls?: string[];
+    items: { pp_id: number; store_id: number }[];
+    /** 已确认「视频语言与目标站点语言不匹配」警告后重试 */
+    confirm_language_mismatch?: boolean;
+    /** 已确认「无法识别视频语言」提醒后重试 */
+    confirm_language_unknown?: boolean;
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      message: string;
+      data?: {
+        amazon?: { success?: number; failed?: number; errors?: string[]; error?: string } | null;
+        ozon?: {
+          results?: OzonUploadResult[];
+          batch_no?: string;
+          feishu_traced?: boolean;
+          trace?: { success?: number; failed?: number; errors?: string[] } | null;
+        } | null;
+      };
+    }>("/video-bindings/sku-video-upload", data),
+  /** 查询 Ozon 视频任务处理结果（终态时自动回写飞书留痕表） */
+  getOzonUploadStatus: (tasks: { store_id: number; task_id: number; batch_no?: string }[]) =>
+    apiClient.post<{ success: boolean; data: { results: OzonTaskStatusResult[] } }>(
+      "/video-bindings/ozon-upload-status",
+      { tasks },
+    ),
 };
 
 export const aiCreationApi = {
@@ -3006,6 +3173,13 @@ export const aiCreationApi = {
     ),
   /** 智能恢复失败的视频任务：先查 ComfyUI history/queue，能接续就不重新提交。
    *  action="resumed" 已接续原任务（后台收片回填）；action="resubmit" 需走重新提交流程 */
+  prioritizeVideoTask: (taskId: number, mode: "interrupt" | "wait") =>
+    apiClient.post<{ success: boolean; action: string; message: string }>(
+      `/ai-creation/video-tasks/${taskId}/prioritize`,
+      { mode },
+    ),
+  /** 智能重试失败的视频任务（原记录重试）：能接续 ComfyUI 就接续收片，
+   *  否则服务端直接取历史参考图原位重新提交，无需前端取图 */
   recoverVideoTask: (taskId: number) =>
     apiClient.post<{ success: boolean; action: "resumed" | "resubmit"; message: string }>(
       `/ai-creation/video-tasks/${taskId}/recover`,

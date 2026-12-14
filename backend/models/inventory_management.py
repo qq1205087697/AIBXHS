@@ -127,6 +127,7 @@ class InboundOrderItem(BaseModel):
     shelf_number = Column(String(50), nullable=True, comment="货架号")
     purchase_order_item_id = Column(Integer, nullable=True, index=True, comment="关联采购明细ID")
     notes = Column(Text, nullable=True, comment="备注")
+    attachments = Column(JSON, nullable=True, comment="入库明细附件（拍照等，JSON数组 [{url,name}]）")
 
 
 class BatchType(str, enum.Enum):

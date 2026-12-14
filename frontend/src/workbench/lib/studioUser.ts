@@ -67,8 +67,20 @@ export function loadStudioUser(): Promise<StudioConfigUser | null> {
   return loadPromise
 }
 
-/** 组件用的管理员判定；加载完成前返回 false，避免入口先闪出来再消失 */
-export function useStudioAdmin(): boolean {
+/**
+ * 换账号时清空缓存。
+ *
+ * 必须清：`is_admin` / `can_delete` 是**按人**下发的，换人后继续沿用会让非管理员
+ * 看到设置入口（里面有明文 Key）。清完 emit 一次，让已挂载的组件立刻退回「非管理员」。
+ */
+export function resetStudioUser(): void {
+  cachedUser = null
+  loadPromise = null
+  loaded = false
+  emit()
+}
+
+/** 组件用的管理员判定；加载完成前返回 false，避免入口先闪出来再消失 */export function useStudioAdmin(): boolean {
   const [isAdmin, setIsAdmin] = useState<boolean>(() => isStudioAdmin())
 
   useEffect(() => {

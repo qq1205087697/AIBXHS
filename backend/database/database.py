@@ -220,6 +220,12 @@ def init_db():
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
             _ensure_columns(conn, [
+                # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
+                ("products", "base_table_remark",
+                 "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
+                # 入库管理：明细级附件（拍照/附件，JSON数组 [{url,name}]）
+                ("inbound_order_items", "attachments",
+                 "ALTER TABLE inbound_order_items ADD COLUMN attachments JSON NULL COMMENT '入库明细附件（拍照等，JSON数组）'"),
                 # OA请假表附件列（事假通知部门主管截图、主管代请凭证）
                 ("oa_leave_requests", "attachments",
                  "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),
@@ -298,6 +304,26 @@ def init_db():
                  "ALTER TABLE inbound_order_items ADD COLUMN purchase_order_item_id INT NULL COMMENT '关联采购明细ID'"),
                 ("shipment_order_items", "sku",
                  "ALTER TABLE shipment_order_items ADD COLUMN sku VARCHAR(100) NULL COMMENT 'SKU'"),
+                # 图片工作台分页改造（2026-12-10）：筛选列 + 策划摘要列。
+                # 迁移脚本 scripts/migrate_ai_studio_paging.py 负责回填与索引，
+                # 这里只做启动兜底，避免忘记跑脚本时 ORM 因缺列直接 1054。
+                ("ai_studio_tasks", "is_favorite",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN is_favorite TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否收藏（payload.isFavorite 物化）'"),
+                ("ai_studio_tasks", "aspect",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN aspect VARCHAR(16) NULL "
+                 "COMMENT '画幅：square/landscape/portrait（params.size 派生）'"),
+                ("ai_studio_tasks", "product_title",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN product_title VARCHAR(255) NULL "
+                 "COMMENT '商品标题（category.productTitle 物化列）'"),
+                ("ai_studio_projects", "summary_json",
+                 "ALTER TABLE ai_studio_projects ADD COLUMN summary_json TEXT NULL "
+                 "COMMENT '列表摘要 JSON（不含 prompt/base64）'"),
+                # 新版图片生产审批系统（媒体任务中心图片业务线，2026-12-11）：
+                # Image Studio 任务与 ERP 图片提报单的关联列（独立使用工作台时为空）。
+                ("ai_studio_tasks", "media_request_id",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN media_request_id INT NULL "
+                 "COMMENT '关联媒体提报单ID media_requests.id（独立使用工作台时为空）'"),
                 # 出库单扩展字段（2026-12-09）：物流/重量（审批必填）+ 备货照片/位置 + RPA发票/箱唛附件
                 ("outbound_orders", "logistics_company",
                  "ALTER TABLE outbound_orders ADD COLUMN logistics_company VARCHAR(100) NULL COMMENT '物流公司'"),
@@ -688,6 +714,57 @@ def init_db():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体缺失检测结果'
             """))
             conn.commit()
+            # 新版图片生产审批系统（V1.1 P0）：提报单图片资产归集 + 最终图片选择历史。
+            # ai_studio_task_assets 管 Image Studio 内部任务↔资产关系；
+            # 这两张表管 ERP 业务侧：提报单↔资产（归集）、提报单↔最终角色（确认）。
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_request_assets (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    request_id INT NOT NULL COMMENT '媒体提报单ID media_requests.id',
+                    asset_id INT NOT NULL COMMENT '图片资产ID ai_studio_assets.id',
+                    asset_client_key VARCHAR(64) NULL COMMENT '资产前端ID ai_studio_assets.client_key',
+                    source_task_id INT NULL COMMENT '来源AI Studio任务ID ai_studio_tasks.id（本地上传为空）',
+                    source_type VARCHAR(20) NOT NULL DEFAULT 'generated' COMMENT '来源：generated/edited/uploaded',
+                    source_slot VARCHAR(64) NULL COMMENT '原始槽位：MAIN/PT01…/A+模块标识',
+                    parent_asset_id INT NULL COMMENT '编辑来源资产ID media_request_assets.id',
+                    version_no INT NOT NULL DEFAULT 1 COMMENT '版本号（同槽位编辑/替换递增）',
+                    created_by INT NULL COMMENT '创建用户ID',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uk_media_req_asset (tenant_id, request_id, asset_id, source_type),
+                    INDEX idx_mra_request (request_id, source_slot),
+                    INDEX idx_mra_tenant (tenant_id, created_at),
+                    INDEX idx_mra_asset (asset_id),
+                    INDEX idx_mra_parent (parent_asset_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体提报单图片资产归集'
+            """))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_request_final_images (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    request_id INT NOT NULL COMMENT '媒体提报单ID media_requests.id',
+                    role_code VARCHAR(64) NOT NULL COMMENT '最终角色：MAIN/SIZE/BRAND_BANNER等',
+                    asset_id INT NOT NULL COMMENT '被选中的资产ID ai_studio_assets.id',
+                    source_slot VARCHAR(64) NULL COMMENT '原始生成槽位或A+模块标识',
+                    is_current TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否当前有效选择（替换后旧记录置0保留）',
+                    selected_by INT NULL COMMENT '选择人用户ID',
+                    selected_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '选择时间',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mrfi_request_role (request_id, role_code, is_current),
+                    INDEX idx_mrfi_tenant (tenant_id),
+                    INDEX idx_mrfi_asset (asset_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体提报单最终图片选择历史'
+            """))
+            # ai_studio_tasks ↔ 提报单 的查询索引（幂等：重复执行报重复键则忽略）
+            try:
+                conn.execute(text(
+                    "ALTER TABLE ai_studio_tasks "
+                    "ADD INDEX idx_ai_studio_task_mreq (tenant_id, media_request_id)"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 索引已存在则忽略
+            conn.commit()
             # 已存在的 media_requests 表补 plan / 高清 / 绑定门禁字段
             _media_extra_columns = [
                 ("plan", "ALTER TABLE media_requests ADD COLUMN plan TEXT NULL COMMENT 'AI生成的视频方案（JSON）' AFTER prompt"),
@@ -702,6 +779,13 @@ def init_db():
                 ("bind_status", "ALTER TABLE media_requests ADD COLUMN bind_status VARCHAR(20) NULL COMMENT '绑定状态：审核中/已通过/已拒绝' AFTER hd_time"),
                 ("media_type", "ALTER TABLE media_requests ADD COLUMN media_type VARCHAR(10) NULL COMMENT '成片类型：video=视频/image=图片（已有素材提报时标记）' AFTER binding_request_id"),
                 ("media_style", "ALTER TABLE media_requests ADD COLUMN media_style VARCHAR(20) NULL COMMENT '图片类型：主图/附图/A+（已有素材图片提报时标记）' AFTER media_type"),
+                # 新版图片生产审批系统（V1.1 P0）：Listing / 普通 A+ 图片业务线字段。
+                # image_business_type 非空的走 Image Studio 新链路；为空的维持旧流程不变。
+                # confirm 分支据此跳过 _auto_bind_and_advance（不自动写入 products.images）。
+                ("image_business_type", "ALTER TABLE media_requests ADD COLUMN image_business_type VARCHAR(20) NULL COMMENT '图片业务线：listing/aplus_standard（空=旧流程）' AFTER media_style"),
+                ("image_workflow_version", "ALTER TABLE media_requests ADD COLUMN image_workflow_version VARCHAR(20) NULL COMMENT '新版图片流程版本标识（如 v1）' AFTER image_business_type"),
+                ("image_final_confirmed_at", "ALTER TABLE media_requests ADD COLUMN image_final_confirmed_at DATETIME NULL COMMENT '最终图片确认时间' AFTER image_workflow_version"),
+                ("image_final_confirmed_by", "ALTER TABLE media_requests ADD COLUMN image_final_confirmed_by INT NULL COMMENT '最终确认人用户ID' AFTER image_final_confirmed_at"),
                 ("binding_request_id", "ALTER TABLE media_requests ADD COLUMN binding_request_id INT NULL COMMENT '绑定申请ID' AFTER bind_status"),
             ]
             for _col, _sql in _media_extra_columns:

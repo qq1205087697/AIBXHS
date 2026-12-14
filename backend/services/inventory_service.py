@@ -560,6 +560,58 @@ def parse_listing_date(raw):
     return best
 
 
+def _listing_raw_series(col):
+    """列 → 全字符串 Series（object dtype）：缺失→''，其余 str 并 strip。
+
+    不能直接 astype(str)：Excel 读出的列可能是 pandas StringDtype（na_value=nan），
+    迭代时会混进 float nan（2026-12-14 事故：'float' object has no attribute 'lower'）。
+    """
+    vals = []
+    for v in col:
+        if pd.isna(v) is True or v is None:
+            vals.append("")
+        else:
+            vals.append(str(v).strip())
+    return pd.Series(vals, index=col.index, dtype=object)
+
+
+def normalize_listing_time_columns(df):
+    """Listing 时间列归一化（**导入公共段，两条导入链路都必须调用**）。
+
+    - 原文另存 *_raw（父行多值顿号串，前端 Popover 展开/导出追溯）
+    - 主字段：去时区后缀 + 多值取最早；空值 → None（UPDATE 时跳过、INSERT 写 NULL）
+    - 结果为 object dtype，避免 pandas 自动转 datetime64 把 None 变 NaT
+
+    2026-12-14 教训：子进程导入链路（inventory_import_service）漏调本段，
+    直接把 '2026-08-14 00:13:14 -07:00' 写进 DATETIME 列 → MySQL 1292 导入全失败。
+    """
+    _EMPTY = ("", "nan", "nat")
+
+    if "listing_created_at" in df.columns:
+        raw = _listing_raw_series(df["listing_created_at"])
+        df["listing_created_raw"] = pd.Series(
+            [None if v.lower() in _EMPTY else v for v in raw], index=df.index, dtype=object
+        )
+        df["listing_created_at"] = pd.Series(
+            [parse_listing_datetime(v) for v in raw], index=df.index, dtype=object
+        )
+
+    if "listing_first_order_at" in df.columns:
+        raw = _listing_raw_series(df["listing_first_order_at"])
+        df["listing_first_raw"] = pd.Series(
+            [None if v.lower() in _EMPTY else v for v in raw], index=df.index, dtype=object
+        )
+        df["listing_first_order_at"] = pd.Series(
+            [parse_listing_date(v) for v in raw], index=df.index, dtype=object
+        )
+
+    return df
+
+
+# 原始串列不在 FIELD_MAPPING（同源列复用），落库时需单独补进列清单
+LISTING_RAW_COLUMNS = ("listing_created_raw", "listing_first_raw")
+
+
 def _parse_inbound_details_fast(raw_text: str) -> list:
     """快速解析在途详情"""
     if not raw_text or pd.isna(raw_text) or not str(raw_text).strip():
@@ -675,15 +727,8 @@ def import_inventory_data(db: Session, file_path: str = None, file_content: byte
     df["tenant_id"] = 1
 
     # Listing 时间归一化（2026-12-07）：原文留 *_raw（父行多值串，前端下拉展开用），
-    # 主字段去时区 + 多值取最早
-    if "listing_created_at" in df.columns:
-        raw = df["listing_created_at"].astype(str).str.strip()
-        df["listing_created_raw"] = raw.where(~raw.str.lower().isin(["", "nan", "nat"]), None)
-        df["listing_created_at"] = raw.apply(parse_listing_datetime)
-    if "listing_first_order_at" in df.columns:
-        raw = df["listing_first_order_at"].astype(str).str.strip()
-        df["listing_first_raw"] = raw.where(~raw.str.lower().isin(["", "nan", "nat"]), None)
-        df["listing_first_order_at"] = raw.apply(parse_listing_date)
+    # 主字段去时区 + 多值取最早。抽成公共函数，与子进程导入链路共用，防实现漂移。
+    normalize_listing_time_columns(df)
     _log("数据清洗完成")
 
     # ========== 步骤2: 建立旧数据索引（按产品取最新的一条） ==========
@@ -718,7 +763,7 @@ def import_inventory_data(db: Session, file_path: str = None, file_content: byte
     _log(f"开始 UPSERT inventory_snapshots ({total_rows} 条)...")
     available_columns = [col for col in FIELD_MAPPING.values() if col in df.columns] + ["snapshot_date", "tenant_id"]
     # Listing 原始串列不在 FIELD_MAPPING（同源列复用），单独补进落库列
-    for _extra in ("listing_created_raw", "listing_first_raw"):
+    for _extra in LISTING_RAW_COLUMNS:
         if _extra in df.columns:
             available_columns.append(_extra)
     df_to_insert = df[available_columns].copy()
@@ -1414,12 +1459,10 @@ def get_inventory_overview(db: Session, tenant_id: int, user_id: int = None, use
         InventorySnapshot.deleted_at.is_(None),
     ).scalar()
 
-    # 该批次最后一次导入落库时间（一天多次导入取最新一次），前端左上角精确到分钟展示
-    imported_at = db.query(func.max(InventorySnapshot.created_at)).filter(
-        InventorySnapshot.tenant_id == tenant_id,
-        InventorySnapshot.snapshot_date == latest,
-        InventorySnapshot.deleted_at.is_(None),
-    ).scalar()
+    # 该批次最后一次写入落库时间（一天多次导入取最新一次），前端左上角精确到分钟展示。
+    # 用 updated_at 而不是 created_at：重复导入同一份文件是纯原地 UPDATE（新增 0），
+    # created_at 不会变，会一直显示首次落库的时刻（2026-12-14 实测：16:08 再次导入后仍显示 12:58）。
+    imported_at = latest_updated_at
 
     user_stores = visible_store_names(db, tenant_id, user_id, user_role)
     valid_subquery = build_visible_snapshots(
