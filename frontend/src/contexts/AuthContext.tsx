@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { authApi, permissionsApi } from '../api';
 import { clearUserScopedCache } from '../utils/userCache';
+import { installDemoMock } from '../demo/oaDemoMock';
 
 interface User {
   id: number;
@@ -54,7 +55,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const isAdmin = user?.role === 'admin';
+  // 管理级角色（管理员/HR 同级）
+  const isAdmin = ['admin', 'administrator', 'hr'].includes(String(user?.role || '').toLowerCase());
 
   const hasPermission = (code: string): boolean => {
     if (isAdmin) return true;
@@ -140,6 +142,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
     void checkAuth();
   }, [checkAuth]);
+
+  // Demo 租户（tenant_id=6 / 用户名 demo）：OA 板块启用模拟数据适配器，其余身份恢复原生请求
+  useEffect(() => {
+    installDemoMock(user);
+  }, [user]);
 
   const refreshUser = async () => {
     try {

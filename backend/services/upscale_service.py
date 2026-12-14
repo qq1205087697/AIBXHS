@@ -7,10 +7,12 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -28,6 +30,58 @@ ALLOWED_SCALE_RANGE = (1.0, 4.0)
 class UpscaleError(Exception):
     """超分任务异常"""
     pass
+
+
+_UUID_STEM_RE = re.compile(r"^[0-9a-f]{32}$", re.I)
+
+
+def upscale_file_stem(task_id: int, include_id: bool = True) -> str:
+    """超分结果命名主干：产品名称_视频类型_站点（与 AI 视频收片命名一致）
+
+    优先按源视频地址反查 AI 视频任务取产品名称/视频类型/站点；非 AI 来源
+    沿用源文件名（TOS key），UUID 文件名回退任务标题。调用侧再拼「_高清处理」。
+    include_id=False 用于下载文件名（不带任务 ID），TOS 对象名带 ID 防覆盖。
+    """
+    from database.database import SessionLocal
+    from models.video_upscale_task import VideoUpscaleTask
+    from models.ai_video_task import AIVideoTask
+    from services.h3_video_service import video_file_stem
+
+    db = SessionLocal()
+    try:
+        task = db.query(VideoUpscaleTask).filter(VideoUpscaleTask.id == task_id).first()
+        if not task:
+            return f"视频_{task_id}"
+        source_url = (task.source_video_url or "").strip()
+        title = (task.title or "").strip()
+        ai = None
+        if source_url:
+            ai = db.query(AIVideoTask).filter(
+                AIVideoTask.video_url == source_url,
+                AIVideoTask.tenant_id == task.tenant_id,
+            ).first()
+    finally:
+        db.close()
+
+    if ai:
+        stem = video_file_stem(
+            ai.product_name or "", ai.title or title, ai.video_type or "", ai.market or "",
+        )
+        # 带 AI 任务 ID：同产品/类型/站点的多次生成互不覆盖
+        return f"{stem}_{ai.id}" if include_id else stem
+
+    # 非 AI 来源：沿用源文件名；UUID（无业务含义）则回退任务标题
+    key_stem = ""
+    if source_url:
+        key_stem = os.path.splitext(
+            unquote(urlparse(source_url).path).rsplit("/", 1)[-1]
+        )[0]
+    if key_stem and not _UUID_STEM_RE.match(key_stem):
+        return re.sub(r"_高清处理$", "", key_stem)
+
+    clean_title = re.sub(r"_?高清处理$", "", title)
+    stem = video_file_stem('', clean_title, '', '')
+    return f"{stem}_{task_id}" if include_id else stem
 
 
 def _api(method: str, path: str, timeout: int = 60, **kwargs) -> requests.Response:
@@ -277,6 +331,7 @@ def _heal_completed_result(task_id: int, prompt_id: str) -> None:
 
         new_url = tos_service.upload_file(
             normalized, f"heal-{task_id}.mp4", content_type="video/mp4", subdir="upscale-video",
+            custom_name=f"{upscale_file_stem(task_id)}_高清处理_heal_{int(time.time())}",
         )
         if _overwrite_if_same_prompt(task_id, prompt_id, new_url):
             logger.warning(f"[超分] 任务 {task_id} 早退自愈完成：成片已替换为校正后版本 {new_url}")
@@ -444,6 +499,7 @@ def _run_task(task_id: int) -> None:
                 )
                 video_url = tos_service.upload_file(
                     result, filename, content_type="video/mp4", subdir="upscale-video",
+                    custom_name=f"{upscale_file_stem(task_id)}_高清处理",
                 )
                 written = _update_task(task_id, only_active=True, status="已完成", video_url=video_url,
                                        finished_at=datetime.now(), error_message=None)
@@ -684,6 +740,7 @@ def _serialize(task) -> Dict[str, Any]:
     approval_status = getattr(task, "approval_status", None) or "approved"
     return {
         "id": task.id,
+        "user_id": task.user_id,
         "title": task.title or "",
         "remark": getattr(task, "remark", None) or "",
         "creator_name": task.creator_name or "",
@@ -1131,8 +1188,8 @@ def reject_upscale_task(
     return data
 
 
-def withdraw_upscale_task(tenant_id: int, task_id: int, user_id: int) -> None:
-    """申请人撤销待审批的高清申请（仅本人或同租户管理员在路由层判定）"""
+def withdraw_upscale_task(tenant_id: int, task_id: int, user_id: int, *, is_admin: bool = False) -> None:
+    """申请人撤销待审批的高清申请（仅本人；同租户管理员可代撤，由路由层判定）"""
     from database.database import SessionLocal
     from models.video_upscale_task import VideoUpscaleTask
 
@@ -1147,6 +1204,8 @@ def withdraw_upscale_task(tenant_id: int, task_id: int, user_id: int) -> None:
             raise UpscaleError("申请不存在或已删除")
         if (task.approval_status or "approved") != "pending":
             raise UpscaleError("该申请已处理，无法撤销")
+        if not is_admin and task.user_id != user_id:
+            raise UpscaleError("只能撤销自己提交的申请")
         task.approval_status = "rejected"
         task.status = "已驳回"
         task.reject_reason = "申请人主动撤销"

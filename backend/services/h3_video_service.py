@@ -305,6 +305,49 @@ def _get_task_ratio(task_id: int) -> str:
         db.close()
 
 
+_NAME_ILLEGAL_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+
+
+def _clean_file_part(value: str, limit: int = 60) -> str:
+    """清理文件名片段：非法字符与空白统一为下划线，避免 TOS key / 下载名异常"""
+    s = _NAME_ILLEGAL_RE.sub("_", (value or "").strip())
+    s = re.sub(r"_+", "_", re.sub(r"\s+", "_", s)).strip("._-")
+    return s[:limit]
+
+
+def video_file_stem(product_name: str = "", title: str = "",
+                    video_type: str = "", market: str = "") -> str:
+    """AI 视频业务命名主干：产品名称_视频类型_站点（空段跳过）"""
+    parts = [
+        _clean_file_part(product_name or title or "AI视频"),
+        _clean_file_part(video_type),
+        _clean_file_part(market, 20),
+    ]
+    return "_".join(p for p in parts if p) or "AI视频"
+
+
+def _task_video_name(task_id: int) -> str:
+    """收片写入 TOS 的对象名：产品名称_视频类型_站点_任务ID
+
+    带任务 ID 保证同产品/类型/站点多次生成不互相覆盖。
+    """
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        r = db.query(
+            AIVideoTask.product_name, AIVideoTask.title,
+            AIVideoTask.video_type, AIVideoTask.market,
+        ).filter(AIVideoTask.id == task_id).first()
+    finally:
+        db.close()
+    if not r:
+        return f"AI视频_{task_id}"
+    stem = video_file_stem(r[0] or "", r[1] or "", r[2] or "", r[3] or "")
+    return f"{stem}_{task_id}"
+
+
 def _update_task(task_id: int, only_active: bool = False, **fields) -> bool:
     """独立会话更新任务记录（后台线程中使用），返回是否真正写入
 
@@ -472,6 +515,7 @@ def _heal_completed_result(task_id: int, prompt_id: str) -> None:
 
         new_url = tos_service.upload_file(
             normalized, f"heal-{task_id}.mp4", content_type="video/mp4", subdir="ai-video",
+            custom_name=f"{_task_video_name(task_id)}_heal_{int(time.time())}",
         )
         if _overwrite_if_same_prompt(task_id, prompt_id, new_url):
             logger.warning(f"[H3视频] 任务 {task_id} 早退自愈完成：成片已替换为校正后版本 {new_url}")
@@ -619,6 +663,7 @@ def _run_task(task_id: int, h3_prompt_id: str) -> None:
                 )
                 video_url = tos_service.upload_file(
                     content, filename, content_type="video/mp4", subdir="ai-video",
+                    custom_name=_task_video_name(task_id),
                 )
                 written = _update_task(
                     task_id, only_active=True, status="已完成", video_url=video_url,

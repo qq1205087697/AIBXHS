@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     OVERSEAS_SYNC_HOUR: int = 8
     # 海外仓定时同步写入的租户（单租户部署保持 1；多租户可按需改成对应租户 ID）
     OVERSEAS_SYNC_TENANT_ID: int = 1
+    # 定时任务调度器开关：默认 false（开发环境不跑定时任务）。仅正式环境在 .env
+    # 设 ENABLE_SCHEDULER=true。多套环境连同一个正式库时，各自的调度器会同时触发
+    # 定时任务（如每周媒体检测），造成重复批次/并发爬虫
+    ENABLE_SCHEDULER: bool = False
     # 飞书多维表 - AI视频首绑SKU上传表（产品首条视频绑定后可选直传SKU）
     FEISHU_VIDEO_BASE_TOKEN: str = ""
     FEISHU_VIDEO_TABLE_ID: str = ""
@@ -53,6 +57,12 @@ class Settings(BaseSettings):
     FEISHU_IMAGE_TABLE_ID: str = ""
     # 飞书多维表 - Ozon 视频上传留痕表（与 Amazon 表共用 FEISHU_VIDEO_BASE_TOKEN，独立数据表）
     FEISHU_OZON_VIDEO_TABLE_ID: str = ""
+    # 飞书多维表 - 出库RPA调度表（出库单审批通过后写记录触发RPA做发票/下载箱唛）
+    # 字段约定：任务类型(发票/箱唛)/出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/商品明细/触发时间
+    FEISHU_OUTBOUND_RPA_BASE_TOKEN: str = ""
+    FEISHU_OUTBOUND_RPA_TABLE_ID: str = ""
+    # RPA 回调令牌：RPA 上传发票/箱唛附件时请求头 X-Callback-Token 需与此一致
+    RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）
     ZINIAO_ACCOUNT_MAP: str = ""
     # 飞书 webhook - 邮件机器人自动化

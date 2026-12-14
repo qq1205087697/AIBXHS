@@ -65,7 +65,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, image_workbench, ai_studio
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, supplier_documents, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, staff_extra, module_perms, image_workbench, ai_studio
 from routers import ai_image_provider_config
 from routers import ai_studio_settings
 from config import get_settings
@@ -128,6 +128,8 @@ app.include_router(oa_ext.router, prefix="/api")
 app.include_router(notify_bot.router, prefix="/api")
 app.include_router(performance.router, prefix="/api")
 app.include_router(leave_extra.router, prefix="/api")
+app.include_router(staff_extra.router, prefix="/api")
+app.include_router(module_perms.router, prefix="/api")
 app.include_router(stock_transfer.router)
 app.include_router(warehouses.router)
 app.include_router(product_page_info.router)
@@ -138,6 +140,7 @@ app.include_router(product_bindings.router)
 app.include_router(replenishment.router)
 app.include_router(shipments.router)
 app.include_router(suppliers.router)
+app.include_router(supplier_documents.router)
 app.include_router(upload.router)
 app.include_router(ai_creation.router)
 app.include_router(video_bindings.router)
@@ -269,9 +272,13 @@ async def startup_event():
         logger.info("使用现有数据库表结构")
     
     try:
-        from services.scheduler import init_scheduler
-        init_scheduler()
-        logger.info("定时任务调度器已启动")
+        from config import get_settings
+        if not get_settings().ENABLE_SCHEDULER:
+            logger.info("ENABLE_SCHEDULER=false，本实例跳过定时任务调度器（默认关闭，正式环境需在 .env 设 true）")
+        else:
+            from services.scheduler import init_scheduler
+            init_scheduler()
+            logger.info("定时任务调度器已启动")
     except Exception as e:
         logger.error(f"定时任务调度器启动失败: {e}")
 

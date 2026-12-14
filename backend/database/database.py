@@ -175,6 +175,7 @@ def init_db():
         from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
+        from models.supplier_document import SupplierDocument
 
         # 创建所有表
         Base.metadata.create_all(bind=engine)
@@ -219,6 +220,12 @@ def init_db():
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
             _ensure_columns(conn, [
+                # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
+                ("products", "base_table_remark",
+                 "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
+                # 入库管理：明细级附件（拍照/附件，JSON数组 [{url,name}]）
+                ("inbound_order_items", "attachments",
+                 "ALTER TABLE inbound_order_items ADD COLUMN attachments JSON NULL COMMENT '入库明细附件（拍照等，JSON数组）'"),
                 # OA请假表附件列（事假通知部门主管截图、主管代请凭证）
                 ("oa_leave_requests", "attachments",
                  "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),
@@ -317,19 +324,56 @@ def init_db():
                 ("ai_studio_tasks", "media_request_id",
                  "ALTER TABLE ai_studio_tasks ADD COLUMN media_request_id INT NULL "
                  "COMMENT '关联媒体提报单ID media_requests.id（独立使用工作台时为空）'"),
+                # 出库单扩展字段（2026-12-09）：物流/重量（审批必填）+ 备货照片/位置 + RPA发票/箱唛附件
+                ("outbound_orders", "logistics_company",
+                 "ALTER TABLE outbound_orders ADD COLUMN logistics_company VARCHAR(100) NULL COMMENT '物流公司'"),
+                ("outbound_orders", "shipping_channel",
+                 "ALTER TABLE outbound_orders ADD COLUMN shipping_channel VARCHAR(100) NULL COMMENT '发货渠道'"),
+                ("outbound_orders", "weight_kg",
+                 "ALTER TABLE outbound_orders ADD COLUMN weight_kg DECIMAL(12,3) NULL COMMENT '重量（公斤）'"),
+                ("outbound_orders", "goods_location",
+                 "ALTER TABLE outbound_orders ADD COLUMN goods_location VARCHAR(200) NULL COMMENT '备货位置（仓库哪个位置）'"),
+                ("outbound_orders", "goods_images",
+                 "ALTER TABLE outbound_orders ADD COLUMN goods_images TEXT NULL COMMENT '备货照片URL列表（JSON数组）'"),
+                ("outbound_orders", "invoice_urls",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_urls TEXT NULL COMMENT '发票附件URL列表（JSON数组，可多张）'"),
+                ("outbound_orders", "invoice_names",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_names TEXT NULL COMMENT '发票文件名列表（JSON数组）'"),
+                ("outbound_orders", "invoice_status",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_status VARCHAR(20) NULL COMMENT '发票RPA状态：待RPA/已完成/触发失败'"),
+                ("outbound_orders", "invoice_uploaded_at",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_uploaded_at DATETIME NULL COMMENT '发票上传时间'"),
+                ("outbound_orders", "box_label_urls",
+                 "ALTER TABLE outbound_orders ADD COLUMN box_label_urls TEXT NULL COMMENT '箱唛附件URL列表（JSON数组）'"),
+                ("outbound_orders", "box_label_status",
+                 "ALTER TABLE outbound_orders ADD COLUMN box_label_status VARCHAR(20) NULL COMMENT '箱唛RPA状态：待RPA/已完成/触发失败'"),
+                ("outbound_orders", "rpa_triggered_at",
+                 "ALTER TABLE outbound_orders ADD COLUMN rpa_triggered_at DATETIME NULL COMMENT 'RPA任务写入飞书时间'"),
             ])
             conn.commit()
-            # 列属性修正（幂等 MODIFY）：早期建表遗留的 NOT NULL 约束与现模型不符
-            # aplus_designs.final_prompt：designing 阶段的预创建行允许为空（完成态回填）
-            for _modify_sql in (
-                "ALTER TABLE aplus_designs MODIFY COLUMN final_prompt TEXT NULL "
-                "COMMENT 'GPT 最终英文提示词（原文直传 Qwen；designing 阶段为空）'",
-            ):
+
+        # 发票附件单URL → JSON数组迁移（2026-12-10）：invoice_url/invoice_name 数据并入 invoice_urls/invoice_names 后删除旧列
+        with engine.connect() as conn:
+            old_cols = [r[0] for r in conn.execute(text(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbound_orders' "
+                "AND COLUMN_NAME IN ('invoice_url','invoice_name')"
+            )).fetchall()]
+            if old_cols:
                 try:
-                    conn.execute(text(_modify_sql))
-                except Exception:
-                    pass  # 已是可空时 MODIFY 亦无害；不支持 MODIFY 的库静默跳过
-            conn.commit()
+                    # 有旧数据且新列为空的行：迁移为单元素数组
+                    conn.execute(text("""
+                        UPDATE outbound_orders
+                        SET invoice_urls = JSON_ARRAY(invoice_url), invoice_names = JSON_ARRAY(invoice_name)
+                        WHERE invoice_url IS NOT NULL AND invoice_url != '' AND invoice_urls IS NULL
+                    """))
+                    for col in old_cols:
+                        conn.execute(text(f"ALTER TABLE outbound_orders DROP COLUMN {col}"))
+                    conn.commit()
+                    print("出库单发票字段已迁移为多附件数组并删除旧列")
+                except Exception as mig_err:
+                    conn.rollback()
+                    print(f"发票字段迁移警告（不影响启动）: {mig_err}")
 
         print("数据库表结构创建成功")
 

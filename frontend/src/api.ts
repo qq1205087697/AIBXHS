@@ -353,6 +353,7 @@ export const reviewsApi = {
   getSectionSubscribers: () => apiClient.get("/reviews/sections/subscribers"),
   updateSectionSubscribers: (payload: Record<string, number[]>) =>
     apiClient.put("/reviews/sections/subscribers", payload),
+  // 低分产品统计（全店铺 Listing 评分 ≤ 3 星）
   getLowStarListings: (params?: {
     page?: number;
     page_size?: number;
@@ -928,6 +929,25 @@ export const notifyApi = {
 // ========== OA 独立系统 API ==========
 export const oaApi = {
   getSummary: () => apiClient.get("/oa/summary"),
+  // 员工档案：导入员工信息表 / 全员档案 / 我的档案
+  staffImport: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return apiClient.post("/oa-extra/staff/import", fd, { headers: { "Content-Type": "multipart/form-data" } });
+  },
+  staffProfiles: () => apiClient.get("/oa-extra/staff/list"),
+  staffExport: () => apiClient.get("/oa-extra/staff/export", { responseType: "blob" }),
+  staffProfileUpdate: (data: Record<string, string>) =>
+    apiClient.post("/oa-extra/staff/profile-update", data),
+  myStaffProfile: () => apiClient.get("/oa-extra/staff/me"),
+  // 工作台模块可见性配置（部门×角色）
+  getModulePerms: () => apiClient.get("/oa-extra/module-perms"),
+  saveModulePerms: (items: { department_id: number; role_id: number; modules: string[] }[]) =>
+    apiClient.post("/oa-extra/module-perms", { items }),
+  // 招聘简历：按候选人ID/姓名取简历URL；我的简历（个人中心）
+  getResume: (params: { candidate_id?: number; name?: string }) =>
+    apiClient.get("/oa-extra/staff/resume", { params }),
+  myResume: () => apiClient.get("/oa-extra/staff/resume-me"),
   // 公告
   listAnnouncements: () => apiClient.get("/oa/announcements"),
   createAnnouncement: (data: { title: string; content?: string; level?: string }) =>
@@ -970,7 +990,7 @@ export const oaApi = {
   deletePosition: (id: number) => apiClient.delete(`/oa/recruit/${id}`),
   createInterview: (positionId: number, data: { round: number; result?: string; situation?: string }) =>
     apiClient.post(`/oa/recruit/${positionId}/interviews`, data),
-  updateInterview: (id: number, data: { result?: string; situation?: string }) =>
+  updateInterview: (id: number, data: { result?: string; situation?: string; interview_time?: string; interviewer?: string }) =>
     apiClient.patch(`/oa/recruit/interviews/${id}`, data),
   deleteInterview: (id: number) => apiClient.delete(`/oa/recruit/interviews/${id}`),
   uploadResume: (file: File) => {
@@ -985,7 +1005,7 @@ export const oaApi = {
   passBackgroundCheck: (id: number) => apiClient.post(`/oa/background-checks/${id}/pass`),
   deleteBackgroundCheck: (id: number) => apiClient.delete(`/oa/background-checks/${id}`),
   listOnboardings: () => apiClient.get("/oa/onboardings"),
-  updateOnboarding: (id: number, data: { status?: string; note?: string; salary?: string }) =>
+  updateOnboarding: (id: number, data: Record<string, string>) =>
     apiClient.patch(`/oa/onboardings/${id}`, data),
   deleteOnboarding: (id: number) => apiClient.delete(`/oa/onboardings/${id}`),
   // 离职通知链路（主管申请 → 管理员；基层 → 主管）
@@ -1062,6 +1082,7 @@ export const candidateApi = {
   pool: () => apiClient.get("/oa/candidates/pool"),
   setResult: (id: number, result: string) => apiClient.patch(`/oa/candidates/${id}/result`, { result }),
   registerOnboarding: (id: number) => apiClient.post(`/oa/onboardings/${id}/register`),
+  deleteCandidates: (ids: number[]) => apiClient.post("/oa/recruit/candidates/delete", { ids }),
 };
 
 export const socialSecurityApi = {
@@ -1211,6 +1232,11 @@ export const outboundOrdersApi = {
     handler?: string;
     outbound_date?: string;
     notes?: string;
+    logistics_company?: string;
+    shipping_channel?: string;
+    weight_kg?: number;
+    goods_location?: string;
+    goods_images?: string[];
     items: {
       product_id: number;
       quantity: number;
@@ -1227,10 +1253,38 @@ export const outboundOrdersApi = {
       handler?: string;
       outbound_date?: string;
       notes?: string;
+      logistics_company?: string;
+      shipping_channel?: string;
+      weight_kg?: number;
+      goods_location?: string;
+      goods_images?: string[];
     },
   ) => apiClient.put(`/outbound-orders/${id}`, data),
   confirm: (id: number) => apiClient.put(`/outbound-orders/${id}/confirm`),
   delete: (id: number) => apiClient.delete(`/outbound-orders/${id}`),
+  updateGoods: (
+    id: number,
+    data: { goods_location?: string; append_urls?: string[]; replace_urls?: string[] },
+  ) => apiClient.put(`/outbound-orders/${id}/goods`, data),
+  uploadAttachment: (id: number, taskType: "invoice" | "box_label", file: File) => {
+    const formData = new FormData();
+    formData.append("task_type", taskType);
+    formData.append("file", file);
+    return apiClient.post(`/outbound-orders/${id}/upload-attachment`, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    });
+  },
+  deleteAttachment: (
+    id: number,
+    taskType: "invoice" | "box_label",
+    url?: string,
+  ) =>
+    apiClient.post(`/outbound-orders/${id}/delete-attachment`, {
+      task_type: taskType,
+      url: url || null,
+    }),
+  triggerRpa: (id: number) => apiClient.post(`/outbound-orders/${id}/trigger-rpa`),
   downloadTemplate: () =>
     apiClient.get(`/outbound-orders/template/download`, {
       responseType: "blob",
@@ -1941,6 +1995,8 @@ export const baseTableApi = {
     apiClient.get(`/base-table/${productId}/purchase-orders`),
   getProductReplenishmentOrders: (productId: number) =>
     apiClient.get(`/base-table/${productId}/replenishment-orders`),
+  updateRemark: (productId: number, remark: string) =>
+    apiClient.put(`/base-table/${productId}/remark`, { remark }),
 };
 
 // ========== Suppliers API ==========
@@ -1966,6 +2022,35 @@ export const suppliersApi = {
     },
   ) => apiClient.put(`/suppliers/${id}`, data),
   delete: (id: number) => apiClient.delete(`/suppliers/${id}`),
+};
+
+// ========== Supplier Documents API（供应商资料：价格表/轨迹表/税金单/签收证明）==========
+export const supplierDocumentsApi = {
+  getList: (params?: {
+    supplier_id?: number;
+    doc_type?: string;
+    search?: string;
+    page?: number;
+    page_size?: number;
+  }) => apiClient.get("/supplier-documents/", { params }),
+  getTypeOptions: () => apiClient.get("/supplier-documents/type-options"),
+  upload: (
+    supplierId: number,
+    docType: string,
+    file: File,
+    notes?: string,
+  ) => {
+    const formData = new FormData();
+    formData.append("supplier_id", String(supplierId));
+    formData.append("doc_type", docType);
+    formData.append("file", file);
+    formData.append("notes", notes || "");
+    return apiClient.post("/supplier-documents/", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    });
+  },
+  delete: (id: number) => apiClient.delete(`/supplier-documents/${id}`),
 };
 
 // ========== Product Development Bot API ==========
@@ -2305,6 +2390,8 @@ export interface GenerateVideoParams {
 /** 视频超分（Topaz 星光 2.6）任务 */
 export interface VideoUpscaleTask {
   id: number;
+  /** 提交人 ID（用于判断是否本人申请，仅本人可撤销） */
+  user_id?: number | null;
   title: string;
   /** 申请备注（申请人填写的满足月销量门槛的 SKU 等说明） */
   remark?: string;
@@ -2325,6 +2412,8 @@ export interface VideoUpscaleTask {
   reviewed_at?: string;
   /** 绑定状态：成片或源视频已通过审核绑定至产品（后端附加） */
   bound?: boolean;
+  /** 排队位置：前方还有几条任务（仅排队中任务，后端附加） */
+  queue_ahead?: number | null;
   created_at: string;
   cost_seconds?: number | null;
 }
@@ -3038,6 +3127,11 @@ export const aiCreationApi = {
     apiClient.get<{ success: boolean; data: AIVideoTask }>(
       `/ai-creation/video-tasks/${taskId}`,
     ),
+  /** 下载成片（后端代理 TOS，文件名：产品名称_视频类型_站点.mp4） */
+  downloadVideoTask: (taskId: number) =>
+    apiClient.get(`/ai-creation/video-tasks/${taskId}/download`, {
+      responseType: "blob",
+    }),
   /** 删除视频生成任务记录 */
   deleteVideoTask: (taskId: number) =>
     apiClient.delete<{ success: boolean }>(`/ai-creation/video-tasks/${taskId}`),
@@ -3143,6 +3237,12 @@ export const aiCreationApi = {
   cancelUpscaleTask: (taskId: number) =>
     apiClient.post<{ success: boolean; message: string }>(
       `/ai-creation/upscale-tasks/${taskId}/cancel`,
+    ),
+  /** 超分排队任务插队（mode: interrupt=取消当前执行中任务立即执行 / wait=当前任务完成后立即执行） */
+  prioritizeUpscaleTask: (taskId: number, mode: "interrupt" | "wait") =>
+    apiClient.post<{ success: boolean; action: string; message: string }>(
+      `/ai-creation/upscale-tasks/${taskId}/prioritize`,
+      { mode },
     ),
   /** 重试失败的超分任务：在原记录上重置状态并重新入队 */
   prioritizeUpscaleTask: (taskId: number, mode: "interrupt" | "wait") =>

@@ -42,6 +42,7 @@ import {
   LinkOutlined,
   PauseCircleOutlined,
   RocketOutlined,
+  DownloadOutlined,
 } from '@ant-design/icons'
 import type { UploadFile } from 'antd/es/upload'
 import { useTheme } from '../contexts/ThemeContext'
@@ -655,6 +656,8 @@ const AICreationCenter: React.FC = () => {
   // 绑定状态页签：all=全部 / unbound=未绑定 / bound=已绑定
   const [historyBindFilter, setHistoryBindFilter] = useState<'all' | 'unbound' | 'bound'>('all')
   const [cancellingId, setCancellingId] = useState<number | null>(null)
+  // 成片下载中（后端代理 TOS 流式返回，文件名：产品名称_视频类型_站点.mp4）
+  const [downloadingId, setDownloadingId] = useState<number | null>(null)
   // 插队弹窗：排队任务选择「取消当前执行中任务」或「等待当前执行中任务完成后执行」
   const [prioritizeTask, setPrioritizeTask] = useState<AIVideoTask | null>(null)
   const [prioritizeMode, setPrioritizeMode] = useState<'interrupt' | 'wait'>('interrupt')
@@ -1150,6 +1153,35 @@ const AICreationCenter: React.FC = () => {
       message.error(e?.response?.data?.detail || '重试失败，请稍后再试')
     } finally {
       setRetryingId(null)
+    }
+  }
+
+  // 下载成片：与高清处理页一致走后端代理（跨域 <a download> 不生效）
+  const handleDownloadVideo = async (item: AIVideoTask) => {
+    if (downloadingId != null) return
+    setDownloadingId(item.id)
+    message.loading({ content: '正在下载视频，请稍候...', key: `dl-${item.id}`, duration: 0 })
+    try {
+      const res = await aiCreationApi.downloadVideoTask(item.id)
+      const url = window.URL.createObjectURL(new Blob([res.data], { type: 'video/mp4' }))
+      const link = document.createElement('a')
+      link.href = url
+      const stem = [
+        item.product_name || item.title || `AI视频-${item.id}`,
+        item.video_type || '视频',
+        item.market || '',
+      ].filter(Boolean).join('_')
+      link.download = `${stem}.mp4`
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      window.URL.revokeObjectURL(url)
+      message.success('下载成功')
+    } catch {
+      message.error('下载失败，请稍后重试')
+    } finally {
+      message.destroy(`dl-${item.id}`)
+      setDownloadingId(null)
     }
   }
 
@@ -1987,6 +2019,13 @@ const AICreationCenter: React.FC = () => {
                       ...(item.status === '已完成' && item.video_url
                         ? [
                             {
+                              key: 'download',
+                              label: downloadingId === item.id ? '下载中…' : '下载视频',
+                              icon: <DownloadOutlined />,
+                              disabled: downloadingId != null,
+                              onClick: () => handleDownloadVideo(item),
+                            },
+                            {
                               key: 'bind',
                               label: '绑定至产品',
                               icon: <LinkOutlined />,
@@ -2679,6 +2718,7 @@ const renderHistoryModals = () => (
                 <video
                   src={previewTask.video_url}
                   controls
+                  controlsList="nodownload"
                   autoPlay
                   playsInline
                   style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -2696,6 +2736,21 @@ const renderHistoryModals = () => (
                 background: '#fff',
               }}
             >
+              {/* 下载成片：走新命名（产品名称_视频类型_站点.mp4），避免用浏览器原生下载拿到 TOS 旧编码名 */}
+              {previewTask.video_url && (
+                <Button
+                  type="primary"
+                  icon={<DownloadOutlined />}
+                  block
+                  loading={downloadingId === previewTask.id}
+                  disabled={downloadingId != null && downloadingId !== previewTask.id}
+                  onClick={() => handleDownloadVideo(previewTask)}
+                  style={{ marginBottom: 16 }}
+                >
+                  下载视频
+                </Button>
+              )}
+
               {/* 品名：支持行内编辑，保存后同步历史列表与任务标题 */}
               <div style={{ marginBottom: 16 }}>
                 <Text strong style={{ fontSize: 13, display: 'block' }}>产品品名：</Text>

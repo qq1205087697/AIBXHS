@@ -10,7 +10,8 @@ import time
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
-from dependencies import PermissionChecker, get_current_user
+from sqlalchemy.orm import Session
+from dependencies import PermissionChecker, get_current_user, get_db
 from config import get_settings
 from models.user import User
 from services.ai_creation_service import (
@@ -27,6 +28,7 @@ from services.h3_video_service import (
     update_video_task,
     delete_video_task,
     cancel_video_task,
+    video_file_stem,
     H3VideoError,
 )
 from pydantic import BaseModel
@@ -552,12 +554,24 @@ async def batch_reject_upscale_tasks_endpoint(
 async def withdraw_upscale_task_endpoint(
     task_id: int,
     current_user: User = Depends(PermissionChecker("upscale:use")),
+    db: Session = Depends(get_db),
 ):
-    """申请人撤销自己提交的待审批高清申请"""
+    """申请人撤销自己提交的待审批高清申请（同租户管理员亦可代撤）"""
+    from sqlalchemy import text
     from services.upscale_service import withdraw_upscale_task, UpscaleError
 
+    # 归属校验：仅申请人本人或同租户管理员可撤销（与 dependencies.py 的管理员判定一致）
+    is_admin = False
+    if current_user.role_id:
+        role = db.execute(
+            text("SELECT code FROM roles WHERE id = :role_id AND deleted_at IS NULL"),
+            {"role_id": current_user.role_id},
+        ).fetchone()
+        if role and role[0] == "admin":
+            is_admin = True
+
     try:
-        withdraw_upscale_task(current_user.tenant_id, task_id, current_user.id)
+        withdraw_upscale_task(current_user.tenant_id, task_id, current_user.id, is_admin=is_admin)
     except UpscaleError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"success": True, "message": "已撤销该申请"}
@@ -662,13 +676,60 @@ async def download_upscale_video(
     if not url:
         raise HTTPException(status_code=400, detail="该任务暂无可下载的视频")
 
-    # 文件名：任务标题（清理非法字符）_超分结果/源视频.mp4
-    safe_title = re.sub(r'[\\/:*?"<>|\r\n]', "_", (task.title or f"upscale-{task_id}")).strip()[:60]
-    safe_title = safe_title or f"upscale-{task_id}"
+    # 文件名与 TOS 收片命名一致：产品名称_视频类型_站点_高清处理.mp4
+    from services.upscale_service import upscale_file_stem
+
     m = re.search(r"(\.[a-zA-Z0-9]{2,5})$", url.split("?")[0])
     ext = m.group(1).lower() if m else ".mp4"
-    label = "超分结果" if target == "result" else "源视频"
-    filename = f"{safe_title}_{label}{ext}"
+    label = "高清处理" if target == "result" else "源视频"
+    filename = f"{upscale_file_stem(task.id, include_id=False)}_{label}{ext}"
+
+    def _stream():
+        import requests as _requests
+        with _requests.get(url, stream=True, timeout=(10, 600)) as r:
+            r.raise_for_status()
+            for chunk in r.iter_content(1 << 20):
+                if chunk:
+                    yield chunk
+
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
+    return StreamingResponse(_stream(), media_type="video/mp4", headers=headers)
+
+
+@router.get("/video-tasks/{task_id}/download")
+async def download_video_task(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+):
+    """下载 AI 视频成片（服务端代理 TOS）
+
+    文件名与 TOS 收片命名一致：产品名称_视频类型_站点.mp4。
+    """
+    import re
+    from urllib.parse import quote
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIVideoTask).filter(
+            AIVideoTask.id == task_id,
+            AIVideoTask.tenant_id == current_user.tenant_id,
+        ).first()
+    finally:
+        db.close()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    url = (task.video_url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="该任务暂无可下载的视频")
+
+    stem = video_file_stem(
+        task.product_name or "", task.title or "",
+        task.video_type or "", task.market or "",
+    )
+    m = re.search(r"(\.[a-zA-Z0-9]{2,5})$", url.split("?")[0])
+    filename = f"{stem}{m.group(1).lower() if m else '.mp4'}"
 
     def _stream():
         import requests as _requests

@@ -37,6 +37,24 @@ def _ensure_platforms_column():
 _ensure_platforms_column()
 
 
+def _ensure_scope_column():
+    """tasks 表增加 scope 列（幂等：已存在则跳过）"""
+    from sqlalchemy import text
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(
+                "ALTER TABLE tasks ADD COLUMN scope VARCHAR(20) NOT NULL DEFAULT 'business' "
+                "COMMENT '任务归属：business=业务版（默认）/ oa=人事行政版'"
+            ))
+            conn.commit()
+    except Exception:
+        # 列已存在或其他冲突时忽略
+        pass
+
+
+_ensure_scope_column()
+
+
 def _display_name(u: User) -> str:
     return (u.nickname or u.username or "").strip() or str(u.username)
 
@@ -88,6 +106,7 @@ def _serialize(t: Task, assignees: List[TaskAssignee], replies: List[TaskReply],
         "subject": t.subject,
         "body": t.body or "",
         "platforms": _parse_platforms(t.platforms),
+        "scope": getattr(t, "scope", None) or "business",
         "publisher_id": t.publisher_id,
         "assigner": t.publisher_name or "未知",
         "deadline": t.deadline.strftime("%Y-%m-%d %H:%M") if t.deadline else "",
@@ -140,6 +159,123 @@ async def list_tasks(db: Session = Depends(get_db), current_user: User = Depends
             or_(*cond),
         )
         .order_by(Task.deadline.asc(), Task.id.desc())
+        .all()
+    )
+    ids = [t.id for t in tasks]
+    assignees = (
+        db.query(TaskAssignee)
+        .filter(
+            TaskAssignee.tenant_id == current_user.tenant_id,
+            TaskAssignee.task_id.in_(ids),
+            TaskAssignee.deleted_at.is_(None),
+        )
+        .all()
+        if ids else []
+    )
+    replies = (
+        db.query(TaskReply)
+        .filter(
+            TaskReply.tenant_id == current_user.tenant_id,
+            TaskReply.task_id.in_(ids),
+            TaskReply.deleted_at.is_(None),
+        )
+        .order_by(TaskReply.id.asc())
+        .all()
+        if ids else []
+    )
+    assignee_map: dict = {}
+    for a in assignees:
+        assignee_map.setdefault(a.task_id, []).append(a)
+    reply_map: dict = {}
+    for r in replies:
+        reply_map.setdefault(r.task_id, []).append(r)
+    data = [
+        _serialize(t, assignee_map.get(t.id, []), reply_map.get(t.id, []),
+                   current_user, t.publisher_id == current_user.id)
+        for t in tasks
+    ]
+    return {"success": True, "data": data}
+
+
+def _fetch_published(db: Session, current_user: User, scope: Optional[str] = None):
+    """我派发的任务列表（scope 为 None 时不区分归属）"""
+    query = (
+        db.query(Task)
+        .filter(
+            Task.tenant_id == current_user.tenant_id,
+            Task.publisher_id == current_user.id,
+            Task.deleted_at.is_(None),
+        )
+        .order_by(Task.id.desc())
+    )
+    if scope is not None:
+        query = query.filter(Task.scope == scope)
+    tasks = query.all()
+    ids = [t.id for t in tasks]
+    assignees = (
+        db.query(TaskAssignee)
+        .filter(
+            TaskAssignee.tenant_id == current_user.tenant_id,
+            TaskAssignee.task_id.in_(ids),
+            TaskAssignee.deleted_at.is_(None),
+        )
+        .all()
+        if ids else []
+    )
+    replies = (
+        db.query(TaskReply)
+        .filter(
+            TaskReply.tenant_id == current_user.tenant_id,
+            TaskReply.task_id.in_(ids),
+            TaskReply.deleted_at.is_(None),
+        )
+        .order_by(TaskReply.id.asc())
+        .all()
+        if ids else []
+    )
+    assignee_map: dict = {}
+    for a in assignees:
+        assignee_map.setdefault(a.task_id, []).append(a)
+    reply_map: dict = {}
+    for r in replies:
+        reply_map.setdefault(r.task_id, []).append(r)
+    return [
+        _serialize(t, assignee_map.get(t.id, []), reply_map.get(t.id, []), current_user, True)
+        for t in tasks
+    ]
+
+
+@router.get("/oa/published")
+async def list_oa_published_tasks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """人事行政版：我派发的任务列表（通知中心/工作台发布任务板块用）"""
+    return {"success": True, "data": _fetch_published(db, current_user, scope="oa")}
+
+
+@router.get("/oa/mine")
+async def list_oa_my_tasks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """人事行政版：与我相关的任务（我接收的 + 我派发的，工作台任务栏用）"""
+    my_rows = (
+        db.query(TaskAssignee)
+        .filter(
+            TaskAssignee.tenant_id == current_user.tenant_id,
+            TaskAssignee.user_id == current_user.id,
+            TaskAssignee.deleted_at.is_(None),
+        )
+        .all()
+    )
+    my_task_ids = [r.task_id for r in my_rows]
+    cond = [Task.publisher_id == current_user.id]
+    if my_task_ids:
+        cond.append(Task.id.in_(my_task_ids))
+    tasks = (
+        db.query(Task)
+        .filter(
+            Task.tenant_id == current_user.tenant_id,
+            Task.deleted_at.is_(None),
+            Task.scope == "oa",
+            or_(*cond),
+        )
+        .order_by(Task.id.desc())
         .all()
     )
     ids = [t.id for t in tasks]
@@ -249,6 +385,7 @@ class TaskCreatePayload(BaseModel):
     priority: Optional[str] = "普通"
     platforms: Optional[List[str]] = None
     assignee_ids: List[int] = []
+    scope: Optional[str] = None  # oa=人事行政版任务，默认业务版
 
 
 @router.post("")
@@ -258,6 +395,7 @@ async def create_task(payload: TaskCreatePayload, db: Session = Depends(get_db),
     if not subject:
         return {"success": False, "message": "请填写任务主题"}
     priority = payload.priority if payload.priority in TASK_PRIORITIES else "普通"
+    task_scope = "oa" if payload.scope == "oa" else "business"
     # 接收人必须为同租户在职用户，去重（允许派发给发布人自己）
     unique_ids = []
     for uid in payload.assignee_ids:
@@ -287,6 +425,7 @@ async def create_task(payload: TaskCreatePayload, db: Session = Depends(get_db),
         priority=priority,
         platforms=json.dumps([p for p in (payload.platforms or []) if p], ensure_ascii=False)
         if payload.platforms else None,
+        scope=task_scope,
     )
     db.add(t)
     db.flush()

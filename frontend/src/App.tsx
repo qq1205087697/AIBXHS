@@ -24,6 +24,7 @@ import OperationLogs from './pages/OperationLogs'
 import StockTransferManagement from './pages/StockTransferManagement'
 import ShipmentManagement from './pages/ShipmentManagement'
 import SupplierManagement from './pages/SupplierManagement'
+import SupplierDocuments from './pages/SupplierDocuments'
 import WarehouseManagement from './pages/WarehouseManagement'
 import BaseTableManagement from './pages/BaseTableManagement'
 import DeadStockManagement from './pages/DeadStockManagement'
@@ -132,6 +133,8 @@ function AppRoutes() {
         <Route path="/media-check" element={<MediaCheckCenter />} />
         <Route path="/scheduled-tasks" element={<ScheduledTasks />} />
         <Route path="/publish-task" element={<PublishTask />} />
+        {/* 供应商资料（上游 12-11 新增，挂在主布局下） */}
+        <Route path="/supplier-documents" element={<SupplierDocuments />} />
       </Route>
 
       {/* 不使用主布局的独立页（自带全屏布局） */}
