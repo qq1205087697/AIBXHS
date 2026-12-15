@@ -17,7 +17,7 @@ import {
   Modal,
   Breadcrumb,
 } from "antd";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, Outlet } from "react-router-dom";
 import {
   Home,
   Package,
@@ -61,12 +61,14 @@ import {
   Zap,
   Clock,
   Layers,
+  LayoutGrid,
   Trophy,
-  ClipboardCheck,
   ChevronDown,
   X,
   Send,
   Wallet,
+  BookOpen,
+  FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
@@ -76,12 +78,14 @@ import ErrorBoundary from "../ErrorBoundary";
 import KeepAliveHost from "../KeepAliveHost";
 import { notificationsApi } from "../../api";
 import dayjs from "dayjs";
+import { AI_IMAGE_STUDIO_ENABLED } from "../../config/featureFlags";
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
 interface MainLayoutProps {
-  children: React.ReactNode;
+  /** 布局路由（<Route element={<MainLayout />}>）下不传，改用 <Outlet /> 渲染子路由 */
+  children?: React.ReactNode;
 }
 
 interface Notification {
@@ -104,6 +108,7 @@ const HOME_TAB: PageTab = { path: "/", title: "首页" };
 
 // 不在侧边栏菜单中的页面：补充面包屑层级（不含首页）
 const EXTRA_PAGE_TRAILS: Record<string, string[]> = {
+  "/knowledge/forbidden-words": ["知识库", "违禁词库"],
   "/business-settings": ["系统设置", "业务设置"],
   "/scheduled-tasks": ["系统设置", "定时任务设置"],
   "/development/new": ["开发机器人", "添加新品"],
@@ -172,18 +177,11 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   const [pageTabs, setPageTabs] = useState<PageTab[]>(loadStoredTabs);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const isAdmin = user?.role === "admin";
-
-  // 从通知列表计算未读数量
-  const calculateUnreadCount = (notifList: Notification[]) => {
-    return notifList.filter((n) => !n.is_read).length;
-  };
-
   useEffect(() => {
     if (user) {
       fetchNotifications();
       fetchUnreadCount();
-      pollRef.current = setInterval(fetchUnreadCount, 60000);
+      pollRef.current = setInterval(fetchUnreadCount, 15000);
     }
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
@@ -273,6 +271,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     "/shipment",
     "/warehouses",
     "/suppliers",
+    "/supplier-documents",
     "/base-table",
   ];
   const systemPaths = [
@@ -283,9 +282,14 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     "/stores",
     "/scheduled-tasks",
   ];
-  // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级
-  const imagePaths = ["/ai-image", "/ai-image-aplus", "/ai-image-main"];
-  const mediaPaths = ["/ai-creation", "/media-check", "/video-upload", ...imagePaths];
+  // AI生图是媒体创作中心下的二级菜单（只有分组，本身无路由），A+套图/主副图是三级。
+  // 2026-12-09：AI生图已由「图片工作台」替代，入口下线；开关回滚后这里自动恢复。
+  const imagePaths = AI_IMAGE_STUDIO_ENABLED
+    ? ["/ai-image", "/ai-image-aplus", "/ai-image-main"]
+    : [];
+  // 图片工作台虽是 iframe 子应用，但挂在「媒体创作中心」分组下，
+  // 必须计入 mediaPaths，否则点击它时 onOpenChange 会把该分组收起来。
+  const mediaPaths = ["/ai-creation", "/upscale-center", "/media-check", "/video-upload", "/image-workbench", ...imagePaths];
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
@@ -390,7 +394,8 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
-    ...(hasPermission('ai_video:use') || hasPermission('ai_image:use')
+    ...(hasPermission('ai_video:use') || hasPermission('image_workbench:use') || hasPermission('upscale:view')
+      || hasPermission('upscale:approve')
       ? [{
           key: 'media-creation',
           icon: <Sparkles size={20} />,
@@ -406,7 +411,8 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               : []),
             // AI生图有独立权限码：只给美工开生图、不给视频时也要能进。
             // 结构：媒体创作中心 > AI生图（分组，无路由）> A+套图 / 主副图（共用 ai_image:use）
-            ...(hasPermission('ai_image:use')
+            // 2026-12-09 起整块由 AI_IMAGE_STUDIO_ENABLED 控制，默认下线（页面已由图片工作台替代）
+            ...(AI_IMAGE_STUDIO_ENABLED && hasPermission('ai_image:use')
               ? [{
                   key: 'ai-image-group',
                   icon: <ImageIcon size={18} />,
@@ -425,20 +431,34 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   ],
                 }]
               : []),
-            ...(hasPermission('ai_video:use')
+            // 图片工作台：独立子应用（amazon-image-studio），与 AI生图 分组并列，
+            // 在本页以路由 /image-workbench 展开（iframe 内嵌），与 AI 生图模块零耦合。
+            // 2026-12-09 起使用独立权限码 image_workbench:use（由 ai_image:use 迁移继承而来）。
+            ...(hasPermission('image_workbench:use')
+              ? [{
+                  key: '/image-workbench',
+                  icon: <LayoutGrid size={18} />,
+                  label: '图片工作台',
+                }]
+              : []),
+            ...(hasPermission('ai_video:use') || hasPermission('upscale:use') || hasPermission('upscale:view') || hasPermission('upscale:approve')
               ? [{
                   key: '/upscale-center',
                   icon: <Film size={18} />,
                   label: '高清处理',
                 }]
               : []),
-            ...(hasPermission('product:edit') || hasPermission('ai_video:approve')
+            ...(hasPermission('media_task:center') || hasPermission('media_task:report') || hasPermission('media_task:generate')
+              || hasPermission('media_task:approve') || hasPermission('media_task:upload') || hasPermission('media_task:delete')
+              || hasPermission('product:edit')
               ? [{
                   key: '/video-upload',
                   icon: <UploadCloud size={18} />,
                   label: '媒体任务中心',
-                },
-                {
+                }]
+              : []),
+            ...(hasPermission('media_check:center') || hasPermission('media_check:apply') || hasPermission('product:edit')
+              ? [{
                   key: '/media-check',
                   icon: <Zap size={18} />,
                   label: '媒体检测中心',
@@ -465,6 +485,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    {
+      key: "/oa",
+      icon: <ClipboardList size={20} />,
+      label: "行政OA系统",
+      shortLabel: "行政",
+    },
     ...(hasPermission("product:view")
       ? [
           {
@@ -475,6 +501,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    {
+      // 知识库：侧边栏可展开收起的分组（子项页面暂未开放，点击无反应）
+      key: "knowledge-base-group",
+      icon: <BookOpen size={20} />,
+      label: "知识库",
+      shortLabel: "知识",
+      children: [
+        {
+          key: "/knowledge/forbidden-words",
+          icon: <Shield size={18} />,
+          label: "违禁词库",
+        },
+      ],
+    },
     {
       key: "inventory-group",
       icon: <Boxes size={20} />,
@@ -504,6 +544,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <ArrowDownCircle size={18} />,
               label: '入库管理',
             }] : []),
+        ...(hasPermission('shipment:view')
+          ? [{
+              key: '/shipment',
+              icon: <Ship size={18} />,
+              label: '发货管理',
+            }] : []),
         ...(hasPermission('outbound:view')
           ? [{
               key: '/outbound',
@@ -522,12 +568,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <Layers size={18} />,
               label: '呆滞库存',
             }] : []),
-        ...(hasPermission('shipment:view')
-          ? [{
-              key: '/shipment',
-              icon: <Ship size={18} />,
-              label: '发货管理',
-            }] : []),
         ...(hasPermission('warehouse:view')
           ? [{
               key: '/warehouses',
@@ -539,6 +579,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               key: '/suppliers',
               icon: <Contact size={18} />,
               label: '供应商管理',
+            }] : []),
+        ...(hasPermission('supplier:view')
+          ? [{
+              key: '/supplier-documents',
+              icon: <FolderUp size={18} />,
+              label: '供应商资料',
             }] : []),
         ...(hasPermission('base_table:view')
           ? [{
@@ -672,16 +718,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/dead-stock": "呆滞库存",
       "/shipment": "发货管理",
       "/suppliers": "供应商管理",
+      "/supplier-documents": "供应商资料",
       "/warehouses": "仓库管理",
       '/base-table': '底表管理',
       "/operation-logs": "操作日志",
       "/tenants": "公司设置",
       "/product-selection": "选品机器人",
       "/development": "开发机器人",
+      "/admin-robot": "行政机器人",
+      "/oa": "行政OA系统",
       "/development/new": "添加新品",
       '/ai-creation': 'AI视频',
       '/ai-image-aplus': 'A+套图',
       '/ai-image-main': '主副图',
+      '/image-workbench': '图片工作台',
       '/ai-image': 'AI生图',
       '/upscale-center': '高清处理',
       '/video-binding-review': '媒体绑定审核',
@@ -730,6 +780,10 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     if (index === -1) return;
     const nextTabs = pageTabs.filter((tab) => tab.path !== path);
     setPageTabs(nextTabs);
+    // 立即落盘：下面可能 navigate 到别的路由，而每个路由各挂一个 MainLayout 实例，
+    // 换路由 = 旧实例卸载、新实例挂载并从 sessionStorage 恢复。若等 effect 落盘，
+    // 新实例会读回旧列表，刚关掉的页签就"复活"了（实测：关闭激活页签后页签仍在）。
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
     // 关闭的是当前页时，切到相邻页签（优先右侧，没有则左侧）
     if (location.pathname === path) {
       const fallback = nextTabs[Math.min(index, nextTabs.length - 1)];
@@ -738,16 +792,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   };
 
   const closeOtherTabs = () => {
-    setPageTabs((prev) =>
-      prev.filter(
-        (tab) =>
-          tab.path === HOME_TAB.path || tab.path === location.pathname,
-      ),
+    const nextTabs = pageTabs.filter(
+      (tab) => tab.path === HOME_TAB.path || tab.path === location.pathname,
     );
+    setPageTabs(nextTabs);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
   };
 
   const closeAllTabs = () => {
     setPageTabs([HOME_TAB]);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify([HOME_TAB]));
     if (location.pathname !== HOME_TAB.path) navigate(HOME_TAB.path);
   };
 
@@ -947,7 +1001,13 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                   },
             ),
             selectedKeys: [location.pathname],
-            onClick: ({ key }) => navigate(key),
+            onClick: ({ key }) => {
+              if (key === "/oa") {
+                window.open("/oa", "_blank");
+                return;
+              }
+              navigate(key);
+            },
             style: { minWidth: 160 },
           }}
           placement="bottomLeft"
@@ -986,7 +1046,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             label={item.label}
             shortLabel={item.shortLabel}
             active={location.pathname.startsWith("/development") ? item.key === "/development" : location.pathname === item.key}
-            onClick={() => navigate(item.key as string)}
+            onClick={() => (item.key === "/oa" ? window.open("/oa", "_blank") : navigate(item.key as string))}
           />
         );
       })}
@@ -1095,7 +1155,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 items={filteredMenuItems.map(
                   ({ shortLabel, ...rest }: any) => rest,
                 )}
-                onClick={({ key }) => navigate(key)}
+                onClick={({ key }) => (key === "/oa" ? window.open("/oa", "_blank") : navigate(key))}
                 style={
                   {
                     flex: 1,
@@ -1351,7 +1411,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           >
             {/* 页面级错误边界：单个页面崩溃不影响侧边栏/顶栏，切换路由自动重置 */}
             <ErrorBoundary resetKey={location.pathname}>
-              {children}
+              {children ?? <Outlet />}
             </ErrorBoundary>
             {/* keep-alive宿主：常驻缓存页面，切换路由仅隐藏不卸载；独立错误边界避免被页面崩溃波及 */}
             <ErrorBoundary>

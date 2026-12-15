@@ -3,8 +3,10 @@
 AI视频首绑SKU上传飞书多维表服务
 
 产品首条视频绑定后，可将视频直传至该产品 AMAZON 平台各 SKU 对应的多维表记录：
-- 表字段：ASIN / 紫鸟登录账号 / 紫鸟启动名 / 站点 / 视频附件 / 填报人 / 填报日期
-- 紫鸟启动名由 ZINIAO_ACCOUNT_MAP（启动名→登录账号 JSON）按登录账号反查（取第一个命中项，与站点无关）
+- 表字段：日期 / ASIN / 紫鸟账号 / 店铺 / 站点 / 视频 / 状态 / 单据ID / 异常原因
+- 紫鸟账号/店铺/站点为单选字段，API 写文本值自动建选项；店铺=紫鸟启动名
+  （由 ZINIAO_ACCOUNT_MAP（启动名→登录账号 JSON）按登录账号反查，取第一个命中项）
+- 建记录即写「状态=待上传」，由外部 RPA 消费并回写状态/异常原因
 - 多维表 app_token / table_id 从 .env 读取（FEISHU_VIDEO_BASE_TOKEN / FEISHU_VIDEO_TABLE_ID），
   未配置时功能自动停用
 """
@@ -161,12 +163,14 @@ async def _upload_bitable_attachment(
 
 
 async def create_sku_video_records(
-    video_urls: List[str], product_code: str, entries: List[Dict[str, str]]
+    video_urls: List[str], product_code: str, entries: List[Dict[str, str]],
+    request_id: Optional[int] = None,
 ) -> Dict:
     """把一个或多个视频逐条写入多维表 SKU 记录并上传视频附件。
 
     记录数 = 视频数 × SKU 条目数；多视频时附件名追加序号（产品编码_SKU_1.mp4）
     video_urls 每项为视频地址；entries 每项字段：sku / asin / site / ziniao_account / ziniao_start_name
+    request_id：媒体任务单据 ID，写入「单据ID」（文本）字段，供影刀 RPA 回写数据库状态
     返回 {"success": 成功数, "failed": 失败数, "errors": [失败说明]}
     """
     token = await get_access_token()
@@ -175,7 +179,6 @@ async def create_sku_video_records(
         f"{FEISHU_API_BASE}/bitable/v1/apps/{settings.FEISHU_VIDEO_BASE_TOKEN}"
         f"/tables/{settings.FEISHU_VIDEO_TABLE_ID}"
     )
-    reporter = await _get_reporter_open_id(token)
     today_ms = int(datetime.now().timestamp() * 1000)
 
     ok, failed, errors = 0, 0, []
@@ -210,18 +213,17 @@ async def create_sku_video_records(
                 label = f"{video['name']} → {e.get('sku') or f'第{idx}条'}（{e.get('site') or '-'}）"
                 fields = {
                     "ASIN": e.get("asin") or "",
-                    "紫鸟登录账号": e.get("ziniao_account") or "",
+                    "紫鸟账号": e.get("ziniao_account") or "",
+                    "店铺": e.get("ziniao_start_name") or "",
                     "站点": e.get("site") or "",
-                    "填报日期": today_ms,
+                    "日期": today_ms,
+                    "状态": "待上传",
                 }
-                if e.get("ziniao_start_name"):
-                    fields["紫鸟启动名"] = e["ziniao_start_name"]
-                if reporter:
-                    fields["填报人"] = [{"id": reporter}]
+                if request_id is not None:
+                    fields["单据ID"] = str(request_id)
                 fields = {k: v for k, v in fields.items() if v not in ("", None)}
 
                 try:
-                    # 1. 建记录；带填报人创建失败时降级重试（人员字段无权限等情况）
                     cres = await client.post(
                         f"{base}/records",
                         headers={**auth, "Content-Type": "application/json"},
@@ -232,25 +234,17 @@ async def create_sku_video_records(
                         errors.append(f"{label}: 建记录 HTTP {cres.status_code}: {cres.text[:120]}")
                         continue
                     cdata = cres.json()
-                    if cdata.get("code") != 0 and reporter:
-                        fields.pop("填报人", None)
-                        cres = await client.post(
-                            f"{base}/records",
-                            headers={**auth, "Content-Type": "application/json"},
-                            json={"fields": fields},
-                        )
-                        cdata = cres.json() if cres.status_code == 200 else {"code": -1, "msg": f"HTTP {cres.status_code}"}
                     if cdata.get("code") != 0:
                         failed += 1
                         errors.append(f"{label}: 建记录失败 {cdata.get('msg')}")
                         continue
                     record_id = (cdata.get("data") or {}).get("record", {}).get("record_id")
 
-                    # 2. 绑定附件到「视频附件」字段（复用 file_token；更新记录必须用 PUT，PATCH 会 404）
+                    # 2. 绑定附件到「视频」字段（复用 file_token；更新记录必须用 PUT，PATCH 会 404）
                     presp = await client.put(
                         f"{base}/records/{record_id}",
                         headers={**auth, "Content-Type": "application/json"},
-                        json={"fields": {"视频附件": [{"file_token": ft}]}},
+                        json={"fields": {"视频": [{"file_token": ft}]}},
                     )
                     if presp.status_code != 200:
                         failed += 1

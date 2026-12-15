@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Card, Button, List, Typography, Space, Divider, Tag, message, Select, Table, DatePicker, Input, Modal, Tooltip, Form, InputNumber, Image, Empty, Spin } from 'antd';
+import { Card, Button, List, Typography, Space, Divider, Tag, message, Select, Table, DatePicker, Input, Modal, Tooltip, Form, InputNumber, Image, Spin } from 'antd';
 import { SearchOutlined, UpOutlined, DownOutlined, PictureOutlined } from '@ant-design/icons';
 import { AlertTriangle, RefreshCw, CheckCircle, XCircle, Store, Filter } from 'lucide-react';
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, ReferenceLine, ComposedChart, PieChart, Pie, Cell, Sector } from 'recharts';
@@ -132,6 +132,23 @@ const CHART_COLORS = [
   '#1890ff', '#52c41a', '#722ed1', '#13c2c2', '#2f54eb',
   '#eb2f96', '#36cfc9', '#9254de', '#531dab', '#10239e'
 ];
+
+// demo 测试商品图：同一类目（数码配件/耳机）的产品实拍图，按序号轮换使用
+const TEST_IMG_URLS = [
+  'photo-1590658268037-6bf12165a8df', // 无线耳机
+  'photo-1608156639585-b3a032ef9689', // 蓝牙耳机仓
+  'photo-1590658165737-15a047b7c0b0', // 入耳式耳机
+  'photo-1583394838336-acd977736f90', // 头戴耳机
+  'photo-1546435770-a3e426bf472b',    // 运动耳机
+  'photo-1572569511254-d8f925fe2cbb', // 有线耳机
+  'photo-1505740420928-5e560c06d30e', // 头戴耳机
+  'photo-1484704849700-f032a568e944', // 桌面音箱耳机
+  'photo-1572635196237-14b3f281503f', // 太阳镜配件
+  'photo-1511499767150-a48a237f0083', // 眼镜配件
+];
+const testImage = (_label: string, idx: number): string => {
+  return `https://images.unsplash.com/${TEST_IMG_URLS[idx % TEST_IMG_URLS.length]}?w=128&h=128&fit=crop&q=70`;
+};
 
 // --- 购物车预警记录（product_buybox）
 interface BuyboxRecord {
@@ -656,9 +673,9 @@ const saveThresholdSetting = async (
 };
 
 const DataAlertBot: React.FC = () => {
-  // --- 获取用户信息，判断是否使用测试数据
+  // --- 获取用户信息，判断是否使用测试数据（demo 账号：tenant_id=6 或用户名 demo，与其他页面口径一致）
   const { user } = useAuth();
-  const isTestMode = user?.tenant_id === 6;
+  const isTestMode = user?.tenant_id === 6 || (user?.username || '').toLowerCase() === 'demo';
 
   // --- 状态管理
   const [selectedRegion, setSelectedRegion] = useState<string>('全部');
@@ -765,9 +782,9 @@ const DataAlertBot: React.FC = () => {
   }>({ label1: '上周销量', label2: '去年销量', map1: {}, map2: {} });
 
   // --- 基数对比状态（用于GMV和广告占比的趋势判断）
-  const [gmvBase, setGmvBase] = useState<string>('');
-  const [adRatioBase, setAdRatioBase] = useState<string>('');
-  const [storageRatioBase, setStorageRatioBase] = useState<string>('');
+  const [gmvBase] = useState<string>('');
+  const [adRatioBase] = useState<string>('');
+  const [storageRatioBase] = useState<string>('');
 
   // --- KPI悬停状态（null表示没有悬停）
   const [hoveredKpi, setHoveredKpi] = useState<string | null>(null);
@@ -1022,11 +1039,6 @@ const DataAlertBot: React.FC = () => {
     };
   };
 
-  const getThresholdsForStoreOrNull = (storeId: string) => {
-    const store = STORES.find(s => s.id === storeId);
-    const storeName = store?.name || storeId;
-    return thresholds[storeName] || null;
-  };
 
   // --- 购物车预警：加载 product_buybox 数据（未处理 + 已处理，按筛选店铺）
   const loadBuyboxRecords = useCallback(async () => {
@@ -1070,7 +1082,7 @@ const DataAlertBot: React.FC = () => {
     } finally {
       setBuyboxLoading(false);
     }
-  }, [selectedStoreIds, STORES]);
+  }, [selectedStoreIds, STORES, isTestMode]);
 
   useEffect(() => {
     loadBuyboxRecords();
@@ -1293,7 +1305,7 @@ const DataAlertBot: React.FC = () => {
     } finally {
       setShipmentLoading(false);
     }
-  }, [selectedStoreIds, STORES]);
+  }, [selectedStoreIds, STORES, isTestMode]);
 
   useEffect(() => {
     loadShipmentRecords();
@@ -1602,9 +1614,9 @@ const DataAlertBot: React.FC = () => {
 
   // --- 详情弹窗数据状态
   const [allSkuSalesData, setAllSkuSalesData] = useState<SkuSalesRecord[]>([]);
-  const [skuModalMode, setSkuModalMode] = useState<'recent7' | 'dateRange'>('recent7');
-  const [skuModalDateLabel, setSkuModalDateLabel] = useState('');
-  const [skuDetailLoading, setSkuDetailLoading] = useState(false);
+  const [, setSkuModalMode] = useState<'recent7' | 'dateRange'>('recent7');
+  const [skuModalDateLabel] = useState('');
+  const [skuDetailLoading] = useState(false);
   // --- TOP10卡片模式：近7天 / 筛选日期（点击"按筛选日期查看"后图表跟随切换）
   const [top10Mode, setTop10Mode] = useState<'recent7' | 'dateRange'>('recent7');
   const [top10DateData, setTop10DateData] = useState<SkuSalesRecord[]>([]);
@@ -1790,6 +1802,40 @@ const DataAlertBot: React.FC = () => {
   // --- 销量对比：切到销量对比模式、店铺选择或筛选日期变化时加载数据（跟随店铺日期查询范围，未选日期默认近7天）
   useEffect(() => {
     if (compareMode !== 'sales' || displayStoreIds.length === 0) return;
+
+    // demo/测试账号：销量对比使用本地测试数据（与其他板块口径一致）
+    if (isTestMode) {
+      const testSkus = ['SKU-001', 'SKU-002', 'SKU-003', 'SKU-004', 'SKU-005', 'SKU-006', 'SKU-007', 'SKU-008', 'SKU-009', 'SKU-010'];
+      const testStores = ['A加', 'B美', 'A欧', 'B日'];
+      const mk = (factor: number): SkuSalesRecord[] => testSkus.map((sku, i) => {
+        const store = testStores[i % testStores.length];
+        const totalSales = Math.max(5, Math.round((100 - i * 8) * factor + Math.random() * 30));
+        return { sku, totalSales, stores: [{ storeId: '', storeName: store, date: '', sales: totalSales }], imageUrl: testImage(sku.replace('SKU-', ''), i), productName: `测试商品${i + 1}` };
+      });
+      const drStart = dateRange?.[0] || null;
+      const drEnd = dateRange?.[1] || null;
+      const isDateRange = !!(drStart && drEnd);
+      const single = isDateRange ? drStart!.isSame(drEnd, 'day') : false;
+      const baseEnd = drEnd || dayjs().subtract(1, 'day');
+      let label1 = '', label2 = '';
+      if (single) {
+        label1 = `上周销量(${baseEnd.subtract(7, 'day').format('MM-DD')})`;
+        label2 = '去年销量';
+      } else {
+        label1 = `当月销量(${baseEnd.format('M')}月)`;
+        label2 = `上月销量(${baseEnd.startOf('month').subtract(1, 'day').format('M')}月)`;
+      }
+      const toMap = (rows: SkuSalesRecord[]) => {
+        const m: Record<string, number> = {};
+        rows.forEach((r) => { m[r.sku] = r.totalSales; });
+        return m;
+      };
+      setSalesCompareData(mk(1));
+      setSalesCompareExtra({ label1, label2, map1: toMap(mk(1.25)), map2: toMap(mk(1.4)) });
+      setSalesCompareLoading(false);
+      return;
+    }
+
     const isDateRange = dateRange && dateRange[0] && dateRange[1];
     const startDate = isDateRange ? dateRange![0].format('YYYY-MM-DD') : undefined;
     const endDate = isDateRange ? dateRange![1].format('YYYY-MM-DD') : undefined;
@@ -1834,26 +1880,6 @@ const DataAlertBot: React.FC = () => {
 
   // --- 打开详情弹窗：按当前TOP10模式获取数据（近7天 / 筛选日期）
   // 立即打开弹窗显示 loading，数据就绪后填充（命中当日缓存则毫秒级展示）
-  const handleOpenSkuModal = async () => {
-    const isDateRange = top10Mode === 'dateRange' && dateRange && dateRange[0] && dateRange[1];
-    const startDate = isDateRange ? dateRange![0].format('YYYY-MM-DD') : undefined;
-    const endDate = isDateRange ? dateRange![1].format('YYYY-MM-DD') : undefined;
-    setSkuModalMode(isDateRange ? 'dateRange' : 'recent7');
-    if (isDateRange) {
-      setSkuModalDateLabel(`${dateRange![0].format('MM-DD')} ~ ${dateRange![1].format('MM-DD')}`);
-    } else {
-      const yesterday = dayjs().subtract(1, 'day');
-      setSkuModalDateLabel(`近 7 天 (${yesterday.clone().subtract(6, 'day').format('MM-DD')} ~ ${yesterday.format('MM-DD')})`);
-    }
-    setShowSkuModal(true);
-    setSkuDetailLoading(true);
-    try {
-      const data = await fetchAllSkuSalesData(startDate, endDate);
-      setAllSkuSalesData(data);
-    } finally {
-      setSkuDetailLoading(false);
-    }
-  };
 
   // --- 切换TOP10为近7天模式（图表回退到近7天榜单，不打开弹窗）
   const handleSwitchTop10Recent7 = () => {
@@ -1951,24 +1977,6 @@ const DataAlertBot: React.FC = () => {
   }, [dateQueryResults]);
 
   // --- 计算日期对比的趋势数据（按店铺分组）
-  const storeTrendData = useMemo(() => {
-    if (dateQueryResults.length === 0) return {};
-    const grouped: Record<string, DateQueryRecord[]> = {};
-    
-    dateQueryResults.forEach(record => {
-      if (!grouped[record.storeId]) {
-        grouped[record.storeId] = [];
-      }
-      grouped[record.storeId].push(record);
-    });
-    
-    // 对每个店铺的数据按日期排序
-    Object.keys(grouped).forEach(storeId => {
-      grouped[storeId].sort((a, b) => dayjs(a.date).valueOf() - dayjs(b.date).valueOf());
-    });
-    
-    return grouped;
-  }, [dateQueryResults]);
 
   // --- 平台筛选选项（添加"全部"选项，来自店铺管理 active 店铺的平台集合）
   const COUNTRIES = useMemo(() => {
@@ -2007,10 +2015,6 @@ const DataAlertBot: React.FC = () => {
     let fbaStockDate = '';
 
     // 数据为0的店铺（昨日无数据）不参与聚合计算
-    const validStoreIds = storeIds.filter(id => {
-      const sd = storeData[id];
-      return sd && sd.currentMetrics.orders > 0;
-    });
 
     storeIds.forEach((id) => {
       const sd = storeData[id];
@@ -2556,6 +2560,40 @@ const DataAlertBot: React.FC = () => {
       return;
     }
 
+    // demo/测试账号：店铺对比/日期对比使用本地测试数据
+    if (isTestMode) {
+      const qs = dateRange[0];
+      const qe = dateRange[1];
+      if (!qs || !qe) { message.warning('请先选择日期'); return; }
+      const results: DateQueryRecord[] = [];
+      let cur = qs.clone();
+      while (cur.isBefore(qe) || cur.isSame(qe)) {
+        displayStoreIds.forEach(storeId => {
+          const storeName = STORES.find(s => s.id === storeId)?.name || '';
+          const orders = Math.floor(Math.random() * 120) + 30;
+          const gmv = orders * (Math.random() * 30 + 60);
+          const grossProfit = gmv * (Math.random() * 0.08 + 0.12);
+          results.push({
+            date: cur.format('YYYY-MM-DD'),
+            storeId,
+            storeName,
+            orders,
+            gmv: Math.round(gmv * 100) / 100,
+            adRatio: Math.round((Math.random() * 10 + 15) * 100) / 100,
+            grossProfit: Math.round(grossProfit * 100) / 100,
+            grossMargin: gmv > 0 ? Math.round((grossProfit / gmv * 100) * 100) / 100 : 0,
+            fbaTotalStock: Math.floor(Math.random() * 800) + 200,
+            storageRatio: Math.round((Math.random() * 4 + 3) * 100) / 100,
+          });
+        });
+        cur = cur.add(1, 'day');
+      }
+      setDateQueryResults(results);
+      setDateQueryCurrentPage(1);
+      setDateQueryLoading(false);
+      return;
+    }
+
     setDateQueryLoading(true);
     setDateQueryCurrentPage(1); // 查询时重置到第一页
     
@@ -3085,7 +3123,7 @@ const DataAlertBot: React.FC = () => {
               gmv: 0,
               fbaTotalStock: 0,
               fbaStockValue: 0,
-              fbaStockDate: yesterday.format('YYYY-MM-DD'),
+              fbaStockDate: dayjs().subtract(1, 'day').format('YYYY-MM-DD'),
               grossProfit: 0,
               storageRatio: 0,
               storageFee: 0,
@@ -3127,12 +3165,14 @@ const DataAlertBot: React.FC = () => {
       ];
 
       const skuMap = new Map<string, SkuSalesRecord>();
-      testSkus.forEach(record => {
+      testSkus.forEach((record, idx) => {
         if (!skuMap.has(record.sku)) {
           skuMap.set(record.sku, {
             sku: record.sku,
             totalSales: 0,
             stores: [],
+            imageUrl: testImage(record.sku.replace('SKU-', ''), idx),
+            productName: `测试商品${idx + 1}`,
           });
         }
         const skuRecord = skuMap.get(record.sku)!;
@@ -5194,7 +5234,6 @@ const DataAlertBot: React.FC = () => {
                 <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>异动事件（连续异动日合并）：</Text>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {record.events.map((ev: any, idx: number) => {
-                    const color = ev.severity === 'P0' ? '#ff4d4f' : ev.severity === 'P1' ? '#fa8c16' : '#1890ff';
                     const s = ev.startDate.slice(5).replace('-', '/');
                     const e = ev.endDate.slice(5).replace('-', '/');
                     const range = ev.days > 1 ? `${s} ~ ${e}` : s;

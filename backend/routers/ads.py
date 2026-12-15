@@ -8,7 +8,7 @@ from typing import Optional, List
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from database.database import get_db
-from dependencies import get_current_user, get_current_user_department_ids
+from dependencies import get_current_user
 from models.user import User
 
 logger = logging.getLogger(__name__)
@@ -112,8 +112,7 @@ async def get_ad_overview(
     date_to: Optional[str] = Query(None),
     report_type: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """获取广告概览统计（8个核心指标）"""
     from services.ad_service import get_ad_overview as svc_get_overview
@@ -122,7 +121,6 @@ async def get_ad_overview(
         "data": svc_get_overview(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             account=account,
             country=country,
             date_from=date_from,
@@ -151,8 +149,7 @@ async def search_ads(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """多维度搜索广告数据"""
     from services.ad_service import search_ad_data
@@ -161,7 +158,6 @@ async def search_ads(
         "data": search_ad_data(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             keyword=keyword,
             account=account,
             country=country,
@@ -191,8 +187,7 @@ async def get_ad_performance(
     report_type: Optional[str] = Query(None),
     granularity: str = Query("daily"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """获取广告表现趋势（按日期聚合）"""
     from services.ad_service import get_ad_performance_trend
@@ -201,7 +196,6 @@ async def get_ad_performance(
         "data": get_ad_performance_trend(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             account=account,
             country=country,
             date_from=date_from,
@@ -221,8 +215,7 @@ async def get_keyword_analysis(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """关键词分级分析（高转化词/潜力词/烧钱词）"""
     from services.ad_service import get_keyword_analysis as svc_keyword
@@ -231,7 +224,6 @@ async def get_keyword_analysis(
         "data": svc_keyword(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             account=account,
             country=country,
             date_from=date_from,
@@ -249,8 +241,7 @@ async def get_search_term_analysis(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """搜索词分析（高转化搜索词挖掘、否定词推荐）"""
     from services.ad_service import get_search_term_analysis as svc_search_term
@@ -259,7 +250,6 @@ async def get_search_term_analysis(
         "data": svc_search_term(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             account=account,
             country=country,
             date_from=date_from,
@@ -279,8 +269,7 @@ async def export_ad_excel(
     report_type: Optional[str] = Query(None),
     keyword: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """导出广告数据为Excel"""
     from services.ad_service import export_ad_data
@@ -290,7 +279,6 @@ async def export_ad_excel(
     output = export_ad_data(
         db=db,
         tenant_id=current_user.tenant_id,
-        department_ids=department_ids,
         account=account,
         country=country,
         date_from=date_from,
@@ -311,8 +299,7 @@ async def export_ad_excel(
 async def get_ad_filter_options(
     country: Optional[str] = Query(None, description="按国家筛选店铺"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """获取筛选选项（国家/店铺/报告类型），支持国家-店铺联动"""
     from services.ad_service import get_ad_filter_options
@@ -321,7 +308,6 @@ async def get_ad_filter_options(
         "data": get_ad_filter_options(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             country=country,
         )
     }
@@ -337,8 +323,7 @@ async def get_ad_ai_suggestions(
     date_to: Optional[str] = Query(None),
     suggestion_type: str = Query("all", description="all/keyword_bid/negative_keyword/budget/new_keyword"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    department_ids: List[int] = Depends(get_current_user_department_ids)
+    current_user: User = Depends(get_current_user)
 ):
     """获取AI优化建议"""
     from services.ad_ai_service import generate_ad_suggestions
@@ -347,7 +332,6 @@ async def get_ad_ai_suggestions(
         "data": generate_ad_suggestions(
             db=db,
             tenant_id=current_user.tenant_id,
-            department_ids=department_ids,
             account=account,
             country=country,
             date_from=date_from,

@@ -419,7 +419,7 @@ def _insert_pending(db: Session, tenant_id: int, product, entries: List[Dict[str
         VALUES
             (:tid, :no, :seq, :pid, :pcode, :pname, :pimg,
              :platform, :items, :types, :desc, '', :refs,
-             '9:16', '0.3', 15, :vtype, '待提交', :gen_options,
+             '9:16', '0.5', 15, :vtype, '待提交', :gen_options,
              NULL, '系统自动检测', NOW(), NOW())
     """), {
         "tid": tenant_id, "no": int(next_no), "seq": str(next_no),
@@ -674,11 +674,45 @@ def _run_scan_subprocess(tenant_id: int, run_id: int, targets_path: str, workers
     proc = subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace", env=env)
-    for line in proc.stdout or []:
-        line = line.rstrip()
-        if line:
-            print(f"[媒体检测] {line}", flush=True)
-    return proc.wait(timeout=7200)
+    # 输出放独立线程读：若在主线程 for-line 读流，子进程 hang 住时读流会永远阻塞，
+    # wait(timeout) 永远轮不到（历史上批次因此卡死 28 小时、子进程成孤儿）
+    def _drain():
+        try:
+            for line in proc.stdout or []:
+                line = line.rstrip()
+                if line:
+                    print(f"[媒体检测] {line}", flush=True)
+        except Exception:
+            pass
+
+    import threading as _threading
+    t = _threading.Thread(target=_drain, daemon=True)
+    t.start()
+    try:
+        return proc.wait(timeout=7200)
+    except subprocess.TimeoutExpired:
+        # 超时必须 kill 整棵进程树（worker 是孙进程），否则扫描进程变成孤儿长期占用资源
+        print(f"[媒体检测] 批次 {run_id} 扫描子进程超时（2小时），终止进程树", flush=True)
+        _kill_process_tree(proc.pid)
+        return -9
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Windows 下按父 PID 终止子进程，再用 taskkill /T 兜底整棵树。"""
+    import subprocess as sp
+
+    children = (
+        f"Get-CimInstance Win32_Process -Filter \"ParentProcessId={pid}\" | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    try:
+        sp.run(["powershell", "-NoProfile", "-Command", children], capture_output=True, timeout=60)
+    except Exception:
+        pass
+    try:
+        sp.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=60)
+    except Exception:
+        pass
 
 
 def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any]]],
@@ -715,6 +749,10 @@ def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any
                         f"自动建单：视频 {stats['video_created']}、图片 {stats['image_created']}、"
                         f"A+ {stats['aplus_created']}；跳过图片 {len(stats['skipped_images'])}、"
                         f"跳过A+ {len(stats['skipped_aplus'])}")
+        except Exception as e:
+            # 后台线程里任何异常都不能让批次静默卡在 running
+            print(f"[媒体检测] 批次 {run_id} 后台任务异常: {type(e).__name__}: {e}", flush=True)
+            _mark_failed_run(db, run_id, f"后台任务异常: {type(e).__name__}: {str(e)[:300]}")
         finally:
             db.close()
 

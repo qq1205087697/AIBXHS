@@ -3,6 +3,7 @@ import os
 import io
 import time
 import logging
+import logging.handlers
 import platform
 
 # ========== Windows 控制台 UTF-8 编码修复 ==========
@@ -38,11 +39,23 @@ console_handler = logging.StreamHandler(sys.stdout)
 console_handler.setFormatter(log_formatter)
 console_handler.setLevel(logging.INFO)
 
+# 文件 handler（P0 §10.3 运行可追溯）：控制台管道不可达时（Hidden 窗口/沙箱 shell 启动），
+# 日志仍可从 backend/logs/backend.log 追溯。5MB 轮转 × 3 份，防长期运行撑爆磁盘。
+_log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+os.makedirs(_log_dir, exist_ok=True)
+file_handler = logging.handlers.RotatingFileHandler(
+    os.path.join(_log_dir, "backend.log"),
+    maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
+)
+file_handler.setFormatter(log_formatter)
+file_handler.setLevel(logging.INFO)
+
 # 根日志配置
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
 root_logger.handlers.clear()
 root_logger.addHandler(console_handler)
+root_logger.addHandler(file_handler)
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +65,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, supplier_documents, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, staff_extra, module_perms, image_workbench, ai_studio, forbidden_words
+from routers import ai_image_provider_config
+from routers import team_building
+from routers import ai_studio_settings
 from config import get_settings
 
 settings = get_settings()
@@ -89,6 +105,8 @@ app.include_router(stores.router)
 app.include_router(store_groups.router)
 app.include_router(products.router)
 app.include_router(tenants.router)
+# 收藏夹子路由必须在选品主路由之前注册，避免 /{selection_id} 吞掉 /favorites 路径
+app.include_router(product_selection_favorites.router)
 app.include_router(product_selection.router)
 app.include_router(emails.router, prefix="/api")
 app.include_router(data_warnings.router, prefix="/api")
@@ -105,6 +123,18 @@ app.include_router(purchase.router)
 app.include_router(inventory_batch.router)
 app.include_router(operation_logs.router)
 app.include_router(permissions.router)
+app.include_router(admin_robot.router, prefix="/api")
+app.include_router(oa.router, prefix="/api")
+app.include_router(oa_ext.router, prefix="/api")
+# OA 短信转发器表结构幂等迁移（导入全部模型后再执行一次，确保建表成功）
+from routers.oa import ensure_sms_schema as _ensure_sms_schema  # noqa: E402
+_ensure_sms_schema()
+app.include_router(notify_bot.router, prefix="/api")
+app.include_router(performance.router, prefix="/api")
+app.include_router(leave_extra.router, prefix="/api")
+app.include_router(staff_extra.router, prefix="/api")
+app.include_router(module_perms.router, prefix="/api")
+app.include_router(team_building.router, prefix="/api")
 app.include_router(stock_transfer.router)
 app.include_router(warehouses.router)
 app.include_router(product_page_info.router)
@@ -115,6 +145,7 @@ app.include_router(product_bindings.router)
 app.include_router(replenishment.router)
 app.include_router(shipments.router)
 app.include_router(suppliers.router)
+app.include_router(supplier_documents.router)
 app.include_router(upload.router)
 app.include_router(ai_creation.router)
 app.include_router(video_bindings.router)
@@ -123,6 +154,16 @@ app.include_router(media_requests.router)
 app.include_router(media_check.router)
 app.include_router(scheduler_settings.router)
 app.include_router(base_table.router)
+# 图片工作台（独立子应用）的两条代理路由，路径自带前缀，不加 /api
+app.include_router(image_workbench.router)
+app.include_router(ai_studio.router)
+# 代理端点单独挂载：Authorization 被上游占位 Key 占用，身份走 X-ERP-Token，
+# 权限校验在函数内手动执行（见 routers/ai_studio.py 的 _require_workbench_permission）
+app.include_router(ai_studio.proxy_router)
+# 企业统一 AI 配置中心（P0）：管理员独占读写，普通用户只能读 entry/capabilities
+app.include_router(ai_image_provider_config.router)
+# 图片工作台「设置」服务端持久化（租户级、版本化）
+app.include_router(ai_studio_settings.router)
 
 app.include_router(ads.router, prefix="/api")
 app.include_router(ad_rules.router, prefix="/api")
@@ -137,6 +178,7 @@ app.include_router(memos.router, prefix="/api")
 app.include_router(tasks.router, prefix="/api")
 app.include_router(product_development.router, prefix="/api")
 app.include_router(finance.router, prefix="/api")
+app.include_router(forbidden_words.router, prefix="/api")
 
 @app.get("/api/health")
 async def health_check():
@@ -145,6 +187,22 @@ async def health_check():
         "message": "宝鑫华盛AI助手服务运行正常",
         "version": "1.0.0"
     }
+
+
+@app.get("/api/system/frontend-version")
+async def frontend_version():
+    """前端版本指纹（index.html 的 mtime+size）。
+
+    前端 VersionWatchdog 每 60s 轮询；发布新构建后指纹变化 → 页面自动刷新，
+    避免长驻 SPA 一直跑旧 bundle（2026-12-07 等级列不更新的真实原因）。
+    """
+    idx = os.path.join(static_dir, "index.html")
+    try:
+        st = os.stat(idx)
+        ver = f"{st.st_mtime_ns:x}-{st.st_size:x}"
+    except OSError:
+        ver = "0"
+    return {"version": ver}
 
 @app.get("/api/test-push-notifications")
 async def test_push_notifications():
@@ -220,19 +278,27 @@ async def startup_event():
         logger.info("使用现有数据库表结构")
     
     try:
-        from services.scheduler import init_scheduler
-        init_scheduler()
-        logger.info("定时任务调度器已启动")
+        from config import get_settings
+        if not get_settings().ENABLE_SCHEDULER:
+            logger.info("ENABLE_SCHEDULER=false，本实例跳过定时任务调度器（默认关闭，正式环境需在 .env 设 true）")
+        else:
+            from services.scheduler import init_scheduler
+            init_scheduler()
+            logger.info("定时任务调度器已启动")
     except Exception as e:
         logger.error(f"定时任务调度器启动失败: {e}")
 
     try:
-        from services.h3_video_service import resume_pending_tasks
+        from services.h3_video_service import (
+            resume_pending_tasks,
+            start_worker_scanner as start_video_scanner,
+        )
         resumed = resume_pending_tasks()
         if resumed is None:
             logger.error("H3 视频未完成任务恢复已跳过（H3_BASE_URL 未配置）")
         else:
             logger.info(f"H3 视频未完成任务已恢复监听（{resumed} 条）")
+        start_video_scanner()
     except Exception as e:
         logger.error(f"H3 视频任务恢复失败: {e}")
 
@@ -259,6 +325,7 @@ async def startup_event():
     except Exception as e:
         logger.error(f"超分任务恢复失败: {e}")
 
+    # 美工图片 TOS 自动迁移任务已于 2026-10-23 移除（存量迁移已完成）
     try:
         from services.ai_image_service import resume_pending_tasks as resume_image_tasks
         resume_image_tasks()
@@ -269,6 +336,13 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     """应用关闭事件"""
+    try:
+        from services.scheduler import scheduler
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+            logger.info("定时任务调度器已停止")
+    except Exception as e:
+        logger.warning(f"停止定时任务调度器失败: {e}")
     logger.info("服务已关闭")
 
 static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -288,11 +362,16 @@ _STATIC_EXTS = {
 @app.middleware("http")
 async def serve_static_middleware(request: Request, call_next):
     path = request.url.path
-    
+
+    # 图片工作台已并入 ERP 前端（原生页面，路由 /image-workbench 由 ERP 的 SPA 渲染），
+    # 这里**不能**再返回任何子应用入口，否则会劫持 ERP 路由、把整页顶掉。
+    # 旧子应用产物 backend/static/image-workbench/ 已随本次改动删除。
+    # 注意：nginx 侧也不能再有 location ^~ /image-workbench/ 的反代，否则同样会绕过 SPA。
+
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），
     # Swagger UI 解析失败并报 “does not specify a valid version field”。
-    if path.startswith(("/api/", "/docs", "/redoc", "/openapi.json")):
+    if path.startswith(("/api/", "/image-proxy/", "/api-proxy/", "/docs", "/redoc", "/openapi.json")):
         return await call_next(request)
     
     file_path = os.path.join(static_dir, path.lstrip("/"))
@@ -345,8 +424,8 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    # 健康检查与同步任务进度轮询不记录，避免后台任务期间控制台被轮询日志刷屏
-    if path == "/api/health" or path.endswith("/status") and (
+    # 健康检查、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
+    if path in ("/api/health", "/api/notifications/unread-count") or path.endswith("/status") and (
         path.startswith("/api/products/sync-platform-info/")
         or path.startswith("/api/products/sync-product-images")
     ):

@@ -43,4 +43,5 @@ class ProductPageInfo(BaseModel):
     has_aplus = Column(Integer, default=0, comment="A+页面等级 0=无 1=有 2=高级")
     has_video = Column(Boolean, default=False, comment="是否有视频")
     rating_status = Column(Integer, default=0, comment="评分状态 0=未评分 1=已评分")
+    pending_rating = Column(Integer, nullable=True, default=0, comment="待评分状态 0=正常 1=待评分")
     traffic_keywords = Column(String(2000), nullable=True, comment="参考流量词")
