@@ -650,8 +650,19 @@ const demoAdapter = async (cfg: any) => {
   return originalAdapter!(cfg)
 }
 
+/** demo mock 总开关：2026-12-15 demo 数据已全部迁移至真实数据库（租户6），
+ * 关闭前端 mock 拦截，避免 mock 旧数据遮蔽真实接口返回（如下午茶菜单/点单） */
+const DEMO_MOCK_ENABLED = false
+
 /** 按当前登录身份安装/卸载 demo 适配器（在 AuthContext 中调用） */
 export const installDemoMock = (user?: { tenant_id?: number | null; username?: string } | null) => {
+  if (!DEMO_MOCK_ENABLED) {
+    if (originalAdapter) {
+      apiClient.defaults.adapter = originalAdapter
+      originalAdapter = null
+    }
+    return
+  }
   if (isDemoUser(user)) {
     if (!originalAdapter) originalAdapter = axios.getAdapter(apiClient.defaults.adapter)
     apiClient.defaults.adapter = demoAdapter
