@@ -475,6 +475,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    ...(hasPermission("finance:view")
+      ? [
+          {
+            key: "/finance",
+            icon: <Wallet size={20} />,
+            label: "财务机器人",
+            shortLabel: "财务",
+          },
+        ]
+      : []),
     {
       key: "/oa",
       icon: <ClipboardList size={20} />,
