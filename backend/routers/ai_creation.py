@@ -8,8 +8,10 @@ import json
 import logging
 import time
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
-from dependencies import PermissionChecker, get_current_user
+from sqlalchemy.orm import Session
+from dependencies import PermissionChecker, get_current_user, get_db
 from config import get_settings
 from models.user import User
 from services.ai_creation_service import (
@@ -26,6 +28,7 @@ from services.h3_video_service import (
     update_video_task,
     delete_video_task,
     cancel_video_task,
+    video_file_stem,
     H3VideoError,
 )
 from pydantic import BaseModel
@@ -289,10 +292,11 @@ async def generate_video_endpoint(
     )
 
     try:
-        task = submit_video_task(
+        task = await run_in_threadpool(
+            submit_video_task,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=title,
             prompt=prompt,
             images=images,
@@ -383,36 +387,68 @@ class UpscaleTaskCreate(BaseModel):
     source_width: int = 0
     source_height: int = 0
     scale: float = 2.0
+    # 申请备注（选填）：申请人填写的满足月销量门槛的 SKU 或其他说明，供审批人参考
+    remark: str = ""
+
+
+class UpscaleRejectRequest(BaseModel):
+    reason: str = ""
+
+
+class UpscaleBatchApproveRequest(BaseModel):
+    ids: List[int] = []
+
+
+class UpscaleBatchRejectRequest(BaseModel):
+    ids: List[int] = []
+    reason: str = ""
 
 
 @router.post("/upscale-tasks")
 async def create_upscale_task(
     body: UpscaleTaskCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("upscale:use")),
 ):
-    """提交视频超分任务：源视频（TOS 地址）+ 放大倍数，后台下载/上传/入队/轮询"""
+    """提交变高清申请：源视频（TOS 地址）+ 放大倍数，先进入「待审批」，
+    审批通过后才真正下载/上传/入队/轮询（审批入口在「高清处理」页面）。"""
     from services.upscale_service import submit_upscale_task, UpscaleError
 
     if not body.source_video_url.strip():
         raise HTTPException(status_code=400, detail="缺少源视频地址")
     logger.info(
-        f"[AI创作中心] 用户 {current_user.id} 提交超分任务: 倍数={body.scale}, "
+        f"[AI创作中心] 用户 {current_user.id} 提交变高清申请: 倍数={body.scale}, "
         f"源={body.source_width}x{body.source_height}"
     )
     try:
         task = submit_upscale_task(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            creator_name=current_user.username,
+            creator_name=current_user.nickname or current_user.username,
             title=body.title or "超分任务",
             source_video_url=body.source_video_url.strip(),
             source_width=body.source_width,
             source_height=body.source_height,
             scale=body.scale,
+            require_approval=True,
+            remark=body.remark,
         )
     except UpscaleError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"success": True, "data": task}
+    return {
+        "success": True,
+        "message": "高清处理申请已提交，等待审批",
+        "data": task,
+    }
+
+
+@router.get("/upscale-tasks/pending-count")
+async def get_upscale_pending_count(
+    current_user: User = Depends(PermissionChecker("upscale:approve", "upscale:view")),
+):
+    """待审批的高清处理申请数量（页面角标）"""
+    from services.upscale_service import count_pending_approvals
+
+    return {"success": True, "pending_count": count_pending_approvals(current_user.tenant_id)}
 
 
 @router.get("/upscale-tasks")
@@ -421,9 +457,10 @@ async def list_upscale_tasks_endpoint(
     page_size: int = 20,
     keyword: str = "",
     bind_status: str = "all",
-    current_user: User = Depends(get_current_user),
+    approval_status: str = "all",
+    current_user: User = Depends(PermissionChecker("upscale:view")),
 ):
-    """超分任务列表（分页 + 标题搜索 + 绑定状态筛选），用于高清处理页面与进度轮询"""
+    """超分任务/申请列表（分页 + 标题搜索 + 绑定状态/审批状态筛选），用于高清处理页面与进度轮询"""
     from services.upscale_service import list_upscale_tasks
 
     return {
@@ -434,8 +471,110 @@ async def list_upscale_tasks_endpoint(
             page_size=page_size,
             keyword=keyword,
             bind_status=bind_status,
+            approval_status=approval_status,
         ),
     }
+
+
+@router.post("/upscale-tasks/{task_id}/approve")
+async def approve_upscale_task_endpoint(
+    task_id: int,
+    current_user: User = Depends(PermissionChecker("upscale:approve")),
+):
+    """审批通过变高清申请，任务随即进入 ComfyUI 排队处理"""
+    from services.upscale_service import approve_upscale_task, UpscaleError
+
+    try:
+        data, message = approve_upscale_task(
+            current_user.tenant_id, task_id, current_user.id,
+            current_user.nickname or current_user.username,
+        )
+    except UpscaleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "message": message, "data": data}
+
+
+@router.post("/upscale-tasks/{task_id}/reject")
+async def reject_upscale_task_endpoint(
+    task_id: int,
+    body: UpscaleRejectRequest = UpscaleRejectRequest(),
+    current_user: User = Depends(PermissionChecker("upscale:approve")),
+):
+    """驳回变高清申请（可填驳回原因）"""
+    from services.upscale_service import reject_upscale_task, UpscaleError
+
+    try:
+        data = reject_upscale_task(
+            current_user.tenant_id, task_id, current_user.id,
+            current_user.nickname or current_user.username, body.reason,
+        )
+    except UpscaleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "message": "已驳回该申请", "data": data}
+
+
+@router.post("/upscale-tasks/batch-approve")
+async def batch_approve_upscale_tasks_endpoint(
+    body: UpscaleBatchApproveRequest,
+    current_user: User = Depends(PermissionChecker("upscale:approve")),
+):
+    """批量通过变高清申请，通过的任务随即进入 ComfyUI 排队处理"""
+    from services.upscale_service import batch_review_upscale_tasks, UpscaleError
+
+    try:
+        result = batch_review_upscale_tasks(
+            current_user.tenant_id, body.ids, current_user.id,
+            current_user.nickname or current_user.username, action="approve",
+        )
+    except UpscaleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **result}
+
+
+@router.post("/upscale-tasks/batch-reject")
+async def batch_reject_upscale_tasks_endpoint(
+    body: UpscaleBatchRejectRequest,
+    current_user: User = Depends(PermissionChecker("upscale:approve")),
+):
+    """批量驳回变高清申请（可填统一的驳回原因）"""
+    from services.upscale_service import batch_review_upscale_tasks, UpscaleError
+
+    try:
+        result = batch_review_upscale_tasks(
+            current_user.tenant_id, body.ids, current_user.id,
+            current_user.nickname or current_user.username,
+            action="reject", reason=body.reason,
+        )
+    except UpscaleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **result}
+
+
+@router.post("/upscale-tasks/{task_id}/withdraw")
+async def withdraw_upscale_task_endpoint(
+    task_id: int,
+    current_user: User = Depends(PermissionChecker("upscale:use")),
+    db: Session = Depends(get_db),
+):
+    """申请人撤销自己提交的待审批高清申请（同租户管理员亦可代撤）"""
+    from sqlalchemy import text
+    from services.upscale_service import withdraw_upscale_task, UpscaleError
+
+    # 归属校验：仅申请人本人或同租户管理员可撤销（与 dependencies.py 的管理员判定一致）
+    is_admin = False
+    if current_user.role_id:
+        role = db.execute(
+            text("SELECT code FROM roles WHERE id = :role_id AND deleted_at IS NULL"),
+            {"role_id": current_user.role_id},
+        ).fetchone()
+        if role and role[0] == "admin":
+            is_admin = True
+
+    try:
+        withdraw_upscale_task(current_user.tenant_id, task_id, current_user.id, is_admin=is_admin)
+    except UpscaleError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "message": "已撤销该申请"}
 
 
 @router.post("/upscale-tasks/{task_id}/cancel")
@@ -457,7 +596,7 @@ async def cancel_upscale_task_endpoint(
 async def prioritize_upscale_task_endpoint(
     task_id: int,
     body: PrioritizeTaskRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("upscale:prioritize")),
 ):
     """超分排队任务插队（mode: interrupt=取消当前执行中任务立即执行 / wait=当前任务完成后立即执行）。
 
@@ -493,9 +632,9 @@ async def retry_upscale_task_endpoint(
 @router.delete("/upscale-tasks/{task_id}")
 async def delete_upscale_task_endpoint(
     task_id: int,
-    current_user: User = Depends(PermissionChecker("media:delete")),
+    current_user: User = Depends(PermissionChecker("media:delete_video")),
 ):
-    """删除超分任务（软删除，仅管理员/已授予删除媒体权限的角色）"""
+    """删除超分任务（软删除，仅管理员/已授予删除视频任务权限的角色）"""
     from services.upscale_service import delete_upscale_task, UpscaleError
 
     try:
@@ -537,13 +676,60 @@ async def download_upscale_video(
     if not url:
         raise HTTPException(status_code=400, detail="该任务暂无可下载的视频")
 
-    # 文件名：任务标题（清理非法字符）_超分结果/源视频.mp4
-    safe_title = re.sub(r'[\\/:*?"<>|\r\n]', "_", (task.title or f"upscale-{task_id}")).strip()[:60]
-    safe_title = safe_title or f"upscale-{task_id}"
+    # 文件名与 TOS 收片命名一致：产品名称_视频类型_站点_高清处理.mp4
+    from services.upscale_service import upscale_file_stem
+
     m = re.search(r"(\.[a-zA-Z0-9]{2,5})$", url.split("?")[0])
     ext = m.group(1).lower() if m else ".mp4"
-    label = "超分结果" if target == "result" else "源视频"
-    filename = f"{safe_title}_{label}{ext}"
+    label = "高清处理" if target == "result" else "源视频"
+    filename = f"{upscale_file_stem(task.id, include_id=False)}_{label}{ext}"
+
+    def _stream():
+        import requests as _requests
+        with _requests.get(url, stream=True, timeout=(10, 600)) as r:
+            r.raise_for_status()
+            for chunk in r.iter_content(1 << 20):
+                if chunk:
+                    yield chunk
+
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
+    return StreamingResponse(_stream(), media_type="video/mp4", headers=headers)
+
+
+@router.get("/video-tasks/{task_id}/download")
+async def download_video_task(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+):
+    """下载 AI 视频成片（服务端代理 TOS）
+
+    文件名与 TOS 收片命名一致：产品名称_视频类型_站点.mp4。
+    """
+    import re
+    from urllib.parse import quote
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        task = db.query(AIVideoTask).filter(
+            AIVideoTask.id == task_id,
+            AIVideoTask.tenant_id == current_user.tenant_id,
+        ).first()
+    finally:
+        db.close()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    url = (task.video_url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="该任务暂无可下载的视频")
+
+    stem = video_file_stem(
+        task.product_name or "", task.title or "",
+        task.video_type or "", task.market or "",
+    )
+    m = re.search(r"(\.[a-zA-Z0-9]{2,5})$", url.split("?")[0])
+    filename = f"{stem}{m.group(1).lower() if m else '.mp4'}"
 
     def _stream():
         import requests as _requests
@@ -574,7 +760,7 @@ async def cancel_video_task_endpoint(
 async def prioritize_video_task_endpoint(
     task_id: int,
     body: PrioritizeTaskRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("ai_video:prioritize")),
 ):
     """排队任务插队。
 
@@ -618,9 +804,9 @@ async def recover_video_task_endpoint(
 @router.delete("/video-tasks/{task_id}")
 async def delete_video_task_endpoint(
     task_id: int,
-    current_user: User = Depends(PermissionChecker("media:delete")),
+    current_user: User = Depends(PermissionChecker("media:delete_video")),
 ):
-    """删除视频生成任务记录（仅管理员/已授予删除媒体权限的角色）"""
+    """删除视频生成任务记录（仅管理员/已授予删除视频任务权限的角色）"""
     delete_video_task(current_user.tenant_id, task_id)
     return {"success": True}
 
@@ -633,6 +819,11 @@ async def analyze_product(
     """
     【旧方案】上传商品图片（最多 9 张），调用视觉模型分析 Amazon 产品信息。
     返回结构化的产品名称、卖点、类目、关键词等信息。
+
+    ⚠️ 退役中（2026-12-09）：本端点虽挂在 ai_creation 路由下，但**AI视频页面从未使用**
+    （AICreationCenter.tsx 无任何调用）；唯一调用方是已下线的 AI生图页面
+    （AIImageStudio.tsx:813 的「AI 分析」按钮）。页面下线后本端点无活跃调用方，
+    仅保留以便回滚；它也是 ai_image_service._card_to_text 的最后引用点。
     """
     _validate_images(files)
 

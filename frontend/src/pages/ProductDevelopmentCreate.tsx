@@ -25,7 +25,7 @@ import {
 import { ArrowLeft, CopyPlus, Download, FileSpreadsheet, MinusCircle, Plus, PlusCircle, Save } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import dayjs, { Dayjs } from "dayjs";
-import { developmentBotApi, departmentsApi, storeGroupsApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
+import { developmentBotApi, storeGroupsApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
 

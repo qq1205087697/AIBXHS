@@ -14,7 +14,6 @@ logger = logging.getLogger(__name__)
 def get_ad_filter_options(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     country: Optional[str] = None,
 ) -> dict:
     """获取筛选选项（国家/店铺/报告类型），支持国家-店铺联动"""
@@ -62,7 +61,7 @@ def get_ad_filter_options(
     }
 
 
-def _build_base_query(db: Session, tenant_id: int, department_ids: List[int], **filters):
+def _build_base_query(db: Session, tenant_id: int, **filters):
     """构建基础查询，应用通用筛选条件"""
     query = db.query(AdReportSnapshot).filter(
         AdReportSnapshot.tenant_id == tenant_id,
@@ -101,9 +100,9 @@ def _build_base_query(db: Session, tenant_id: int, department_ids: List[int], **
     return query
 
 
-def get_ad_overview(db: Session, tenant_id: int, department_ids: List[int], **filters) -> dict:
+def get_ad_overview(db: Session, tenant_id: int, **filters) -> dict:
     """获取广告概览统计（8个核心指标）"""
-    query = _build_base_query(db, tenant_id, department_ids, **filters)
+    query = _build_base_query(db, tenant_id, **filters)
 
     result = query.with_entities(
         func.coalesce(func.sum(AdReportSnapshot.spend), 0),
@@ -144,7 +143,6 @@ def get_ad_overview(db: Session, tenant_id: int, department_ids: List[int], **fi
 def search_ad_data(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     page: int = 1,
     page_size: int = 20,
     sort_by: str = "spend",
@@ -152,7 +150,7 @@ def search_ad_data(
     **filters
 ) -> dict:
     """多维度搜索广告数据"""
-    query = _build_base_query(db, tenant_id, department_ids, **filters)
+    query = _build_base_query(db, tenant_id, **filters)
 
     # 排序
     sort_map = {
@@ -191,12 +189,11 @@ def search_ad_data(
 def get_ad_performance_trend(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     granularity: str = "daily",
     **filters
 ) -> List[dict]:
     """获取广告表现趋势（按日期聚合）"""
-    query = _build_base_query(db, tenant_id, department_ids, **filters)
+    query = _build_base_query(db, tenant_id, **filters)
 
     results = query.with_entities(
         AdReportSnapshot.date,
@@ -223,13 +220,12 @@ def get_ad_performance_trend(
 def get_keyword_analysis(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     **filters
 ) -> dict:
     """关键词分级分析"""
     filters_copy = dict(filters)
     filters_copy["report_type"] = "keyword"
-    query = _build_base_query(db, tenant_id, department_ids, **filters_copy)
+    query = _build_base_query(db, tenant_id, **filters_copy)
 
     results = query.with_entities(
         AdReportSnapshot.keyword,
@@ -292,11 +288,10 @@ def get_keyword_analysis(
 def get_search_term_analysis(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     **filters
 ) -> dict:
     """搜索词分析"""
-    query = _build_base_query(db, tenant_id, department_ids, **filters)
+    query = _build_base_query(db, tenant_id, **filters)
     query = query.filter(
         AdReportSnapshot.search_term.isnot(None),
         AdReportSnapshot.search_term != "",
@@ -358,14 +353,13 @@ def get_search_term_analysis(
 def export_ad_data(
     db: Session,
     tenant_id: int,
-    department_ids: List[int],
     **filters
 ) -> bytes:
     """导出广告数据为Excel字节流"""
     import pandas as pd
     import io as io_module
 
-    query = _build_base_query(db, tenant_id, department_ids, **filters)
+    query = _build_base_query(db, tenant_id, **filters)
     items = query.all()
 
     data = [_snapshot_to_dict(item) for item in items]

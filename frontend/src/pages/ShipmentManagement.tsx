@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react'
 import {
   Card, Table, Button, Modal, Input, Select,
-  message, Space, Tag, Divider, Dropdown, Pagination, Spin, Menu,
+  message, Space, Tag, Dropdown, Pagination, Spin, Menu,
 } from 'antd'
 import { DownOutlined, SearchOutlined, ReloadOutlined, CheckOutlined, InfoCircleOutlined, DeleteOutlined, ExclamationCircleOutlined, ExportOutlined, ImportOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
@@ -80,10 +80,6 @@ const statusFilterOptions = [
 
 
 // ===== Helpers =====
-const formatTime = (t: string | null | undefined): string => {
-  if (!t) return '-'
-  return t
-}
 
 // ===== Main Component =====
 const ShipmentManagement: React.FC = () => {

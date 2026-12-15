@@ -244,11 +244,32 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "查看页面优化", "code": "robot:rating:view", "type": "function", "module": "页面优化机器人", "sort_order": 70},
         {"name": "刷新库存", "code": "robot:rating:import", "type": "function", "module": "页面优化机器人", "sort_order": 71},
         {"name": "开广告", "code": "robot:rating:ad", "type": "function", "module": "页面优化机器人", "sort_order": 72},
-        # 媒体创作中心
-        {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "媒体创作中心", "sort_order": 71},
-        {"name": "审批视频绑定", "code": "ai_video:approve", "type": "function", "module": "媒体创作中心", "sort_order": 72},
-        {"name": "AI生图", "code": "ai_image:use", "type": "function", "module": "媒体创作中心", "sort_order": 73},
-        {"name": "删除媒体", "code": "media:delete", "type": "function", "module": "媒体创作中心", "sort_order": 74},
+        # AI视频
+        {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
+        {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
+        {"name": "视频任务插队", "code": "ai_video:prioritize", "type": "function", "module": "AI视频", "sort_order": 3},
+        # AI生图权限（ai_image:use / media:delete_image）已于 2026-12-09 退役：
+        # 页面由「图片工作台」替代，权限管理不再提供这两个码；历史数据见 migrations/retire_ai_image_permissions.py
+        # 图片工作台（替代 AI生图 页面，2026-12-09）
+        {"name": "图片工作台", "code": "image_workbench:use", "type": "function", "module": "图片工作台", "sort_order": 1},
+        {"name": "删除记录/清空历史", "code": "image_workbench:delete", "type": "function", "module": "图片工作台", "sort_order": 2},
+        # 高清处理
+        {"name": "查看页面", "code": "upscale:view", "type": "function", "module": "高清处理", "sort_order": 1},
+        {"name": "变高清", "code": "upscale:use", "type": "function", "module": "高清处理", "sort_order": 2},
+        {"name": "超分任务插队", "code": "upscale:prioritize", "type": "function", "module": "高清处理", "sort_order": 3},
+        {"name": "高清处理审批", "code": "upscale:approve", "type": "function", "module": "高清处理", "sort_order": 4},
+        # 媒体任务中心
+        {"name": "媒体任务中心", "code": "media_task:center", "type": "function", "module": "媒体任务中心", "sort_order": 1},
+        {"name": "提报", "code": "media_task:report", "type": "function", "module": "媒体任务中心", "sort_order": 2},
+        {"name": "生成", "code": "media_task:generate", "type": "function", "module": "媒体任务中心", "sort_order": 3},
+        {"name": "审批", "code": "media_task:approve", "type": "function", "module": "媒体任务中心", "sort_order": 4},
+        {"name": "上传", "code": "media_task:upload", "type": "function", "module": "媒体任务中心", "sort_order": 5},
+        {"name": "删除任务", "code": "media_task:delete", "type": "function", "module": "媒体任务中心", "sort_order": 6},
+        # 媒体检测中心
+        {"name": "媒体检测中心", "code": "media_check:center", "type": "function", "module": "媒体检测中心", "sort_order": 1},
+        {"name": "检测申请", "code": "media_check:apply", "type": "function", "module": "媒体检测中心", "sort_order": 2},
+        # 产品管理
+        {"name": "删除产品媒体", "code": "media:delete", "type": "function", "module": "产品管理", "sort_order": 90},
         # 挪货管理
         {"name": "查看挪货", "code": "stock_transfer:view", "type": "function", "module": "挪货管理", "sort_order": 55},
         {"name": "新增挪货", "code": "stock_transfer:create", "type": "function", "module": "挪货管理", "sort_order": 56},
@@ -280,6 +301,8 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "编辑盘点", "code": "inventory_count:edit", "type": "function", "module": "盘点管理", "sort_order": 78},
         {"name": "审批盘点", "code": "inventory_count:confirm", "type": "function", "module": "盘点管理", "sort_order": 79},
         {"name": "删除盘点", "code": "inventory_count:delete", "type": "function", "module": "盘点管理", "sort_order": 80},
+        # 知识库
+        {"name": "违禁词库-新建词条", "code": "forbidden_word:create", "type": "function", "module": "知识库", "sort_order": 81},
     ]
 
     permission_ids = []

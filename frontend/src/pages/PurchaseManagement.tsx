@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Popconfirm, Space, Tag, Divider, Dropdown, Menu, Pagination, Row, Col, AutoComplete } from 'antd'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, CheckOutlined, DownloadOutlined, UploadOutlined, InfoCircleOutlined, MoreOutlined, DownOutlined, MinusCircleOutlined, AppstoreOutlined, LinkOutlined, RightOutlined, CloseCircleOutlined, ShoppingOutlined, ExportOutlined } from '@ant-design/icons'
+import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Space, Tag, Divider, Dropdown, Menu, Pagination, Row, Col, AutoComplete } from 'antd'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, CheckOutlined, DownloadOutlined, UploadOutlined, InfoCircleOutlined, DownOutlined, MinusCircleOutlined, AppstoreOutlined, LinkOutlined, RightOutlined, CloseCircleOutlined, ShoppingOutlined, ExportOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { purchaseOrdersApi, productsApi, warehousesApi, productBindingsApi, storeGroupsApi, suppliersApi } from '../api'
 import { useAuth } from '../contexts/AuthContext'
@@ -99,31 +99,6 @@ const statusLabelMap: Record<string, string> = {
   cancelled: '已取消',
 }
 
-const platformOptions = [
-  { label: 'Amazon', value: 'amazon' },
-  { label: 'eBay', value: 'ebay' },
-  { label: 'Walmart', value: 'walmart' },
-  { label: 'Shopify', value: 'shopify' },
-  { label: 'Shopee', value: 'shopee' },
-  { label: 'Lazada', value: 'lazada' },
-  { label: 'TikTok', value: 'tiktok' },
-  { label: 'Temu', value: 'temu' },
-  { label: '其他', value: 'other' },
-]
-
-const platformLabelMap: Record<string, string> = Object.fromEntries(platformOptions.map(p => [p.value, p.label]))
-
-const platformColorMap: Record<string, string> = {
-  amazon: 'orange',
-  ebay: 'blue',
-  walmart: 'yellow',
-  shopify: 'green',
-  shopee: 'red',
-  lazada: 'purple',
-  tiktok: 'cyan',
-  temu: 'volcano',
-  other: 'default',
-}
 
 const statusColorMap: Record<string, string> = {
   draft: 'gold',
@@ -177,7 +152,6 @@ const PurchaseManagement: React.FC = () => {
   const [form] = Form.useForm()
   const [searchText, setSearchText] = useState('')
   const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined)
-  const [groupFilter, setGroupFilter] = useState<number | undefined>(undefined) // 店铺分组筛选
   const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
   const [pagination, setPagination] = useState({ current: 1, pageSize: 20, total: 0 })
   const [filters, setFilters] = useState<Record<string, any>>({})
@@ -459,19 +433,6 @@ const PurchaseManagement: React.FC = () => {
     setPagination((prev) => ({ ...prev, current: 1 }))
   }
 
-  const handleGroupFilter = (value: number | undefined) => {
-    setGroupFilter(value)
-    setFilters((prev) => {
-      const next: Record<string, any> = { ...prev }
-      if (value) {
-        next.store_group_id = value
-      } else {
-        delete next.store_group_id
-      }
-      return next
-    })
-    setPagination((prev) => ({ ...prev, current: 1 }))
-  }
 
   const handleDateRangeChange = (dates: [Dayjs | null, Dayjs | null] | null) => {
     setDateRange(dates)

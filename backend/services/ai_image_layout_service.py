@@ -8,6 +8,9 @@
 - 最多选 8 个版式，每种版式生成一张
 - 未选版式时随机取一个官方版式（不退回「无版式自由发挥」）
 """
+# ⚠️ 退役中（2026-12-09）：AI生图页面的 A+ 版式库入口已下线（页面由图片工作台替代）。
+# 仍被 media_requests.py:652 调用（媒体任务中心的 A+ 版式库）——按 2026-12-09 决策该功能随后取消。
+# 取消后本文件可整体删除；同时清理 routers/ai_image.py 的 6 个调用点与 scripts/fill_layout_structure.py。
 from __future__ import annotations
 
 import json

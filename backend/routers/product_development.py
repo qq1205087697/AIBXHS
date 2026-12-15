@@ -1180,7 +1180,7 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
 
     row = db.execute(text(
         "SELECT status, product_title, image_url, asin, purchase_price, purchase_quantity, applicant_id, "
-        "store_group_id, store_group_ids, group_members FROM product_selections "
+        "store_group_id, store_group_ids, group_members, store_group_quantities FROM product_selections "
         "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
     ), {"id": selection_id, "tid": tenant_id}).fetchone()
     if not row:
@@ -1192,7 +1192,7 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
         return False
 
     _, product_title, sel_image, asin, sel_price, purchase_quantity, applicant_id, \
-        store_group_id, sg_ids_raw, members_raw = row
+        store_group_id, sg_ids_raw, members_raw, sg_qty_raw = row
 
     name = (product_name or "").strip() or (product_title or "").strip()
     if not name:
@@ -1239,7 +1239,7 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
          "来源": "开发机器人选品审批"}
     )
 
-    group_qty_list = _resolve_group_quantities(members_raw, sg_ids_raw, purchase_quantity)
+    group_qty_list = _resolve_group_quantities(members_raw, sg_ids_raw, purchase_quantity, sg_qty_raw)
     for gid, qty, creator_id in group_qty_list:
         if not gid:
             logger.warning(f"选品 {selection_id} 存在无分组归属的拼团数量 {qty}，未生成补货单")

@@ -1,7 +1,7 @@
 """飞书多维表 - Amazon 图片上传服务
 
-媒体任务中心的图片素材（主图/附图/A+）按 SKU 写入图片上传多维表（外部 RPA 消费）：
-字段 SKU / 紫鸟账号 / 店铺名 / 站点 / 图片（附件）/ 类型。
+媒体任务中心的图片素材（主图/附图/A+）按 SKU 条目写入图片上传多维表（外部 RPA 消费）：
+字段 ASIN / 紫鸟账号 / 店铺 / 站点 / 图片（附件）/ 类型。
 
 app_token / table_id 从 .env 读取（FEISHU_IMAGE_BASE_TOKEN / FEISHU_IMAGE_TABLE_ID），
 未配置时调用侧提示去 .env 填写。附件上传复用视频表服务的飞书工具函数。
@@ -39,10 +39,10 @@ async def create_sku_image_records(
     image_type: str = "附图",
     request_id: Optional[int] = None,
 ) -> Dict:
-    """把一张图片按 SKU 写入图片上传多维表记录并上传图片附件。
+    """把一张图片按 ASIN 写入图片上传多维表记录并上传图片附件。
 
     request_id：媒体任务单据 ID，写入「单据ID」（文本）字段，供影刀 RPA 精确回写数据库状态。
-    entries 由 _load_platform_sku_entries 提供，字段：sku / ziniao_account / store_name / site。
+    entries 由 _load_platform_sku_entries 提供，字段：asin / ziniao_account / store_name / site。
     返回 {"success": 成功条数, "failed": 失败条数, "errors": [明细]}。
     """
     token = await get_access_token()
@@ -69,7 +69,7 @@ async def create_sku_image_records(
         for idx, e in enumerate(entries, 1):
             label = f"{name} → {e.get('sku') or f'第{idx}条'}（{e.get('site') or '-'}）"
             fields = {
-                "SKU": e.get("sku") or "",
+                "ASIN": e.get("asin") or "",
                 "紫鸟账号": e.get("ziniao_account") or "",
                 "店铺": e.get("store_name") or "",
                 "站点": e.get("site") or "",

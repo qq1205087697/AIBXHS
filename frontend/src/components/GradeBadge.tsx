@@ -20,13 +20,16 @@ const TAG_COLOR: Record<string, string> = {
   D: "default",
 };
 
-/** 各档主色（统计卡/分布带等场景用） */
+/** 各档主色（统计卡/分布带等场景用）
+ *  D 统一用紫色：整档（含新品）不做颜色区分，靠「紫 D / 灰 E」把这两档分开。
+ *  列表徽章的「新品 D 紫 / 普通 D 灰」是行级标识，与此无关。
+ */
 export const GRADE_MAIN_COLOR: Record<string, string> = {
   S: "#D48806",
   A: "#FA541C",
   B: "#1677FF",
   C: "#13C2C2",
-  D: "#8C8C8C",
+  D: "#722ED1",
   E: "#BFBFBF",
 };
 
@@ -43,16 +46,35 @@ export const GRADE_LABEL: Record<string, string> = {
 
 interface GradeBadgeProps {
   grade?: string | null;
+  /** 新品（上架 ≤3 个月，销量不参与评级，一律 D）—— 用紫色与 E 的灰区分 */
+  isNew?: boolean;
   /** 等级池未生成时的占位提示 */
   emptyTip?: string;
   size?: "small" | "middle";
 }
 
-const GradeBadge: React.FC<GradeBadgeProps> = ({ grade, emptyTip, size = "middle" }) => {
+const GradeBadge: React.FC<GradeBadgeProps> = ({ grade, isNew, emptyTip, size = "middle" }) => {
   if (!grade || !GRADE_RANK[grade]) {
     return (
       <Tooltip title={emptyTip || "等级池未生成或该产品上月无数据"}>
         <span style={{ color: "#bbb" }}>-</span>
+      </Tooltip>
+    );
+  }
+  if (grade === "D" && isNew) {
+    return (
+      <Tooltip title="新品：上架 ≤3 个月，销量不参与评级（一律 D）">
+        <Tag
+          color="purple"
+          style={{
+            marginRight: 0,
+            fontWeight: 600,
+            fontSize: size === "small" ? 11 : 12,
+            lineHeight: "18px",
+          }}
+        >
+          D
+        </Tag>
       </Tooltip>
     );
   }

@@ -369,6 +369,45 @@ code {
   display: none;
 }
 
+/* OA 验证码中心未读行高亮 */
+.oa-sms-unread td { background: #fff7e6; }
+
+/* OA 工作台区块：内容过多时内部滚动（细滚动条） */
+.oa-dash-scroll {
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+.oa-dash-scroll::-webkit-scrollbar { width: 6px; }
+.oa-dash-scroll::-webkit-scrollbar-track { background: transparent; }
+.oa-dash-scroll::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 999px; }
+.oa-dash-scroll::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.28); }
+:root[data-theme="dark"] .oa-dash-scroll::-webkit-scrollbar-thumb,
+.ant-card-dark .oa-dash-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); }
+
+/* OA 工作台验证码条目：紧凑样式 */
+.oa-sms-item {
+  background: #f0f9ff;
+  border: 1px solid #d6e4ff;
+  border-radius: 6px;
+  padding: 4px 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.oa-sms-item .oa-sms-code {
+  font-weight: 600;
+  font-size: 14px;
+  color: #fa541c;
+  letter-spacing: 0.5px;
+}
+.oa-sms-item .ant-btn { height: 22px; padding: 0 7px; font-size: 12px; }
+
 /* ===== 页面优化机器人卡片（参考产品评分列表设计稿） ===== */
 /* 常态：浅灰边框 + 轻阴影；hover：阴影加深、边框轻微变化、上浮1px；红色只留给低分预警 */
 .rating-card.ant-card {
@@ -481,10 +520,10 @@ code {
 }
 
 /* ===== 页面优化机器人 评分详情（与卡片设计语言统一） ===== */
-/* 1. 数据总览：总分 + 毛利率 */
+/* 1. 数据总览：总分 + 月销等级 + 毛利率 */
 .rating-overview-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1fr 1fr;
   gap: 16px;
 }
 
@@ -938,6 +977,70 @@ code {
   .page-switch-enter,
   .page-switch-enter > .ant-row > .ant-col:first-child,
   .page-switch-enter > .ant-row > .ant-col:last-child {
+    animation: none !important;
+  }
+}
+
+/* ===== 权限管理：切换角色时的加载反馈 =====
+   切换角色会整体替换右侧内容（角色用户 + 功能权限勾选状态），
+   这里用「顶部滑动进度条 + 内容轻微模糊 + 居中转圈 + 提示文字」给出明确反馈，
+   避免旧角色的权限勾选被误读成新角色的，同时挡住切换过程中的误点。 */
+@keyframes permRoleSwitchFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes permRoleSwitchBar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+@keyframes permRoleSwitchPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.perm-role-switch-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(2px);
+  animation: permRoleSwitchFadeIn 160ms ease-out both;
+}
+
+.perm-role-switch-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  overflow: hidden;
+}
+
+.perm-role-switch-bar::after {
+  content: '';
+  display: block;
+  height: 100%;
+  width: 30%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, #1677ff, transparent);
+  animation: permRoleSwitchBar 1.1s ease-in-out infinite;
+}
+
+.perm-role-switch-text {
+  font-size: 13px;
+  color: rgba(0, 0, 0, 0.55);
+  animation: permRoleSwitchPulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .perm-role-switch-mask,
+  .perm-role-switch-bar::after,
+  .perm-role-switch-text {
     animation: none !important;
   }
 }
