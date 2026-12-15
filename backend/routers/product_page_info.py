@@ -1985,7 +1985,10 @@ async def ai_write_content(
     logger.info(f"[AI编写] 用户={current_user.username} item_id={item_id} field={field_type} store={item.store} market={market_key} use_template={bool(custom_template)}")
 
     try:
-        response = ai_client.chat.completions.create(
+        # OpenAI SDK 同步客户端为阻塞调用，必须放入线程池执行：
+        # 直接调用会阻塞事件循环数分钟，导致全站所有请求（登录/其他页面）排队变慢
+        response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
             model=settings.OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -2006,7 +2009,8 @@ async def ai_write_content(
         # 生成中文翻译（独立调用，失败不影响主内容）
         translation = ""
         try:
-            trans_resp = ai_client.chat.completions.create(
+            trans_resp = await asyncio.to_thread(
+                ai_client.chat.completions.create,
                 model=settings.OPENAI_MODEL,
                 messages=[
                     {"role": "system", "content": "你是专业的跨境电商翻译人员。请将以下Listing内容准确翻译成中文，保留原有格式（换行、分隔符、条目结构），只输出翻译结果，不要任何解释或说明。"},
