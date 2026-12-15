@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom";
 import {
   Alert,
+  AutoComplete,
   Avatar,
   Badge,
   Button,
@@ -41,6 +42,7 @@ import {
   Download,
   Eye,
   ChevronDown,
+  Clock,
   FileText,
   Home,
   LayoutGrid,
@@ -55,7 +57,7 @@ import {
 import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
-import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi, teamBuildingApi } from "../api";
+import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, dinnerApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi, teamBuildingApi } from "../api";
 import OaPublishTask from "./OaPublishTask";
 
 const { TextArea } = Input;
@@ -75,6 +77,7 @@ export const WIDGET_MODULES: { key: string; label: string }[] = [
   { key: "approve-reimb", label: "审批中心·报销" },
   { key: "approve-hiring", label: "审批中心·招新" },
   { key: "approve-outing", label: "审批中心·外出" },
+  { key: "approve-dinner", label: "审批中心·团建/聚餐" },
   { key: "price", label: "社保价目变动提醒" },
   { key: "ss", label: "社保/公积金缴纳期提醒" },
   { key: "hiring-notice", label: "招新通知" },
@@ -87,6 +90,7 @@ export const WIDGET_MODULES: { key: string; label: string }[] = [
 
 // 功能板块目录（左侧导航，权限设置用）
 export const NAV_MODULE_CATALOG: { key: string; label: string; group: string }[] = [
+  { key: "sub:meeting", label: "会议室预约", group: "行政管理" },
   { key: "sub:recruit", label: "招聘", group: "人事管理" },
   { key: "sub:onboard", label: "入职", group: "人事管理" },
   { key: "sub:social", label: "社保公积金缴纳情况", group: "人事管理" },
@@ -240,7 +244,7 @@ const DEMO_COMPANY_OPTIONS = [
   "演示电子商务有限公司",
 ];
 const isDemoUser = (u?: { tenant_id?: number | null; username?: string } | null) =>
-  !!u && (u.tenant_id === 6 || (u.username || "").toLowerCase() === "demo");
+  !!u && (u.tenant_id === 6 || u.tenant_id === 8 || (u.username || "").toLowerCase().startsWith("demo"));
 
 // ==================== 通用小工具 ====================
 
@@ -259,8 +263,34 @@ function pickList(res: any): any[] {
 // ==================== 行政：团建活动报名 ====================
 
 const TB_STATUS_COLOR: Record<string, string> = {
-  报名中: "blue", 进行中: "orange", 已结束: "green", 已取消: "default",
+  待审批: "orange", 报名中: "blue", 进行中: "orange", 已结束: "green", 已取消: "default", 已驳回: "red",
 };
+
+// 团建审批通过后同步发布全员任务（工作台发布任务卡 + 任务板块可见，详情可报名）
+async function syncTbPublishTask(tbId: number, f: { title: string; time?: [Dayjs, Dayjs] | null; deadline?: Dayjs | null; location?: string; budget?: number; max_people?: number; description?: string }) {
+  try {
+    const ur: any = await apiClient.get("/tasks/users");
+    const ids: number[] = (ur?.data?.data || []).map((u: any) => u.id).filter(Boolean);
+    const body = [
+      f.time ? `时间：${f.time[0].format("YYYY-MM-DD HH:mm")} ~ ${f.time[1].format("YYYY-MM-DD HH:mm")}` : "时间：待定",
+      `地点：${f.location || "待定"}`,
+      f.budget ? `预算：${f.budget} 元/人` : "",
+      f.max_people ? `人数上限：${f.max_people}` : "",
+      f.deadline ? `报名截止：${f.deadline.format("YYYY-MM-DD HH:mm")}` : "",
+      f.description || "",
+      `#TB:${tbId}#`,
+    ].filter(Boolean).join("\n");
+    await apiClient.post("/tasks", {
+      subject: `【团建】${f.title}`,
+      body,
+      deadline: f.deadline?.format("YYYY-MM-DD") || null,
+      priority: "普通",
+      platforms: [],
+      assignee_ids: ids,
+      scope: "oa",
+    });
+  } catch { /* 任务同步失败不影响审批 */ }
+}
 
 function TeamBuildingModule() {
   const { user } = useAuth();
@@ -322,34 +352,8 @@ function TeamBuildingModule() {
         load();
         return;
       }
-      const created: any = await teamBuildingApi.create(payload);
-      const tbId = created?.data?.data?.id;
-      // 同步发布任务：工作台发布任务卡 + 任务板块可见，点开详情可直接报名
-      try {
-        if (tbId) {
-          const ur: any = await apiClient.get("/tasks/users");
-          const ids: number[] = (ur?.data?.data || []).map((u: any) => u.id).filter(Boolean);
-          const body = [
-            v.time ? `时间：${v.time[0].format("YYYY-MM-DD HH:mm")} ~ ${v.time[1].format("YYYY-MM-DD HH:mm")}` : "时间：待定",
-            `地点：${v.location || "待定"}`,
-            v.budget ? `预算：${v.budget} 元/人` : "",
-            v.max_people ? `人数上限：${v.max_people}` : "",
-            v.deadline ? `报名截止：${v.deadline.format("YYYY-MM-DD HH:mm")}` : "",
-            v.description || "",
-            `#TB:${tbId}#`,
-          ].filter(Boolean).join("\n");
-          await apiClient.post("/tasks", {
-            subject: `【团建】${v.title}`,
-            body,
-            deadline: (v.deadline || v.time?.[1])?.format("YYYY-MM-DD") || null,
-            priority: "普通",
-            platforms: [],
-            assignee_ids: ids,
-            scope: "oa",
-          });
-        }
-      } catch { /* 任务同步失败不影响活动发布 */ }
-      message.success("团建活动已发布，员工可开始报名");
+      await teamBuildingApi.create(payload);
+      message.success("团建申请已提交，等待管理员/HR 审批，通过后自动发布报名任务");
       setCreateOpen(false);
       form.resetFields();
       load();
@@ -485,6 +489,12 @@ function TeamBuildingModule() {
                   <Text type="secondary">截止</Text><span>{a.deadline || "不限"}</span>
                 </div>
                 {a.description && <div style={{ marginTop: 8, fontSize: 12, color: "#595959", whiteSpace: "pre-wrap" }}>{a.description}</div>}
+                {a.status === "待审批" && <div style={{ marginTop: 8, fontSize: 12, color: "#d46b08" }}>申请审批中，通过后开放报名</div>}
+                {a.status === "已驳回" && (
+                  <div style={{ marginTop: 8, fontSize: 12, color: "#cf1322" }}>
+                    申请被驳回{a.approve_note ? `：${a.approve_note}` : ""}
+                  </div>
+                )}
                 <div style={{ marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                   <Text type="secondary" style={{ fontSize: 12 }}>
                     已报名 <b style={{ color: full ? "#ff4d4f" : "#3370ff" }}>{a.signup_count}</b>
@@ -667,6 +677,282 @@ function TeamBuildingModule() {
   );
 }
 
+// ==================== 行政：公司聚餐（申请审批式） ====================
+
+const DINNER_TYPES = ["部门建设", "项目庆功", "客户招待", "新人欢迎", "生日会"];
+const DINNER_STATUS_COLOR: Record<string, string> = {
+  待审批: "orange", 已通过: "green", 已驳回: "red", 已报销: "blue",
+};
+
+function DinnerModule() {
+  const { user } = useAuth();
+  const canReview = isAdminRole((user as any)?.role) || (user as any)?.role === "operator_zhuguan";
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [form] = Form.useForm();
+  const [open, setOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [scope, setScope] = useState<"mine" | "all">("mine");
+  const [rejectTarget, setRejectTarget] = useState<any>(null);
+  const [rejectNote, setRejectNote] = useState("");
+  const [reimbTarget, setReimbTarget] = useState<any>(null);
+  const [reimbForm] = Form.useForm();
+  const [reimbAtts, setReimbAtts] = useState<{ name: string; url: string }[]>([]);
+  const [reimbSubmitting, setReimbSubmitting] = useState(false);
+
+  const load = useCallback(async (s: "mine" | "all" = scope) => {
+    setLoading(true);
+    try {
+      const r: any = await dinnerApi.list(s);
+      setItems(r?.data?.data || []);
+    } catch {
+      setItems([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [scope]);
+  useEffect(() => { load(); }, [load]);
+
+  const submit = async () => {
+    const v = await form.validateFields();
+    setSubmitting(true);
+    try {
+      await dinnerApi.create({
+        type: v.type, reason: v.reason,
+        start_at: v.time?.format("YYYY-MM-DD HH:mm"),
+        location: v.location, headcount: v.headcount, budget: v.budget, note: v.note,
+      });
+      message.success("聚餐申请已提交，等待主管/管理员审批");
+      setOpen(false);
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const review = async (a: any, status: "已通过" | "已驳回") => {
+    if (status === "已通过") {
+      await dinnerApi.review(a.id, { status });
+      message.success("已通过该聚餐申请");
+    } else {
+      if (!rejectNote.trim()) { message.warning("请填写驳回原因"); return; }
+      await dinnerApi.review(a.id, { status, note: rejectNote });
+      message.success("已驳回该聚餐申请");
+      setRejectTarget(null);
+      setRejectNote("");
+    }
+    load();
+  };
+
+  const doReimburse = async () => {
+    const a = reimbTarget;
+    if (!a) return;
+    const v = await reimbForm.validateFields();
+    const rows = (v.items || []).filter((x: any) => (x?.name || "").trim());
+    if (rows.length === 0) { message.warning("请至少填写一条消费明细"); return; }
+    setReimbSubmitting(true);
+    try {
+      const res: any = await dinnerApi.reimburse(a.id, {
+        items: rows.map((x: any) => ({ name: x.name, amount: x.amount || 0 })),
+        attachments: reimbAtts,
+      });
+      message.success(`报销单已生成（合计 ¥${res?.data?.data?.total ?? a.budget}），已进入报销审批流程`);
+      setReimbTarget(null);
+      setReimbAtts([]);
+      reimbForm.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "生成报销单失败");
+    } finally {
+      setReimbSubmitting(false);
+    }
+  };
+
+  return (
+    <Spin spinning={loading}>
+      <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div>
+          <span style={{ fontSize: 16, fontWeight: 600 }}>公司聚餐</span>
+          <div style={{ fontSize: 12, color: "#8c8c8c" }}>先申请后花钱：发起聚餐申请 → 主管/管理员审批 → 通过后凭票报销</div>
+        </div>
+        <Space>
+          <Segmented
+            value={scope}
+            onChange={(v: any) => setScope(v)}
+            options={canReview ? [{ value: "mine", label: "我的申请" }, { value: "all", label: "全部申请" }] : [{ value: "mine", label: "我的申请" }]}
+          />
+          <Button type="primary" icon={<Plus size={13} />} onClick={() => setOpen(true)}>发起聚餐申请</Button>
+        </Space>
+      </div>
+      {items.length === 0 ? (
+        <Empty description="暂无聚餐申请" />
+      ) : (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(360px, 1fr))", gap: 14 }}>
+          {items.map((a) => (
+            <Card key={a.id} size="small"
+              title={
+                <div style={{ display: "flex", alignItems: "center", gap: 8, overflow: "hidden" }}>
+                  <Tag color="purple">{a.type}</Tag>
+                  <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }} title={a.reason}>{a.reason}</span>
+                  <Tag color={DINNER_STATUS_COLOR[a.status] || "blue"}>{a.status}</Tag>
+                </div>
+              }
+            >
+              <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "4px 10px", fontSize: 13 }}>
+                <Text type="secondary">申请人</Text><span>{a.nickname || a.username}</span>
+                <Text type="secondary">时间</Text><span>{a.start_at || "待定"}</span>
+                <Text type="secondary">地点</Text><span>{a.location || "待定"}</span>
+                <Text type="secondary">人数</Text><span>{a.headcount || "—"} 人</span>
+                <Text type="secondary">预算</Text><span><b>¥{a.budget}</b></span>
+              </div>
+              {a.note && <div style={{ marginTop: 8, fontSize: 12, color: "#595959" }}>备注：{a.note}</div>}
+              {a.approver && (
+                <div style={{ marginTop: 8, fontSize: 12, color: "#8c8c8c" }}>
+                  {a.status === "已驳回" ? `驳回人：${a.approver}${a.approve_note ? `（${a.approve_note}）` : ""}` : `审批人：${a.approver}`}
+                </div>
+              )}
+              <div style={{ marginTop: 10, borderTop: "1px solid #f0f1f5", paddingTop: 8, display: "flex", flexWrap: "wrap", gap: 2 }}>
+                {a.username === (user as any)?.username && a.status === "待审批" && (
+                  <Popconfirm title="撤回该聚餐申请？" onConfirm={async () => { await dinnerApi.withdraw(a.id); message.success("已撤回"); load(); }}>
+                    <Button size="small" type="link" style={{ padding: "0 6px" }}>撤回</Button>
+                  </Popconfirm>
+                )}
+                {a.username === (user as any)?.username && a.status === "已通过" && (
+                  <Button size="small" type="primary" style={{ padding: "0 8px" }} onClick={() => { setReimbTarget(a); setReimbAtts([]); reimbForm.resetFields(); }}>
+                    去报销
+                  </Button>
+                )}
+                {canReview && a.status === "待审批" && (
+                  <>
+                    <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => review(a, "已通过")}>通过</Button>
+                    <Button size="small" type="link" danger style={{ padding: "0 6px" }} onClick={() => { setRejectTarget(a); setRejectNote(""); }}>驳回</Button>
+                  </>
+                )}
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* 发起聚餐申请 */}
+      <Modal
+        title="发起聚餐申请"
+        open={open}
+        onOk={submit}
+        confirmLoading={submitting}
+        onCancel={() => setOpen(false)}
+        okText="提交申请"
+        cancelText="取消"
+      >
+        <Form form={form} layout="vertical">
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Form.Item name="type" label="聚餐类型" initialValue="部门建设">
+              <Select options={DINNER_TYPES.map((t) => ({ value: t, label: t }))} />
+            </Form.Item>
+            <Form.Item name="time" label="聚餐时间"><DatePicker showTime={{ minuteStep: 30 as any }} format="YYYY-MM-DD HH:mm" style={{ width: "100%" }} /></Form.Item>
+            <Form.Item name="location" label="聚餐地点"><Input placeholder="如：xxx 餐厅" /></Form.Item>
+            <Form.Item name="headcount" label="预计人数"><InputNumber min={1} style={{ width: "100%" }} /></Form.Item>
+            <Form.Item name="budget" label="预算（元）" rules={[{ required: true, message: "请填写预算金额" }]}>
+              <InputNumber min={0} style={{ width: "100%" }} />
+            </Form.Item>
+          </div>
+          <Form.Item name="reason" label="聚餐缘由" rules={[{ required: true, message: "请填写聚餐缘由" }]}>
+            <TextArea rows={3} placeholder="如：项目庆功、部门团建等" />
+          </Form.Item>
+          <Form.Item name="note" label="备注"><TextArea rows={2} /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 驳回原因 */}
+      <Modal
+        title="驳回聚餐申请"
+        open={!!rejectTarget}
+        onOk={() => review(rejectTarget, "已驳回")}
+        onCancel={() => setRejectTarget(null)}
+        okText="确认驳回"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+      >
+        <div style={{ marginBottom: 8 }}><Text type="secondary">驳回「{rejectTarget?.reason}」</Text></div>
+        <TextArea rows={3} value={rejectNote} onChange={(e) => setRejectNote(e.target.value)} placeholder="请填写驳回原因（必填）" />
+      </Modal>
+
+      {/* 去报销：填写消费明细 + 发票附件 */}
+      <Modal
+        title="填写报销明细"
+        open={!!reimbTarget}
+        onOk={doReimburse}
+        confirmLoading={reimbSubmitting}
+        onCancel={() => setReimbTarget(null)}
+        okText="生成报销单"
+        cancelText="取消"
+      >
+        <div style={{ marginBottom: 10, fontSize: 12, color: "#8c8c8c" }}>
+          {reimbTarget?.type} · {reimbTarget?.reason}（批准预算 ¥{reimbTarget?.budget}）
+        </div>
+        <Form form={reimbForm} layout="vertical">
+          <Form.List name="items" initialValue={[{ name: "", amount: undefined }]}>
+            {(fields, { add, remove }) => (
+              <>
+                {fields.map((field) => (
+                  <Space key={field.key} align="baseline" style={{ display: "flex", marginBottom: 4 }}>
+                    <Form.Item name={[field.name, "name"]} rules={[{ required: true, message: "填写项目" }]} style={{ marginBottom: 4 }}>
+                      <Input placeholder="消费项目（如：餐费/酒水）" style={{ width: 220 }} />
+                    </Form.Item>
+                    <Form.Item name={[field.name, "amount"]} rules={[{ required: true, message: "金额" }]} style={{ marginBottom: 4 }}>
+                      <InputNumber min={0} placeholder="金额" style={{ width: 140 }} />
+                    </Form.Item>
+                    <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={() => remove(field.name)} />
+                  </Space>
+                ))}
+                <Button size="small" type="dashed" icon={<Plus size={13} />} onClick={() => add({ name: "", amount: undefined })} style={{ marginTop: 4 }}>
+                  添加消费项目
+                </Button>
+              </>
+            )}
+          </Form.List>
+          <div style={{ marginTop: 16 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>发票/凭证附件（发票、收据照片，可多选）</Text>
+            <div style={{ marginTop: 6 }}>
+              <Upload
+                multiple
+                showUploadList={false}
+                beforeUpload={() => false}
+                onChange={async ({ file }: any) => {
+                  if (file.status !== "uploading" && file.originFileObj) {
+                    try {
+                      const r: any = await oaApi.uploadResume(file.originFileObj);
+                      const url = r?.data?.data?.url || r?.data?.url || "";
+                      if (url) {
+                        setReimbAtts((prev) => [...prev, { name: file.name, url }]);
+                        message.success(`${file.name} 上传成功`);
+                      }
+                    } catch {
+                      message.error(`${file.name} 上传失败`);
+                    }
+                  }
+                }}
+              >
+                <Button size="small" icon={<UploadIcon size={13} />}>添加发票附件</Button>
+              </Upload>
+              <div style={{ marginTop: 6 }}>
+                {reimbAtts.map((x, i) => (
+                  <Tag key={i} closable onClose={() => setReimbAtts((prev) => prev.filter((_, j) => j !== i))}>
+                    <a href={x.url} target="_blank" rel="noreferrer">{x.name}</a>
+                  </Tag>
+                ))}
+              </div>
+            </div>
+          </div>
+        </Form>
+      </Modal>
+    </Spin>
+  );
+}
+
 const SUMMARY_LABELS: Record<string, string> = {
   todo_total: "待办事项总数",
   todo_done: "已完成事项",
@@ -802,13 +1088,15 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   const [pendingReimb, setPendingReimb] = useState<any[]>([]);
   const [pendingHiring, setPendingHiring] = useState<any[]>([]);
   const [pendingOuting, setPendingOuting] = useState<any[]>([]);
+  const [pendingDinner, setPendingDinner] = useState<any[]>([]);
+  const [pendingTb, setPendingTb] = useState<any[]>([]);
   const [hiringNotices, setHiringNotices] = useState<any[]>([]);
 
   const loadPending = useCallback(async () => {
     if (!isAdmin) return;
     const safe = <T,>(p: Promise<any>, pick: (r: any) => T[], fallback: T[]) =>
       p.then((r: any) => pick(r)).catch(() => fallback);
-    const [leaves, ots, reimbs, hiring, notices, outings] = await Promise.all([
+    const [leaves, ots, reimbs, hiring, notices, outings, dinners, tbs] = await Promise.all([
       safe(oaApi.listLeaves("all"), (r) => (r?.data?.data || r?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listOvertimes("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listReimbursements("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
@@ -818,12 +1106,16 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
         const cat = (r?.data?.data?.categories || []).find((c: any) => c.category === "外出");
         return Object.values(cat?.groups || {}).flatMap((g: any) => (g.items || []).map((x: any) => ({ ...x, group: g.group }))).filter((x: any) => outingStatusOf(x) === "待审批");
       }, []),
+      safe(dinnerApi.list("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
+      safe(teamBuildingApi.list(), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
     ]);
     setPendingLeaves(leaves);
     setOtPending(ots);
     setPendingReimb(reimbs);
     setPendingHiring(hiring);
     setPendingOuting(outings);
+    setPendingDinner(dinners);
+    setPendingTb(tbs);
     setHiringNotices(notices);
   }, [isAdmin]);
   useEffect(() => { loadPending(); }, [loadPending]);
@@ -978,13 +1270,31 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     })();
   }, [curMonth, onNavigate]);
 
+  // 驳回原因弹窗（报销/聚餐申请）：居中弹窗替代 window.prompt
+  const [rbReject, setRbReject] = useState<{ open: boolean; kind: "rb" | "dinner" | "tb" | null; id: number; title: string; note: string }>({ open: false, kind: null, id: 0, title: "", note: "" });
+
   const approveGeneric = async (
-    kind: "leave" | "ot" | "rb" | "hr" | "outing",
+    kind: "leave" | "ot" | "rb" | "hr" | "outing" | "dinner" | "tb",
     id: number,
     status: "已通过" | "已驳回",
+    note = "",
   ) => {
-    let note = "";
-    if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
+    if (status === "已驳回" && (kind === "rb" || kind === "dinner" || kind === "tb")) {
+      const it = kind === "rb" ? pendingReimb.find((x) => x.id === id)
+        : kind === "dinner" ? pendingDinner.find((x) => x.id === id)
+        : pendingTb.find((x) => x.id === id);
+      setRbReject({ open: true, kind, id, title: ((it?.title || it?.reason || "") as string).slice(0, 40), note: "" });
+      return;
+    }
+    await doApprove(kind, id, status, note);
+  };
+
+  const doApprove = async (
+    kind: "leave" | "ot" | "rb" | "hr" | "outing" | "dinner" | "tb",
+    id: number,
+    status: "已通过" | "已驳回",
+    note: string,
+  ) => {
     if (kind === "leave") {
       await oaApi.reviewLeave(id, { status, approve_note: note });
       // 调休请假联动：通过扣调休天数、驳回恢复（天数不传由后端按日期跨度估算）
@@ -994,6 +1304,22 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     if (kind === "ot") await oaApi.reviewOvertime(id, { status, approve_note: note });
     if (kind === "rb") await oaApi.reviewReimbursement(id, { status, approve_note: note });
     if (kind === "hr") await oaApi.reviewHiringRequest(id, { status, approve_note: note });
+    if (kind === "dinner") await dinnerApi.review(id, { status, note });
+    if (kind === "tb") {
+      await teamBuildingApi.review(id, { status, note });
+      // 审批通过后同步发布全员报名任务（含 #TB:id# 标记，详情弹窗可报名）
+      if (status === "已通过") {
+        const a = pendingTb.find((x) => x.id === id);
+        if (a) {
+          const tj = (s: string) => (s && dayjs(s).isValid() ? dayjs(s) : null);
+          await syncTbPublishTask(id, {
+            title: a.title, time: a.start_at && a.end_at ? [tj(a.start_at)!, tj(a.end_at)!] : null,
+            deadline: tj(a.deadline), location: a.location, budget: a.budget || undefined,
+            max_people: a.max_people || undefined, description: a.description,
+          }).catch(() => {});
+        }
+      }
+    }
     if (kind === "outing") {
       const it = pendingOuting.find((x) => x.id === id);
       const base = String(it?.note || "").replace(/【状态[：:][^】]*】/, "").replace(/；?审批意见：.*$/, "");
@@ -1007,6 +1333,14 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
   // 报销明细查看（财务审批前可核对费用明细）
   const [rbDetail, setRbDetail] = useState<any>(null);
+
+  // 驳回原因弹窗（居中 + 样式化）
+  const confirmReject = async () => {
+    const { kind, id, note } = rbReject;
+    if (!note.trim()) { message.warning("请填写驳回原因"); return; }
+    await doApprove(kind as "rb" | "dinner" | "tb", id, "已驳回", note.trim());
+    setRbReject({ open: false, kind: null, id: 0, title: "", note: "" });
+  };
 
   // 验证码提醒卡片：最新短信验证码 + 一键确认（记录确认人）
   const [smsItems, setSmsItems] = useState<any[]>([]);
@@ -1126,14 +1460,14 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       )}
 
       {/* 集中审批中心（管理员）：请假 / 加班 / 报销 / 招新申请 —— 各子模块可按部门角色配置可见性 */}
-      {isAdmin && ["approve-leave", "approve-overtime", "approve-reimb", "approve-hiring", "approve-outing"].some(showMod) && (
+      {isAdmin && ["approve-leave", "approve-overtime", "approve-reimb", "approve-hiring", "approve-outing", "approve-dinner"].some(showMod) && (
         <Card
           size="small"
           style={{ marginBottom: 16 }}
           title={
             <Space wrap>
               <span style={{ fontWeight: 600 }}>集中审批中心</span>
-              <Badge count={pendingLeaves.length + otPending.length + pendingReimb.length + pendingHiring.length + pendingOuting.length} color="#faad14" overflowCount={99} />
+              <Badge count={pendingLeaves.length + otPending.length + pendingReimb.length + pendingHiring.length + pendingOuting.length + pendingDinner.length + pendingTb.length} color="#faad14" overflowCount={99} />
             </Space>
           }
         >
@@ -1144,6 +1478,10 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               { key: "approve-reimb" as const, kind: "rb" as const, title: "报销申请", list: pendingReimb, nav: "sub:ap-expense" },
               { key: "approve-hiring" as const, kind: "hr" as const, title: "岗位招新申请", list: pendingHiring, nav: "sub:ap-hiring" },
               { key: "approve-outing" as const, kind: "outing" as const, title: "外出申请", list: pendingOuting, nav: "sub:ap-outing" },
+              { key: "approve-dinner" as const, kind: "dinner" as const, title: "团建申请（聚餐+团建）", list: [
+                ...pendingDinner.map((x: any) => ({ ...x, _kind: "dinner" as const })),
+                ...pendingTb.map((x: any) => ({ ...x, _kind: "tb" as const })),
+              ], nav: "cat:外出团建" },
             ].filter((g) => showMod(g.key))).map((g) => (
               <div key={g.key} style={{ border: "1px solid #f0f0f0", borderRadius: 8, padding: "8px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
@@ -1158,21 +1496,24 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                   <div key={it.id} style={{ padding: "6px 0", borderTop: "1px solid #f5f5f5" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
                       <Text style={{ fontSize: 13 }}>
-                        <b>{it.username || it.applicant || it.name || it.assignee || "—"}</b>
+                        <b>{it.username || it.nickname || it.creator || it.applicant || it.name || it.assignee || "—"}</b>
                         {g.key === "approve-outing" && it.group ? ` · ${it.group}` : it.leave_type ? ` · ${it.leave_type}` : it.category ? ` · ${it.category}` : it.position_name ? ` · ${it.position_name}` : ""}
+                        {g.kind === "rb" && it.type ? ` · ${it.type}` : ""}
+                        {it._kind === "dinner" && it.type ? ` · ${it.type}` : ""}
+                        {it._kind === "tb" && (it.location || it.start_at) ? ` · ${it.location || it.start_at}` : ""}
                         {it.duration != null ? ` · ${it.duration}${it.unit || ""}` : ""}
-                        {it.amount != null ? ` · ¥${it.amount}` : ""}
+                        {it.amount != null ? ` · ¥${it.amount}` : it.budget != null && (it._kind === "dinner" || it._kind === "tb") ? ` · 预算 ¥${it.budget}` : ""}
                         {g.key === "approve-outing" && <Tag style={{ marginLeft: 6 }} color={st === "已通过" ? "green" : st === "已驳回" ? "red" : "orange"}>{st}</Tag>}
                       </Text>
                       <Space size={4}>
-                        {g.key === "approve-reimb" && Array.isArray(it.details) && it.details.length > 0 && (
+                        {g.kind === "rb" && Array.isArray(it.details) && it.details.length > 0 && (
                           <Button size="small" onClick={() => setRbDetail(it)}>明细</Button>
                         )}
                         {g.key === "approve-leave" && (
                           <Button size="small" onClick={() => viewLeaveDetail(it)}>查看详情</Button>
                         )}
-                        <Button size="small" type="primary" onClick={() => approveGeneric(g.kind, it.id, "已通过")}>通过</Button>
-                        <Button size="small" danger onClick={() => approveGeneric(g.kind, it.id, "已驳回")}>驳回</Button>
+                        <Button size="small" type="primary" onClick={() => approveGeneric(it._kind || g.kind, it.id, "已通过")}>通过</Button>
+                        <Button size="small" danger onClick={() => approveGeneric(it._kind || g.kind, it.id, "已驳回")}>驳回</Button>
                       </Space>
                     </div>
                     {on && (
@@ -1183,9 +1524,9 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                         {on.att && <div>附件：{on.att[1]}</div>}
                       </div>
                     )}
-                    {!on && (it.reason || it.note || it.requirement) && (
+                    {!on && (it.reason || it.title || it.note || it.requirement) && (
                       <div style={{ fontSize: 12, color: "#8c8c8c", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {it.reason || it.note || it.requirement}
+                        {it.reason || it.title || it.note || it.requirement}
                       </div>
                     )}
                   </div>
@@ -1262,6 +1603,44 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
             )}
           </div>
         )}
+      </Modal>
+
+      {/* 驳回原因弹窗（报销/聚餐） */}
+      <Modal
+        title={null}
+        open={rbReject.open}
+        onCancel={() => setRbReject({ open: false, kind: null, id: 0, title: "", note: "" })}
+        onOk={confirmReject}
+        okText="确认驳回"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+        centered
+        width={440}
+        styles={{ content: { borderRadius: 12, padding: 0, overflow: "hidden" }, header: { display: "none" } }}
+      >
+        <div style={{ padding: "20px 24px 8px", display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{
+            width: 40, height: 40, borderRadius: 10, flexShrink: 0,
+            background: "#fff1f0", display: "flex", alignItems: "center", justifyContent: "center",
+          }}>
+            <Trash2 size={20} color="#cf1322" />
+          </div>
+          <div>
+            <div style={{ fontSize: 16, fontWeight: 600 }}>驳回该申请</div>
+            {rbReject.title && <div style={{ fontSize: 12, color: "#8c8c8c", marginTop: 2 }}>{rbReject.title}</div>}
+          </div>
+        </div>
+        <div style={{ padding: "8px 24px 20px" }}>
+          <div style={{ fontSize: 12, color: "#8c8c8c", marginBottom: 6 }}>驳回原因（必填，将通知申请人）</div>
+          <TextArea
+            rows={3}
+            value={rbReject.note}
+            onChange={(e) => setRbReject((prev) => ({ ...prev, note: e.target.value }))}
+            placeholder="请填写驳回原因，如：发票不全、超预算等"
+            maxLength={200}
+            showCount
+          />
+        </div>
       </Modal>
 
       {/* 招新通知（管理层/人事可见） */}
@@ -2831,6 +3210,727 @@ function SupplyModule() {
         />
       )}
     </Spin>
+  );
+}
+
+// ==================== 会议室预约 ====================
+
+function MeetingRoomModule() {
+  const { user } = useAuth();
+  const isAdmin = isAdminRole(user?.role);
+  const [rooms, setRooms] = useState<any[]>([]);
+  const [bookings, setBookings] = useState<any[]>([]);
+  const [date, setDate] = useState<string>(dayjs().format("YYYY-MM-DD"));
+  const [loading, setLoading] = useState(false);
+  const [roomModal, setRoomModal] = useState(false);
+  const [editingRoom, setEditingRoom] = useState<any>(null);
+  const [roomForm] = Form.useForm();
+  const [bookModal, setBookModal] = useState(false);
+  const [bookRoom, setBookRoom] = useState<any>(null);
+  const [bookForm] = Form.useForm();
+  const [saving, setSaving] = useState(false);
+  const [now, setNow] = useState(dayjs());
+  const [userOptions, setUserOptions] = useState<{ label: string; value: string; name: string; role: string }[]>([]);
+  const lastFailedBooking = useRef<any>(null);
+
+  useEffect(() => {
+    apiClient.get("/tasks/users").then((res: any) => {
+      const users: { id: number; name: string; username: string; role?: string }[] = res.data?.data || [];
+      setUserOptions(users.filter((u) => u.name).map((u) => ({ label: u.name, value: u.username, name: u.name, role: u.role || "" })));
+    }).catch(() => undefined);
+  }, []);
+
+  const load = useCallback(async (d: string) => {
+    setLoading(true);
+    try {
+      const [r, b] = await Promise.all([
+        oaApi.listMeetingRooms().catch(() => null),
+        oaApi.listMeetingBookings(d).catch(() => null),
+      ]);
+      setRooms(pickList(r));
+      setBookings(pickList(b));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { load(date); }, [date, load]);
+  useEffect(() => {
+    const t = setInterval(() => setNow(dayjs()), 30000); // 30 秒刷新实时状态
+    return () => clearInterval(t);
+  }, []);
+
+  const dayBookings = bookings.filter((b) => (b.start_time || "").slice(0, 10) === date);
+
+  // 实时状态：当前时间落在某预约的 start~end 内 → 使用中
+  const statusOf = (roomId: number) => {
+    const active = dayBookings.find((b) => b.room_id === roomId && !now.isBefore(dayjs(b.start_time)) && now.isBefore(dayjs(b.end_time)));
+    if (active) return { busy: true, booking: active };
+    const next = dayBookings
+      .filter((b) => b.room_id === roomId && dayjs(b.start_time).isAfter(now))
+      .sort((a, b) => dayjs(a.start_time).valueOf() - dayjs(b.start_time).valueOf())[0];
+    return { busy: false, next };
+  };
+
+  const openRoomModal = (row?: any) => {
+    setEditingRoom(row || null);
+    roomForm.setFieldsValue(row
+      ? { name: row.name, capacity: row.capacity, location: row.location, equipment: row.equipment, owner: row.owner, remark: row.remark }
+      : { name: "", capacity: 8, location: "", equipment: "", owner: "", remark: "" });
+    setRoomModal(true);
+  };
+
+  const saveRoom = async (v: any) => {
+    setSaving(true);
+    try {
+      const ownerName = userOptions.find((o) => o.value === v.owner)?.name || "";
+      if (editingRoom) {
+        await oaApi.updateMeetingRoom(editingRoom.id, { ...v, owner_name: ownerName, enabled: editingRoom.enabled });
+        message.success("会议室已更新");
+      } else {
+        await oaApi.createMeetingRoom({ ...v, owner_name: ownerName, enabled: true });
+        message.success("会议室已添加");
+      }
+      setRoomModal(false);
+      load(date);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const submitBooking = async (v: any, force = false) => {
+    const [s, e] = v.range || [];
+    if (!s || !e) { message.error("请选择时间段"); return; }
+    setSaving(true);
+    try {
+      const r: any = await oaApi.createMeetingBooking({
+        room_id: bookRoom.id,
+        title: v.title,
+        start_time: s.format("YYYY-MM-DD HH:mm:ss"),
+        end_time: e.format("YYYY-MM-DD HH:mm:ss"),
+        participants: v.participants,
+        note: v.note,
+        force,
+      });
+      message.success(r?.data?.data?.forced ? "已强制占用，冲突预约已取消并通知相关人" : "预约成功");
+      setBookModal(false);
+      load(date);
+    } catch (e: any) {
+      const d = e?.response?.data?.detail;
+      const msg = typeof d === "string" ? d : "预约失败，时间段可能已被占用";
+      if (typeof d === "string" && d.includes("时间冲突") && isAdmin) {
+        Modal.confirm({
+          title: "时间冲突，是否强制占用？",
+          content: `${msg}。强制占用将自动取消冲突预约，并通过站内通知告知原预约人与会议室负责人。`,
+          okText: "强制占用",
+          cancelText: "放弃",
+          onOk: () => submitBooking(lastFailedBooking.current || v, true),
+        });
+        lastFailedBooking.current = v;
+      } else {
+        message.error(msg);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveBooking = async (v: any) => {
+    const [s, e] = v.range || [];
+    if (!s || !e) { message.error("请选择时间段"); return; }
+    setSaving(true);
+    try {
+      await oaApi.createMeetingBooking({
+        room_id: bookRoom.id,
+        title: v.title,
+        start_time: s.format("YYYY-MM-DD HH:mm:ss"),
+        end_time: e.format("YYYY-MM-DD HH:mm:ss"),
+        participants: v.participants,
+        note: v.note,
+      });
+      message.success("预约成功");
+      setBookModal(false);
+      load(date);
+    } catch (e: any) {
+      const d = e?.response?.data?.detail;
+      message.error(typeof d === "string" ? d : "预约失败，时间段可能已被占用");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openBookModal = (room: any, startAt?: string) => {
+    setBookRoom(room);
+    const base = dayjs(`${date} ${startAt || now.format("HH:mm")}`, "YYYY-MM-DD HH:mm");
+    const rounded = base.minute() % 30 === 0 ? base : base.add(30 - (base.minute() % 30), "minute");
+    bookForm.setFieldsValue({
+      title: "", participants: "", note: "",
+      range: [rounded, rounded.add(1, "hour")],
+    });
+    setBookModal(true);
+  };
+
+  return (
+    <Spin spinning={loading}>
+      <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <Space wrap>
+          <DatePicker value={dayjs(date)} onChange={(d) => d && setDate(d.format("YYYY-MM-DD"))} allowClear={false} />
+          <Tag color="blue">当前时间 {now.format("HH:mm")}</Tag>
+          <Text type="secondary" style={{ fontSize: 12 }}>状态每 30 秒自动刷新</Text>
+        </Space>
+        {isAdmin && <Button type="primary" onClick={() => openRoomModal()}>会议室管理</Button>}
+      </div>
+
+      {/* 实时状态看板 */}
+      {rooms.length === 0 && <Empty description="暂无会议室，请联系管理员在「会议室管理」中添加" />}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
+        {rooms.filter((r) => r.enabled || isAdmin).map((r) => {
+          const st = statusOf(r.id);
+          const roomDayBookings = dayBookings.filter((b) => b.room_id === r.id);
+          return (
+            <Card
+              key={r.id}
+              size="small"
+              style={{ borderColor: st.busy ? "#ffa39e" : "#b7eb8f", background: st.busy ? "#fff1f0" : "#f6ffed" }}
+              title={
+                <Space size={6}>
+                  <span style={{ fontWeight: 600 }}>{r.name}</span>
+                  {r.enabled ? (
+                    <Tag color={st.busy ? "red" : "green"} style={{ marginRight: 0 }}>
+                      {st.busy ? "使用中" : "空闲"}
+                    </Tag>
+                  ) : (
+                    <Tag color="default" style={{ marginRight: 0 }}>已停用</Tag>
+                  )}
+                </Space>
+              }
+              extra={<Button size="small" type="primary" disabled={!r.enabled} onClick={() => openBookModal(r)}>预约</Button>}
+            >
+              <div style={{ fontSize: 12, color: "#595959", display: "grid", gap: 2 }}>
+                {r.location && <div>位置：{r.location}</div>}
+                {r.capacity > 0 && <div>容纳：{r.capacity} 人</div>}
+                {r.equipment && <div>设备：{r.equipment}</div>}
+                {r.owner_name && <div>负责人：{r.owner_name}</div>}
+              </div>
+              <div style={{ marginTop: 8 }}>
+                {st.busy ? (
+                  <div style={{ background: "#fff", border: "1px solid #ffa39e", borderRadius: 6, padding: "6px 10px", fontSize: 12 }}>
+                    <Text strong style={{ fontSize: 12 }}>{st.booking.title}</Text>
+                    <div><Text type="secondary">{st.booking.booker_name || st.booking.booker} · {st.booking.start_time.slice(11, 16)}~{st.booking.end_time.slice(11, 16)}</Text></div>
+                    {st.booking.participants && <div><Text type="secondary">参与：{st.booking.participants}</Text></div>}
+                  </div>
+                ) : st.next ? (
+                  <div style={{ background: "#fff", border: "1px solid #d9d9d9", borderRadius: 6, padding: "6px 10px", fontSize: 12 }}>
+                    <Text type="secondary">下一场：{st.next.title}</Text>
+                    <div><Text type="secondary">{st.next.booker_name || st.next.booker} · {st.next.start_time.slice(11, 16)}~{st.next.end_time.slice(11, 16)}</Text></div>
+                  </div>
+                ) : (
+                  <Text type="secondary" style={{ fontSize: 12 }}>当日暂无预约</Text>
+                )}
+              </div>
+              {roomDayBookings.length > 0 && (
+                <Collapse
+                  size="small"
+                  ghost
+                  style={{ marginTop: 4 }}
+                  items={[{
+                    key: "list",
+                    label: <span style={{ fontSize: 12 }}>当日共 {roomDayBookings.length} 场预约</span>,
+                    children: (
+                      <div style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                        {roomDayBookings.map((b) => (
+                          <div key={b.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, borderBottom: "1px dashed #f0f0f0", paddingBottom: 4 }}>
+                            <div>
+                              <Text strong style={{ fontSize: 12 }}>{b.start_time.slice(11, 16)}~{b.end_time.slice(11, 16)} {b.title}</Text>
+                              <div><Text type="secondary" style={{ fontSize: 12 }}>{b.booker_name || b.booker}{b.participants ? ` · ${b.participants}` : ""}</Text></div>
+                            </div>
+                            {b.can_cancel && (
+                              <Popconfirm title="取消该预约？" onConfirm={async () => { await oaApi.cancelMeetingBooking(b.id); message.success("已取消"); load(date); }}>
+                                <Button size="small" danger>取消</Button>
+                              </Popconfirm>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ),
+                  }]}
+                />
+              )}
+            </Card>
+          );
+        })}
+      </div>
+
+      {/* 会议室管理（管理员） */}
+      <Modal
+        title="会议室管理"
+        open={roomModal}
+        onCancel={() => setRoomModal(false)}
+        footer={null}
+        width={720}
+      >
+        <Form form={roomForm} layout="inline" style={{ marginBottom: 12 }} onFinish={saveRoom}>
+          <Form.Item name="name" label="名称" rules={[{ required: true, message: "请输入名称" }]}>
+            <Input placeholder="如 大会议室A" style={{ width: 130 }} />
+          </Form.Item>
+          <Form.Item name="capacity" label="人数">
+            <InputNumber min={0} style={{ width: 70 }} />
+          </Form.Item>
+          <Form.Item name="location" label="位置">
+            <Input placeholder="如 3楼东侧" style={{ width: 120 }} />
+          </Form.Item>
+          <Form.Item name="equipment" label="设备">
+            <Input placeholder="如 投影仪/白板" style={{ width: 150 }} />
+          </Form.Item>
+          <Form.Item name="owner" label="负责人">
+            <Select
+              allowClear
+              showSearch
+              placeholder="占用后通知该负责人"
+              options={userOptions}
+              optionFilterProp="label"
+              style={{ width: 140 }}
+            />
+          </Form.Item>
+          <Form.Item>
+            <Button type="primary" htmlType="submit" loading={saving}>{editingRoom ? "保存" : "添加"}</Button>
+            {editingRoom && <Button style={{ marginLeft: 8 }} onClick={() => { setEditingRoom(null); roomForm.resetFields(); }}>取消编辑</Button>}
+          </Form.Item>
+        </Form>
+        {rooms.length === 0 ? (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无会议室" />
+        ) : (
+          <Table
+            rowKey="id"
+            size="small"
+            dataSource={rooms}
+            pagination={false}
+            columns={[
+              { title: "名称", dataIndex: "name", width: 130 },
+              { title: "人数", dataIndex: "capacity", width: 60, render: (v) => v || "—" },
+              { title: "位置", dataIndex: "location", width: 110, render: (v) => v || "—" },
+              { title: "负责人", dataIndex: "owner_name", width: 90, render: (v) => v || "—" },
+              { title: "设备", dataIndex: "equipment", render: (v) => v || "—" },
+              {
+                title: "启用",
+                dataIndex: "enabled",
+                width: 70,
+                render: (v: boolean, record) => (
+                  <Switch
+                    checked={v}
+                    onChange={async (c) => {
+                      await oaApi.updateMeetingRoom(record.id, { name: record.name, capacity: record.capacity, location: record.location, equipment: record.equipment, owner: record.owner, owner_name: record.owner_name, remark: record.remark, enabled: c });
+                      load(date);
+                    }}
+                  />
+                ),
+              },
+              {
+                title: "操作",
+                width: 120,
+                render: (_, record) => (
+                  <Space>
+                    <Button size="small" onClick={() => openRoomModal(record)}>编辑</Button>
+                    <Popconfirm title="删除后该会议室的历史预约仅作展示，确认删除？" onConfirm={async () => { await oaApi.deleteMeetingRoom(record.id); message.success("已删除"); load(date); }}>
+                      <Button size="small" danger>删除</Button>
+                    </Popconfirm>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        )}
+      </Modal>
+
+      {/* 预约弹窗 */}
+      <Modal
+        title={`预约会议室 · ${bookRoom?.name || ""}`}
+        open={bookModal}
+        onCancel={() => setBookModal(false)}
+        footer={null}
+        width={480}
+      >
+        <Form form={bookForm} layout="vertical" onFinish={saveBooking}>
+          <Form.Item name="title" label="会议主题" rules={[{ required: true, message: "请输入会议主题" }]}>
+            <Input placeholder="如 周会/项目评审" />
+          </Form.Item>
+          <Form.Item name="range" label="时间段（30 分钟粒度，冲突自动拦截）" rules={[{ required: true, message: "请选择时间段" }]}>
+            <DatePicker.RangePicker showTime={{ format: "HH:mm", minuteStep: 30 }} format="MM-DD HH:mm" style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item name="participants" label="参与人（选填，逗号分隔）">
+            <Input placeholder="如 张三、李四" />
+          </Form.Item>
+          <Form.Item name="note" label="备注（选填）">
+            <Input.TextArea rows={2} placeholder="会议材料/设备需求等" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" loading={saving} block>提交预约</Button>
+        </Form>
+      </Modal>
+    </Spin>
+  );
+}
+
+// ==================== 客人接待 ====================
+
+function GuestReceptionModule() {
+  const { user } = useAuth();
+  const isAdmin = isAdminRole(user?.role);
+  const [visits, setVisits] = useState<any[]>([]);
+  const [userOptions, setUserOptions] = useState<{ label: string; value: string; name: string; role: string }[]>([]);
+  const [meetingRooms, setMeetingRooms] = useState<any[]>([]);
+  const [selectedRoomId, setSelectedRoomId] = useState<number | null>(null);
+  const [selectedRoomUsage, setSelectedRoomUsage] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<any>(null);
+  const [saving, setSaving] = useState(false);
+  const [form] = Form.useForm();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r: any = await oaApi.listGuestVisits();
+      setVisits(pickList(r));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    apiClient.get("/tasks/users").then((res: any) => {
+      const users: { id: number; name: string; username: string; role?: string }[] = res.data?.data || [];
+      const opts = users
+        .filter((u) => u.name)
+        .map((u) => ({ label: `${u.name}${u.role ? `（${u.role}）` : ""}`, value: u.username, name: u.name, role: u.role || "" }));
+      // HR 角色排最前，下拉第一眼即为 HR 员工
+      opts.sort((a, b) => (/hr|人事|人力资源/i.test(b.role) ? 1 : 0) - (/hr|人事|人力资源/i.test(a.role) ? 1 : 0));
+      setUserOptions(opts);
+      // 用户列表异步加载完成时：若新建弹窗已打开且未选主接待人，自动补选 HR
+      if (modalOpen && !editing) {
+        form.getFieldValue("receptionist") || form.setFieldsValue({ receptionist: (opts.find((o) => /hr|人事|人力资源/i.test(o.role)) || {}).value || "" });
+      }
+    }).catch(() => undefined);
+    oaApi.listMeetingRooms().then((res: any) => {
+      setMeetingRooms(pickList(res).filter((r: any) => r.enabled));
+    }).catch(() => undefined);
+  }, [modalOpen, editing]);
+
+  // 选中会议室后加载其当天使用情况（按到达日期）
+  const loadRoomUsage = useCallback(async (roomId: number | null, arriveDate: string) => {
+    if (!roomId || !arriveDate) { setSelectedRoomUsage([]); return; }
+    try {
+      const r: any = await oaApi.listMeetingBookings(arriveDate);
+      setSelectedRoomUsage(pickList(r).filter((b: any) => b.room_id === roomId));
+    } catch {
+      setSelectedRoomUsage([]);
+    }
+  }, []);
+
+  // 表单到达时间变化时刷新所选会议室使用情况
+  const handleArriveChange = (v: any) => {
+    if (selectedRoomId) loadRoomUsage(selectedRoomId, v ? v.format("YYYY-MM-DD") : "");
+  };
+
+  const statusColor = (s: string) => s === "接待中" ? "processing" : s === "已完成" ? "success" : s === "已取消" ? "default" : "warning";
+
+  const openModal = (row?: any) => {
+    setEditing(row || null);
+    if (row) {
+      form.setFieldsValue({
+        guest_name: row.guest_name, guest_company: row.guest_company,
+        arrive: dayjs(row.arrive_time), place: row.place,
+        receptionist: row.receptionist, note: row.note,
+        tasks: (row.tasks || []).map((t: any) => ({ assignee: t.assignee, assignee_name: t.assignee_name, content: t.content })),
+      });
+      const roomId = meetingRooms.find((r) => r.name === row.place)?.id || null;
+      setSelectedRoomId(roomId);
+      loadRoomUsage(roomId, dayjs(row.arrive_time).format("YYYY-MM-DD"));
+    } else {
+      // 主接待人默认选 HR 角色（人事/HR）人员，无 HR 则留空
+      const hr = userOptions.find((o) => /hr|人事|人力资源/i.test(o.role));
+      form.setFieldsValue({
+        guest_name: "", guest_company: "", arrive: dayjs().add(1, "hour"), place: "",
+        receptionist: hr?.value || "", note: "", tasks: [{ assignee: "", assignee_name: "", content: "" }],
+      });
+      setSelectedRoomId(null);
+      setSelectedRoomUsage([]);
+    }
+    setModalOpen(true);
+  };
+
+  const save = async (v: any) => {
+    const tasks = (v.tasks || [])
+      .map((t: any) => ({ assignee: t.assignee || "", assignee_name: userOptions.find((o) => o.value === t.assignee)?.name || "", content: t.content }))
+      .filter((t: any) => t.content && t.content.trim());
+    const payload = {
+      guest_name: v.guest_name,
+      guest_company: v.guest_company || "",
+      arrive_time: v.arrive.format("YYYY-MM-DD HH:mm:ss"),
+      place: v.place || "",
+      receptionist: v.receptionist || "",
+      receptionist_name: userOptions.find((o) => o.value === v.receptionist)?.name || "",
+      note: v.note || "",
+      tasks,
+    };
+    setSaving(true);
+    try {
+      if (editing) {
+        await oaApi.updateGuestVisit(editing.id, payload);
+        message.success("接待单已更新（已完成任务的打勾记录已保留）");
+      } else {
+        await oaApi.createGuestVisit(payload);
+        message.success("接待单已创建，准备工作已通知到人");
+      }
+      setModalOpen(false);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const doneTask = async (id: number) => {
+    await oaApi.doneGuestTask(id);
+    load();
+  };
+
+  const setVisitStatus = async (id: number, status: string) => {
+    await oaApi.setGuestVisitStatus(id, status);
+    message.success(`已${status === "已完成" ? "完结" : "标记为 " + status}`);
+    load();
+  };
+
+  const now = dayjs();
+  return (
+    <Spin spinning={loading}>
+      <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <Space wrap>
+          <Text type="secondary" style={{ fontSize: 12 }}>管理员创建接待单并分配准备工作，被指派人打勾完成、全程留痕</Text>
+        </Space>
+        {isAdmin && <Button type="primary" onClick={() => openModal()}>新建接待</Button>}
+      </div>
+
+      {visits.length === 0 && <Empty description="暂无接待单（管理员点击「新建接待」创建）" />}
+      <div style={{ display: "grid", gap: 12 }}>
+        {visits.map((v) => {
+          const doneCount = (v.tasks || []).filter((t: any) => t.status === "已完成").length;
+          const taskTotal = (v.tasks || []).length || 0;
+          const arrive = dayjs(v.arrive_time);
+          const isToday = arrive.isSame(now, "day");
+          const countdown = arrive.diff(now, "hour");
+          return (
+            <Card
+              key={v.id}
+              size="small"
+              style={{ borderLeft: `3px solid ${v.status === "已完成" ? "#b7eb8f" : v.status === "接待中" ? "#91caff" : v.status === "已取消" ? "#d9d9d9" : "#ffd591"}` }}
+              title={
+                <Space wrap size={6}>
+                  <span style={{ fontWeight: 600 }}>{v.guest_name}</span>
+                  {v.guest_company && <Text type="secondary" style={{ fontSize: 12 }}>{v.guest_company}</Text>}
+                  <Tag color={statusColor(v.status)}>{v.status}</Tag>
+                  {v.status === "待准备" && !v.receptionist && <Tag color="red">未指定接待人</Tag>}
+                </Space>
+              }
+              extra={
+                isAdmin && v.status !== "已取消" && (
+                  <Space size={4}>
+                    {v.status === "待准备" && <Button size="small" type="primary" onClick={() => setVisitStatus(v.id, "接待中")}>开始接待</Button>}
+                    {v.status === "接待中" && <Button size="small" type="primary" onClick={() => setVisitStatus(v.id, "已完成")}>完成</Button>}
+                    <Button size="small" onClick={() => openModal(v)}>编辑</Button>
+                    <Popconfirm title="确认作废该接待单？" onConfirm={async () => { await oaApi.deleteGuestVisit(v.id); message.success("已作废"); load(); }}>
+                      <Button size="small" danger>作废</Button>
+                    </Popconfirm>
+                  </Space>
+                )
+              }
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 16px", fontSize: 13 }}>
+                <span><Clock size={13} style={{ marginRight: 4, verticalAlign: -2 }} />到达：{arrive.format("M月D日 HH:mm")}
+                  {isToday && <Tag color="orange" style={{ marginLeft: 6 }}>今天</Tag>}
+                  {!isToday && v.status === "待准备" && countdown >= 0 && <Text type="secondary" style={{ fontSize: 12 }}>（约 {countdown} 小时后）</Text>}
+                </span>
+                {v.place && <span><Text type="secondary">地点：</Text>{v.place}</span>}
+                <span><Text type="secondary">主接待：</Text><Text strong style={{ fontSize: 13 }}>{v.receptionist_name || v.receptionist || "—"}</Text></span>
+                {taskTotal > 0 && <span><Text type="secondary">准备进度：</Text><Text strong style={{ fontSize: 13 }}>{doneCount}/{taskTotal}</Text></span>}
+              </div>
+              {v.note && <div style={{ fontSize: 12, color: "#8c8c8c", marginTop: 4 }}>备注：{v.note}</div>}
+              {taskTotal > 0 && (
+                <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                  {(v.tasks || []).map((t: any) => (
+                    <div
+                      key={t.id}
+                      style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", background: t.status === "已完成" ? "#f6ffed" : "#fafafa", border: `1px solid ${t.status === "已完成" ? "#b7eb8f" : "#f0f0f0"}`, borderRadius: 6, padding: "6px 10px" }}
+                    >
+                      <div style={{ fontSize: 13 }}>
+                        <Text strong style={{ fontSize: 13 }}>{t.content}</Text>
+                        <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>负责人：{t.assignee_name || t.assignee || "未指定"}</Text>
+                        {t.status === "已完成" && <Tag color="green" style={{ marginLeft: 8 }}>{t.done_by} 已完成{t.done_at ? ` · ${dayjs(t.done_at).format("MM-DD HH:mm")}` : ""}</Tag>}
+                      </div>
+                      {t.can_done && (
+                        <Button size="small" type={t.status === "已完成" ? "default" : "primary"} onClick={() => doneTask(t.id)}>
+                          {t.status === "已完成" ? "撤销完成" : "完成 ✓"}
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {isAdmin && (
+                <div style={{ marginTop: 8 }}>
+                  <AddGuestTaskInline visitId={v.id} onAdded={load} userOptions={userOptions} />
+                </div>
+              )}
+            </Card>
+          );
+        })}
+      </div>
+
+      {/* 新建/编辑接待单 */}
+      <Modal
+        title={editing ? "编辑接待单" : "新建接待"}
+        open={modalOpen}
+        onCancel={() => setModalOpen(false)}
+        footer={null}
+        width={640}
+      >
+        <Form form={form} layout="vertical" onFinish={save}>
+          <Space wrap style={{ width: "100%" }}>
+            <Form.Item name="guest_name" label="客户名称" rules={[{ required: true, message: "请输入客户名称" }]}>
+              <Input placeholder="如 XX公司 王总" style={{ width: 200 }} />
+            </Form.Item>
+            <Form.Item name="guest_company" label="客户单位（选填）">
+              <Input placeholder="单位名称" style={{ width: 180 }} />
+            </Form.Item>
+          </Space>
+          <Space wrap style={{ width: "100%" }}>
+            <Form.Item name="arrive" label="到达时间" rules={[{ required: true, message: "请选择到达时间" }]}>
+              <DatePicker showTime={{ format: "HH:mm", minuteStep: 15 }} format="YYYY-MM-DD HH:mm" style={{ width: 200 }} onChange={handleArriveChange} />
+            </Form.Item>
+            <Form.Item name="place" label="接待地点（可选已有会议室）">
+              <AutoComplete
+                style={{ width: 200 }}
+                placeholder="选择会议室或自由输入"
+                options={meetingRooms.map((r) => ({ label: `${r.name}${r.capacity ? `（${r.capacity}人）` : ""}${r.location ? ` · ${r.location}` : ""}`, value: r.name }))}
+                filterOption={(input: string, option?: any) => (option?.value ?? "").toLowerCase().includes(input.toLowerCase())}
+                onChange={(v: string) => {
+                  const room = meetingRooms.find((r) => r.name === v);
+                  setSelectedRoomId(room?.id || null);
+                  const arriveDate = form.getFieldValue("arrive") ? form.getFieldValue("arrive").format("YYYY-MM-DD") : "";
+                  loadRoomUsage(room?.id || null, arriveDate);
+                }}
+              />
+            </Form.Item>
+          </Space>
+          {selectedRoomId && (
+            <div style={{ marginBottom: 12, padding: 8, background: "#fafafa", border: "1px solid #f0f0f0", borderRadius: 6, fontSize: 12 }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>所选会议室当天使用情况</div>
+              {selectedRoomUsage.length === 0 ? (
+                <Text type="secondary">当天暂无预约，可放心安排</Text>
+              ) : (
+                <div style={{ display: "grid", gap: 2 }}>
+                  {selectedRoomUsage.map((b) => (
+                    <div key={b.id}>
+                      <Text type="secondary">{b.start_time.slice(11, 16)}~{b.end_time.slice(11, 16)}</Text>
+                      <Text strong style={{ fontSize: 12 }}> {b.title}</Text>
+                      <Text type="secondary">（{b.booker_name || b.booker}）</Text>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <Form.Item name="receptionist" label="指定主接待人（默认 HR）">
+            <Select
+              allowClear
+              showSearch
+              placeholder="选择同租户在职员工"
+              options={userOptions}
+              optionFilterProp="label"
+              style={{ width: 200 }}
+            />
+          </Form.Item>
+          <div style={{ fontWeight: 600, marginBottom: 8 }}>准备工作（按人员拆分，完成后打勾留痕）</div>
+          <Form.List name="tasks">
+            {(fields, { add, remove }) => (
+              <>
+                {fields.map((field) => (
+                  <Space key={field.key} align="baseline" style={{ display: "flex", marginBottom: 4 }}>
+                    <Form.Item name={[field.name, "assignee"]} noStyle>
+                      <Select
+                        allowClear
+                        showSearch
+                        placeholder="负责人"
+                        options={userOptions}
+                        optionFilterProp="label"
+                        style={{ width: 130 }}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name={[field.name, "content"]}
+                      rules={[{ required: true, message: "填写工作内容" }]}
+                      style={{ flex: 1, minWidth: 300 }}
+                    >
+                      <Input placeholder="如 准备茶水/整理资料/前台引导" />
+                    </Form.Item>
+                    <Button size="small" type="text" danger onClick={() => remove(field.name)}><Trash2 size={13} /></Button>
+                  </Space>
+                ))}
+                <Button size="small" type="dashed" onClick={() => add({ assignee: "", content: "" })} icon={<Plus size={13} />} style={{ marginTop: 4 }}>添加准备工作</Button>
+              </>
+            )}
+          </Form.List>
+          <Form.Item name="note" label="备注（选填）" style={{ marginTop: 12 }}>
+            <Input.TextArea rows={2} placeholder="客户背景/注意事项等" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" loading={saving} block>{editing ? "保存" : "创建接待单"}</Button>
+        </Form>
+      </Modal>
+    </Spin>
+  );
+}
+
+/** 接待单卡片内：快速补一条准备工作（管理员） */
+function AddGuestTaskInline({ visitId, onAdded, userOptions }: { visitId: number; onAdded: () => void; userOptions: { label: string; value: string; name: string }[] }) {
+  const [assignee, setAssignee] = useState("");
+  const [content, setContent] = useState("");
+  const [saving, setSaving] = useState(false);
+  return (
+    <Space size={6} wrap>
+      <Select
+        allowClear
+        showSearch
+        size="small"
+        placeholder="补加负责人"
+        options={userOptions}
+        optionFilterProp="label"
+        value={assignee || undefined}
+        onChange={(v) => setAssignee(v || "")}
+        style={{ width: 130 }}
+      />
+      <Input size="small" placeholder="补充准备工作内容" value={content} onChange={(e) => setContent(e.target.value)} style={{ width: 240 }} />
+      <Button
+        size="small"
+        loading={saving}
+        onClick={async () => {
+          if (!content.trim()) { message.error("请填写工作内容"); return; }
+          setSaving(true);
+          try {
+            await oaApi.addGuestTask(visitId, { assignee, assignee_name: userOptions.find((o) => o.value === assignee)?.name || "", content: content.trim() });
+            setContent(""); setAssignee("");
+            message.success("已添加");
+            onAdded();
+          } catch (e: any) {
+            message.error(e?.response?.data?.detail || "添加失败");
+          } finally {
+            setSaving(false);
+          }
+        }}
+      >补加</Button>
+    </Space>
   );
 }
 
@@ -8608,6 +9708,7 @@ function OASystemInner() {
         label: "行政管理",
         icon: <LayoutGrid size={16} />,
         subs: [
+          { key: "sub:meeting", label: "会议室预约" },
           { key: "cat:外出团建", label: "外出团建" },
           { key: "cat:公司聚餐", label: "公司聚餐" },
           { key: "cat:下午茶", label: "下午茶" },
@@ -8731,6 +9832,7 @@ function OASystemInner() {
     if (active === "sub:perf-biz") return <PerformanceModule panel="biz" />;
     if (active === "sub:perf-report") return <PerformanceModule panel="report" />;
     if (active === "sub:notif-sms") return <SmsModule />;
+    if (active === "sub:meeting") return <MeetingRoomModule />;
     if (active === "sub:notif-task") return <OaPublishTask />;
     if (active?.startsWith("sub:notif-")) return <NotificationModule kindKey={active.replace("sub:notif-", "")} />;
     if (active === "sub:ap-expense") return <ReimbursementModule />;
@@ -8748,6 +9850,8 @@ function OASystemInner() {
       if (kind === "leave") return <LeaveModule />;
       if (category === "下午茶") return <TeaModule />;
       if (category === "外出团建") return <TeamBuildingModule />;
+      if (category === "公司聚餐") return <DinnerModule />;
+      if (category === "客人接待") return <GuestReceptionModule />;
       return <GenericChecklistModule category={category} />;
     }
     return <Empty description="请选择左侧板块" />;

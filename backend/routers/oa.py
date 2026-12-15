@@ -7,6 +7,7 @@ import logging
 import re
 import secrets
 from urllib.parse import parse_qs
+from sqlalchemy import text
 from datetime import date, datetime
 from typing import List, Optional
 
@@ -20,6 +21,8 @@ from database.database import get_db, engine
 from dependencies import get_current_user, get_current_admin_user
 from models.oa import (
     OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaSmsForwarder,
+    OaMeetingRoom, OaMeetingBooking,
+    OaGuestVisit, OaGuestTask,
     OaRecruitPosition, OaInterview, OaRecruitCandidate, OaBackgroundCheck, OaOnboarding,
 )
 from models.user import User
@@ -464,6 +467,541 @@ async def sms_webhook(payload: Optional[SmsWebhookPayload] = None, request: Requ
 class PhoneBindPayload(BaseModel):
     phone: str
     username: Optional[str] = None
+
+
+# ==================== 会议室预约 ====================
+
+
+def _ensure_meeting_schema():
+    """幂等建表：oa_meeting_rooms / oa_meeting_bookings"""
+    for tbl in (OaMeetingRoom.__table__, OaMeetingBooking.__table__):
+        try:
+            tbl.create(engine, checkfirst=True)
+        except Exception:
+            pass
+    from sqlalchemy import text
+    for ddl in (
+        "ALTER TABLE oa_meeting_rooms ADD COLUMN owner VARCHAR(64) NULL DEFAULT '' COMMENT '会议室负责人账号'",
+        "ALTER TABLE oa_meeting_rooms ADD COLUMN owner_name VARCHAR(64) NULL DEFAULT '' COMMENT '会议室负责人姓名'",
+    ):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text(ddl))
+                conn.commit()
+        except Exception:
+            pass
+
+
+_ensure_meeting_schema()
+
+
+def ensure_meeting_schema():
+    _ensure_meeting_schema()
+
+
+def _push_notification(db: Session, user: Optional[User], title: str, content: str, link: str = "", ntype: str = "meeting"):
+    """写站内通知（notifications 表不存在/用户缺失时静默跳过）"""
+    if not user:
+        return
+    try:
+        db.execute(text(
+            "INSERT INTO notifications (user_id, type, title, content, link, created_at) "
+            "VALUES (:uid, :ntype, :title, :content, :link, NOW())"
+        ), {"uid": user.id, "ntype": ntype, "title": title, "content": content, "link": link})
+    except Exception as e:
+        logger.warning("站内通知写入失败: %s", e)
+
+
+def _find_user(db: Session, tenant_id: int, username: str) -> Optional[User]:
+    if not username:
+        return None
+    return db.query(User).filter(
+        User.tenant_id == tenant_id,
+        User.username == username,
+        User.deleted_at.is_(None),
+    ).first()
+
+
+# ==================== 客人接待 ====================
+
+
+def _ensure_guest_schema():
+    """幂等建表：oa_guest_visits / oa_guest_tasks"""
+    for tbl in (OaGuestVisit.__table__, OaGuestTask.__table__):
+        try:
+            tbl.create(engine, checkfirst=True)
+        except Exception:
+            pass
+
+
+_ensure_guest_schema()
+
+
+def ensure_guest_schema():
+    _ensure_guest_schema()
+
+
+class GuestTaskItem(BaseModel):
+    assignee: str = ""
+    assignee_name: str = ""
+    content: str
+
+
+class GuestVisitPayload(BaseModel):
+    """客人接待单（管理员创建/编辑）"""
+    guest_name: str
+    guest_company: str = ""
+    arrive_time: str
+    place: str = ""
+    receptionist: str = ""
+    receptionist_name: str = ""
+    note: str = ""
+    tasks: List[GuestTaskItem] = []
+
+
+@router.get("/guest/visits")
+def list_guest_visits(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """接待单列表：管理员看全部，普通用户看与自己相关（主接待/被分配任务）的单据"""
+    is_admin = _is_admin_like(current_user)
+    visits = db.query(OaGuestVisit).filter(
+        OaGuestVisit.tenant_id == current_user.tenant_id,
+        OaGuestVisit.deleted_at.is_(None),
+    ).order_by(OaGuestVisit.arrive_time.desc()).all()
+    if is_admin:
+        visible = visits
+    else:
+        visit_ids_with_my_task = {
+            t.visit_id for t in db.query(OaGuestTask).filter(
+                OaGuestTask.tenant_id == current_user.tenant_id,
+                OaGuestTask.deleted_at.is_(None),
+                OaGuestTask.assignee == current_user.username,
+            ).all()
+        }
+        visible = [
+            v for v in visits
+            if v.receptionist == current_user.username
+            or v.creator == current_user.username
+            or v.id in visit_ids_with_my_task
+        ]
+    data = []
+    for v in visible:
+        tasks = db.query(OaGuestTask).filter(
+            OaGuestTask.visit_id == v.id,
+            OaGuestTask.deleted_at.is_(None),
+        ).order_by(OaGuestTask.id.asc()).all()
+        data.append({
+            "id": v.id,
+            "guest_name": v.guest_name,
+            "guest_company": v.guest_company,
+            "arrive_time": str(v.arrive_time)[:19],
+            "place": v.place,
+            "receptionist": v.receptionist,
+            "receptionist_name": v.receptionist_name,
+            "note": v.note,
+            "status": v.status,
+            "creator": v.creator,
+            "tasks": [{
+                "id": t.id,
+                "assignee": t.assignee,
+                "assignee_name": t.assignee_name,
+                "content": t.content,
+                "status": t.status,
+                "done_by": t.done_by,
+                "done_at": str(t.done_at)[:19] if t.done_at else None,
+                "can_done": bool(is_admin or t.assignee == current_user.username or not t.assignee),
+            } for t in tasks],
+        })
+    return {"success": True, "data": data}
+
+
+@router.post("/guest/visits")
+def create_guest_visit(payload: GuestVisitPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    guest_name = (payload.guest_name or "").strip()
+    if not guest_name:
+        raise HTTPException(status_code=400, detail="请填写客户名称")
+    try:
+        arrive = datetime.fromisoformat(payload.arrive_time.replace("T", " "))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="到达时间格式不正确")
+    row = OaGuestVisit(
+        tenant_id=current_user.tenant_id,
+        guest_name=guest_name,
+        guest_company=(payload.guest_company or "").strip(),
+        arrive_time=arrive,
+        place=(payload.place or "").strip(),
+        receptionist=(payload.receptionist or "").strip(),
+        receptionist_name=(payload.receptionist_name or "").strip(),
+        note=(payload.note or "").strip(),
+        creator=current_user.nickname or current_user.username,
+    )
+    db.add(row)
+    db.flush()
+    for t in payload.tasks or []:
+        content = (t.content or "").strip()
+        if not content:
+            continue
+        db.add(OaGuestTask(
+            tenant_id=current_user.tenant_id,
+            visit_id=row.id,
+            assignee=(t.assignee or "").strip(),
+            assignee_name=(t.assignee_name or "").strip(),
+            content=content,
+        ))
+    db.commit()
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.patch("/guest/visits/{visit_id}")
+def update_guest_visit(visit_id: int, payload: GuestVisitPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaGuestVisit).filter(
+        OaGuestVisit.id == visit_id,
+        OaGuestVisit.tenant_id == current_user.tenant_id,
+        OaGuestVisit.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="接待单不存在")
+    row.guest_name = (payload.guest_name or row.guest_name).strip()
+    row.guest_company = (payload.guest_company or "").strip()
+    try:
+        row.arrive_time = datetime.fromisoformat(payload.arrive_time.replace("T", " "))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="到达时间格式不正确")
+    row.place = (payload.place or "").strip()
+    row.receptionist = (payload.receptionist or "").strip()
+    row.receptionist_name = (payload.receptionist_name or "").strip()
+    row.note = (payload.note or "").strip()
+    # 任务同步：先删后建（保留已完成任务的打勾记录）
+    existing = db.query(OaGuestTask).filter(OaGuestTask.visit_id == row.id, OaGuestTask.deleted_at.is_(None)).all()
+    keep_done = {(t.assignee, t.content): t for t in existing if t.status == "已完成"}
+    for t in existing:
+        t.deleted_at = datetime.now()
+    for t in payload.tasks or []:
+        content = (t.content or "").strip()
+        if not content:
+            continue
+        prev = keep_done.get(((t.assignee or "").strip(), content))
+        db.add(OaGuestTask(
+            tenant_id=current_user.tenant_id,
+            visit_id=row.id,
+            assignee=(t.assignee or "").strip(),
+            assignee_name=(t.assignee_name or "").strip(),
+            content=content,
+            status="已完成" if prev else "待完成",
+            done_by=prev.done_by if prev else None,
+            done_at=prev.done_at if prev else None,
+        ))
+    db.commit()
+    return {"success": True}
+
+
+@router.patch("/guest/visits/{visit_id}/status")
+def update_guest_visit_status(visit_id: int, payload: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaGuestVisit).filter(
+        OaGuestVisit.id == visit_id,
+        OaGuestVisit.tenant_id == current_user.tenant_id,
+        OaGuestVisit.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="接待单不存在")
+    status = (payload or {}).get("status", "")
+    if status not in ("待准备", "接待中", "已完成", "已取消"):
+        raise HTTPException(status_code=400, detail="状态不合法")
+    row.status = status
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/guest/visits/{visit_id}")
+def delete_guest_visit(visit_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaGuestVisit).filter(
+        OaGuestVisit.id == visit_id,
+        OaGuestVisit.tenant_id == current_user.tenant_id,
+        OaGuestVisit.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="接待单不存在")
+    row.status = "已取消"
+    row.deleted_at = datetime.now()
+    db.commit()
+    return {"success": True}
+
+
+@router.patch("/guest/tasks/{task_id}/done")
+def done_guest_task(task_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """准备工作打勾：被指派人本人或管理员可操作，留痕完成人与时间"""
+    row = db.query(OaGuestTask).filter(
+        OaGuestTask.id == task_id,
+        OaGuestTask.tenant_id == current_user.tenant_id,
+        OaGuestTask.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not (row.assignee == current_user.username or _is_admin_like(current_user)):
+        raise HTTPException(status_code=403, detail="只能由被指派人本人完成")
+    if row.status == "已完成":
+        row.status = "待完成"
+        row.done_by = None
+        row.done_at = None
+    else:
+        row.status = "已完成"
+        row.done_by = current_user.nickname or current_user.username
+        row.done_at = datetime.now()
+    db.commit()
+    return {"success": True, "data": {"status": row.status, "done_by": row.done_by, "done_at": str(row.done_at) if row.done_at else None}}
+
+
+class GuestTaskAddPayload(BaseModel):
+    assignee: str = ""
+    assignee_name: str = ""
+    content: str
+
+
+@router.post("/guest/visits/{visit_id}/tasks")
+def add_guest_task(visit_id: int, payload: GuestTaskAddPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    visit = db.query(OaGuestVisit).filter(
+        OaGuestVisit.id == visit_id,
+        OaGuestVisit.tenant_id == current_user.tenant_id,
+        OaGuestVisit.deleted_at.is_(None),
+    ).first()
+    if not visit:
+        raise HTTPException(status_code=404, detail="接待单不存在")
+    content = (payload.content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="请填写准备工作内容")
+    row = OaGuestTask(
+        tenant_id=current_user.tenant_id,
+        visit_id=visit_id,
+        assignee=(payload.assignee or "").strip(),
+        assignee_name=(payload.assignee_name or "").strip(),
+        content=content,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+class RoomPayload(BaseModel):
+    """会议室配置（管理员维护）"""
+    name: str
+    capacity: int = 0
+    location: str = ""
+    equipment: str = ""
+    owner: str = ""
+    owner_name: str = ""
+    remark: str = ""
+    enabled: bool = True
+
+
+class BookingPayload(BaseModel):
+    """会议室预约（force=管理员强制占用，自动取消冲突预约并通知相关人）"""
+    room_id: int
+    title: str
+    start_time: str
+    end_time: str
+    participants: Optional[str] = ""
+    note: Optional[str] = ""
+    force: bool = False
+
+
+@router.get("/meeting/rooms")
+def list_meeting_rooms(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(OaMeetingRoom).filter(
+        OaMeetingRoom.tenant_id == current_user.tenant_id,
+        OaMeetingRoom.deleted_at.is_(None),
+    ).order_by(OaMeetingRoom.enabled.desc(), OaMeetingRoom.id.asc()).all()
+    return {"success": True, "data": [{
+        "id": r.id,
+        "name": r.name,
+        "capacity": r.capacity,
+        "location": r.location,
+        "equipment": r.equipment,
+        "enabled": bool(r.enabled),
+        "owner": r.owner or "",
+        "owner_name": r.owner_name or "",
+        "remark": r.remark,
+        "creator": r.creator,
+    } for r in rows]}
+
+
+@router.post("/meeting/rooms")
+def create_meeting_room(payload: RoomPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写会议室名称")
+    row = OaMeetingRoom(
+        tenant_id=current_user.tenant_id,
+        name=name,
+        capacity=payload.capacity,
+        location=(payload.location or "").strip(),
+        equipment=(payload.equipment or "").strip(),
+        owner=(payload.owner or "").strip(),
+        owner_name=(payload.owner_name or "").strip(),
+        remark=(payload.remark or "").strip(),
+        enabled=1 if payload.enabled else 0,
+        creator=current_user.nickname or current_user.username,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.patch("/meeting/rooms/{room_id}")
+def update_meeting_room(room_id: int, payload: RoomPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaMeetingRoom).filter(
+        OaMeetingRoom.id == room_id,
+        OaMeetingRoom.tenant_id == current_user.tenant_id,
+        OaMeetingRoom.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="会议室不存在")
+    row.name = (payload.name or row.name).strip()
+    row.capacity = payload.capacity
+    row.location = (payload.location or "").strip()
+    row.equipment = (payload.equipment or "").strip()
+    row.owner = (payload.owner or "").strip()
+    row.owner_name = (payload.owner_name or "").strip()
+    row.remark = (payload.remark or "").strip()
+    row.enabled = 1 if payload.enabled else 0
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/meeting/rooms/{room_id}")
+def delete_meeting_room(room_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaMeetingRoom).filter(
+        OaMeetingRoom.id == room_id,
+        OaMeetingRoom.tenant_id == current_user.tenant_id,
+        OaMeetingRoom.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="会议室不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+@router.get("/meeting/bookings")
+def list_meeting_bookings(date: str = "", db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """某天的全部预约（按日期查询，前端据此渲染各会议室时段与实时状态）"""
+    day = (date or datetime.now().strftime("%Y-%m-%d"))[:10]
+    try:
+        day_start = datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD")
+    day_end = day_start.replace(hour=23, minute=59, second=59)
+    rows = db.query(OaMeetingBooking).filter(
+        OaMeetingBooking.tenant_id == current_user.tenant_id,
+        OaMeetingBooking.deleted_at.is_(None),
+        OaMeetingBooking.status == "已预约",
+        OaMeetingBooking.start_time < day_end,
+        OaMeetingBooking.end_time > day_start,
+    ).order_by(OaMeetingBooking.start_time.asc()).all()
+    return {"success": True, "data": [{
+        "id": b.id,
+        "room_id": b.room_id,
+        "title": b.title,
+        "booker": b.booker,
+        "booker_name": b.booker_name,
+        "participants": b.participants,
+        "start_time": str(b.start_time)[:19],
+        "end_time": str(b.end_time)[:19],
+        "note": b.note,
+        "can_cancel": bool(b.booker == current_user.username or _is_admin_like(current_user)),
+    } for b in rows]}
+
+
+@router.post("/meeting/bookings")
+def create_meeting_booking(payload: BookingPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    room = db.query(OaMeetingRoom).filter(
+        OaMeetingRoom.id == payload.room_id,
+        OaMeetingRoom.tenant_id == current_user.tenant_id,
+        OaMeetingRoom.deleted_at.is_(None),
+    ).first()
+    if not room or not room.enabled:
+        raise HTTPException(status_code=404, detail="会议室不存在或已停用")
+    title = (payload.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="请填写会议主题")
+    try:
+        start = datetime.fromisoformat(payload.start_time.replace("T", " "))
+        end = datetime.fromisoformat(payload.end_time.replace("T", " "))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="时间格式不正确")
+    if end <= start:
+        raise HTTPException(status_code=400, detail="结束时间必须晚于开始时间")
+    # 冲突检测：同会议室、未取消、时间区间重叠
+    clash = db.query(OaMeetingBooking).filter(
+        OaMeetingBooking.room_id == room.id,
+        OaMeetingBooking.status == "已预约",
+        OaMeetingBooking.deleted_at.is_(None),
+        OaMeetingBooking.start_time < end,
+        OaMeetingBooking.end_time > start,
+    ).first()
+    if clash and not payload.force:
+        raise HTTPException(status_code=409, detail=f"时间冲突：{clash.start_time[:16]}~{clash.end_time[:16]} 已被 {clash.booker_name or clash.booker} 预约（{clash.title}）")
+    booker_name = current_user.nickname or current_user.username
+    cancelled_count = 0
+    if clash and payload.force:
+        # 强制占用：取消冲突预约并通知原预约人与会议室负责人
+        clashes = db.query(OaMeetingBooking).filter(
+            OaMeetingBooking.room_id == room.id,
+            OaMeetingBooking.status == "已预约",
+            OaMeetingBooking.deleted_at.is_(None),
+            OaMeetingBooking.start_time < end,
+            OaMeetingBooking.end_time > start,
+        ).all()
+        for c in clashes:
+            c.status = "已取消"
+            cancelled_count += 1
+            c_user = _find_user(db, current_user.tenant_id, c.booker)
+            if c.booker != current_user.username:
+                _push_notification(
+                    db, c_user,
+                    "会议室预约被调整",
+                    f"您预约的「{room.name}」（{c.start_time[:16]}~{c.end_time[:16]} {c.title}）已被管理员 {booker_name} 强制占用，请重新安排。",
+                    link="sub:meeting", ntype="meeting",
+                )
+    row = OaMeetingBooking(
+        tenant_id=current_user.tenant_id,
+        room_id=room.id,
+        title=title,
+        booker=current_user.username,
+        booker_name=booker_name,
+        participants=(payload.participants or "").strip(),
+        start_time=start,
+        end_time=end,
+        note=(payload.note or "").strip() + ("（管理员强制占用）" if payload.force and clash else ""),
+    )
+    db.add(row)
+    # 通知会议室负责人（占用即通知）
+    if room.owner and room.owner != current_user.username:
+        _push_notification(
+            db, _find_user(db, current_user.tenant_id, room.owner),
+            f"会议室「{room.name}」被占用",
+            f"{booker_name} 预约了您负责的会议室「{room.name}」：{start.strftime('%m-%d %H:%M')}~{end.strftime('%H:%M')}（{title}）{ '，含强制占用调整' if payload.force and clash else '' }。",
+            link="sub:meeting", ntype="meeting",
+        )
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id, "forced": bool(payload.force and clash), "cancelled": cancelled_count}}
+
+
+@router.patch("/meeting/bookings/{booking_id}/cancel")
+def cancel_meeting_booking(booking_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaMeetingBooking).filter(
+        OaMeetingBooking.id == booking_id,
+        OaMeetingBooking.tenant_id == current_user.tenant_id,
+        OaMeetingBooking.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="预约记录不存在")
+    if not (row.booker == current_user.username or _is_admin_like(current_user)):
+        raise HTTPException(status_code=403, detail="只能取消自己的预约（管理员可取消任意预约）")
+    row.status = "已取消"
+    db.commit()
+    return {"success": True}
 
 
 @router.get("/sms/open/latest")

@@ -24,6 +24,7 @@ import {
   FileTextOutlined,
   CheckCircleOutlined,
   TagsOutlined,
+  UserOutlined,
 } from "@ant-design/icons"
 import dayjs from "dayjs"
 import apiClient, { teamBuildingApi } from "../api"
@@ -44,6 +45,7 @@ interface OaTaskItem {
   description: string
   eventTypes: string[]
   assignees: string[]
+  assigner: string
   priority: string
   deadline: string
   created_at: string
@@ -131,6 +133,7 @@ const mapApiTask = (t: Record<string, unknown>): OaTaskItem => {
     description: (t.body as string) || "",
     eventTypes: Array.isArray(t.platforms) ? (t.platforms as string[]) : [],
     assignees: assignees.map((a) => (a.user_name as string) || "").filter(Boolean),
+    assigner: (t.assigner as string) || "",
     priority: CN_TO_PRIO[t.priority as string] || "medium",
     deadline: ((t.deadline as string) || "").slice(0, 10) || "-",
     created_at: (t.created_at as string) || "",
@@ -365,19 +368,19 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
       render: (_: unknown, record: OaTaskItem) => eventTypeTags(record.eventTypes),
     },
     {
-      title: "负责人",
-      dataIndex: "assignees",
-      key: "assignees",
+      title: "发起人",
+      dataIndex: "assigner",
+      key: "assigner",
       width: 180,
-      render: (names: string[]) => (
-        <Space size={4} wrap>
-          {names.map((name) => (
-            <Tag key={name} style={{ marginInlineEnd: 0 }}>
-              {name}
-            </Tag>
-          ))}
-        </Space>
-      ),
+      render: (name: string) =>
+        name ? (
+          <Tag style={{ marginInlineEnd: 0 }}>
+            <UserOutlined style={{ marginRight: 3 }} />
+            {name}
+          </Tag>
+        ) : (
+          <Text type="secondary">-</Text>
+        ),
     },
     {
       title: "优先级",
@@ -467,7 +470,7 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
     if (!compact) return true
     // 紧凑模式只保留核心列
     const key = String(c.key ?? (c as { dataIndex?: string }).dataIndex ?? "")
-    return ["title", "eventTypes", "assignees", "priority", "deadline"].includes(key)
+    return ["title", "eventTypes", "assigner", "priority", "deadline"].includes(key)
   })
 
   // 紧凑模式：工作台任务栏（与我相关的任务）
@@ -518,9 +521,9 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                       <ClockCircleOutlined style={{ marginRight: 2 }} />
                       {t.deadline}
                     </Text>
-                    {t.assignees.length > 0 && (
+                    {t.assigner && (
                       <Text type="secondary" style={{ fontSize: 12 }}>
-                        负责人：{t.assignees.join("、")}
+                        发起人：{t.assigner}
                       </Text>
                     )}
                   </Space>
@@ -791,46 +794,38 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                   {eventTypeTags(detailTask.eventTypes)}
                 </div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  负责人
+                  发起人
                 </Text>
                 <div style={{ marginTop: 6 }}>
-                  <Space size={4} wrap>
-                    {detailTask.assignees.map((name) => (
-                      <Tag key={name} style={{ marginInlineEnd: 0 }}>
-                        {name}
-                      </Tag>
-                    ))}
-                  </Space>
+                  {detailTask.assigner ? (
+                    <Tag style={{ marginInlineEnd: 0 }}>
+                      <UserOutlined style={{ marginRight: 3 }} />
+                      {detailTask.assigner}
+                    </Tag>
+                  ) : (
+                    <Text type="secondary">-</Text>
+                  )}
                 </div>
               </div>
 
-              {/* 反馈情况 */}
-              <div
-                style={{
-                  borderTop: "1px dashed #e8e8e8",
-                  paddingTop: 12,
-                }}
-              >
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  反馈情况（{detailTask.feedbacks.length} 人）
-                </Text>
-                {detailTask.feedbacks.length === 0 ? (
-                  <div style={{ textAlign: "center", padding: "24px 0" }}>
-                    <Text type="secondary">暂无反馈，负责人尚未开始任务</Text>
-                  </div>
-                ) : (
-                  <div style={{ marginTop: 8 }}>
-                    {[...detailTask.feedbacks]
-                      .sort((a, b) => {
-                        const w: Record<FeedbackItem["status"], number> = {
-                          none: 0,
-                          received: 1,
-                          in_progress: 2,
-                          done: 3,
-                        }
-                        return w[a.status] - w[b.status]
-                      })
-                      .map((fb) => {
+              {/* 反馈情况（只显示参加的人，没人参加则整块隐藏） */}
+              {(() => {
+                const participants = detailTask.feedbacks.filter(
+                  (fb) => fb.status === "in_progress" || fb.status === "done" || fb.content
+                )
+                if (participants.length === 0) return null
+                return (
+                  <div
+                    style={{
+                      borderTop: "1px dashed #e8e8e8",
+                      paddingTop: 12,
+                    }}
+                  >
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      反馈情况（{participants.length} 人参加）
+                    </Text>
+                    <div style={{ marginTop: 8 }}>
+                      {participants.map((fb) => {
                         const cfg = feedbackStatusConfig[fb.status]
                         return (
                           <div
@@ -861,9 +856,10 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                           </div>
                         )
                       })}
+                    </div>
                   </div>
-                )}
-              </div>
+                )
+              })()}
             </>
           )}
         </Modal>
