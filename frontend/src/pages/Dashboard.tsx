@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Card, Row, Col, Statistic, Table, Tag, Pagination, Modal, DatePicker, message, Spin } from 'antd'
+import { Card, Row, Col, Statistic, Table, Tag, Pagination, Modal, DatePicker, message, Spin, Image as AntImage } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
 import {
   TrendingUp,
@@ -331,12 +331,14 @@ interface NoticeItem {
   sender: string
   text: string
   time: string
+  // 账户状况检查消息附带的账户状况页面快照（demo 测试用）
+  snapshot?: string
 }
 
 // demo 账号消息通知测试数据（时间相对今天动态生成，覆盖近30天，供演示分页/过滤）
 const buildDemoNotices = (): NoticeItem[] => {
-  const mk = (id: number, daysAgo: number, hh: number, mm: number, group: string, sender: string, text: string): NoticeItem => ({
-    id, group, sender, text,
+  const mk = (id: number, daysAgo: number, hh: number, mm: number, group: string, sender: string, text: string, snapshot?: string): NoticeItem => ({
+    id, group, sender, text, snapshot,
     time: dayjs().subtract(daysAgo, 'day').hour(hh).minute(mm).format('YYYY-MM-DD HH:mm'),
   })
   return [
@@ -362,6 +364,15 @@ const buildDemoNotices = (): NoticeItem[] => {
     mk(20, 26, 12, 47, '物流跟踪群', '王磊', '空运补货通道已恢复，急件可以走空运。'),
     mk(21, 28, 15, 20, '运营-欧区群', '陈晨', '欧区秋季大促报名即将截止，3个ASIN已提报。'),
     mk(22, 29, 10, 55, '客服售后群', '李敏', '差评问题SKU已换包装，观察后续买家反馈。'),
+    mk(23, 0, 8, 30, '账户健康监控群', '账户状况检查',
+      'E账号账户管理检查情况\n买家消息：\n意大利：1\n\n美国：\n账户状况：[食品和商品安全问题： 2]\nCustomer Reviews：评论星数：[3]',
+      '/acct-health-snapshot.png'),
+    mk(24, 1, 8, 32, '账户健康监控群', '账户状况检查',
+      'E账号账户管理检查情况\n买家消息：\n日本：2\n\n德国：\n账户状况：[商品真实性买家投诉： 1]',
+      '/acct-health-snapshot.png'),
+    mk(25, 2, 8, 28, '账户健康监控群', '账户状况检查',
+      'F账号账户管理检查情况\n买家消息：\n美国：3\n\n英国：\n账户状况：[上架政策违规： 1]\nCustomer Reviews：评论星数：[2]',
+      '/acct-health-snapshot.png'),
   ]
 }
 
@@ -646,6 +657,10 @@ const Dashboard: React.FC = () => {
     const acctOk = !acctCheckOnly || (n.sender || '').includes('账户状况检查')
     return kwOk && senderOk && groupOk && acctOk
   })
+  // 账户检查快照列表：过滤结果中带快照的消息（按时间倒序，支持多条堆叠展示）
+  const snapNotices = filteredNotices.filter(n => !!n.snapshot).sort((a, b) => b.time.localeCompare(a.time))
+  // 快照翻页索引（越界时按取模回绕）
+  const [snapPage, setSnapPage] = useState(0)
 
   useEffect(() => {
     fetchData()
@@ -1791,7 +1806,8 @@ const Dashboard: React.FC = () => {
                 ))}
               </div>
             )}
-            <div style={{ padding: '8px 12px', flex: 1 }}>
+            <div style={{ padding: '8px 12px', flex: 1, display: 'flex', gap: 12, minHeight: 0 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
               {[...filteredNotices]
                 .sort((a, b) => b.time.localeCompare(a.time))
                 .slice((noticePage - 1) * 10, noticePage * 10)
@@ -1818,7 +1834,7 @@ const Dashboard: React.FC = () => {
                         overflow: 'hidden',
                         textOverflow: 'ellipsis'
                       }}>
-                        {notice.text.length > 60 ? `${notice.text.slice(0, 60)}…` : notice.text}
+                        {(() => { const first = notice.text.split('\n')[0]; return first.length > 60 ? `${first.slice(0, 60)}…` : first })()}
                       </span>
                       <span style={{ marginLeft: 'auto', fontSize: 12, fontWeight: 500, color: currentTheme.primaryDark, flexShrink: 0 }}>
                         {notice.group}
@@ -1830,6 +1846,63 @@ const Dashboard: React.FC = () => {
               {filteredNotices.length === 0 && (
                 <div style={{ textAlign: 'center', color: '#bbb', fontSize: 13, padding: '24px 0' }}>
                   {notices.length === 0 ? '暂无消息通知' : '无匹配消息'}
+                </div>
+              )}
+              </div>
+              {/* 账户检查快照：开启「账户检查」过滤且有匹配消息时，右侧与消息列表对半分栏，翻页查看各消息快照 */}
+              {acctCheckOnly && snapNotices.length > 0 && (
+                <div style={{
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  borderLeft: '1px solid #f0f0f0',
+                  paddingLeft: 12
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: '#333' }}>账户状况快照</span>
+                    {snapNotices.length > 1 && (
+                      <>
+                        <span
+                          onClick={() => setSnapPage(p => (p - 1 + snapNotices.length) % snapNotices.length)}
+                          title="上一份"
+                          style={{ fontSize: 12, color: '#666', background: '#f5f5f5', borderRadius: 10, padding: '1px 8px', cursor: 'pointer', userSelect: 'none' }}
+                        >‹</span>
+                        <span style={{ fontSize: 12, color: '#888' }}>{(snapPage % snapNotices.length) + 1} / {snapNotices.length}</span>
+                        <span
+                          onClick={() => setSnapPage(p => (p + 1) % snapNotices.length)}
+                          title="下一份"
+                          style={{ fontSize: 12, color: '#666', background: '#f5f5f5', borderRadius: 10, padding: '1px 8px', cursor: 'pointer', userSelect: 'none' }}
+                        >›</span>
+                      </>
+                    )}
+                    <span
+                      style={{ marginLeft: 'auto', fontSize: 11, color: '#888', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}
+                      title={`${snapNotices[snapPage % snapNotices.length].time} · ${snapNotices[snapPage % snapNotices.length].text.split('\n')[0]}`}
+                    >
+                      {snapNotices[snapPage % snapNotices.length].time} · {snapNotices[snapPage % snapNotices.length].text.split('\n')[0]}
+                    </span>
+                  </div>
+                  <div style={{
+                    flex: 1,
+                    minHeight: 0,
+                    borderRadius: 8,
+                    border: '1px solid #f0f0f0',
+                    background: '#fafafa',
+                    padding: 6,
+                    overflow: 'hidden',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center'
+                  }}>
+                    <AntImage
+                      src={snapNotices[snapPage % snapNotices.length].snapshot!}
+                      alt="账户状况快照"
+                      width="100%"
+                      style={{ maxHeight: '100%', objectFit: 'contain' }}
+                    />
+                  </div>
                 </div>
               )}
             </div>
