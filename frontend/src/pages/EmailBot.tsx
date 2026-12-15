@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { Card, Row, Col, List, Button, Tag, Divider, Space, Avatar, Modal, Pagination, message, Input, Form, Select, Statistic, Checkbox, Dropdown, Empty, Image } from 'antd'
 import type { MenuProps } from 'antd'
 import { Mail, Eye, Search, FileEdit, FileText, XCircle, Repeat, Truck, HelpCircle, Palette, MessageCircle, AlertCircle, ChevronDown } from 'lucide-react'
@@ -98,6 +98,8 @@ const EmailBot: React.FC = () => {
   const [replyText, setReplyText] = useState('')
   const [form] = Form.useForm()
   const [storeNames, setStoreNames] = useState<string[]>([])
+  // 店铺下拉选项（value/label 对象形式）：antd v5 下 JSX 子组件写法 filterOption 拿不到 option.label，导致搜索永远「暂无数据」
+  const storeOptions = useMemo(() => storeNames.map(name => ({ value: name, label: name })), [storeNames])
   const [unfollowedCount, setUnfollowedCount] = useState<number>(0)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [aiReplyGenerating, setAiReplyGenerating] = useState(false)
@@ -471,15 +473,16 @@ const EmailBot: React.FC = () => {
                     onChange={handleStoreNameChange}
                     allowClear
                     showSearch
-                    filterOption={(input, option) =>
-                      (option?.label as string)?.toLowerCase().includes(input.toLowerCase())
-                    }
+                    options={storeOptions}
+                    filterOption={(input, option) => {
+                      const kw = (input || '').trim().toLowerCase()
+                      if (!kw) return true
+                      const label = String(option?.label ?? '').toLowerCase()
+                      // 模糊匹配：输入按空格拆成多个片段，店铺名包含全部片段即视为相关（与顺序无关、忽略大小写）
+                      return kw.split(/\s+/).every(token => label.includes(token))
+                    }}
                     style={{ width: '100%' }}
-                  >
-                    {storeNames.map(name => (
-                      <Select.Option key={name} value={name}>{name}</Select.Option>
-                    ))}
-                  </Select>
+                  />
                 </Col>
                 <Col xs={24} sm={12} md={5}>
                   <Select

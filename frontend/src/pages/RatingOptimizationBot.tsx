@@ -40,6 +40,7 @@ interface RatingItem {
   competitor_price_rank: number
   competitor_price_score: number
   rating_status?: number
+  pending_rating?: number
   total_score: number
   traffic_keywords?: string | null
   updated_at?: string | null
@@ -203,6 +204,7 @@ const RatingOptimizationBot: React.FC = () => {
         rating_status: ratingStatusValue,
         low_score: ratingStatusFilter === 'low_score' ? true : undefined,
         rated_no_video: ratingStatusFilter === 'rated_no_video' ? true : undefined,
+        pending: ratingStatusFilter === 'pending' ? true : undefined,
       }
       console.log('[DEBUG] fetchData 请求参数:', JSON.stringify(params))
       const res = await productPageInfoApi.getList(params)
@@ -721,8 +723,10 @@ const RatingOptimizationBot: React.FC = () => {
       const res = await productPageInfoApi.submitRating(selectedIds)
       if (res.data.success) {
         message.success(`成功提交 ${res.data.data.count} 条数据到飞书`)
-        // 清空选中状态
+        // 清空选中状态并刷新列表（记录已标记为待评分）
         setSelectedIds([])
+        dataCache.current.clear()
+        fetchData(true)
       } else {
         message.error(res.data.message || '提交失败')
       }
@@ -1049,6 +1053,7 @@ const RatingOptimizationBot: React.FC = () => {
               <Radio.Button value="low_score"><Tooltip title="低于60分记录">低分</Tooltip></Radio.Button>
               <Radio.Button value="rated_no_video"><Tooltip title="已评分但无视频记录">无视频</Tooltip></Radio.Button>
               <Radio.Button value="unrated">未评分</Radio.Button>
+              <Radio.Button value="pending"><Tooltip title="已提交到待评分队列的记录">待评分</Tooltip></Radio.Button>
             </Radio.Group>
             <Button type="primary" icon={<Search size={14} />} onClick={handleSearch}>
               搜索
@@ -1487,11 +1492,16 @@ const RatingOptimizationBot: React.FC = () => {
                     if (Number.isNaN(n)) return 'rating-badge-text'
                     return n <= 3 ? 'rating-badge-low' : n <= 6 ? 'rating-badge-medium' : 'rating-badge-high'
                   }
+                  // 评分展示统一取整：只显示整数，不出小数点
+                  const fmtScore = (val: string | number | null | undefined) => {
+                    const n = typeof val === 'number' ? val : parseFloat(String(val ?? ''))
+                    return Number.isNaN(n) ? String(val ?? '') : String(Math.round(n))
+                  }
                   const badge = (val: string | number | null | undefined, unit = '/10') =>
                     val === null || val === undefined || val === '' ? (
                       <span className="rating-badge rating-badge-text">字段为空</span>
                     ) : (
-                      <span className={`rating-badge ${badgeCls(val)}`}>{val}{unit}</span>
+                      <span className={`rating-badge ${badgeCls(val)}`}>{fmtScore(val)}{unit}</span>
                     )
                   // 参考关键词拆分为独立标签
                   const keywordList = (r.traffic_keywords || '').split(/[\n,，;；]+/).map(s => s.trim()).filter(Boolean)
@@ -1558,7 +1568,7 @@ const RatingOptimizationBot: React.FC = () => {
                           <span className="rating-score-item-label">星级评分</span>
                           {r.star !== null && r.star !== undefined && r.star !== '' ? (
                             <span className={`rating-badge ${badgeCls(r.star_rating ?? r.star)}`}>
-                              {r.star} <span style={{ color: 'inherit', opacity: 0.7, fontWeight: 400 }}>({r.star_rating ?? '-'}/10)</span>
+                              {r.star} <span style={{ color: 'inherit', opacity: 0.7, fontWeight: 400 }}>({fmtScore(r.star_rating ?? '')}/10)</span>
                             </span>
                           ) : (
                             <span className="rating-badge rating-badge-text">字段为空</span>

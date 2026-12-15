@@ -282,6 +282,7 @@ async def get_product_page_info_list(
     rating_status: Optional[int] = Query(None, description="评分状态筛选：0=未评分，1=已评分"),
     low_score: Optional[bool] = Query(None, description="低分筛选：已评分且总分<60"),
     rated_no_video: Optional[bool] = Query(None, description="已评分但无视频筛选：rating_status=1 且 has_video 为 0/NULL"),
+    pending: Optional[bool] = Query(None, description="待评分筛选：pending_rating=1（已提交待评分队列）"),
     grade: Optional[str] = Query(None, description="月销量等级筛选：S/A/B/C/D/E，逗号分隔多个"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -322,6 +323,10 @@ async def get_product_page_info_list(
             ProductPageInfo.rating_status == 1,
             (ProductPageInfo.has_video == 0) | (ProductPageInfo.has_video.is_(None)),
         )
+
+    if pending:
+        # 待评分筛选：已提交到待评分队列的记录
+        query = query.filter(ProductPageInfo.pending_rating == 1)
 
     if asin_search:
         query = query.filter(ProductPageInfo.asin.ilike(f"%{asin_search}%"))
@@ -424,6 +429,7 @@ async def get_product_page_info_list(
                 "has_aplus": has_aplus_val,
                 "has_video": has_video_val,
                 "rating_status": item.rating_status or 0,
+                "pending_rating": item.pending_rating or 0,
                 "total_score": total_score,
                 "grade": grade_map.get((item.asin, item.store or "")),
                 "main_image_url": main_image_map.get(item.asin, ""),
@@ -463,6 +469,10 @@ async def get_product_page_info_list(
         # 已评分但无视频筛选（与ORM query保持一致）
         raw_where.append("rating_status = 1")
         raw_where.append("(has_video = 0 OR has_video IS NULL)")
+
+    if pending:
+        # 待评分筛选（与ORM query保持一致）
+        raw_where.append("pending_rating = 1")
 
     if asin_search:
         raw_where.append("asin LIKE :asin_search")
@@ -607,6 +617,7 @@ async def get_product_page_info_list(
             "has_aplus": has_aplus_val,
             "has_video": has_video_val,
             "rating_status": item.rating_status or 0,
+            "pending_rating": item.pending_rating or 0,
             "total_score": total_score,
             "grade": grade_map.get((item.asin, item.store or "")),
             "main_image_url": main_image_map.get(item.asin, ""),
@@ -1109,11 +1120,11 @@ async def submit_rating(
                 )
                 print(f"[DEBUG] 飞书响应: {response.status_code}, 数据ID: {data['数据库ID']}")
 
-        # 提交成功后，将选中记录的评分状态改为未评分(0)
+        # 提交成功后，将选中记录标记为待评分（pending_rating=1），评分状态重置为未评分(0)
         db.query(ProductPageInfo).filter(
             ProductPageInfo.id.in_(request.ids),
             ProductPageInfo.tenant_id == current_user.tenant_id
-        ).update({"rating_status": 0}, synchronize_session="fetch")
+        ).update({"rating_status": 0, "pending_rating": 1}, synchronize_session="fetch")
         db.commit()
 
         return {

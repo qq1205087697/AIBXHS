@@ -202,8 +202,7 @@ def init_scheduler():
         name="月销量等级池更新（每月3号）",
         max_instances=1,
         coalesce=True,
-        misfire_grace_time=3600,
-        replace_existing=True
+        misfire_grace_time=3600,        replace_existing=True
     )
     scheduler.add_job(
         grade_refresh_fallback_job,
@@ -297,6 +296,18 @@ def init_scheduler():
         hours=1,
         id="product_selection_group_expire",
         name="选品拼团超期处理",
+        replace_existing=True
+    )
+
+    # 页面优化机器人：每月 3 号 0 点筛选当前期E等级记录，自动推送飞书待评分队列
+    scheduler.add_job(
+        push_e_grade_page_info_job,
+        trigger="cron",
+        day=3,
+        hour=0,
+        minute=0,
+        id="e_grade_page_info_push",
+        name="每月E等级推送待评分队列",
         replace_existing=True
     )
 
@@ -2040,6 +2051,106 @@ def media_gap_scan_job():
 
 # ==================== 定时任务配置应用（系统设置页） ====================
 
+def push_e_grade_page_info_job():
+    """每月3号0点：筛选当前期月销量等级为E的页面优化记录，推送到飞书待评分队列。
+
+    与页面优化机器人「提交待评分队列」同源：发送后标记 pending_rating=1，
+    避免下月重复推送已入队的记录。等级匹配口径与列表页一致：
+    优先 (asin, account) 精确匹配，该 ASIN 在等级池仅一行时回退按 ASIN 匹配。
+    """
+    import httpx
+    from database.database import SessionLocal
+    from sqlalchemy import text as _text
+    from sqlalchemy import bindparam
+    from config import get_settings as _get_settings
+
+    logger.info("========== 开始推送E等级记录到待评分队列 ==========")
+    webhook_url = _get_settings().FEISHU_PAGE_INFO_WEBHOOK_URL
+    if not webhook_url:
+        logger.error("FEISHU_PAGE_INFO_WEBHOOK_URL 未配置，E等级推送跳过")
+        return
+
+    db = SessionLocal()
+    try:
+        # 遍历存在页面优化记录的租户，按当前期等级池筛选E等级
+        tenant_rows = db.execute(_text(
+            "SELECT DISTINCT tenant_id FROM product_page_info"
+        )).fetchall()
+        total_sent = 0
+        for (tenant_id,) in tenant_rows:
+            period_row = db.execute(_text(
+                "SELECT MAX(period) FROM product_sales_grades "
+                "WHERE tenant_id = :tid AND deleted_at IS NULL"
+            ), {"tid": tenant_id}).scalar()
+            if not period_row:
+                logger.info(f"租户 {tenant_id} 等级池未生成，跳过")
+                continue
+
+            rows = db.execute(_text("""
+                SELECT ppi.id, ppi.sku, ppi.asin, ppi.store, ppi.title,
+                       ppi.bullet_points, ppi.keywords, ppi.image_count,
+                       ppi.product_description, ppi.price
+                FROM product_page_info ppi
+                JOIN (
+                    SELECT asin, account, grade,
+                           COUNT(*) OVER (PARTITION BY asin) AS total_cnt
+                    FROM product_sales_grades
+                    WHERE tenant_id = :tid AND period = :period AND deleted_at IS NULL
+                ) g ON g.grade = 'E'
+                   AND g.asin = ppi.asin
+                   AND (g.account = ppi.store OR g.total_cnt = 1)
+                WHERE ppi.tenant_id = :tid
+                  AND (ppi.pending_rating IS NULL OR ppi.pending_rating = 0)
+            """), {"tid": tenant_id, "period": period_row}).fetchall()
+
+            if not rows:
+                logger.info(f"租户 {tenant_id} 当前期({period_row})无E等级待推送记录")
+                continue
+
+            logger.info(f"租户 {tenant_id} 当前期({period_row})E等级待推送 {len(rows)} 条")
+            sent_ids = []
+            with httpx.Client(timeout=10.0) as client:
+                for row in rows:
+                    m = row._mapping
+                    payload = {
+                        "sku": m["sku"] or "",
+                        "asin": m["asin"] or "",
+                        "店铺": m["store"] or "",
+                        "标题": m["title"] or "",
+                        "五点描述": m["bullet_points"] or "",
+                        "关键词": m["keywords"] or "",
+                        "图片数": str(m["image_count"]) if m["image_count"] else "0",
+                        "产品描述": m["product_description"] or "",
+                        "价格": m["price"] or "",
+                        "数据库ID": str(m["id"]),
+                    }
+                    try:
+                        resp = client.post(webhook_url, json=payload,
+                                           headers={"Content-Type": "application/json"})
+                        if resp.status_code < 300:
+                            sent_ids.append(m["id"])
+                            total_sent += 1
+                        else:
+                            logger.error(f"E等级推送失败 id={m['id']} 飞书响应 {resp.status_code}")
+                    except Exception as send_err:
+                        logger.error(f"E等级推送异常 id={m['id']}: {send_err}")
+
+            # 只标记发送成功的记录为待评分，避免下月重复推送
+            if sent_ids:
+                db.execute(
+                    _text("UPDATE product_page_info SET pending_rating = 1 WHERE id IN :ids")
+                    .bindparams(bindparam("ids", expanding=True)),
+                    {"ids": sent_ids},
+                )
+                db.commit()
+
+        logger.info(f"========== E等级推送结束，共发送 {total_sent} 条 ==========")
+    except Exception as e:
+        logger.error(f"E等级推送任务失败: {e}", exc_info=True)
+    finally:
+        db.close()
+
+
 _JOB_FUNCS = {
     "inventory_check": check_inventory_job,
     "reviews_check": check_reviews_job,
@@ -2061,6 +2172,7 @@ _JOB_FUNCS = {
     "overseas_inventory_backfill": overseas_backfill_job,
     "product_selection_group_expire": product_selection_group_expire_job,
     "media_gap_scan": media_gap_scan_job,
+    "e_grade_page_info_push": push_e_grade_page_info_job,
 }
 
 
