@@ -52,6 +52,7 @@ try:
         for _col in (
             "ALTER TABLE oa_team_activities ADD COLUMN cost_detail TEXT NULL COMMENT '消费明细JSON [{name,amount}]'",
             "ALTER TABLE oa_team_activities ADD COLUMN attachments TEXT NULL COMMENT '附件JSON [{name,url}]'",
+            "ALTER TABLE oa_team_activities ADD COLUMN approve_note VARCHAR(255) NULL COMMENT '审批备注/驳回原因'",
         ):
             try:
                 _conn.execute(text(_col))
@@ -198,13 +199,40 @@ def create_activity(body: ActivityIn, db=Depends(get_db), current_user: User = D
     res = db.execute(text(
         "INSERT INTO oa_team_activities (tenant_id, title, description, start_at, end_at, location, "
         "budget, max_people, deadline, status, creator) "
-        "VALUES (:t, :ti, :d, :s, :e, :l, :b, :m, :dl, '报名中', :c)"
+        "VALUES (:t, :ti, :d, :s, :e, :l, :b, :m, :dl, '待审批', :c)"
     ), {"t": current_user.tenant_id, "ti": body.title.strip(), "d": body.description,
         "s": body.start_at, "e": body.end_at, "l": body.location,
         "b": body.budget or 0, "m": body.max_people or 0, "dl": body.deadline,
         "c": current_user.nickname or current_user.username})
     db.commit()
     return {"success": True, "data": {"id": res.lastrowid}}
+
+
+class ReviewIn(BaseModel):
+    status: str  # 已通过 / 已驳回
+    note: Optional[str] = None
+
+
+@router.post("/{aid}/review")
+def review_activity(aid: int, body: ReviewIn, db=Depends(get_db), current_user: User = Depends(get_current_user)):
+    """团建活动初步审批：通过→进入报名中，驳回→已驳回（管理员/HR）"""
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可审批团建申请")
+    if body.status not in ("已通过", "已驳回"):
+        raise HTTPException(status_code=400, detail="非法状态")
+    a = db.execute(text(
+        "SELECT id, status FROM oa_team_activities WHERE id = :i AND tenant_id = :t"
+    ), {"i": aid, "t": current_user.tenant_id}).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="活动不存在")
+    if a[1] != "待审批":
+        raise HTTPException(status_code=400, detail="该申请已处理")
+    new_status = "报名中" if body.status == "已通过" else "已驳回"
+    db.execute(text(
+        "UPDATE oa_team_activities SET status = :s, approve_note = :n WHERE id = :i"
+    ), {"s": new_status, "n": (body.note or "")[:255], "i": aid})
+    db.commit()
+    return {"success": True, "data": {"status": new_status}}
 
 
 @router.post("/{aid}/signup")
