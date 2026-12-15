@@ -169,11 +169,11 @@ def init_db():
         from models.ai_image_layout import AIImageLayout
         from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
+        from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
         from models.admin_robot_item import AdminRobotItem
         from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
         from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
         from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
-        from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
         from models.supplier_document import SupplierDocument
@@ -196,6 +196,13 @@ def init_db():
         with engine.connect() as conn:
             # OA面试记录表新增候选人关联字段（2026-10-24 面试按人员生成）
             _ensure_columns(conn, [
+                # 财务流水表：一级/二级分类关联列（迁移到 finance_categories 分类表）
+                ("finance_records", "category_id",
+                 "ALTER TABLE finance_records ADD COLUMN category_id INT NULL COMMENT '一级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "sub_category_id",
+                 "ALTER TABLE finance_records ADD COLUMN sub_category_id INT NULL COMMENT '二级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "status",
+                 "ALTER TABLE finance_records ADD COLUMN status VARCHAR(10) NULL COMMENT '状态：支出-待支付/已支付/部分支付/待审批；收入-待收款/已收款/部分收款'"),
                 ("oa_interviews", "candidate_id",
                  "ALTER TABLE oa_interviews ADD COLUMN candidate_id INT NULL COMMENT '关联候选人ID（oa_recruit_candidates.id）'"),
             ])
@@ -947,6 +954,14 @@ def init_db():
                 conn.commit()
         except Exception:
             pass  # 已是 ON UPDATE 或执行失败不影响启动
+
+        # 财务流水表 category 文本列放宽（分类改名后名称可能超 20 字符）
+        try:
+            with engine.connect() as conn:
+                _ensure_column_type(conn, "finance_records", "category", "varchar(50)",
+                                    "ALTER TABLE finance_records MODIFY COLUMN category VARCHAR(50) NOT NULL COMMENT '一级分类名称（冗余文本，兼容旧数据）'")
+        except Exception as e:
+            print(f"finance_records.category 列宽调整失败: {e}")
 
     except Exception as e:
         print(f"数据库初始化失败: {e}")

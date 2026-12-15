@@ -3084,6 +3084,125 @@ export const videoBindingApi = {
     ),
 };
 
+// ========== Finance API（财务机器人） ==========
+export interface FinanceRecordItem {
+  id: number;
+  category: string;
+  categoryId: number | null;
+  subCategoryId: number | null;
+  subCategoryName: string;
+  flowType: "收入" | "支出";
+  status?: string; // 后端已接入；旧数据为空时前端按收支类型给演示状态
+  recordDate: string;
+  amount: number;
+  description: string;
+  createdBy: string;
+  createdAt: string | null;
+}
+
+export const financeApi = {
+  /** 查询财务流水（按板块/日期范围过滤），附带二级分类名 */
+  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
+    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
+  /** 登记一条财务流水（挂分类 ID，可带状态） */
+  create: (data: {
+    category_id: number;
+    sub_category_id?: number;
+    flow_type: string;
+    record_date: string;
+    amount: number;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
+  /** 编辑财务流水（全量可选字段） */
+  update: (id: number, data: {
+    record_date?: string;
+    amount?: number;
+    flow_type?: string;
+    category_id?: number | null;
+    sub_category_id?: number | null;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.put<{ success: boolean; data: FinanceRecordItem }>(`/finance/records/${id}`, data),
+  /** 更新流水状态（表格状态 Tag 快捷编辑） */
+  updateStatus: (id: number, status: string) =>
+    apiClient.patch<{ success: boolean; data: { id: number; status: string } }>(`/finance/records/${id}/status`, { status }),
+  /** 删除财务流水（软删除） */
+  remove: (id: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
+  /** 查询流水附件列表 */
+  listAttachments: (recordId: number) =>
+    apiClient.get<{ success: boolean; data: FinanceAttachmentItem[] }>(`/finance/records/${recordId}/attachments`),
+  /** 上传流水附件（multipart 多文件，图片/PDF） */
+  uploadAttachments: (recordId: number, files: File[]) => {
+    const fd = new FormData();
+    files.forEach(f => fd.append("files", f));
+    return apiClient.post<{ success: boolean; data: FinanceAttachmentItem[] }>(
+      `/finance/records/${recordId}/attachments`, fd,
+      { headers: { "Content-Type": "multipart/form-data" } },
+    );
+  },
+  /** 删除单个附件（软删 + 清理 TOS 文件） */
+  removeAttachment: (attId: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/attachments/${attId}`),
+  /** 收款人常用标签：查询（租户首访自动种子演示标签） */
+  listPayeeTags: () =>
+    apiClient.get<{ success: boolean; data: FinancePayeeTagItem[] }>("/finance/payee-tags"),
+  /** 收款人常用标签：新增（同名幂等） */
+  addPayeeTag: (name: string) =>
+    apiClient.post<{ success: boolean; data: FinancePayeeTagItem }>("/finance/payee-tags", { name }),
+};
+
+// ========== Finance Categories API（财务机器人分类，一级+二级共用一张表） ==========
+export interface FinancePayeeTagItem {
+  id: number;
+  name: string;
+}
+
+export interface FinanceAttachmentItem {
+  id: number;
+  recordId: number;
+  fileName: string;
+  fileType: 'image' | 'pdf';
+  fileUrl: string;
+  fileSize: number | null;
+}
+
+export interface FinanceCategoryItem {
+  id: number;
+  parentId: number | null; // null=一级分类
+  name: string;
+  sort: number;
+  isSystem: boolean;
+  remark: string;
+  icon: string;
+  color: string;
+}
+
+export const financeCategoryApi = {
+  /** 查询分类平铺列表（租户首次访问自动初始化种子数据） */
+  list: () =>
+    apiClient.get<{ success: boolean; data: FinanceCategoryItem[] }>("/finance/categories"),
+  /** 新增分类（parentId 为空=一级分类） */
+  create: (data: { name: string; parent_id?: number | null; sort?: number }) =>
+    apiClient.post<{ success: boolean; data: FinanceCategoryItem }>("/finance/categories", data),
+  /** 编辑分类（重命名/排序；一级改名会同步流水冗余文本） */
+  update: (id: number, data: { name?: string; sort?: number; remark?: string }) =>
+    apiClient.put<{ success: boolean; data: FinanceCategoryItem }>(`/finance/categories/${id}`, data),
+  /** 批量调整排序（ids 按新顺序排列） */
+  reorder: (ids: number[]) =>
+    apiClient.put<{ success: boolean }>("/finance/categories/reorder", { ids }),
+  /** 删除分类（内置分类/有子级/被流水引用会被后端拦截） */
+  /** 删除分类；reassign=true 时先把引用流水归入「其他」分类再删除。
+   *  未带 reassign 且被引用时返回 409：detail = { code, count, samples } */
+  remove: (id: number, reassign?: boolean) =>
+    apiClient.delete<{ success: boolean; data: { id: number; reassigned: boolean } }>(
+      `/finance/categories/${id}`,
+      reassign ? { params: { reassign: true } } : undefined,
+    ),
+};
 export const aiCreationApi = {
   /** 新方案：一次生成产品信息卡 + 3 套口播视频提示词方案。
  * 生成耗时 1~5 分钟以上，走 SSE 流式响应（15 秒心跳）防止网关读超时 504 */
@@ -3684,17 +3803,6 @@ export interface AplusDesignResult {
   };
 }
 
-export interface FinanceRecordItem {
-  id: number;
-  category: string;
-  flowType: "收入" | "支出";
-  recordDate: string;
-  amount: number;
-  description: string;
-  createdBy: string;
-  createdAt: string | null;
-}
-
 export interface GradePoolItem {
   snapshot_id: number;
   asin: string;
@@ -4039,24 +4147,6 @@ export interface GradeSummary {
   fallback_ratio: number;
   integrity_warning?: string | null;
 }
-export const financeApi = {
-  /** 查询财务流水（按板块/日期范围过滤） */
-  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
-    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
-  /** 登记一条财务流水 */
-  create: (data: {
-    category: string;
-    flow_type: string;
-    record_date: string;
-    amount: number;
-    description?: string;
-  }) =>
-    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
-  /** 删除财务流水（软删除） */
-  remove: (id: number) =>
-    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
-};
-
 export const gradeApi = {
   /** 等级池列表（可见性=库存页同口径；grade 逗号分隔多选） */
   getPool: (params: {
