@@ -153,6 +153,76 @@ class OaSmsCode(BaseModel):
     received_at = Column(DateTime(timezone=True), server_default=func.now(), comment="短信接收时间")
 
 
+class OaMeetingRoom(BaseModel):
+    """OA 会议室表（管理员维护，支持增删改）"""
+    __tablename__ = "oa_meeting_rooms"
+    __table_args__ = {"comment": "OA会议室表"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    name = Column(String(100), nullable=False, comment="会议室名称")
+    capacity = Column(Integer, default=0, comment="容纳人数")
+    location = Column(String(200), default="", comment="位置（如 3楼东侧）")
+    equipment = Column(String(500), default="", comment="设备（如 投影仪/白板/视频会议）")
+    enabled = Column(Integer, default=1, comment="是否启用：0停用/1启用")
+    owner = Column(String(64), default="", comment="会议室负责人账号")
+    owner_name = Column(String(64), default="", comment="会议室负责人姓名")
+    remark = Column(String(255), default="", comment="备注")
+    creator = Column(String(64), comment="创建人")
+
+
+class OaMeetingBooking(BaseModel):
+    """OA 会议室预约表"""
+    __tablename__ = "oa_meeting_bookings"
+    __table_args__ = {"comment": "OA会议室预约表"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    room_id = Column(Integer, nullable=False, comment="会议室ID")
+    title = Column(String(200), nullable=False, comment="会议主题")
+    booker = Column(String(64), comment="预约人账号")
+    booker_name = Column(String(64), comment="预约人姓名")
+    participants = Column(String(500), default="", comment="参与人（逗号分隔姓名）")
+    start_time = Column(DateTime(timezone=True), nullable=False, comment="开始时间")
+    end_time = Column(DateTime(timezone=True), nullable=False, comment="结束时间")
+    status = Column(String(20), default="已预约", comment="状态：已预约/已取消")
+    note = Column(String(500), default="", comment="备注")
+
+
+class OaGuestVisit(BaseModel):
+    """OA 客人接待单（管理员创建：客户名称/到达时间/指定人员/准备工作）"""
+    __tablename__ = "oa_guest_visits"
+    __table_args__ = {"comment": "OA客人接待单"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    guest_name = Column(String(200), nullable=False, comment="客户名称")
+    guest_company = Column(String(200), default="", comment="客户单位（选填）")
+    arrive_time = Column(DateTime(timezone=True), nullable=False, comment="到达时间")
+    place = Column(String(200), default="", comment="接待地点")
+    receptionist = Column(String(64), default="", comment="主接待人账号")
+    receptionist_name = Column(String(64), default="", comment="主接待人姓名")
+    note = Column(String(500), default="", comment="备注")
+    status = Column(String(20), default="待准备", comment="状态：待准备/接待中/已完成/已取消")
+    creator = Column(String(64), comment="创建人")
+
+
+class OaGuestTask(BaseModel):
+    """OA 客人接待准备工作（按人员拆分，完成打勾留痕）"""
+    __tablename__ = "oa_guest_tasks"
+    __table_args__ = {"comment": "OA客人接待准备工作"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    visit_id = Column(Integer, nullable=False, comment="接待单ID")
+    assignee = Column(String(64), default="", comment="负责人账号")
+    assignee_name = Column(String(64), default="", comment="负责人姓名")
+    content = Column(String(500), nullable=False, comment="准备工作内容")
+    status = Column(String(20), default="待完成", comment="状态：待完成/已完成")
+    done_by = Column(String(64), comment="完成人")
+    done_at = Column(DateTime(timezone=True), comment="完成时间")
+
+
 class OaRecruitPosition(BaseModel):
     """OA招聘岗位表"""
     __tablename__ = "oa_recruit_positions"
