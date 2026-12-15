@@ -76,6 +76,8 @@ def get_registry() -> List[Dict[str, Any]]:
         interval("product_selection_favorite_notify", "选品", minutes=1, desc="选品收藏夹定时提醒"),
         cron("media_gap_scan", "媒体", day_of_week="sun", hour=2, minute=0,
              desc="每周媒体缺失检测", params=_MEDIA_PARAMS),
+        cron("e_grade_page_info_push", "产品", day=3, hour=0,
+             desc="每月E等级推送待评分队列"),
     ]
 
     # 各任务的详细描述（系统设置页描述列展示）
@@ -101,6 +103,7 @@ def get_registry() -> List[Dict[str, Any]]:
         "product_selection_group_expire": "处理超期未完成的选品拼团任务并释放资源",
         "product_selection_favorite_notify": "扫描选品收藏夹的定时提醒，推送站内铃铛与飞书消息",
         "media_gap_scan": "每周日凌晨实时爬取 Amazon，检测产品视频/图片/A+ 缺失情况，可自动生成媒体任务",
+        "e_grade_page_info_push": "每月 3 日凌晨筛选月销量等级为 E 的页面优化记录，自动推送到飞书待评分队列",
     }
     for item in registry:
         item["desc"] = details.get(item["id"], "")

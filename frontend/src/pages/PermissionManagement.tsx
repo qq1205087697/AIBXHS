@@ -48,6 +48,7 @@ import {
     TableOutlined,
     ContactsOutlined,
     VideoCameraOutlined,
+    BookOutlined,
     FileImageOutlined,
     RocketOutlined,
     ProfileOutlined,
@@ -460,6 +461,7 @@ const PermissionManagement: React.FC = () => {
         '媒体任务中心': { icon: <ProfileOutlined />, color: '#1677ff' },
         '媒体检测中心': { icon: <FileSearchOutlined />, color: '#52c41a' },
         '开发机器人': { icon: <RobotOutlined />, color: '#1677ff' },
+        '知识库': { icon: <BookOutlined />, color: '#13c2c2' },
         '财务机器人': { icon: <WalletOutlined />, color: '#fa8c16' },
         '盘点管理': { icon: <ReconciliationOutlined />, color: '#13c2c2' },
     };

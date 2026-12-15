@@ -67,6 +67,7 @@ import {
   X,
   Send,
   Wallet,
+  BookOpen,
   FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
@@ -107,6 +108,7 @@ const HOME_TAB: PageTab = { path: "/", title: "首页" };
 
 // 不在侧边栏菜单中的页面：补充面包屑层级（不含首页）
 const EXTRA_PAGE_TRAILS: Record<string, string[]> = {
+  "/knowledge/forbidden-words": ["知识库", "违禁词库"],
   "/business-settings": ["系统设置", "业务设置"],
   "/scheduled-tasks": ["系统设置", "定时任务设置"],
   "/development/new": ["开发机器人", "添加新品"],
@@ -489,6 +491,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    {
+      // 知识库：侧边栏可展开收起的分组（子项页面暂未开放，点击无反应）
+      key: "knowledge-base-group",
+      icon: <BookOpen size={20} />,
+      label: "知识库",
+      shortLabel: "知识",
+      children: [
+        {
+          key: "/knowledge/forbidden-words",
+          icon: <Shield size={18} />,
+          label: "违禁词库",
+        },
+      ],
+    },
     {
       key: "inventory-group",
       icon: <Boxes size={20} />,

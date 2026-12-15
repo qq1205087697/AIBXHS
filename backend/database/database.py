@@ -132,6 +132,7 @@ def init_db():
         from models import group_message
         from models import memo
         from models import task
+        from models import forbidden_word
 
         # 导入所有模型类
         from models.tenant import Tenant
@@ -231,6 +232,10 @@ def init_db():
                  "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),
                 ("product_sales", "deleted_at",
                  "ALTER TABLE product_sales ADD COLUMN deleted_at DATETIME NULL"),
+                # 页面优化机器人：待评分状态（0=正常 1=已提交待评分队列）
+                ("product_page_info", "pending_rating",
+                 "ALTER TABLE product_page_info ADD COLUMN pending_rating INT NULL DEFAULT 0 "
+                 "COMMENT '待评分状态 0=正常 1=待评分'"),
                 # 差评分析表新增部门板块分类字段
                 ("review_analyses", "department",
                  "ALTER TABLE review_analyses ADD COLUMN department VARCHAR(20) NULL "
