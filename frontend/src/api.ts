@@ -980,6 +980,34 @@ export const oaApi = {
   updateSmsForwarder: (id: number, data: { name: string; phone?: string; token?: string; remark?: string; enabled?: boolean }) =>
     apiClient.patch(`/oa/sms/forwarders/${id}`, data),
   deleteSmsForwarder: (id: number) => apiClient.delete(`/oa/sms/forwarders/${id}`),
+  // 会议室预约
+  listMeetingRooms: () => apiClient.get("/oa/meeting/rooms"),
+  createMeetingRoom: (data: { name: string; capacity?: number; location?: string; equipment?: string; owner?: string; owner_name?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.post("/oa/meeting/rooms", data),
+  updateMeetingRoom: (id: number, data: { name: string; capacity?: number; location?: string; equipment?: string; owner?: string; owner_name?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.patch(`/oa/meeting/rooms/${id}`, data),
+  deleteMeetingRoom: (id: number) => apiClient.delete(`/oa/meeting/rooms/${id}`),
+  listMeetingBookings: (date: string) => apiClient.get("/oa/meeting/bookings", { params: { date } }),
+  createMeetingBooking: (data: { room_id: number; title: string; start_time: string; end_time: string; participants?: string; note?: string; force?: boolean }) =>
+    apiClient.post("/oa/meeting/bookings", data),
+  cancelMeetingBooking: (id: number) => apiClient.patch(`/oa/meeting/bookings/${id}/cancel`),
+  // 客人接待
+  listGuestVisits: () => apiClient.get("/oa/guest/visits"),
+  createGuestVisit: (data: {
+    guest_name: string; guest_company?: string; arrive_time: string; place?: string;
+    receptionist?: string; receptionist_name?: string; note?: string;
+    tasks?: { assignee?: string; assignee_name?: string; content: string }[];
+  }) => apiClient.post("/oa/guest/visits", data),
+  updateGuestVisit: (id: number, data: {
+    guest_name: string; guest_company?: string; arrive_time: string; place?: string;
+    receptionist?: string; receptionist_name?: string; note?: string;
+    tasks?: { assignee?: string; assignee_name?: string; content: string }[];
+  }) => apiClient.patch(`/oa/guest/visits/${id}`, data),
+  setGuestVisitStatus: (id: number, status: string) => apiClient.patch(`/oa/guest/visits/${id}/status`, { status }),
+  deleteGuestVisit: (id: number) => apiClient.delete(`/oa/guest/visits/${id}`),
+  doneGuestTask: (id: number) => apiClient.patch(`/oa/guest/tasks/${id}/done`),
+  addGuestTask: (visitId: number, data: { assignee?: string; assignee_name?: string; content: string }) =>
+    apiClient.post(`/oa/guest/visits/${visitId}/tasks`, data),
   listSmsBindings: () => apiClient.get("/oa/sms/bindings"),
   bindPhone: (data: { phone: string; username?: string }) =>
     apiClient.post("/oa/sms/bindings", data),
@@ -1111,10 +1139,20 @@ export const teamBuildingApi = {
   saveExpense: (id: number, data: { items: { name: string; amount: number }[]; attachments: { name: string; url: string }[] }) =>
     apiClient.post(`/oa/team-building/${id}/expense`, data),
   createBill: (id: number) => apiClient.post(`/oa/team-building/${id}/bill`),
+  review: (id: number, data: { status: string; note?: string }) => apiClient.post(`/oa/team-building/${id}/review`, data),
   signup: (id: number) => apiClient.post(`/oa/team-building/${id}/signup`),
   setStatus: (id: number, data: { status: string; actual_cost?: number; photo_url?: string }) =>
     apiClient.post(`/oa/team-building/${id}/status`, data),
   remove: (id: number) => apiClient.delete(`/oa/team-building/${id}`),
+};
+
+// ========== 公司聚餐申请审批 ==========
+export const dinnerApi = {
+  list: (scope?: string) => apiClient.get("/oa/dinner", { params: scope ? { scope } : undefined }),
+  create: (data: Record<string, unknown>) => apiClient.post("/oa/dinner", data),
+  review: (id: number, data: { status: string; note?: string }) => apiClient.post(`/oa/dinner/${id}/review`, data),
+  withdraw: (id: number) => apiClient.post(`/oa/dinner/${id}/withdraw`),
+  reimburse: (id: number, data?: Record<string, unknown>) => apiClient.post(`/oa/dinner/${id}/reimburse`, data || {}),
 };
 
 // ========== Store Groups API ==========

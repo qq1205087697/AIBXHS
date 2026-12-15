@@ -375,7 +375,7 @@ async def list_tenant_users(db: Session = Depends(get_db), current_user: User = 
         .order_by(User.id.asc())
         .all()
     )
-    return {"success": True, "data": [{"id": u.id, "name": _display_name(u), "username": u.username} for u in users]}
+    return {"success": True, "data": [{"id": u.id, "name": _display_name(u), "username": u.username, "role": (u.role_ref.name if u.role_ref else "")} for u in users]}
 
 
 class TaskCreatePayload(BaseModel):
