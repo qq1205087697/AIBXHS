@@ -18,7 +18,8 @@ from services import media_gap_service as gap
 
 router = APIRouter(prefix="/api/media-check", tags=["media_check"])
 
-PERM = PermissionChecker("ai_video:approve", "product:edit")
+PERM = PermissionChecker("media_check:center", "product:edit")
+APPLY_PERM = PermissionChecker("media_check:apply", "product:edit")
 ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 
 
@@ -350,7 +351,7 @@ async def scan_upload(
 async def apply_tasks(
     body: ApplyBody,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PERM),
+    current_user: User = Depends(APPLY_PERM),
 ):
     if not body.rows:
         raise HTTPException(status_code=400, detail="请选择要申请的行")

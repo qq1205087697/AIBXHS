@@ -22,14 +22,14 @@ import {
   ClockCircleOutlined,
   FileTextOutlined,
   CheckCircleOutlined,
-  TeamOutlined,
+  
   GlobalOutlined,
 } from "@ant-design/icons"
 import dayjs from "dayjs"
 import apiClient from "../api"
 import { useAuth } from "../contexts/AuthContext"
 
-const { Title, Text } = Typography
+const { Text } = Typography
 const { TextArea } = Input
 
 interface TaskItem {

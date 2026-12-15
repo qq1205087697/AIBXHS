@@ -1,12 +1,11 @@
 import React, { useState, useEffect } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, message, Space, Tag, Typography, Pagination } from 'antd'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, HomeOutlined } from '@ant-design/icons'
+import { Card, Table, Button, Modal, Form, Input, Select, message, Space, Tag, Pagination } from 'antd'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { warehousesApi } from '../api'
 import { useAuth } from '../contexts/AuthContext'
 import { useResponsive } from '../hooks/useResponsive'
 
-const { Title } = Typography
 
 interface Warehouse {
   id: number

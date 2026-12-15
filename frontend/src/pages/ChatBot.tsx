@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
-import { Input, Button, Typography, message, Spin, List, Avatar, Popconfirm, Empty } from 'antd'
-import { Send, MessageSquare, Plus, Package, Trash2, StopCircle, ChevronRight, MessageCircle, Zap, BarChart3, Bot, Megaphone } from 'lucide-react'
+import { Input, Button, Typography, message, Spin, List, Popconfirm, Empty } from 'antd'
+import { Send, MessageSquare, Plus, Package, Trash2, ChevronRight, MessageCircle, Zap, BarChart3, Bot, Megaphone } from 'lucide-react'
 import { chatApi } from '../api'
 import { useTheme } from '../contexts/ThemeContext'
 import { useResponsive } from '../hooks/useResponsive'

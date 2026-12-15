@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Card, Table, Input, Select, message, Space, Tag, Pagination, Statistic, Spin, Empty, Typography, Tooltip } from 'antd'
-import { SearchOutlined, DatabaseOutlined, ShoppingCartOutlined, CheckSquareOutlined, WarningOutlined } from '@ant-design/icons'
+import { SearchOutlined, DatabaseOutlined, ShoppingCartOutlined, CheckSquareOutlined, WarningOutlined, EditOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { baseTableApi } from '../api'
 
@@ -39,6 +39,10 @@ interface BaseTableItem {
   to_inbound_qty: number
   need_sku?: boolean
   skus?: string[]
+  other_skus?: string[]
+  earliest_inbound_date?: string | null
+  stock_age_days?: number | null
+  base_table_remark?: string
   in_stock_groups: GroupQty[]
   to_purchase_groups: GroupQty[]
   to_inbound_groups: GroupQty[]
@@ -330,6 +334,91 @@ const BaseTableManagement: React.FC = () => {
     )
   }
 
+  // SKU 列通用渲染：最多 2 个 Tag，其余 +N（悬停显示全部）
+  const renderSkuCell = (list: string[] | undefined) => {
+    const arr = list || []
+    if (arr.length === 0) {
+      return <Text style={{ fontSize: 13, color: '#999' }}>-</Text>
+    }
+    return (
+      <Tooltip title={arr.join('、')} placement="topLeft">
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'center', alignItems: 'center' }}>
+          {arr.slice(0, 2).map((s) => (
+            <Tag key={s} style={{ fontSize: 12, margin: 0, maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {s}
+            </Tag>
+          ))}
+          {arr.length > 2 && <Tag style={{ fontSize: 12, margin: 0 }}>+{arr.length - 2}</Tag>}
+        </div>
+      </Tooltip>
+    )
+  }
+
+  // 备注栏：点击进入编辑，失焦/确定保存
+  const [editingRemarkId, setEditingRemarkId] = useState<number | null>(null)
+  const [remarkValue, setRemarkValue] = useState('')
+  const [remarkSaving, setRemarkSaving] = useState(false)
+
+  const saveRemark = async (productId: number) => {
+    setRemarkSaving(true)
+    try {
+      const res = await baseTableApi.updateRemark(productId, remarkValue)
+      if (res.data.success) {
+        setItems(prev => prev.map(it => (it.product_id === productId ? { ...it, base_table_remark: remarkValue } : it)))
+        message.success('备注已保存')
+      }
+      setEditingRemarkId(null)
+    } catch (err: any) {
+      message.error(err?.response?.data?.detail || '保存备注失败')
+    } finally {
+      setRemarkSaving(false)
+    }
+  }
+
+  const renderRemarkCell = (_: any, record: BaseTableItem) => {
+    if (editingRemarkId === record.product_id) {
+      return (
+        <Input.TextArea
+          autoFocus
+          value={remarkValue}
+          maxLength={500}
+          autoSize={{ minRows: 2, maxRows: 5 }}
+          onChange={(e) => setRemarkValue(e.target.value)}
+          onPressEnter={() => saveRemark(record.product_id)}
+          disabled={remarkSaving}
+        />
+      )
+    }
+    const text = record.base_table_remark || ''
+    return (
+      <div
+        style={{ display: 'flex', alignItems: 'flex-start', gap: 4, cursor: 'pointer', minHeight: 22 }}
+        onClick={() => { setEditingRemarkId(record.product_id); setRemarkValue(text) }}
+        title="点击编辑备注"
+      >
+        <span style={{ fontSize: 12, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', whiteSpace: 'pre-wrap' }}>
+          {text || <Text type="secondary" style={{ fontSize: 12 }}>点击填写</Text>}
+        </span>
+        <EditOutlined style={{ fontSize: 12, color: '#999', flexShrink: 0, marginTop: 3 }} />
+      </div>
+    )
+  }
+
+  // 库龄列：最早入库批次距今天数
+  const renderStockAge = (_: any, record: BaseTableItem) => {
+    if (record.stock_age_days == null || !record.earliest_inbound_date) {
+      return <Text style={{ fontSize: 13, color: '#999' }}>-</Text>
+    }
+    const days = record.stock_age_days
+    return (
+      <Tooltip title={`最早入库：${record.earliest_inbound_date}`}>
+        <span style={{ fontSize: 13, fontWeight: 'bold', color: days > 90 ? '#ff4d4f' : days > 30 ? '#fa8c16' : '#262626' }}>
+          {days}天
+        </span>
+      </Tooltip>
+    )
+  }
+
   const columns: ColumnsType<BaseTableItem> = [
     {
       title: '产品编码',
@@ -364,24 +453,22 @@ const BaseTableManagement: React.FC = () => {
       key: 'skus',
       width: 170,
       align: 'center',
-      render: (skus: string[] | undefined) => {
-        const list = skus || []
-        if (list.length === 0) {
-          return <Text style={{ fontSize: 13, color: '#999' }}>-</Text>
-        }
-        return (
-          <Tooltip title={list.join('、')} placement="topLeft">
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'center', alignItems: 'center' }}>
-              {list.slice(0, 2).map((s) => (
-                <Tag key={s} style={{ fontSize: 12, margin: 0, maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {s}
-                </Tag>
-              ))}
-              {list.length > 2 && <Tag style={{ fontSize: 12, margin: 0 }}>+{list.length - 2}</Tag>}
-            </div>
-          </Tooltip>
-        )
-      },
+      render: renderSkuCell,
+    },
+    {
+      title: '其他平台/店铺 SKU',
+      dataIndex: 'other_skus',
+      key: 'other_skus',
+      width: 170,
+      align: 'center',
+      render: renderSkuCell,
+    },
+    {
+      title: '库龄',
+      key: 'stock_age_days',
+      width: 80,
+      align: 'center',
+      render: renderStockAge,
     },
     {
       title: '已入库',
@@ -421,6 +508,13 @@ const BaseTableManagement: React.FC = () => {
         const total = record.in_stock_qty + record.to_purchase_qty + record.to_inbound_qty
         return <Text strong style={{ fontSize: 13, color: total > 0 ? '#262626' : '#bfbfbf' }}>{total}</Text>
       },
+    },
+    {
+      title: '备注',
+      key: 'base_table_remark',
+      width: 200,
+      align: 'left',
+      render: renderRemarkCell,
     },
   ]
 
@@ -490,7 +584,7 @@ const BaseTableManagement: React.FC = () => {
           </Space>
         }
       >
-        <div className="base-table-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
+        <div className="base-table-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'auto' }}>
           <Table
             dataSource={items}
             columns={columns}

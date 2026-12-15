@@ -1,14 +1,97 @@
 from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi.responses import StreamingResponse
 from typing import Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from datetime import datetime
+import io
 import json
 
 from database.database import get_db
-from dependencies import get_current_user
+from dependencies import get_current_user, PermissionChecker
 from models.user import User
 
 router = APIRouter(prefix="/api/operation-logs", tags=["operation_logs"])
+
+MODULE_LABELS = {
+    "inbound": "入库管理",
+    "outbound": "出库管理",
+    "purchase": "采购管理",
+    "product": "产品管理",
+    "stock_transfer": "挪货管理",
+    "replenishment": "补货管理",
+    "shipment": "发货管理",
+    "system": "系统管理",
+    "page_optimization": "页面优化",
+}
+
+ACTION_LABELS = {
+    "create": "创建",
+    "update": "更新",
+    "delete": "删除",
+    "confirm": "审批",
+    "cancel": "取消",
+    "batch_import": "批量导入",
+    "export": "导出",
+    "login": "登录",
+}
+
+
+def _build_where_clause(
+    tenant_id: int,
+    module: Optional[str] = None,
+    action: Optional[str] = None,
+    user_id: Optional[int] = None,
+    target_id: Optional[int] = None,
+    target_type: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    search: Optional[str] = None,
+):
+    """构造操作日志查询条件（列表与导出共用）"""
+    where_conditions = ["ol.tenant_id = :tenant_id"]
+    params = {"tenant_id": tenant_id}
+
+    if module:
+        where_conditions.append("ol.module = :module")
+        params["module"] = module
+    if action:
+        where_conditions.append("ol.action = :action")
+        params["action"] = action
+    if user_id:
+        where_conditions.append("ol.user_id = :user_id")
+        params["user_id"] = user_id
+    if target_id:
+        where_conditions.append("ol.target_id = :target_id")
+        params["target_id"] = target_id
+    if target_type:
+        where_conditions.append("ol.target_type = :target_type")
+        params["target_type"] = target_type
+    if start_date:
+        where_conditions.append("ol.created_at >= :start_date")
+        params["start_date"] = start_date
+    if end_date:
+        where_conditions.append("ol.created_at <= :end_date")
+        params["end_date"] = end_date + " 23:59:59"
+    if search:
+        where_conditions.append(
+            "(ol.summary LIKE :search OR ol.username LIKE :search OR ol.target_name LIKE :search OR u.nickname LIKE :search)"
+        )
+        params["search"] = f"%{search}%"
+
+    return " AND ".join(where_conditions), params
+
+
+def _format_json_value(value) -> str:
+    """导出时把 before/after 数据转成可读 JSON 字符串（Excel 单元格上限 32767 字符）"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:32000]
+    try:
+        return json.dumps(value, ensure_ascii=False)[:32000]
+    except Exception:
+        return str(value)[:32000]
 
 
 @router.get("/")
@@ -27,47 +110,30 @@ async def get_operation_logs(
     current_user: User = Depends(get_current_user)
 ):
     try:
-        where_conditions = ["ol.tenant_id = :tenant_id"]
-        params = {"tenant_id": current_user.tenant_id}
+        where_clause, params = _build_where_clause(
+            current_user.tenant_id, module, action, user_id,
+            target_id, target_type, start_date, end_date, search,
+        )
 
-        if module:
-            where_conditions.append("ol.module = :module")
-            params["module"] = module
-        if action:
-            where_conditions.append("ol.action = :action")
-            params["action"] = action
-        if user_id:
-            where_conditions.append("ol.user_id = :user_id")
-            params["user_id"] = user_id
-        if target_id:
-            where_conditions.append("ol.target_id = :target_id")
-            params["target_id"] = target_id
-        if target_type:
-            where_conditions.append("ol.target_type = :target_type")
-            params["target_type"] = target_type
-        if start_date:
-            where_conditions.append("ol.created_at >= :start_date")
-            params["start_date"] = start_date
-        if end_date:
-            where_conditions.append("ol.created_at <= :end_date")
-            params["end_date"] = end_date + " 23:59:59"
-        if search:
-            where_conditions.append("(ol.summary LIKE :search OR ol.username LIKE :search OR ol.target_name LIKE :search)")
-            params["search"] = f"%{search}%"
-
-        where_clause = " AND ".join(where_conditions)
-
-        total = db.execute(text(f"SELECT COUNT(*) FROM operation_logs ol WHERE {where_clause}"), params).scalar() or 0
+        total = db.execute(text(f"""
+            SELECT COUNT(*)
+            FROM operation_logs ol
+            LEFT JOIN users u ON u.id = ol.user_id
+            WHERE {where_clause}
+        """), params).scalar() or 0
 
         offset = (page - 1) * page_size
         params["limit"] = page_size
         params["offset"] = offset
 
         rows = db.execute(text(f"""
-            SELECT ol.id, ol.user_id, ol.username, ol.module, ol.action,
+            SELECT ol.id, ol.user_id,
+                   COALESCE(NULLIF(u.nickname, ''), ol.username) AS username,
+                   ol.module, ol.action,
                    ol.target_type, ol.target_id, ol.target_name,
                    ol.before_data, ol.after_data, ol.summary, ol.ip_address, ol.created_at
             FROM operation_logs ol
+            LEFT JOIN users u ON u.id = ol.user_id
             WHERE {where_clause}
             ORDER BY ol.created_at DESC
             LIMIT :limit OFFSET :offset
@@ -109,11 +175,119 @@ async def get_operation_logs(
         raise HTTPException(status_code=500, detail=f"获取操作日志失败: {str(e)}")
 
 
+@router.get("/users")
+async def get_log_users(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """操作日志中出现的用户列表（用于用户筛选）"""
+    try:
+        rows = db.execute(text("""
+            SELECT ol.user_id,
+                   COALESCE(MAX(u.username), MAX(ol.username)) AS username,
+                   MAX(u.nickname) AS nickname
+            FROM operation_logs ol
+            LEFT JOIN users u ON u.id = ol.user_id
+            WHERE ol.tenant_id = :tenant_id AND ol.user_id IS NOT NULL
+            GROUP BY ol.user_id
+            ORDER BY username ASC
+        """), {"tenant_id": current_user.tenant_id}).fetchall()
+
+        return {
+            "success": True,
+            "data": [
+                {"id": row[0], "username": row[1] or "", "nickname": row[2] or ""}
+                for row in rows
+            ],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取日志用户列表失败: {str(e)}")
+
+
+@router.get("/export")
+async def export_operation_logs(
+    module: Optional[str] = None,
+    action: Optional[str] = None,
+    user_id: Optional[int] = None,
+    target_id: Optional[int] = None,
+    target_type: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    search: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("log:export")),
+):
+    """按当前筛选条件导出操作日志 Excel"""
+    try:
+        where_clause, params = _build_where_clause(
+            current_user.tenant_id, module, action, user_id,
+            target_id, target_type, start_date, end_date, search,
+        )
+
+        rows = db.execute(text(f"""
+            SELECT ol.created_at,
+                   COALESCE(NULLIF(u.nickname, ''), ol.username) AS username,
+                   ol.module, ol.action,
+                   ol.target_type, ol.target_name, ol.summary, ol.ip_address,
+                   ol.before_data, ol.after_data
+            FROM operation_logs ol
+            LEFT JOIN users u ON u.id = ol.user_id
+            WHERE {where_clause}
+            ORDER BY ol.created_at DESC
+        """), params).fetchall()
+
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+        from openpyxl.utils import get_column_letter
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "操作日志"
+        headers = ["操作时间", "用户", "模块", "操作类型", "目标类型", "目标名称", "操作摘要", "IP地址", "变更前数据", "变更后数据"]
+        ws.append(headers)
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+
+        for row in rows:
+            ws.append([
+                row[0].strftime("%Y-%m-%d %H:%M:%S") if row[0] else "",
+                row[1] or "",
+                MODULE_LABELS.get(row[2], row[2] or ""),
+                ACTION_LABELS.get(row[3], row[3] or ""),
+                row[4] or "",
+                row[5] or "",
+                row[6] or "",
+                row[7] or "",
+                _format_json_value(row[8]),
+                _format_json_value(row[9]),
+            ])
+
+        widths = [20, 16, 14, 12, 14, 24, 40, 16, 50, 50]
+        for idx, width in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(idx)].width = width
+        ws.freeze_panes = "A2"
+
+        output = io.BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        filename = f"operation_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"导出操作日志失败: {str(e)}")
+
+
 @router.get("/modules")
 async def get_log_modules():
     return {
         "success": True,
-        "data": ["inbound", "outbound", "purchase", "product"]
+        "data": ["inbound", "outbound", "purchase", "product", "stock_transfer", "replenishment", "shipment", "system"]
     }
 
 
@@ -121,5 +295,5 @@ async def get_log_modules():
 async def get_log_actions():
     return {
         "success": True,
-        "data": ["create", "update", "delete", "confirm", "cancel"]
+        "data": ["create", "update", "delete", "confirm", "cancel", "batch_import", "export", "login"]
     }

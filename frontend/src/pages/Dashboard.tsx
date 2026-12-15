@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Card, Row, Col, Statistic, Table, Tag, Pagination, Modal, DatePicker, message, Spin } from 'antd'
+import { Row, Col, Tag, Pagination, Modal, DatePicker, message, Spin } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
 import {
-  TrendingUp,
-  Package,
+  
+  
   MessageSquare,
-  DollarSign,
-  AlertTriangle,
-  ClipboardList,
+  
+  
+  
   Ship,
   Mail,
   ChevronRight,
@@ -394,8 +394,8 @@ const Dashboard: React.FC = () => {
   // 数据驾驶舱权限：无权限时隐藏「今日待处理/消息通知」并跳过相关请求（其数据均来自未开通模块）
   const canDataAlert = hasPermission('data_alert:view')
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null)
-  const [inventoryAlerts, setInventoryAlerts] = useState<InventoryAlert[]>([])
-  const [reviews, setReviews] = useState<ReviewItem[]>([])
+  const [, setInventoryAlerts] = useState<InventoryAlert[]>([])
+  const [, setReviews] = useState<ReviewItem[]>([])
   const [loading, setLoading] = useState(true)
   // 消息通知搜索过滤
   const [noticeSearchOpen, setNoticeSearchOpen] = useState(false)

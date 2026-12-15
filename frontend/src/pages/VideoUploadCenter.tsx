@@ -15,6 +15,7 @@ import {
 import AIImageLayoutPicker from '../components/AIImageLayoutPicker'
 import TosUpload from '../components/TosUpload'
 import { useAuth } from '../contexts/AuthContext'
+import { STYLE_PRESETS } from '../workbench/lib/stylePresets'
 import {
   confirmLanguageMismatch,
   confirmLanguageUnknown,
@@ -50,11 +51,21 @@ const STAGE_HINT: Record<MediaStage, string> = {
 }
 
 // 图片类需求类型：与 AI 生图模块的类型清单对齐（白底/场景/特写/卖点/A+）
+// 旧 AI 生图链路需求类型：仅作存量单据判断（isImageDemand 等），不再提供新选项
 const IMAGE_TYPES = ['白底图', '场景图（不带人物）', '场景图（带人物）', '特写图', '特写白底图', '卖点图', '高级A+图', '普通A+图', '手机A+图']
-const DEMAND_TYPES = ['口播带货视频', '产品展示视频', ...IMAGE_TYPES]
+// 新版图片业务线需求类型（待提交行内下拉选择，提交后映射 image_business_type）
+const IMAGE_BIZ_DEMANDS = ['Listing 图片', '普通 A+ 图片']
+const DEMAND_TYPES = ['口播带货视频', '产品展示视频', ...IMAGE_BIZ_DEMANDS]
+// 与图片工作台 lib/stylePresets.ts 同步的视觉风格预设（生成参数「风格」下拉）
+const isImageBizDemand = (t?: string | null) => !!t && IMAGE_BIZ_DEMANDS.includes(t)
+// 新版图片业务线（V1.1 P1）：走 Image Studio 新链路的整条业务线，与 demand_types 需求类型不同义
+const IMAGE_BIZ_LABEL: Record<string, string> = { listing: 'Listing 图片', aplus_standard: '普通A+图片' }
+const IMAGE_BIZ_COLOR: Record<string, string> = { listing: 'geekblue', aplus_standard: 'purple' }
 const DEMAND_COLOR: Record<string, string> = {
   口播带货视频: 'purple',
   产品展示视频: 'blue',
+  'Listing 图片': 'geekblue',
+  '普通 A+ 图片': 'purple',
   白底图: 'gold',
   '场景图（不带人物）': 'cyan',
   '场景图（带人物）': 'geekblue',
@@ -90,9 +101,10 @@ const nwCell = () => ({ style: { whiteSpace: 'nowrap' as const } })
 const MODAL_BODY_STYLE = { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' as const }
 
 // ===== 高清放大弹窗（与 AI 创作中心「视频高清放大」同款逻辑） =====
-// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；仅支持 ×2 / ×3 整数倍
+// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；
+// 档位以输出长边定义：720P（1280）+ 原 0.3 高清 ×2 输出档（1472）+ 1080P（1920）
 const { Text } = Typography
-const HD_UPSCALE_SCALES = [2, 3] as const
+const HD_UPSCALE_OUTPUT_LONG_EDGES = [1280, 1472, 1920] as const
 const HD_H3_SIZE: Record<string, [number, number]> = {
   '0.3': [736, 416], '0.5': [960, 544], '0.9': [1280, 736],
 }
@@ -114,16 +126,28 @@ const hdSourceRes = (ratio?: string | null, resolution?: string | null): { w: nu
   return strictDims(res.w, res.h, r)
 }
 const hdFormatMp = (w: number, h: number) => `${((w * h) / 1000000).toFixed(1)}MP`
+// 各输出档对应的实际放大倍数与产出分辨率；目标长边小于源长边时按 1.0（只增强不缩小）
+type HdTierOption = { scale: number; w: number; h: number }
+const hdTierOptions = (ratio?: string | null, resolution?: string | null): HdTierOption[] => {
+  const source = hdSourceRes(ratio, resolution)
+  const longEdge = Math.max(source.w, source.h)
+  return HD_UPSCALE_OUTPUT_LONG_EDGES.map((target) => {
+    const scale = Number(Math.max(1, target / longEdge).toFixed(4))
+    return { scale, w: hdEven(source.w * scale), h: hdEven(source.h * scale) }
+  })
+}
+const hdEven = (v: number) => Math.max(2, Math.round(v / 2) * 2)
 // 耗时估算（分钟，实测拟合）：耗时 ≈ 4.05 × 输出MP × 时长秒/5
 const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
   (((w * h) / 1000000) * scale * scale * 4.05 * duration) / 5
 
 const VideoUploadCenter: React.FC = () => {
   const { hasPermission } = useAuth()
-  const canReport = hasPermission('ai_video:use') || hasPermission('product:edit')
-  const canReview = hasPermission('ai_video:approve')
-  const canWork = hasPermission('ai_video:use') || hasPermission('product:edit')
-  const canUpload = hasPermission('ai_video:approve') || hasPermission('product:edit')
+  const canReport = hasPermission('media_task:report') || hasPermission('product:edit')
+  const canGenerate = hasPermission('media_task:generate') || hasPermission('product:edit')
+  const canReview = hasPermission('media_task:approve') || hasPermission('product:edit')
+  const canUpload = hasPermission('media_task:upload') || hasPermission('product:edit')
+  const canDelete = hasPermission('media_task:delete') || hasPermission('product:edit')
 
   // ===== 列表 =====
   const [stage, setStage] = useState<MediaStage>('待提交')
@@ -165,8 +189,8 @@ const VideoUploadCenter: React.FC = () => {
   const [logItem, setLogItem] = useState<MediaRequestItem | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [planLoadingId, setPlanLoadingId] = useState<number | null>(null)
-  // 高清放大弹窗（单行 / 批量共用）
-  const [hdModal, setHdModal] = useState<{ ids: number[]; label: string; scale: number } | null>(null)
+  // 高清放大弹窗（单行 / 批量共用）；tierIdx 表示输出长边档位下标（1280/1472/1920）
+  const [hdModal, setHdModal] = useState<{ ids: number[]; label: string; tierIdx: number } | null>(null)
   const [planModal, setPlanModal] = useState<{ open: boolean; plan?: MediaPlan | null; item?: MediaRequestItem | null }>({ open: false })
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerLoading, setPickerLoading] = useState(false)
@@ -239,7 +263,7 @@ const VideoUploadCenter: React.FC = () => {
   useEffect(() => {
     const busy = items.some((i) => i.gen_status === '排队中' || i.gen_status === '生成中' || i.hd_status === '高清中' || i.upload_status === '上传排队中' || i.upload_status === '上传中')
     if (!busy) return
-    const timer = setInterval(() => load(true), 600000)
+    const timer = setInterval(() => load(true), 10000)
     return () => clearInterval(timer)
   }, [items, load])
 
@@ -436,10 +460,18 @@ const VideoUploadCenter: React.FC = () => {
     } catch (e: any) { message.error(errText(e)) }
   }
 
-  // 打开高清放大弹窗（单行 / 批量共用），确认后在弹窗内选倍数提交
+  // 打开高清放大弹窗（单行 / 批量共用），确认后在弹窗内选输出档位提交
   const openHdModal = (ids: number[], label: string) => {
     if (!ids.length) { message.warning('请先勾选要提交高清的单据'); return }
-    setHdModal({ ids, label, scale: 2 })
+    // 默认选「原 0.3 高清 ×2」档（长边 1472），与历史默认一致
+    setHdModal({ ids, label, tierIdx: 1 })
+  }
+
+  // 单据对应的实际放大倍数：按该单据源分辨率换算，保证各档输出长边一致
+  const hdScaleForItem = (id: number, tierIdx: number) => {
+    const item = items.find((i) => i.id === id)
+    if (!item) return hdTierOptions('16:9', '0.5')[tierIdx]?.scale ?? 1
+    return hdTierOptions(item.ratio, item.resolution)[tierIdx]?.scale ?? 1
   }
 
   const submitHdModal = async () => {
@@ -447,13 +479,13 @@ const VideoUploadCenter: React.FC = () => {
     setBatchLoading(true)
     try {
       if (hdModal.ids.length === 1) {
-        const r = await mediaRequestApi.upscale(hdModal.ids[0], hdModal.scale)
+        const r = await mediaRequestApi.upscale(hdModal.ids[0], hdScaleForItem(hdModal.ids[0], hdModal.tierIdx))
         message.success(r.data?.message || '已提交高清处理，可随时查看进度')
       } else {
         let ok = 0
         let fail = 0
         for (const id of hdModal.ids) {
-          try { await mediaRequestApi.upscale(id, hdModal.scale); ok += 1 } catch { fail += 1 }
+          try { await mediaRequestApi.upscale(id, hdScaleForItem(id, hdModal.tierIdx)); ok += 1 } catch { fail += 1 }
         }
         message.info(`批量高清提交完成：成功 ${ok} 条${fail ? `，失败 ${fail} 条` : ''}`)
       }
@@ -493,7 +525,7 @@ const VideoUploadCenter: React.FC = () => {
     Modal.confirm({
       title: '确认上传至所属平台？',
       content: isImage
-        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（SKU / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
+        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
         : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已上传。',
       okText: '开始上传',
       cancelText: '取消',
@@ -920,8 +952,16 @@ const VideoUploadCenter: React.FC = () => {
         },
       },
       {
-        title: '需求类型', dataIndex: 'demand_type', width: 190,
+        title: '需求 / 业务类型', dataIndex: 'demand_type', width: 190,
         render: (_, r) => {
+          // 新版图片业务线（V1.1 P1）：展示业务类型标签，无需需求类型（生成内容由工作台策划决定）
+          if (r.image_business_type) {
+            return (
+              <Tag color={IMAGE_BIZ_COLOR[r.image_business_type] || 'default'}>
+                {IMAGE_BIZ_LABEL[r.image_business_type] || r.image_business_type}
+              </Tag>
+            )
+          }
           const types = r.demand_type ? [r.demand_type] : (r.demand_types || [])
           if (stage === '待提交') {
             // 行内下拉多选：勾选即静默保存；已选类型直接展示在单元格内
@@ -1004,41 +1044,76 @@ const VideoUploadCenter: React.FC = () => {
         render: (_, r) => editable
           ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <Input.TextArea
-                key={`${r.id}-${r.prompt || ''}`}
-                defaultValue={r.prompt || ''}
-                placeholder={isImageDemand(r.demand_type) ? 'AI生图提示词（选填，也可在 AI生图 页填写）' : '填写/微调视频提示词，或点下方 AI 生成方案'}
-                autoSize={{ minRows: 2, maxRows: 4 }}
-                style={{ width: 250, fontSize: 12 }}
-                onBlur={(e) => savePrompt(r, e.target.value)}
-              />
-              {!isImageDemand(r.demand_type) && (
-                <Space size={4} wrap>
-                  <Button
-                    size="small" type="link" icon={<BulbOutlined />}
-                    loading={planLoadingId === r.id}
-                    onClick={() => doGeneratePlan(r)}
-                  >
-                    {r.plan ? '重新生成方案' : 'AI生成方案'}
-                  </Button>
-                  {r.plan && (
-                    <Button size="small" type="link" onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
-                      查看方案
-                    </Button>
+              {isImageBizDemand(r.demand_type) ? (
+                <>
+                  <Input.TextArea
+                    key={`${r.id}-tb-${r.gen_options?.title_bullets || ''}`}
+                    defaultValue={r.gen_options?.title_bullets || ''}
+                    placeholder="填写 Amazon 标题与五点描述文案，点击「生成」后 AI 智能策划使用"
+                    autoSize={{ minRows: 2, maxRows: 5 }}
+                    style={{ width: 250, fontSize: 12 }}
+                    onBlur={(e) => patch(r.id, { gen_options: { ...(r.gen_options || {}), title_bullets: e.target.value } }, '文案已保存')}
+                  />
+                  {r.demand_type === '普通 A+ 图片' && (
+                    <Input.TextArea
+                      key={`${r.id}-bn-${r.gen_options?.brand_note || ''}`}
+                      defaultValue={r.gen_options?.brand_note || ''}
+                      placeholder="填写品牌说明（选填），如品牌调性、视觉规范"
+                      autoSize={{ minRows: 1, maxRows: 3 }}
+                      style={{ width: 250, fontSize: 12 }}
+                      onBlur={(e) => patch(r.id, { gen_options: { ...(r.gen_options || {}), brand_note: e.target.value } }, '品牌说明已保存')}
+                    />
                   )}
-                </Space>
+                </>
+              ) : (
+                <>
+                  <Input.TextArea
+                    key={`${r.id}-${r.prompt || ''}`}
+                    defaultValue={r.prompt || ''}
+                    placeholder={isImageDemand(r.demand_type) ? 'AI生图提示词（选填，也可在 AI生图 页填写）' : '填写/微调视频提示词，或点下方 AI 生成方案'}
+                    autoSize={{ minRows: 2, maxRows: 4 }}
+                    style={{ width: 250, fontSize: 12 }}
+                    onBlur={(e) => savePrompt(r, e.target.value)}
+                  />
+                  {!isImageDemand(r.demand_type) && (
+                    <Space size={4} wrap>
+                      <Button
+                        size="small" type="link" icon={<BulbOutlined />}
+                        loading={planLoadingId === r.id}
+                        onClick={() => doGeneratePlan(r)}
+                      >
+                        {r.plan ? '重新生成方案' : 'AI生成方案'}
+                      </Button>
+                      {r.plan && (
+                        <Button size="small" type="link" onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
+                          查看方案
+                        </Button>
+                      )}
+                    </Space>
+                  )}
+                </>
               )}
             </div>
           )
           : (
             <div>
-              <Tooltip title={r.prompt || ''} placement="topLeft">
-                <div style={{ maxHeight: 44, overflow: 'hidden', lineHeight: 1.55, color: r.prompt ? undefined : '#bfbfbf' }}>{r.prompt || '未填写'}</div>
-              </Tooltip>
-              {r.plan && (
-                <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
-                  查看方案
-                </Button>
+              {isImageBizDemand(r.demand_type) ? (
+                <Tooltip title={r.gen_options?.title_bullets || ''} placement="topLeft">
+                  <div style={{ maxHeight: 44, overflow: 'hidden', lineHeight: 1.55, color: r.gen_options?.title_bullets ? undefined : '#bfbfbf' }}>
+                    {r.gen_options?.title_bullets || '未填写文案'}
+                  </div>
+                </Tooltip>
+              ) : (
+                <>
+                  <Tooltip title={r.prompt || ''} placement="topLeft">
+                    <div style={{ maxHeight: 44, overflow: 'hidden', lineHeight: 1.55, color: r.prompt ? undefined : '#bfbfbf' }}>{r.prompt || '未填写'}</div>
+                  </Tooltip>
+                  {r.plan && (
+                    <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
+                      查看方案
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           ),
@@ -1084,6 +1159,69 @@ const VideoUploadCenter: React.FC = () => {
       base.push({
         title: '参数', dataIndex: 'ratio', width: 210,
         render: (_, r) => {
+          // 新版图片业务线（V1.1）：与图片工作台同步的生成参数
+          if (isImageBizDemand(r.demand_type)) {
+            const opts = r.gen_options || {}
+            const isAplus = r.image_business_type === 'aplus_standard'
+            const firstSite = (r.platform_items || [])[0]?.site || ''
+            const styleLabel = STYLE_PRESETS.find((s) => s.id === (opts.style || 'natural-warm'))?.label || '自然暖调'
+            const save = (next: Record<string, unknown>, ok: string) =>
+              patch(r.id, { gen_options: { ...opts, ...next } }, ok)
+            if (!editable) {
+              return (
+                <span style={{ fontSize: 12 }}>
+                  {isAplus ? `品牌：${opts.brand_name || '未填'}` : `${opts.image_count || 7} 张`}
+                  {' · '}{opts.resolution || '2K'}{' · '}{styleLabel}
+                  {firstSite ? ` · ${firstSite}` : ''}
+                </span>
+              )
+            }
+            return (
+              <Space direction="vertical" size={4} style={{ width: 190 }}>
+                <Space size={4} align="center">
+                  {firstSite && <Tag style={{ margin: 0 }} color="blue">{firstSite}</Tag>}
+                  <span style={{ fontSize: 11, color: '#8c8c8c' }}>生图站点</span>
+                </Space>
+                {isAplus && (
+                  <Input
+                    size="small"
+                    placeholder="品牌名（必填）"
+                    defaultValue={opts.brand_name || ''}
+                    style={{ width: 190 }}
+                    onBlur={(e) => save({ brand_name: e.target.value.trim() }, '品牌名已保存')}
+                  />
+                )}
+                <Space size={4} align="center">
+                  {!isAplus && (
+                    <>
+                      <span style={{ fontSize: 12, color: '#8c8c8c' }}>张数</span>
+                      <Select
+                        size="small"
+                        value={opts.image_count || 7}
+                        style={{ width: 62 }}
+                        options={Array.from({ length: 10 }, (_, i) => ({ value: i + 1, label: `${i + 1}` }))}
+                        onChange={(v) => save({ image_count: Number(v) }, '张数已保存')}
+                      />
+                    </>
+                  )}
+                  <Select
+                    size="small"
+                    value={opts.resolution || '2K'}
+                    style={{ width: 64 }}
+                    options={[{ value: '2K', label: '2K' }, { value: '4K', label: '4K' }]}
+                    onChange={(v) => save({ resolution: v }, '分辨率已保存')}
+                  />
+                  <Select
+                    size="small"
+                    value={opts.style || 'natural-warm'}
+                    style={{ width: 92 }}
+                    options={STYLE_PRESETS.map((s) => ({ value: s.id, label: s.label }))}
+                    onChange={(v) => save({ style: v }, '风格已保存')}
+                  />
+                </Space>
+              </Space>
+            )
+          }
           if (isImageDemand(r.demand_type)) {
             if (!isAplusDemand(r.demand_type)) return <span style={{ color: '#bfbfbf' }}>—</span>
             const opts = r.gen_options || {}
@@ -1242,25 +1380,57 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="submit" size="small" type="primary" icon={<SendOutlined />} onClick={() => doSubmit(r.id)}>提交</Button>,
           )
         }
-        if (stage === '待生成' && canWork) {
-          // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
-          const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
-          const isImg = isImageDemand(r.demand_type)
-          primary.push(
-            <Tooltip
-              key="gen"
-              title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「已生成」' : undefined}
-            >
-              <Button
-                size="small" type="primary" icon={<ThunderboltOutlined />}
-                loading={busy} disabled={busy} onClick={() => (isImg ? doGenerateImage(r.id) : doGenerate(r.id))}
+        if (stage === '待生成' && canGenerate) {
+          // 新版图片业务线（Listing/普通A+）：跳转图片工作台，携带提报单上下文
+          // （media_request_id），工作台载入文案/站点/参数后走已有智能策划与生图路径
+          if (isImageBizDemand(r.demand_type)) {
+            const isAplusBiz = r.image_business_type === 'aplus_standard'
+            primary.push(
+              <Tooltip key="gen" title="进入图片工作台：载入文案与参数后 AI 智能策划并生成">
+                <Button
+                  size="small" type="primary" icon={<ThunderboltOutlined />}
+                  onClick={async () => {
+                    if (!(r.gen_options?.title_bullets || '').trim()) {
+                      message.warning('请先在「提示词/方案」列填写标题与五点描述文案')
+                      return
+                    }
+                    if (isAplusBiz && !(r.gen_options?.brand_name || '').trim()) {
+                      message.warning('普通 A+ 需要先在「参数」列填写品牌名（必填）')
+                      return
+                    }
+                    try {
+                      // 先置「生成中」再跳转：媒体中心立即显示进行中，并防止重复发起
+                      await mediaRequestApi.workbenchCallback(r.id, 'start')
+                      window.location.href = `/image-workbench?media_request_id=${r.id}`
+                    } catch (e: any) {
+                      message.error(errText(e))
+                    }
+                  }}
+                >
+                  {r.gen_status === '失败' ? '重新生成' : '生成'}
+                </Button>
+              </Tooltip>,
+            )
+          } else {
+            // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
+            const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
+            const isImg = isImageDemand(r.demand_type)
+            primary.push(
+              <Tooltip
+                key="gen"
+                title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「已生成」' : undefined}
               >
-                {r.gen_status === '排队中' ? '排队中…' : busy ? '生成中…' : r.gen_status === '失败' ? '重新生成' : '生成'}
-              </Button>
-            </Tooltip>,
-          )
+                <Button
+                  size="small" type="primary" icon={<ThunderboltOutlined />}
+                  loading={busy} disabled={busy} onClick={() => (isImg ? doGenerateImage(r.id) : doGenerate(r.id))}
+                >
+                  {r.gen_status === '排队中' ? '排队中…' : busy ? '生成中…' : r.gen_status === '失败' ? '重新生成' : '生成'}
+                </Button>
+              </Tooltip>,
+            )
+          }
         }
-        if (stage === '已生成' && canWork) {
+        if (stage === '已生成' && canReview) {
           primary.push(
             <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doGenReview(r.id, true)}>通过</Button>,
             <Button key="reject" size="small" danger onClick={() => askReason('成片审核不通过（退回待生成）', (reason) => doGenReview(r.id, false, reason))}>不通过</Button>,
@@ -1272,7 +1442,7 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
           )
         }
-        if (stage === '待高清' && canWork) {
+        if (stage === '待高清' && canGenerate) {
           const hdBusy = r.hd_status === '高清中'
           primary.push(
             <Tooltip key="hd" title={r.media_url ? '' : '缺少成片地址，无法提交高清'}>
@@ -1324,7 +1494,7 @@ const VideoUploadCenter: React.FC = () => {
               },
             },
           )
-        } else if (stage !== '待提交') {
+        } else if (stage !== '待提交' && canDelete) {
           // 待提交已有「取消」（同为软删）；其余页签统一提供「删除」
           more.push(
             { type: 'divider' },
@@ -1375,7 +1545,7 @@ const VideoUploadCenter: React.FC = () => {
     if (stage === '待提交' && canReport) {
       list.push({ label: '批量提交', type: 'primary', onClick: () => runBatch('批量提交', async (id) => { await mediaRequestApi.submit(id) }) })
     }
-    if (stage === '待生成' && canWork) {
+    if (stage === '待生成' && canGenerate) {
       list.push({
         label: '批量生成', type: 'primary',
         onClick: () => {
@@ -1394,7 +1564,7 @@ const VideoUploadCenter: React.FC = () => {
         },
       })
     }
-    if (stage === '已生成' && canWork) {
+    if (stage === '已生成' && canReview) {
       list.push({ label: '批量通过', type: 'primary', onClick: () => runBatch('批量成片审核通过', async (id) => { await mediaRequestApi.genReview(id, { passed: true }) }) })
       list.push({
         label: '批量不通过', danger: true,
@@ -1408,7 +1578,7 @@ const VideoUploadCenter: React.FC = () => {
         onClick: () => askReason('批量运营驳回（退回待生成）', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
       })
     }
-    if (stage === '待高清' && canWork) {
+    if (stage === '待高清' && canGenerate) {
       list.push({
         label: '批量高清', type: 'primary',
         onClick: () => openHdModal(
@@ -1421,12 +1591,12 @@ const VideoUploadCenter: React.FC = () => {
       list.push({ label: '批量上传', type: 'primary', onClick: () => runBatchUpload() })
     }
     return list
-  }, [stage, selectedRowKeys, canReport, canReview, canWork, canUpload, load, items])
+  }, [stage, selectedRowKeys, canReport, canReview, canGenerate, canUpload, load, items])
 
-  if (!canReport && !canReview && !canWork) {
+  if (!canReport && !canReview && !canGenerate && !canUpload && !canDelete) {
     return (
       <div style={{ padding: 24 }}>
-        <Alert type="warning" showIcon message="无权限" description="需要「AI视频使用」「AI视频审核」或「产品编辑」权限才能使用视频需求流转。" />
+        <Alert type="warning" showIcon message="无权限" description="需要「媒体任务中心」相关权限（提报/生成/审批/上传/删除）或「产品编辑」权限才能使用媒体任务流转。" />
       </div>
     )
   }
@@ -1596,6 +1766,7 @@ const VideoUploadCenter: React.FC = () => {
                     render: (_, e) => <Checkbox checked={!!skuSelected[skuKeyOf(e)]} onChange={() => toggleSku(e)} />,
                   },
                   { title: 'SKU', dataIndex: 'sku', width: 190, render: (v) => <span style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{v}</span> },
+                  { title: 'ASIN', dataIndex: 'asin', width: 130, render: (v) => v ? <span style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{v}</span> : '-' },
                   { title: '店铺', dataIndex: 'store_name', width: 150, ellipsis: true },
                   { title: '站点', dataIndex: 'site', width: 110, render: (v) => v ? <Tag>{v}</Tag> : '-' },
                   { title: '平台', dataIndex: 'platform', width: 100, render: (v) => <Tag color={platformMeta(v).color}>{platformMeta(v).label}</Tag> },
@@ -1759,8 +1930,10 @@ const VideoUploadCenter: React.FC = () => {
                 <Descriptions.Item label="产品名称" contentStyle={NW}>{detailItem.product_name}</Descriptions.Item>
                 <Descriptions.Item label="运营" contentStyle={NW}>{detailItem.submitter_name || '-'}</Descriptions.Item>
                 <Descriptions.Item label="提交时间" contentStyle={NW}>{detailItem.submit_time || '-'}</Descriptions.Item>
-                <Descriptions.Item label="需求类型" span={2} contentStyle={NW}>
-                  {(detailItem.demand_type ? [detailItem.demand_type] : detailItem.demand_types).map((t) => <Tag key={t} color={DEMAND_COLOR[t]}>{t}</Tag>)}
+                <Descriptions.Item label={detailItem.image_business_type ? '业务类型' : '需求类型'} span={2} contentStyle={NW}>
+                  {detailItem.image_business_type
+                    ? <Tag color={IMAGE_BIZ_COLOR[detailItem.image_business_type]}>{IMAGE_BIZ_LABEL[detailItem.image_business_type] || detailItem.image_business_type}</Tag>
+                    : (detailItem.demand_type ? [detailItem.demand_type] : detailItem.demand_types).map((t) => <Tag key={t} color={DEMAND_COLOR[t]}>{t}</Tag>)}
                 </Descriptions.Item>
                 <Descriptions.Item label="需求描述" span={2}>{detailItem.description || '—'}</Descriptions.Item>
                 <Descriptions.Item label="提示词" span={2}>{detailItem.prompt || '—'}</Descriptions.Item>
@@ -1956,6 +2129,9 @@ const VideoUploadCenter: React.FC = () => {
         {hdModal && (() => {
           const row = hdModal.ids.length === 1 ? items.find((i) => i.id === hdModal.ids[0]) : null
           const res = row ? hdSourceRes(row.ratio, row.resolution) : null
+          const optionItem = row || items.find((i) => i.id === hdModal.ids[0])
+          const options = optionItem ? hdTierOptions(optionItem.ratio, optionItem.resolution) : []
+          const selOpt = options[hdModal.tierIdx]
           return (
             <>
               <div style={{ marginBottom: 12 }}><Text strong>品名：</Text><Text>{hdModal.label}</Text></div>
@@ -1969,20 +2145,26 @@ const VideoUploadCenter: React.FC = () => {
               )}
               <div style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px 8px' }}>
                 <div style={{ marginBottom: 2 }}>
-                  <Text strong style={{ fontSize: 13 }}>放大倍数</Text>
+                  <Text strong style={{ fontSize: 13 }}>高清档位</Text>
                 </div>
                 <Radio.Group
-                  value={hdModal.scale}
-                  onChange={(e) => setHdModal({ ...hdModal, scale: e.target.value })}
+                  value={hdModal.tierIdx}
+                  onChange={(e) => setHdModal({ ...hdModal, tierIdx: e.target.value })}
                 >
-                  {HD_UPSCALE_SCALES.map((v) => (
-                    <Radio.Button key={v} value={v}>×{v}</Radio.Button>
+                  {options.map((o, idx) => (
+                    <Radio.Button key={`${o.w}x${o.h}`} value={idx}>{o.w}×{o.h}</Radio.Button>
                   ))}
                 </Radio.Group>
-                <div style={{ marginTop: 6 }}><Text type="secondary" style={{ fontSize: 12 }}>当前倍数：×{hdModal.scale}</Text></div>
-                {res && row && (
+                <div style={{ marginTop: 6 }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {row && selOpt
+                      ? `高清后分辨率：${selOpt.w}×${selOpt.h}（${hdFormatMp(selOpt.w, selOpt.h)}）`
+                      : `批量提交：各单据按自身源分辨率换算倍数，输出长边统一为 ${HD_UPSCALE_OUTPUT_LONG_EDGES[hdModal.tierIdx]}`}
+                  </Text>
+                </div>
+                {res && row && selOpt && (
                   <div><Text type="secondary" style={{ fontSize: 12 }}>
-                    预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, hdModal.scale, row.duration || 15)))} 分钟
+                    预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, selOpt.scale, row.duration || 15)))} 分钟
                   </Text></div>
                 )}
               </div>

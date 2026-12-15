@@ -231,8 +231,13 @@ def _create_chat_completion(
     model: str,
     messages: List[Dict[str, Any]],
     response_format: Optional[Dict[str, Any]] = None,
+    timeout: float = 180,
 ) -> Optional[str]:
-    """单次调用 OpenAI 聊天补全，返回文本内容"""
+    """单次调用 OpenAI 聊天补全，返回文本内容
+
+    timeout：单次请求超时（秒），默认 180 与历史行为一致。大输出场景
+    （如 A+ 智能设计一次性产出完整 JSON）可传更大值，向后兼容。
+    """
     # OpenAI 要求 json_object 模式下消息中必须出现 "json" 字样
     if response_format and response_format.get("type") == "json_object":
         all_text = " ".join(str(m.get("content", "")) for m in messages).lower()
@@ -253,7 +258,7 @@ def _create_chat_completion(
         "model": model,
         "messages": messages,
         "temperature": 0.3,
-        "timeout": 180,
+        "timeout": timeout,
     }
     if response_format:
         kwargs["response_format"] = response_format
@@ -1441,22 +1446,29 @@ def _call_vision_stream_sync(
     model: str,
     messages: List[Dict[str, Any]],
     timeout: float = 600,
+    response_format: Optional[Dict[str, Any]] = None,
 ) -> str:
     """流式调用多模态模型并拼接完整文本。
 
     长内容生成必须用流式：非流式请求有整体超时限制，且超时重试会导致同一请求重复扣费。
     若中途断开但已收到部分内容，则返回已收到的部分，避免整次调用白费。
+
+    response_format：可选（如 {"type": "json_object"}），流式同样支持 JSON mode；
+    为 None 时不传，保持与历史调用完全一致。
     """
     chunks: List[str] = []
     try:
         with ai_call_slot():
-            stream = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                stream=True,
-                temperature=0.3,
-                timeout=timeout,
-            )
+            create_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "stream": True,
+                "temperature": 0.3,
+                "timeout": timeout,
+            }
+            if response_format:
+                create_kwargs["response_format"] = response_format
+            stream = client.chat.completions.create(**create_kwargs)
             for chunk in stream:
                 if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
                     chunks.append(chunk.choices[0].delta.content)

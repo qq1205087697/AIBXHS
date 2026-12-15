@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Card, Button, List, Typography, Space, Divider, Tag, message, Select, Table, DatePicker, Input, Modal, Tooltip, Form, InputNumber, Image, Empty, Spin } from 'antd';
+import { Card, Button, List, Typography, Space, Divider, Tag, message, Select, Table, DatePicker, Input, Modal, Tooltip, Form, InputNumber, Image, Spin } from 'antd';
 import { SearchOutlined, UpOutlined, DownOutlined, PictureOutlined } from '@ant-design/icons';
 import { AlertTriangle, RefreshCw, CheckCircle, XCircle, Store, Filter } from 'lucide-react';
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, ReferenceLine, ComposedChart, PieChart, Pie, Cell, Sector } from 'recharts';
@@ -765,9 +765,9 @@ const DataAlertBot: React.FC = () => {
   }>({ label1: '上周销量', label2: '去年销量', map1: {}, map2: {} });
 
   // --- 基数对比状态（用于GMV和广告占比的趋势判断）
-  const [gmvBase, setGmvBase] = useState<string>('');
-  const [adRatioBase, setAdRatioBase] = useState<string>('');
-  const [storageRatioBase, setStorageRatioBase] = useState<string>('');
+  const [gmvBase] = useState<string>('');
+  const [adRatioBase] = useState<string>('');
+  const [storageRatioBase] = useState<string>('');
 
   // --- KPI悬停状态（null表示没有悬停）
   const [hoveredKpi, setHoveredKpi] = useState<string | null>(null);
@@ -1022,11 +1022,6 @@ const DataAlertBot: React.FC = () => {
     };
   };
 
-  const getThresholdsForStoreOrNull = (storeId: string) => {
-    const store = STORES.find(s => s.id === storeId);
-    const storeName = store?.name || storeId;
-    return thresholds[storeName] || null;
-  };
 
   // --- 购物车预警：加载 product_buybox 数据（未处理 + 已处理，按筛选店铺）
   const loadBuyboxRecords = useCallback(async () => {
@@ -1602,9 +1597,9 @@ const DataAlertBot: React.FC = () => {
 
   // --- 详情弹窗数据状态
   const [allSkuSalesData, setAllSkuSalesData] = useState<SkuSalesRecord[]>([]);
-  const [skuModalMode, setSkuModalMode] = useState<'recent7' | 'dateRange'>('recent7');
-  const [skuModalDateLabel, setSkuModalDateLabel] = useState('');
-  const [skuDetailLoading, setSkuDetailLoading] = useState(false);
+  const [, setSkuModalMode] = useState<'recent7' | 'dateRange'>('recent7');
+  const [skuModalDateLabel] = useState('');
+  const [skuDetailLoading] = useState(false);
   // --- TOP10卡片模式：近7天 / 筛选日期（点击"按筛选日期查看"后图表跟随切换）
   const [top10Mode, setTop10Mode] = useState<'recent7' | 'dateRange'>('recent7');
   const [top10DateData, setTop10DateData] = useState<SkuSalesRecord[]>([]);
@@ -1834,26 +1829,6 @@ const DataAlertBot: React.FC = () => {
 
   // --- 打开详情弹窗：按当前TOP10模式获取数据（近7天 / 筛选日期）
   // 立即打开弹窗显示 loading，数据就绪后填充（命中当日缓存则毫秒级展示）
-  const handleOpenSkuModal = async () => {
-    const isDateRange = top10Mode === 'dateRange' && dateRange && dateRange[0] && dateRange[1];
-    const startDate = isDateRange ? dateRange![0].format('YYYY-MM-DD') : undefined;
-    const endDate = isDateRange ? dateRange![1].format('YYYY-MM-DD') : undefined;
-    setSkuModalMode(isDateRange ? 'dateRange' : 'recent7');
-    if (isDateRange) {
-      setSkuModalDateLabel(`${dateRange![0].format('MM-DD')} ~ ${dateRange![1].format('MM-DD')}`);
-    } else {
-      const yesterday = dayjs().subtract(1, 'day');
-      setSkuModalDateLabel(`近 7 天 (${yesterday.clone().subtract(6, 'day').format('MM-DD')} ~ ${yesterday.format('MM-DD')})`);
-    }
-    setShowSkuModal(true);
-    setSkuDetailLoading(true);
-    try {
-      const data = await fetchAllSkuSalesData(startDate, endDate);
-      setAllSkuSalesData(data);
-    } finally {
-      setSkuDetailLoading(false);
-    }
-  };
 
   // --- 切换TOP10为近7天模式（图表回退到近7天榜单，不打开弹窗）
   const handleSwitchTop10Recent7 = () => {
@@ -1951,24 +1926,6 @@ const DataAlertBot: React.FC = () => {
   }, [dateQueryResults]);
 
   // --- 计算日期对比的趋势数据（按店铺分组）
-  const storeTrendData = useMemo(() => {
-    if (dateQueryResults.length === 0) return {};
-    const grouped: Record<string, DateQueryRecord[]> = {};
-    
-    dateQueryResults.forEach(record => {
-      if (!grouped[record.storeId]) {
-        grouped[record.storeId] = [];
-      }
-      grouped[record.storeId].push(record);
-    });
-    
-    // 对每个店铺的数据按日期排序
-    Object.keys(grouped).forEach(storeId => {
-      grouped[storeId].sort((a, b) => dayjs(a.date).valueOf() - dayjs(b.date).valueOf());
-    });
-    
-    return grouped;
-  }, [dateQueryResults]);
 
   // --- 平台筛选选项（添加"全部"选项，来自店铺管理 active 店铺的平台集合）
   const COUNTRIES = useMemo(() => {
@@ -2007,10 +1964,6 @@ const DataAlertBot: React.FC = () => {
     let fbaStockDate = '';
 
     // 数据为0的店铺（昨日无数据）不参与聚合计算
-    const validStoreIds = storeIds.filter(id => {
-      const sd = storeData[id];
-      return sd && sd.currentMetrics.orders > 0;
-    });
 
     storeIds.forEach((id) => {
       const sd = storeData[id];
@@ -3085,7 +3038,7 @@ const DataAlertBot: React.FC = () => {
               gmv: 0,
               fbaTotalStock: 0,
               fbaStockValue: 0,
-              fbaStockDate: yesterday.format('YYYY-MM-DD'),
+              fbaStockDate: dayjs().subtract(1, 'day').format('YYYY-MM-DD'),
               grossProfit: 0,
               storageRatio: 0,
               storageFee: 0,
@@ -5194,7 +5147,6 @@ const DataAlertBot: React.FC = () => {
                 <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>异动事件（连续异动日合并）：</Text>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {record.events.map((ev: any, idx: number) => {
-                    const color = ev.severity === 'P0' ? '#ff4d4f' : ev.severity === 'P1' ? '#fa8c16' : '#1890ff';
                     const s = ev.startDate.slice(5).replace('-', '/');
                     const e = ev.endDate.slice(5).replace('-', '/');
                     const range = ev.days > 1 ? `${s} ~ ${e}` : s;

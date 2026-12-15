@@ -191,6 +191,75 @@ def _wait_sync_finish(wait_start: float = 30.0, timeout: float = 600.0, interval
     print(f"[导入] 等待 FBA 同步超时（>{timeout:.0f}s），子进程退出", flush=True)
 
 
+def _build_import_session():
+    """导入专用 Session：连接协商 CLIENT_MULTI_STATEMENTS，用于把逐行 UPDATE
+    打包成「单包多语句」（一次网络往返执行 N 条）。
+
+    只影响导入子进程，不改全局 engine、不改 web 进程连接能力。
+    字符集/锁等待设置与 database.database 的 engine 保持一致。
+    """
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from pymysql.constants import CLIENT
+    from config import get_settings
+
+    eng = create_engine(
+        get_settings().DATABASE_URL,
+        connect_args={"client_flag": CLIENT.MULTI_STATEMENTS},
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+    )
+
+    @event.listens_for(eng, "connect")
+    def _on_connect(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci'")
+        cursor.execute("SET SESSION lock_wait_timeout = 15")
+        cursor.close()
+
+    # 自检：确认连接真的协商上了多语句能力。不可用时立即报错，
+    # 而不是悄悄退化成「逐条执行」的慢路径（那样导入会莫名跑一小时）。
+    probe = eng.raw_connection()
+    try:
+        cur = probe.cursor()
+        cur.execute("SELECT 1; SELECT 2")
+        while cur.nextset():
+            pass
+        cur.close()
+    except Exception as exc:
+        raise RuntimeError(f"导入连接未启用 CLIENT_MULTI_STATEMENTS: {exc}") from exc
+    finally:
+        probe.close()
+
+    return eng, sessionmaker(autocommit=False, autoflush=False, bind=eng)
+
+
+def _execute_multi(db, statements, chunk: int = 500) -> int:
+    """把 N 条互相独立的 UPDATE 合并成多语句包执行。
+
+    与逐条 db.execute(text(sql)) 语义完全一致：语句文本不变、顺序不变、
+    错误照常抛出；事务边界仍由调用方 db.commit() 控制。
+    返回实际发送的包数（仅用于日志）。
+    """
+    if not statements:
+        return 0
+    # 取 Session 当前绑定的那条 DBAPI 连接，保证与后续 INSERT/commit 同一连接
+    raw = db.connection().connection.dbapi_connection
+    cur = raw.cursor()
+    packets = 0
+    try:
+        for i in range(0, len(statements), chunk):
+            cur.execute(";".join(statements[i:i + chunk]))
+            packets += 1
+            # 多语句会返回多个结果集，必须逐个消费，否则下一条命令报 Commands out of sync
+            while cur.nextset():
+                pass
+    finally:
+        cur.close()
+    return packets
+
+
 def _do_import(file_path: str = None, file_content: bytes = None, filename: str = None,
                tenant_id: int = 1, wait_for_sync: bool = False):
     """后台导入任务（在独立子进程中执行，见 services/import_worker.py）"""
@@ -198,12 +267,15 @@ def _do_import(file_path: str = None, file_content: bytes = None, filename: str 
     
     from database.database import SessionLocal, engine
     from services.inventory_service import (
-        FIELD_MAPPING, LEAD_TIME, NUMERIC_FIELDS,
-        _calculate_daily_sales, _parse_inbound_details_fast, _calculate_replenishment_fast
+        FIELD_MAPPING, LEAD_TIME, NUMERIC_FIELDS, LISTING_RAW_COLUMNS,
+        _calculate_daily_sales, _parse_inbound_details_fast, _calculate_replenishment_fast,
+        normalize_listing_time_columns,
     )
     import io
     
-    db = SessionLocal()
+    # 导入专用连接（开启多语句能力，供批量 UPDATE 打包，见 _build_import_session）
+    _import_engine, _import_session_factory = _build_import_session()
+    db = _import_session_factory()
     _t_start = time.time()
     
     try:
@@ -257,6 +329,10 @@ def _do_import(file_path: str = None, file_content: bytes = None, filename: str 
         
         df["snapshot_date"] = today
         df["tenant_id"] = tenant_id
+        # Listing 时间归一化（2026-12-14 修复）：本链路曾漏掉这一步，原始串带时区后缀
+        # （'2026-08-14 00:13:14 -07:00'）直接进 DATETIME 列 → MySQL 1292 整单导入失败。
+        # 与 inventory_service.import_inventory_data 共用同一实现，防再次漂移。
+        normalize_listing_time_columns(df)
         _log("数据清洗完成")
 
         # 动态计算总库存：fba_stock + fba_inbound + local_inventory - inspection_quantity
@@ -307,6 +383,8 @@ def _do_import(file_path: str = None, file_content: bytes = None, filename: str 
         # ========== 步骤3: UPSERT 快照 ==========
         _log(f"开始 UPSERT inventory_snapshots ({total_rows} 条)...")
         available_columns = [col for col in FIELD_MAPPING.values() if col in df.columns] + ["snapshot_date", "tenant_id"]
+        # 原始串列不在 FIELD_MAPPING（同源列复用），单独补进落库列，否则父行多值原文丢失
+        available_columns += [c for c in LISTING_RAW_COLUMNS if c in df.columns]
         df_to_insert = df[available_columns].copy()
         df_to_insert["stock_up_duration"] = LEAD_TIME
 
@@ -379,9 +457,8 @@ def _do_import(file_path: str = None, file_content: bytes = None, filename: str 
                     batch_ids.append(None)  # 占位，INSERT 后获取 id
                     inserted_count += 1
             
-            # 执行 UPDATE
-            for sql in update_batch:
-                db.execute(text(sql))
+            # 执行 UPDATE（打包成多语句包：1 次往返/500 条，语句内容与逐条执行完全一致）
+            _execute_multi(db, update_batch)
             db.commit()
             
             # 执行 INSERT 并获取 id
@@ -552,8 +629,8 @@ def _do_import(file_path: str = None, file_content: bytes = None, filename: str 
                         insert_values.append(f"({r['tenant_id']}, {sid}, '{a}', '{acc}', '{cntry}', '{ship}', {qty}, '{lm}', '{tm}', {sd}, {ed}, '{raw}')")
                         inserted_inbound += 1
                 
-                for sql in update_batch:
-                    db.execute(text(sql))
+                # 执行 UPDATE（打包成多语句包，语义与逐条执行一致）
+                _execute_multi(db, update_batch)
                 db.commit()
                 
                 if insert_values:
@@ -711,6 +788,10 @@ def _do_import(file_path: str = None, file_content: bytes = None, filename: str 
     finally:
         try:
             db.close()  # 先释放 Session 持有的全部 ORM 对象（46790 个）
+        except Exception:
+            pass
+        try:
+            _import_engine.dispose()
         except Exception:
             pass
 

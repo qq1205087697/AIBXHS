@@ -1,14 +1,16 @@
-from sqlalchemy import Column, Integer, String, DateTime, UniqueConstraint, Index
+from sqlalchemy import Boolean, Column, Integer, String, DateTime, UniqueConstraint, Index
 from models.base import BaseModel
 
 
 class ProductSalesGrade(BaseModel):
     """产品月销量等级池（每月 3 号按上月销量定版，行级 (asin, account) 逐行评级）
 
-    口径见 docs/plans/2026-11-24_产品月销量等级体系_完整实现方案.md：
+    口径见 docs/plans/2026-11-24_产品月销量等级体系_完整实现方案.md
+    （2026-12-07 二次拍板：评级全量，池展示过滤）：
     - period = 销量所属自然月（YYYY-MM），每月 3 号计算上个自然月
     - 普通行/共享子行：三级归属（product_sales 精确认领 → 站点映射认领 → 行级 sales_30d 折算）
     - 父汇总行（summary_flag='是'）：合并口径 = 该 ASIN 全部 product_sales 销量合计
+    - 等级池展示层过滤：只展示子产品行、GRADE_EXCLUDED_COUNTRIES 不进池
     - 不放进 inventory_snapshots：Excel 导入会覆盖快照列（FIELD_MAPPING 铁律）
     """
     __tablename__ = "product_sales_grades"
@@ -23,7 +25,10 @@ class ProductSalesGrade(BaseModel):
     monthly_sales = Column(Integer, nullable=False, default=0, comment="行级月销量（父行=ASIN合计）")
     # product_sales / fallback_30d / no_data
     sales_source = Column(String(20), nullable=False, default="product_sales", comment="销量口径来源")
-    grade_rule_version = Column(String(10), nullable=False, default="v1", comment="规则版本号")
+    grade_rule_version = Column(String(10), nullable=False, default="v2", comment="规则版本号")
+    # 新品标记（2026-12-07 规则 v2）：首单时间在 3 个自然月内 → 一律判 D，不再按销量评级；
+    # 首单时间为空 → 常驻 D（无法锚定上架时间，is_new=0）
+    is_new_product = Column(Boolean, nullable=False, default=False, comment="新品（上架≤3个月，强制 D）")
     prev_grade = Column(String(1), nullable=True, comment="上期等级（计算时快照）")
     computed_at = Column(DateTime, nullable=False, comment="本次计算时间")
     computed_by = Column(String(50), nullable=False, default="scheduler", comment="scheduler / manual:用户名")
