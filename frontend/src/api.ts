@@ -510,6 +510,7 @@ export const productPageInfoApi = {
     rating_status?: number | null;
     low_score?: boolean | null;
     rated_no_video?: boolean | null;
+    pending?: boolean | null;
   }) => apiClient.get("/product-page-info/", { params: params }),
   getById: (id: number) => apiClient.get(`/product-page-info/${id}`),
   getStoreOptions: () => apiClient.get("/product-page-info/stores/options"),
@@ -530,9 +531,10 @@ export const productPageInfoApi = {
   refreshInventory: () => apiClient.post("/product-page-info/refresh-inventory"),
   submitEdit: (data: { item_id: number; store: string; field_type: string; sku: string; content: string; reset_rating: boolean }) =>
     apiClient.post("/product-page-info/submit-edit", data),
+  // AI生成+翻译两段调用，慢响应+SDK重试可能远超全局180s超时，单独放宽到600s
   aiWrite: (data: { item_id: number; field_type: string; content: string; suggestion?: string }) =>
-    apiClient.post("/product-page-info/ai-write", data),
-  aiSuggestLog: (itemId: number, suggestions: Record<string, string>) =>
+    apiClient.post("/product-page-info/ai-write", data, { timeout: 600000 }),
+  aiSuggestLog: (itemId: number, suggestions: Record<string, unknown>) =>
     apiClient.post(`/product-page-info/${itemId}/ai-suggest-log`, { suggestions }),
   updateRatingStatus: (id: number, ratingStatus: number) =>
     apiClient.put(`/product-page-info/${id}/rating-status`, { rating_status: ratingStatus }),
@@ -1633,6 +1635,8 @@ export const emailsApi = {
     apiClient.put("/emails/batch/follow-up", { email_ids, follow_up_status }),
   getDepartmentTodos: () => apiClient.get("/emails/department-todos"),
   reRunRobot: (id: string) => apiClient.post(`/emails/${id}/re-run`),
+  translateText: (text: string, direction: "to_zh" | "to_en") =>
+    apiClient.post("/emails/translate", { text, direction }, { timeout: 120000 }),
 };
 
 // ========== Business Settings API ==========
@@ -1669,6 +1673,44 @@ export const businessSettingsApi = {
 
   resetSetting: (settingType: string) =>
     apiClient.post<BusinessSetting>(`/business-settings/reset/${settingType}`),
+};
+
+// ========== Forbidden Words API（违禁词库） ==========
+export interface ForbiddenWordItem {
+  id: number;
+  main_word: string;
+  applicable_sites: string[];
+  applicable_positions: string[];
+  recommended_action: string;
+  replacement_suggestion: string;
+  status: string;
+  effective_time: string;
+  expiration_time: string;
+  created_by: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface ForbiddenWordPayload {
+  main_word: string;
+  applicable_sites: string[];
+  applicable_positions: string[];
+  recommended_action: string;
+  replacement_suggestion?: string;
+  status: string;
+  effective_time?: string;
+  expiration_time?: string;
+}
+
+export const forbiddenWordsApi = {
+  getList: () => apiClient.get<{ success: boolean; data: ForbiddenWordItem[] }>("/forbidden-words"),
+  create: (data: ForbiddenWordPayload) =>
+    apiClient.post("/forbidden-words", data),
+  update: (id: number, data: ForbiddenWordPayload) =>
+    apiClient.put(`/forbidden-words/${id}`, data),
+  setStatus: (id: number, status: string) =>
+    apiClient.put(`/forbidden-words/${id}/status`, { status }),
+  remove: (id: number) => apiClient.delete(`/forbidden-words/${id}`),
 };
 
 // ========== Product Bindings API ==========

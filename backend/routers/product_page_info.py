@@ -1,12 +1,14 @@
 from fastapi import APIRouter, Depends, Query, UploadFile, File, Request
 from sqlalchemy.orm import Session
-from sqlalchemy import text, insert
+from sqlalchemy import text, insert, func
 from typing import Optional, List
 from pydantic import BaseModel
 from database.database import get_db
 from models.product_page_info import ProductPageInfo
 from models.store import Store
 from models.restock import InventorySnapshot
+from models.forbidden_word import ForbiddenWord
+from datetime import datetime
 from dependencies import PermissionChecker, get_current_user
 from services.tos_service import build_thumbnail_url
 from models.user import User
@@ -89,6 +91,47 @@ def get_main_image_map(db: Session, tenant_id: int, asins: list) -> dict:
         if asin and main_image and asin not in image_map:
             image_map[asin] = main_image
     return image_map
+
+
+def get_grade_map(db: Session, tenant_id: int, asin_store_pairs: list) -> dict:
+    """查询当前期等级池，返回 (asin, store)->grade 映射（store 与等级池 account 均为 inventory_name 口径）。
+
+    匹配规则：优先 (asin, account) 精确匹配；该 ASIN 在等级池中只有一行时回退按 ASIN 匹配。
+    """
+    from sqlalchemy import func
+    from models.product_grade import ProductSalesGrade
+    valid_pairs = [(a, s or "") for a, s in asin_store_pairs if a]
+    if not valid_pairs:
+        return {}
+    cur_period = db.query(func.max(ProductSalesGrade.period)).filter(
+        ProductSalesGrade.tenant_id == tenant_id,
+        ProductSalesGrade.deleted_at.is_(None),
+    ).scalar()
+    if not cur_period:
+        return {}
+    asins = list({a for a, _ in valid_pairs})
+    rows = db.query(
+        ProductSalesGrade.asin, ProductSalesGrade.account, ProductSalesGrade.grade
+    ).filter(
+        ProductSalesGrade.tenant_id == tenant_id,
+        ProductSalesGrade.period == cur_period,
+        ProductSalesGrade.deleted_at.is_(None),
+        ProductSalesGrade.asin.in_(asins),
+    ).all()
+    by_asin = {}
+    for a, acc, g in rows:
+        by_asin.setdefault(a, {})[(acc or "")] = g
+    grade_map = {}
+    for a, s in valid_pairs:
+        m = by_asin.get(a)
+        if not m:
+            continue
+        if s in m:
+            grade_map[(a, s)] = m[s]
+        elif len(m) == 1:
+            # 等级池该 ASIN 仅一行（可能是父合并行），回退按 ASIN 匹配
+            grade_map[(a, s)] = next(iter(m.values()))
+    return grade_map
 
 
 def parse_string_score(val: Optional[str]) -> Optional[float]:
@@ -239,10 +282,25 @@ async def get_product_page_info_list(
     rating_status: Optional[int] = Query(None, description="评分状态筛选：0=未评分，1=已评分"),
     low_score: Optional[bool] = Query(None, description="低分筛选：已评分且总分<60"),
     rated_no_video: Optional[bool] = Query(None, description="已评分但无视频筛选：rating_status=1 且 has_video 为 0/NULL"),
+    pending: Optional[bool] = Query(None, description="待评分筛选：pending_rating=1（已提交待评分队列）"),
+    grade: Optional[str] = Query(None, description="月销量等级筛选：S/A/B/C/D/E，逗号分隔多个"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """获取产品页面信息列表"""
+    # 解析等级筛选参数（与库存机器人等级池同源：product_sales_grades 当前期）
+    grades = [g.strip().upper() for g in (grade or "").split(",") if g.strip()]
+    grade_period = None
+    if grades:
+        from models.product_grade import ProductSalesGrade
+        grade_period = db.query(func.max(ProductSalesGrade.period)).filter(
+            ProductSalesGrade.tenant_id == current_user.tenant_id,
+            ProductSalesGrade.deleted_at.is_(None),
+        ).scalar()
+        if not grade_period:
+            # 等级池未生成时筛选无结果
+            return {"success": True, "data": [], "total": 0}
+
     query = db.query(ProductPageInfo).filter(
         ProductPageInfo.tenant_id == current_user.tenant_id
     )
@@ -265,6 +323,10 @@ async def get_product_page_info_list(
             ProductPageInfo.rating_status == 1,
             (ProductPageInfo.has_video == 0) | (ProductPageInfo.has_video.is_(None)),
         )
+
+    if pending:
+        # 待评分筛选：已提交到待评分队列的记录
+        query = query.filter(ProductPageInfo.pending_rating == 1)
 
     if asin_search:
         query = query.filter(ProductPageInfo.asin.ilike(f"%{asin_search}%"))
@@ -320,11 +382,18 @@ async def get_product_page_info_list(
         # 按updated_at降序排序
         filtered.sort(key=lambda x: x[0].updated_at if x[0].updated_at else None, reverse=True)
 
+        # 等级筛选：全量计算等级后过滤再分页
+        if grades:
+            all_grade_map = get_grade_map(db, current_user.tenant_id, [(t[0].asin, t[0].store) for t in filtered])
+            filtered = [t for t in filtered if all_grade_map.get((t[0].asin, t[0].store or "")) in grades]
+
         total = len(filtered)
         paged = filtered[(page - 1) * page_size : page * page_size]
 
         # 批量查询产品库主图
         main_image_map = get_main_image_map(db, current_user.tenant_id, [t[0].asin for t in paged])
+        # 批量查询当前期月销量等级
+        grade_map = get_grade_map(db, current_user.tenant_id, [(t[0].asin, t[0].store) for t in paged])
 
         result = []
         for item, total_score, display_store, has_ad_val, has_aplus_val, has_video_val in paged:
@@ -360,14 +429,19 @@ async def get_product_page_info_list(
                 "has_aplus": has_aplus_val,
                 "has_video": has_video_val,
                 "rating_status": item.rating_status or 0,
+                "pending_rating": item.pending_rating or 0,
                 "total_score": total_score,
+                "grade": grade_map.get((item.asin, item.store or "")),
                 "main_image_url": main_image_map.get(item.asin, ""),
                 "main_image_thumb_url": build_thumbnail_url(main_image_map.get(item.asin, ""), 128),
             })
 
         return {"success": True, "data": result, "total": total}
 
-    total = query.count()
+    if grades:
+        total = 0  # 等级筛选时总数由下方带JOIN的count查询覆盖
+    else:
+        total = query.count()
     # 使用原生SQL替代ORM查询，避免ORM懒加载导致性能问题
     # 构建权限过滤条件（与ORM query保持一致）
     from sqlalchemy import bindparam
@@ -396,6 +470,10 @@ async def get_product_page_info_list(
         raw_where.append("rating_status = 1")
         raw_where.append("(has_video = 0 OR has_video IS NULL)")
 
+    if pending:
+        # 待评分筛选（与ORM query保持一致）
+        raw_where.append("pending_rating = 1")
+
     if asin_search:
         raw_where.append("asin LIKE :asin_search")
         raw_params["asin_search"] = f"%{asin_search}%"
@@ -418,20 +496,54 @@ async def get_product_page_info_list(
             raw_where.append("store LIKE :store_filter")
             raw_params["store_filter"] = f"%{store_filter}%"
 
+    if grades:
+        # 等级筛选（与get_grade_map匹配语义一致）：(asin, account)精确匹配，
+        # 或该ASIN在当前期等级池仅一行时回退按ASIN匹配。
+        # 用JOIN+预聚合实现（避免逐行相关子查询导致超时），先LEFT JOIN每ASIN总行数，再INNER JOIN符合等级的行
+        grade_from = """
+            LEFT JOIN (
+                SELECT asin, COUNT(*) AS total_cnt
+                FROM product_sales_grades
+                WHERE tenant_id = :tid AND period = :grade_period AND deleted_at IS NULL
+                GROUP BY asin
+            ) gtot ON gtot.asin = product_page_info.asin
+            INNER JOIN (
+                SELECT asin, account FROM product_sales_grades
+                WHERE tenant_id = :tid AND period = :grade_period AND deleted_at IS NULL
+                  AND grade IN :grade_list
+            ) gq ON gq.asin = product_page_info.asin
+               AND (gq.account = product_page_info.store OR COALESCE(gtot.total_cnt, 0) = 1)
+        """
+        raw_params["grade_period"] = grade_period
+        raw_params["grade_list"] = grades
+        expanding_params.append("grade_list")
+    else:
+        grade_from = ""
+
     where_clause = " AND ".join(raw_where)
     raw_sql = text(f"""
-        SELECT * FROM product_page_info WHERE {where_clause}
+        SELECT * FROM product_page_info{grade_from}
+        WHERE {where_clause}
         ORDER BY updated_at DESC LIMIT :limit OFFSET :offset
     """)
     if expanding_params:
         raw_sql = raw_sql.bindparams(*[bindparam(p, expanding=True) for p in expanding_params])
     raw_rows = db.execute(raw_sql, raw_params).fetchall()
+
+    if grades:
+        # 等级筛选时总数用带相同JOIN的count查询（与分页数据口径一致）
+        count_sql = text(f"SELECT COUNT(*) FROM product_page_info{grade_from} WHERE {where_clause}")
+        if expanding_params:
+            count_sql = count_sql.bindparams(*[bindparam(p, expanding=True) for p in expanding_params])
+        total = db.execute(count_sql, raw_params).scalar() or 0
     # 转换为SimpleNamespace对象，保持属性访问方式兼容
     from types import SimpleNamespace
     items = [SimpleNamespace(**dict(row._mapping)) for row in raw_rows]
 
     # 批量查询产品库主图
     main_image_map = get_main_image_map(db, current_user.tenant_id, [item.asin for item in items])
+    # 批量查询当前期月销量等级
+    grade_map = get_grade_map(db, current_user.tenant_id, [(item.asin, item.store) for item in items])
 
     result = []
     # 查询stores表，建立 inventory_name -> "shop_abbr-site" 映射
@@ -505,7 +617,9 @@ async def get_product_page_info_list(
             "has_aplus": has_aplus_val,
             "has_video": has_video_val,
             "rating_status": item.rating_status or 0,
+            "pending_rating": item.pending_rating or 0,
             "total_score": total_score,
+            "grade": grade_map.get((item.asin, item.store or "")),
             "main_image_url": main_image_map.get(item.asin, ""),
             "main_image_thumb_url": build_thumbnail_url(main_image_map.get(item.asin, ""), 128),
         })
@@ -665,6 +779,9 @@ async def get_product_page_info_detail(
         main_image_map = get_main_image_map(db, current_user.tenant_id, [item.asin])
         main_image_url = main_image_map.get(item.asin, "")
 
+    # 查询当前期月销量等级
+    grade = get_grade_map(db, current_user.tenant_id, [(item.asin, item.store)]).get((item.asin, item.store or ""))
+
     return {
         "success": True,
         "data": {
@@ -703,6 +820,7 @@ async def get_product_page_info_detail(
             "updated_at": item.updated_at.strftime('%Y-%m-%d %H:%M:%S') if item.updated_at else None,
             "gross_margin": gross_margin,
             "main_image_url": main_image_url,
+            "grade": grade,
         },
     }
 
@@ -1002,11 +1120,11 @@ async def submit_rating(
                 )
                 print(f"[DEBUG] 飞书响应: {response.status_code}, 数据ID: {data['数据库ID']}")
 
-        # 提交成功后，将选中记录的评分状态改为未评分(0)
+        # 提交成功后，将选中记录标记为待评分（pending_rating=1），评分状态重置为未评分(0)
         db.query(ProductPageInfo).filter(
             ProductPageInfo.id.in_(request.ids),
             ProductPageInfo.tenant_id == current_user.tenant_id
-        ).update({"rating_status": 0}, synchronize_session="fetch")
+        ).update({"rating_status": 0, "pending_rating": 1}, synchronize_session="fetch")
         db.commit()
 
         return {
@@ -1513,6 +1631,64 @@ def _check_forbidden_terms(text: str, forbidden_list: list) -> list:
     return hits
 
 
+def _get_library_forbidden_words(db: Session, tenant_id: int, site_group: str, position_label: str) -> list:
+    """从违禁词库读取当前租户+站点区域+适用位置匹配的生效词条
+
+    筛选条件：本租户、未删除、状态为生效中(active)、生效时间已到、失效时间未过；
+    站点/位置存库为逗号分隔字符串，取回后在Python侧按精确项匹配。
+    """
+    now = datetime.now()
+    rows = (
+        db.query(ForbiddenWord)
+        .filter(
+            ForbiddenWord.tenant_id == tenant_id,
+            ForbiddenWord.is_deleted == 0,
+            ForbiddenWord.status == "active",
+        )
+        .all()
+    )
+    matched = []
+    for r in rows:
+        if r.effective_time and r.effective_time > now:
+            continue
+        if r.expiration_time and r.expiration_time <= now:
+            continue
+        sites = [s.strip() for s in (r.applicable_sites or "").split(",") if s.strip()]
+        positions = [p.strip() for p in (r.applicable_positions or "").split(",") if p.strip()]
+        if site_group not in sites or position_label not in positions:
+            continue
+        word = (r.main_word or "").strip()
+        if not word:
+            continue
+        matched.append({
+            "main_word": word,
+            "recommended_action": (r.recommended_action or "").strip(),
+            "replacement_suggestion": (r.replacement_suggestion or "").strip(),
+        })
+    return matched
+
+
+def _build_library_forbidden_block(words: list) -> str:
+    """把违禁词库命中的词条拼成注入AI提示词的规避要求块"""
+    if not words:
+        return ""
+    lines = []
+    for w in words:
+        if w["recommended_action"] == "替换为指定表达" and w["replacement_suggestion"]:
+            lines.append(
+                f"- 「{w['main_word']}」：禁止出现，必须替换为「{w['replacement_suggestion']}」，替换后的表达不得包含原词"
+            )
+        else:
+            # 直接删除（无替换建议的替换类词条也按删除处理）
+            lines.append(
+                f"- 「{w['main_word']}」：直接删除，生成内容中不得以任何形式出现该词（含大小写变体、复数、连字符等变体）"
+            )
+    return (
+        "\n\n违禁词规避要求（来自违禁词库，优先级最高，生成内容时必须严格执行）：\n"
+        + "\n".join(lines)
+    )
+
+
 @router.post("/ai-write")
 async def ai_write_content(
     request: Request,
@@ -1531,7 +1707,9 @@ async def ai_write_content(
       {{traffic_keywords}} - 流量关键词(JSON数组)
       {{constraint_prompt}} - 全局禁用词约束(optimizer_config.json global_constraints)
       {{localization_requirements}} - 区域本地化要求
-    生成后按 global_constraints.forbidden_terms 做代码层禁用词校验，
+    生成时按产品站点区域(北美/英国/欧洲)与字段适用位置(标题/五点描述/产品描述/后台Search Terms)
+    读取违禁词库生效词条，按推荐处理动作(替换为指定表达/直接删除)注入AI规避要求；
+    生成后按 global_constraints.forbidden_terms + 违禁词库主词做代码层禁用词校验，
     命中词记录日志并随响应 data.forbidden_hits 返回。
     """
     body = await request.json()
@@ -1628,6 +1806,37 @@ async def ai_write_content(
                 language_str = c.get("language", language_str)
                 break
 
+    # ====== 违禁词库匹配：按站点区域+字段适用位置读取生效词条，注入AI规避要求 ======
+    # 市场档案 → 违禁词库站点区域名（北美=美国/加拿大，英国=英国，欧洲=德国/法国等其他欧洲国家）
+    market_site_group_map = {
+        "north_america": "北美",
+        "uk": "英国",
+        "europe": "欧洲",
+    }
+    # 生成字段 → 违禁词库适用位置名
+    field_position_label_map = {
+        "title": "标题",
+        "bullet_points": "五点描述",
+        "product_description": "产品描述",
+        "keywords": "后台 Search Terms（关键词）",
+    }
+    library_forbidden_words = []
+    site_group = market_site_group_map.get(market_key, "")
+    position_label = field_position_label_map.get(field_type, "")
+    if site_group and position_label:
+        try:
+            library_forbidden_words = _get_library_forbidden_words(db, current_user.tenant_id, site_group, position_label)
+        except Exception as e:
+            logger.warning(f"违禁词库读取失败: {e} (item_id={item_id}, site={site_group}, position={position_label})")
+    library_forbidden_block = _build_library_forbidden_block(library_forbidden_words)
+    # 代码层禁用词校验词表 = 配置文件禁用词 + 违禁词库主词
+    all_forbidden_terms = forbidden_terms_list + [w["main_word"] for w in library_forbidden_words]
+    if library_forbidden_words:
+        logger.info(
+            f"[AI编写] 违禁词库匹配: site={site_group} position={position_label} "
+            f"命中{len(library_forbidden_words)}条 (item_id={item_id}, sku={item.sku})"
+        )
+
     # 组装产品信息（记录中可用的基础字段）
     product_info_obj = {
         "product_name": (item.title or "")[:120],
@@ -1683,11 +1892,20 @@ async def ai_write_content(
             f"3. 生成内容必须使用{output_language}"
         )
         output_rule_index = "4"
+    # 亚马逊后台字符限制（官方：搜索词<250字节，字母数字与字节1:1）；要求尽量填满额度
+    field_length_rules = {
+        "keywords": "【长度要求-重要】亚马逊后台搜索词（Search Terms）长度限制为250字节（英文字母/数字/空格与字节1:1），生成内容必须控制在230~250字节之间，尽量填满限制额度：充分利用提供的流量词、同义词、相关长尾词和不同表达方式，不要提前结束",
+        "title": "【长度要求】标题不超过200个字符（含空格），尽量写到180~200字符，充分利用字符额度融入更多核心关键词",
+        "bullet_points": "【长度要求】五点描述每条不超过250个字符（含空格），每条尽量写到200字符以上，充分利用字符额度融入更多核心关键词",
+        "product_description": "【长度要求】产品描述不超过2000个字符（含空格），内容充实完整，覆盖产品卖点、材质规格与使用场景",
+    }
+    length_rule = field_length_rules.get(field_type, "")
     common_rules = (
         "\n\n通用输出规则（必须严格遵守，优先级高于上方指令中的输出格式要求）：\n"
         "1. 根据原始内容决定流量词的插入位置，使内容通顺自然，不能直接追加在末尾\n"
         f"{punctuation_rule}\n"
         f"{output_rule_index}. 本次仅生成单个字段内容：只输出该字段的最终文本内容本身，不要JSON结构、不要Markdown代码块、不要字段名说明或任何解释"
+        + (f"\n{length_rule}" if length_rule else "")
     )
 
     # Listing建议块：存在时插入指令与通用规则之间，要求AI按建议优化
@@ -1722,7 +1940,7 @@ async def ai_write_content(
         if field_type == "title":
             title_max_chars = constraints.get("title_max_chars", 200)
             system_prompt += f"\n注意：标题最终内容不能超过{title_max_chars}个字符（含空格）。"
-        system_prompt += suggestion_block + common_rules
+        system_prompt += common_rules + library_forbidden_block + suggestion_block
         user_prompt = "请根据上述指令生成内容。"
     else:
         # 配置缺失时回退到默认指令
@@ -1754,10 +1972,13 @@ async def ai_write_content(
             f"{output_rule}"
             + length_constraint
         )
+        if length_rule:
+            system_prompt += "\n" + length_rule
         user_prompt = f"字段类型：{field_label}\n参考流量词：{traffic_keywords}\n原始内容：\n{content}"
         # 无模板回退时同样注入禁用词约束
         if constraint_prompt:
             system_prompt += "\n\n" + constraint_prompt
+        system_prompt += library_forbidden_block
         if suggestion_block:
             system_prompt += suggestion_block
 
@@ -1778,11 +1999,27 @@ async def ai_write_content(
         generated = extract_text_content(generated)
         if not generated:
             return {"success": False, "message": "AI生成内容为空"}
-        # 代码层禁用词校验：命中时记录日志并随响应返回，供前端提示
-        forbidden_hits = _check_forbidden_terms(generated, forbidden_terms_list)
+        # 代码层禁用词校验（配置文件禁用词 + 违禁词库主词）：命中时记录日志并随响应返回，供前端提示
+        forbidden_hits = _check_forbidden_terms(generated, all_forbidden_terms)
         if forbidden_hits:
             logger.warning(f"[AI编写] {field_label} 命中禁用词: {forbidden_hits} (item_id={item_id}, sku={item.sku})")
-        return {"success": True, "data": {"content": generated, "forbidden_hits": forbidden_hits}}
+        # 生成中文翻译（独立调用，失败不影响主内容）
+        translation = ""
+        try:
+            trans_resp = ai_client.chat.completions.create(
+                model=settings.OPENAI_MODEL,
+                messages=[
+                    {"role": "system", "content": "你是专业的跨境电商翻译人员。请将以下Listing内容准确翻译成中文，保留原有格式（换行、分隔符、条目结构），只输出翻译结果，不要任何解释或说明。"},
+                    {"role": "user", "content": generated},
+                ],
+                temperature=0.3,
+                timeout=settings.OPENAI_TIMEOUT
+            )
+            translation = trans_resp.choices[0].message.content.strip() if trans_resp.choices else ""
+            translation = extract_text_content(translation) if translation else ""
+        except Exception as te:
+            logger.warning(f"[AI编写] 中文翻译生成失败: {te} (item_id={item_id}, field={field_type})")
+        return {"success": True, "data": {"content": generated, "forbidden_hits": forbidden_hits, "translation": translation}}
     except Exception as e:
         logger.error(f"AI编写失败: {e}")
         return {"success": False, "message": f"AI生成失败: {str(e)}"}
