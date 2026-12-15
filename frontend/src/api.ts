@@ -531,8 +531,9 @@ export const productPageInfoApi = {
   refreshInventory: () => apiClient.post("/product-page-info/refresh-inventory"),
   submitEdit: (data: { item_id: number; store: string; field_type: string; sku: string; content: string; reset_rating: boolean }) =>
     apiClient.post("/product-page-info/submit-edit", data),
+  // AI生成+翻译两段调用，慢响应+SDK重试可能远超全局180s超时，单独放宽到600s
   aiWrite: (data: { item_id: number; field_type: string; content: string; suggestion?: string }) =>
-    apiClient.post("/product-page-info/ai-write", data),
+    apiClient.post("/product-page-info/ai-write", data, { timeout: 600000 }),
   aiSuggestLog: (itemId: number, suggestions: Record<string, unknown>) =>
     apiClient.post(`/product-page-info/${itemId}/ai-suggest-log`, { suggestions }),
   updateRatingStatus: (id: number, ratingStatus: number) =>
