@@ -656,7 +656,8 @@ def candidate_pool(db: Session = Depends(get_db), current_user=Depends(get_curre
 @router.patch("/candidates/{candidate_id}/result")
 def set_candidate_result(candidate_id: int, payload: dict = Body(...), db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """设置候选人最终结果：待定/淘汰/入职。选「入职」自动生成入职板块记录。"""
-    result = (payload.get("final_result") or "").strip()
+    # 兼容前端两种参数名：final_result / result（历史 bug：不一致导致 400 且弹窗无反应）
+    result = ((payload.get("final_result") or payload.get("result")) or "").strip()
     if result not in ("待定", "淘汰", "入职"):
         raise HTTPException(status_code=400, detail="最终结果只能是 待定/淘汰/入职")
     cand = db.query(OaRecruitCandidate).filter(

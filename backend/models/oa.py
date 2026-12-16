@@ -284,6 +284,7 @@ class OaInterview(BaseModel):
     result = Column(String, default="待面试", comment="面试结果：待面试/通过/未通过")
     situation = Column(Text, comment="面试情况")
     start_time = Column(String(30), comment="面试开启时间 YYYY-MM-DD HH:MM")
+    round_started_at = Column(String(30), comment="开启本轮面试的批次时间（同一批同值，用于面试栏分组）")
     interview_time = Column(String(30), comment="面试时间 YYYY-MM-DD HH:MM")
     interviewer = Column(String(64), comment="面试人")
     creator = Column(String, comment="记录人")

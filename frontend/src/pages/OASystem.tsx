@@ -2070,9 +2070,8 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
   const [form] = Form.useForm();
   // 发布平台（当前仅 Boss直聘）
   const [platform, setPlatform] = useState("boss");
-  // 职位关键词（标签）
+  // 职位关键词（标签，Select tags 模式：兼容中文输入法回车）
   const [keywords, setKeywords] = useState<string[]>([]);
-  const [kwInput, setKwInput] = useState("");
   // 结构化候选人：一人一行
   const [candidates, setCandidates] = useState<{ name: string; resume_url: string | null; id?: number }[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
@@ -2104,8 +2103,7 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
     setCandidates(
       pos?.candidates?.map((c: any) => ({ name: c.name, resume_url: c.resume_url ?? null, id: c.id })) || [],
     );
-    setKeywords([]);
-    setKwInput("");
+    setKeywords(pos?.requirement?.match(/职位关键词：([^　\n]+)/)?.[1]?.split("、").filter(Boolean) || []);
     form.resetFields();
     form.setFieldsValue({
       position_name: pos?.position_name,
@@ -2352,25 +2350,16 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
               </Form.Item>
             </Space.Compact>
           </Form.Item>
-          <Form.Item label="职位关键词">
-            <Space wrap>
-              {keywords.map((k) => (
-                <Tag key={k} closable onClose={() => setKeywords((p) => p.filter((x) => x !== k))}>{k}</Tag>
-              ))}
-              <Input
-                size="small"
-                style={{ width: 120 }}
-                placeholder="回车添加"
-                prefix={<Plus size={11} />}
-                value={kwInput}
-                onChange={(e) => setKwInput(e.target.value)}
-                onPressEnter={() => {
-                  const k = kwInput.trim();
-                  if (k && !keywords.includes(k)) setKeywords((p) => [...p, k]);
-                  setKwInput("");
-                }}
-              />
-            </Space>
+          <Form.Item label="职位关键词" extra="输入后按回车添加（兼容中文输入法），逗号分隔可批量添加，点标签 × 删除">
+            <Select
+              mode="tags"
+              style={{ width: "100%" }}
+              placeholder="输入关键词后按回车添加"
+              value={keywords}
+              onChange={(vals) => setKeywords([...new Set((vals as string[]).map((v) => v.trim()).filter(Boolean))])}
+              tokenSeparators={[",", "，"]}
+              open={false}
+            />
           </Form.Item>
           <Form.Item
             label="工作地点"
@@ -2441,7 +2430,7 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
         <Text>
           即将为岗位 <b>{confirmStart?.position_name}</b> 下的全部候选人开启第一轮面试，
           共 <b>{confirmStart?.candidates?.length || 0} 人</b>。
-          将为每位候选人记录开启时间并生成「待面试」记录，确定开始吗？
+          确认后候选人将从岗位清空并转移到「面试」栏（按本次开启时间分组），确定开始吗？
         </Text>
       </Modal>
       {/* 开启成功后询问是否跳转到面试 */}
@@ -2526,86 +2515,114 @@ function InterviewModule() {
   return (
     <Spin spinning={loading}>
       <Text type="secondary" style={{ display: "block", marginBottom: 12 }}>
-        点「开始一轮面试」按岗位下每位候选人各生成一条记录；结果标「通过」自动为该人生成下一轮待面试，三轮通过后岗位自动招满。
+        「开始一轮面试」后岗位下候选人清空并转移至此，按开启面试的时间分组；同一岗位不同时间开启会产生新分组。结果标「通过」自动为该人生成下一轮待面试，三轮通过后岗位自动招满。
       </Text>
       {positions.length === 0 && <Empty description="暂无面试记录" />}
       {positions.map((pos) => {
         const interviews = pos.interviews || [];
         if (interviews.length === 0) return null;
-        const byCandidate: Record<string, any[]> = {};
+        // 按开启一轮面试的批次时间分组；同一岗位不同时间点击产生新一组，时间倒序（最新在前）
+        const byBatch: Record<string, any[]> = {};
         interviews.forEach((iv: any) => {
-          const key = iv.candidate_name || iv.candidate || "未关联候选人";
-          (byCandidate[key] = byCandidate[key] || []).push(iv);
+          const key = iv.round_started_at || iv.start_time || iv.created_at || "未记录时间";
+          (byBatch[key] = byBatch[key] || []).push(iv);
         });
+        const batches = Object.entries(byBatch).sort((a, b) => String(b[0]).localeCompare(String(a[0])));
         return (
-          <Card key={pos.id} size="small" title={<Space><Text strong>{pos.position_name}</Text><Text type="secondary">{interviews.length} 条面试</Text></Space>}
-            extra={
-              <Popconfirm title="确认删除该岗位？" onConfirm={async () => { await oaApi.deletePosition(pos.id); message.success("已删除"); load(); }}>
-                <Button size="small" danger icon={<Trash2 size={14} />} />
-              </Popconfirm>
-            }
-            style={{ marginBottom: 12 }}
-          >
-            <Collapse
-              items={Object.entries(byCandidate).map(([name, list]) => ({
-                key: name,
-                label: (
-                  <Space wrap>
-                    <Text strong>{name}</Text>
-                    <a onClick={(e) => { e.stopPropagation(); viewResume(name); }}>查看简历</a>
-                    {list.map((iv) => (
-                      <Tag key={iv.id} color={iv.result === "通过" ? "green" : iv.result === "未通过" ? "red" : "orange"}>
-                        第{iv.round}轮 {iv.result || "待面试"}
-                      </Tag>
-                    ))}
+          <div key={pos.id}>
+          {batches.map(([batchTime, list]) => {
+            // 该批次下的候选人一览（沿用招聘岗位卡的候选人格式）
+            const batchNames: string[] = [];
+            list.forEach((iv: any) => {
+              const n = iv.candidate_name || iv.candidate || "";
+              if (n && !batchNames.includes(n)) batchNames.push(n);
+            });
+            const byCandidate: Record<string, any[]> = {};
+            list.forEach((iv: any) => {
+              const key = iv.candidate_name || iv.candidate || "未关联候选人";
+              (byCandidate[key] = byCandidate[key] || []).push(iv);
+            });
+            return (
+            <Card key={`${pos.id}-${batchTime}`} size="small" style={{ marginBottom: 12 }}
+              title={
+                <Space wrap>
+                  <Text strong style={{ fontSize: 15 }}>{pos.position_name}</Text>
+                  <Tag color="blue">开启一轮面试：{batchTime}</Tag>
+                  <Text type="secondary">候选人 {batchNames.length} 人 · {list.length} 条面试</Text>
+                </Space>
+              }
+              extra={
+                <Popconfirm title="确认删除该岗位？" onConfirm={async () => { await oaApi.deletePosition(pos.id); message.success("已删除"); load(); }}>
+                  <Button size="small" danger icon={<Trash2 size={14} />} />
+                </Popconfirm>
+              }
+            >
+              {/* 候选人一览：姓名 + 简历查看（与招聘岗位卡一致） */}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                {batchNames.map((name) => (
+                  <Space key={name} size={4} style={{ border: "1px solid #f0f0f0", borderRadius: 6, padding: "2px 8px" }}>
+                    <Text>{name}</Text>
+                    <a onClick={() => viewResume(name)}><Eye size={13} /></a>
                   </Space>
-                ),
-                children: (
-                  <div>
-                    {list.map((iv) => (
-                      <div key={iv.id} style={{ padding: "8px 0", borderBottom: "1px dashed #f0f0f0", display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ minWidth: 0 }}>
-                          <Space wrap>
-                            <Text strong>第 {iv.round} 轮</Text>
-                            {statusTag(iv.result || "待面试")}
-                            {(iv.start_time || iv.created_at) && (
-                              <Text type="secondary" style={{ fontSize: 12 }}>
-                                开启时间：{iv.start_time || iv.created_at}
-                              </Text>
-                            )}
-                            {iv.interview_time && (
-                              <Text type="secondary" style={{ fontSize: 12 }}>面试时间：{iv.interview_time}</Text>
-                            )}
-                            {iv.interviewer && (
-                              <Text type="secondary" style={{ fontSize: 12 }}>
-                                面试人：{interviewerOptions.find((o) => o.value === iv.interviewer)?.label || iv.interviewer}
-                              </Text>
+                ))}
+              </div>
+              <Collapse
+                items={Object.entries(byCandidate).map(([name, ivList]) => ({
+                  key: name,
+                  label: (
+                    <Space wrap>
+                      <Text strong>{name}</Text>
+                      {ivList.map((iv: any) => (
+                        <Tag key={iv.id} color={iv.result === "通过" ? "green" : iv.result === "未通过" ? "red" : "orange"}>
+                          第{iv.round}轮 {iv.result || "待面试"}
+                        </Tag>
+                      ))}
+                    </Space>
+                  ),
+                  children: (
+                    <div>
+                      {ivList.map((iv: any) => (
+                        <div key={iv.id} style={{ padding: "8px 0", borderBottom: "1px dashed #f0f0f0", display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <div style={{ minWidth: 0 }}>
+                            <Space wrap>
+                              <Text strong>第 {iv.round} 轮</Text>
+                              {statusTag(iv.result || "待面试")}
+                              {iv.interview_time && (
+                                <Text type="secondary" style={{ fontSize: 12 }}>面试时间：{iv.interview_time}</Text>
+                              )}
+                              {iv.interviewer && (
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                  面试人：{interviewerOptions.find((o) => o.value === iv.interviewer)?.label || iv.interviewer}
+                                </Text>
+                              )}
+                            </Space>
+                            {iv.situation && <div style={{ fontSize: 13, color: "#595959", marginTop: 4, whiteSpace: "pre-wrap" }}>{iv.situation}</div>}
+                          </div>
+                          <Space>
+                            <Button size="small" onClick={() => {
+                              setEditing(iv);
+                              form.setFieldsValue({
+                                result: iv.result || "待面试", situation: iv.situation,
+                                interviewer: iv.interviewer,
+                                interview_time: iv.interview_time && dayjs(iv.interview_time).isValid() ? dayjs(iv.interview_time) : undefined,
+                              });
+                            }}>编辑</Button>
+                            {isAdmin && (
+                              <Popconfirm title="确认删除该面试记录？" onConfirm={async () => { await oaApi.deleteInterview(iv.id); message.success("已删除"); load(); }}>
+                                <Button size="small" danger icon={<Trash2 size={13} />} />
+                              </Popconfirm>
                             )}
                           </Space>
-                          {iv.situation && <div style={{ fontSize: 13, color: "#595959", marginTop: 4, whiteSpace: "pre-wrap" }}>{iv.situation}</div>}
                         </div>
-                        <Space>
-                          <Button size="small" onClick={() => {
-                            setEditing(iv);
-                            form.setFieldsValue({
-                              result: iv.result || "待面试", situation: iv.situation,
-                              interviewer: iv.interviewer,
-                              interview_time: iv.interview_time && dayjs(iv.interview_time).isValid() ? dayjs(iv.interview_time) : undefined,
-                            });
-                          }}>编辑</Button>
-                          {isAdmin && (
-                            <Popconfirm title="确认删除该面试记录？" onConfirm={async () => { await oaApi.deleteInterview(iv.id); message.success("已删除"); load(); }}>
-                              <Button size="small" danger icon={<Trash2 size={13} />} />
-                            </Popconfirm>
-                          )}
-                        </Space>
-                      </div>
-                    ))}
-                  </div>
-                ),
-              }))}
-            />
-          </Card>
+                      ))}
+                    </div>
+                  ),
+                }))}
+              />
+            </Card>
+            );
+          })}
+          </div>
         );
       })}
       <Modal
@@ -2810,9 +2827,14 @@ function CandidateModule() {
         cancelText: "取消",
         centered: true,
         onOk: async () => {
-          await candidateApi.setResult(record.candidate_id, val);
-          message.success(`已设为「入职」，入职板块已生成 ${record.name} 的入职记录`);
-          load();
+          try {
+            await candidateApi.setResult(record.candidate_id, val);
+            message.success(`已设为「入职」，入职板块已生成 ${record.name} 的入职记录`);
+            load();
+          } catch (e: any) {
+            message.error(e?.response?.data?.detail || "设置入职失败，请重试");
+            throw e; // 保持弹窗打开，避免静默失败
+          }
         },
         onCancel: () => load(),
       });
