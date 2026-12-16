@@ -975,6 +975,16 @@ const AICreationCenter: React.FC = () => {
     // 编辑回填后重新生成：沿用原任务的标题与产品信息，避免丢失后落到默认值
     const restored = activeHistoryId ? history.find((h) => h.id === activeHistoryId) : null
     const title = result?.product_name_cn || result?.product_name_en || restored?.title || '视频生成任务'
+    // 产品归属（蓝字）只跟当前参考图的真实来源走：
+    // 清空/换成纯本地传图后，不再沿用旧产品或编辑回填历史的 product_code
+    const fileUrls = fileList.map((f) => f.url || f.thumbUrl).filter((u): u is string => !!u)
+    const urlSet = new Set(fileUrls)
+    const activeProducts = selectedProducts.filter((p) => (p.images || []).some((u) => urlSet.has(u)))
+    const historyImages = restored?.images || []
+    const fromHistoryOnly = !activeProducts.length && historyImages.length > 0
+      && fileUrls.length > 0 && fileUrls.every((u) => historyImages.includes(u))
+    const productCode = activeProducts[0]?.product_code || (fromHistoryOnly ? restored?.product_code : '') || ''
+    const productName = activeProducts[0]?.name || (fromHistoryOnly ? restored?.product_name : '') || ''
     // 先置 loading 再取图：URL 图下载可能耗时数秒，避免按钮无反馈
     setLoading(true)
     const files = await collectFiles()
@@ -994,8 +1004,8 @@ const AICreationCenter: React.FC = () => {
         voiceover_language: voiceoverLanguage,
         video_type: videoType,
         title,
-        product_code: selectedProducts[0]?.product_code || restored?.product_code || '',
-        product_name: selectedProducts[0]?.name || restored?.product_name || '',
+        product_code: productCode,
+        product_name: productName,
       })
       const task = resp.data.data
       // 新任务在最前：跳回第 1 页刷新
