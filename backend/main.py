@@ -134,6 +134,10 @@ from routers.oa import ensure_meeting_schema as _ensure_meeting_schema  # noqa: 
 _ensure_meeting_schema()
 from routers.oa import ensure_guest_schema as _ensure_guest_schema  # noqa: E402
 _ensure_guest_schema()
+from routers.oa import ensure_supply_schema as _ensure_supply_schema  # noqa: E402
+_ensure_supply_schema()
+from routers.oa import ensure_admin_docs_schema as _ensure_admin_docs_schema  # noqa: E402
+_ensure_admin_docs_schema()  # 幂等：oa_admin_docs + oa_admin_doc_categories
 app.include_router(notify_bot.router, prefix="/api")
 app.include_router(performance.router, prefix="/api")
 app.include_router(leave_extra.router, prefix="/api")

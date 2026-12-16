@@ -305,8 +305,10 @@ def list_leave_ext(db: Session = Depends(get_db), current_user=Depends(get_curre
 def get_leave_quota(username: str = "", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     role_name = _role_name(db, current_user)
     admin = _admin_like(current_user)
+    supervisor = "supervisor" in str(role_name or "").lower() or "主管" in str(role_name or "") \
+        or str(getattr(current_user, "role", "") or "").lower() == "operator_zhuguan"
     target = (username or getattr(current_user, "username", "") or "").strip()
-    if not admin and target != current_user.username:
+    if not admin and not supervisor and target != current_user.username:
         raise HTTPException(status_code=403, detail="仅可查询本人年假额度")
     year = str(datetime.now().year)
     row = db.execute(text(
@@ -320,7 +322,7 @@ def get_leave_quota(username: str = "", db: Session = Depends(get_db), current_u
         annual_days = 0.0
         hire = db.execute(text(
             "SELECT hire_date FROM oa_employee_profiles WHERE tenant_id = :t AND username = :u "
-            "AND hire_date IS NOT NULL AND hire_date != '' ORDER BY hire_date DESC LIMIT 1"
+            "AND hire_date IS NOT NULL ORDER BY hire_date DESC LIMIT 1"
         ), {"t": current_user.tenant_id, "u": target}).fetchone()
         if hire and hire[0]:
             try:
