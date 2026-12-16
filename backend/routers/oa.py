@@ -39,6 +39,7 @@ try:
     with _eng.connect() as _conn:
         for _ddl in (
             "ALTER TABLE oa_interviews ADD COLUMN start_time VARCHAR(30) NULL COMMENT '面试开启时间 YYYY-MM-DD HH:MM'",
+            "ALTER TABLE oa_interviews ADD COLUMN round_started_at VARCHAR(30) NULL COMMENT '开启本轮面试的批次时间（分组用）'",
             "ALTER TABLE oa_interviews ADD COLUMN interview_time VARCHAR(30) NULL COMMENT '面试时间 YYYY-MM-DD HH:MM'",
             "ALTER TABLE oa_interviews ADD COLUMN interviewer VARCHAR(64) NULL COMMENT '面试人'",
             "ALTER TABLE oa_onboardings ADD COLUMN commission VARCHAR(30) NULL COMMENT '提成'",
@@ -1576,6 +1577,9 @@ def delete_sms(sms_id: int, db: Session = Depends(get_db), current_user: User = 
 
 def _serialize_position(p, interviews, candidates):
     cand_map = {c.id: (c.name or "") for c in (candidates or [])}
+    # 已生成面试记录的候选人视为「已转移到面试栏」，岗位卡候选人列表不再展示
+    moved_ids = {i.candidate_id for i in (interviews or []) if i.candidate_id}
+    card_candidates = [c for c in (candidates or []) if c.id not in moved_ids]
     return {
         "id": p.id,
         "position_name": p.position_name,
@@ -1584,12 +1588,13 @@ def _serialize_position(p, interviews, candidates):
         "status": p.status,
         "creator": str(p.creator or ""),
         "created_at": str(p.created_at) if p.created_at else None,
-        "candidates": [{"id": c.id, "name": c.name, "resume_url": c.resume_url} for c in (candidates or [])],
+        "candidates": [{"id": c.id, "name": c.name, "resume_url": c.resume_url} for c in card_candidates],
         "interviews": [{
             "id": i.id, "round": i.round, "result": i.result, "situation": i.situation,
             "candidate_id": i.candidate_id,
             "candidate_name": cand_map.get(i.candidate_id, ""),
             "start_time": getattr(i, "start_time", None),
+            "round_started_at": getattr(i, "round_started_at", None),
             "interview_time": getattr(i, "interview_time", None),
             "interviewer": getattr(i, "interviewer", None),
             "created_at": str(i.created_at)[:16] if getattr(i, "created_at", None) else None,
@@ -1769,6 +1774,8 @@ def create_interview(position_id: int, payload: InterviewPayload, db: Session = 
         raise HTTPException(status_code=400, detail="该岗位暂无候选人，请先在「招聘岗位」中填写待面试人员")
     creator = current_user.nickname or current_user.username
     created = 0
+    # 批次时间：本次点击「开启一轮面试」的时间；同批候选人同值，面试栏按此分组
+    batch_time = datetime.now().strftime("%Y-%m-%d %H:%M")
     for cand in candidates:
         exists = db.query(OaInterview).filter(
             OaInterview.position_id == position_id,
@@ -1780,7 +1787,7 @@ def create_interview(position_id: int, payload: InterviewPayload, db: Session = 
         db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=position_id,
                            candidate_id=cand.id, round=payload.round, result=payload.result,
                            situation=payload.situation, creator=creator,
-                           start_time=datetime.now().strftime("%Y-%m-%d %H:%M")))
+                           start_time=batch_time, round_started_at=batch_time))
         created += 1
         if payload.result == "通过" and payload.round < 3:
             next_exists = db.query(OaInterview).filter(
@@ -1791,13 +1798,15 @@ def create_interview(position_id: int, payload: InterviewPayload, db: Session = 
             if not next_exists:
                 db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=position_id,
                                    candidate_id=cand.id, round=payload.round + 1, result="待面试",
-                                   creator=creator))
+                                   creator=creator, round_started_at=batch_time))
         if payload.round == 3 and payload.result == "通过":
             pos.status = "已招满"
             _auto_create_background_check(db, current_user.tenant_id, position_id, cand.id, creator)
     if not created:
         raise HTTPException(status_code=400, detail="该岗位暂无候选人，请先在「招聘岗位」中填写待面试人员")
     db.commit()
+    # 开启面试后：岗位下候选人「清空转移」到面试栏
+    # （候选人行保留用于姓名/简历关联，岗位卡通过「已有面试记录」过滤不再展示）
     return {"success": True, "data": {"created": created}}
 
 
@@ -1871,7 +1880,8 @@ def update_interview(interview_id: int, payload: InterviewUpdatePayload, db: Ses
             if not next_row:
                 db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=row.position_id,
                                    candidate_id=row.candidate_id, round=(row.round or 0) + 1,
-                                   result="待面试", creator=creator))
+                                   result="待面试", creator=creator,
+                                   round_started_at=getattr(row, "round_started_at", None) or row.start_time))
         if payload.result == "通过" and (row.round or 0) == 3:
             pos = db.query(OaRecruitPosition).filter(OaRecruitPosition.id == row.position_id).first()
             if pos:
