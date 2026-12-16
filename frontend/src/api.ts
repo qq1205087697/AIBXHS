@@ -968,6 +968,23 @@ export const oaApi = {
   createSupply: (data: { item_name: string; quantity: number; note?: string }) =>
     apiClient.post("/oa/supplies", data),
   deleteSupply: (id: number) => apiClient.delete(`/oa/supplies/${id}`),
+  reviewSupply: (id: number, data: { status: string; note?: string }) => apiClient.patch(`/oa/supplies/${id}/review`, data),
+  // 行政资料库
+  listAdminDocs: () => apiClient.get("/oa/admin/docs"),
+  uploadAdminDoc: (file: File | null, data: { category: string; title: string; note?: string; sourceDocId?: number }) => {
+    const fd = new FormData();
+    if (file) fd.append("file", file);
+    if (data.sourceDocId) fd.append("source_doc_id", String(data.sourceDocId));
+    fd.append("category", data.category);
+    fd.append("title", data.title);
+    fd.append("note", data.note || "");
+    return apiClient.post("/oa/admin/docs", fd, { headers: { "Content-Type": "multipart/form-data" } });
+  },
+  setAdminDocStatus: (id: number, status: string) => apiClient.patch(`/oa/admin/docs/${id}/status`, { status }),
+  deleteAdminDoc: (id: number) => apiClient.delete(`/oa/admin/docs/${id}`),
+  listDocCategories: () => apiClient.get("/oa/admin/docs/categories"),
+  createDocCategory: (name: string) => apiClient.post("/oa/admin/docs/categories", { name }),
+  deleteDocCategory: (id: number) => apiClient.delete(`/oa/admin/docs/categories/${id}`),
   // 验证码中心
   listSms: (params?: { keyword?: string; only_unread?: boolean }) =>
     apiClient.get("/oa/sms", { params }),

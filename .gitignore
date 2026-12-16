@@ -24,6 +24,8 @@ Thumbs.db
 
 # Logs
 *.log
+*.log.*
+backend/logs/
 npm-debug.log*
 __pycache__/
 
