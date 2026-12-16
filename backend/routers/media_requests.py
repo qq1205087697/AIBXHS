@@ -507,8 +507,11 @@ def _stage_counts(db: Session, tenant_id: int) -> Dict[str, int]:
     """), {"tid": tenant_id}).fetchall()
     counts = {s: 0 for s in STAGES}
     for stage, n in rows:
+        # 「已完成」是「已上传」的别名（外部 RPA 可能直接写「已完成」），统一归并到已上传页签
+        if stage == "已完成":
+            stage = "已上传"
         if stage in counts:
-            counts[stage] = int(n)
+            counts[stage] += int(n)
     return counts
 
 
@@ -708,8 +711,15 @@ async def list_media_requests(
     if stage not in STAGES:
         raise HTTPException(status_code=400, detail=f"不支持的阶段: {stage}")
 
-    where = ["tenant_id = :tid", "stage = :stage", "deleted_at IS NULL"]
-    params: Dict[str, Any] = {"tid": current_user.tenant_id, "stage": stage}
+    where = ["tenant_id = :tid", "deleted_at IS NULL"]
+    params: Dict[str, Any] = {"tid": current_user.tenant_id}
+    if stage == "已上传":
+        # 兼容外部 RPA 直接写 stage='已完成' 的单据，与已上传归并展示
+        where.append("stage IN ('已上传', '已完成')")
+        params["stage_alias"] = "已上传"
+    else:
+        where.append("stage = :stage")
+        params["stage"] = stage
     if op.strip():
         where.append("submitter_name LIKE :op")
         params["op"] = f"%{op.strip()}%"
