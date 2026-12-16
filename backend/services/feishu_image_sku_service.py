@@ -1,7 +1,7 @@
 """飞书多维表 - Amazon 图片上传服务
 
-媒体任务中心的图片素材（主图/附图/A+）按 SKU 条目写入图片上传多维表（外部 RPA 消费）：
-字段 ASIN / 紫鸟账号 / 店铺 / 站点 / 图片（附件）/ 类型。
+媒体任务中心的图片素材（主图/附图/A+）按紫鸟账号写入图片上传多维表（外部 RPA 消费）：
+字段 ASIN / 紫鸟账号 / 店铺 / 站点（多选，同一账号多站点合并为一条记录）/ 图片（附件）/ 类型。
 
 app_token / table_id 从 .env 读取（FEISHU_IMAGE_BASE_TOKEN / FEISHU_IMAGE_TABLE_ID），
 未配置时调用侧提示去 .env 填写。附件上传复用视频表服务的飞书工具函数。
@@ -32,6 +32,47 @@ def _guess_image_name(url: str, product_code: str) -> str:
     return f"{stem}_{int(datetime.now().timestamp())}.{ext}"
 
 
+def _group_entries_by_account(entries: List[Dict]) -> List[Dict]:
+    """按紫鸟账号合并条目：同一紫鸟账号多个站点合并为一条记录，「站点」多选字段存全部站点。
+
+    ASIN / 店铺取该账号下第一条非空值；站点去重保序。
+    """
+    grouped: Dict[str, Dict] = {}
+    order: List[str] = []
+    for e in entries:
+        account = (e.get("ziniao_account") or "").strip()
+        if not account:
+            # 无紫鸟账号的条目无法归组，单独成条（保持原行为）
+            key = f"__no_account__{len(order)}"
+            grouped[key] = {
+                "asin": e.get("asin") or "",
+                "ziniao_account": "",
+                "store_name": e.get("store_name") or "",
+                "sites": [e.get("site") or ""] if e.get("site") else [],
+                "sku": e.get("sku") or "",
+            }
+            order.append(key)
+            continue
+        if account not in grouped:
+            grouped[account] = {
+                "asin": e.get("asin") or "",
+                "ziniao_account": account,
+                "store_name": e.get("store_name") or "",
+                "sites": [],
+                "sku": e.get("sku") or "",
+            }
+            order.append(account)
+        g = grouped[account]
+        if not g["asin"] and e.get("asin"):
+            g["asin"] = e.get("asin")
+        if not g["store_name"] and e.get("store_name"):
+            g["store_name"] = e.get("store_name")
+        site = (e.get("site") or "").strip()
+        if site and site not in g["sites"]:
+            g["sites"].append(site)
+    return [grouped[k] for k in order]
+
+
 async def create_sku_image_records(
     image_url: str,
     product_code: str,
@@ -39,7 +80,9 @@ async def create_sku_image_records(
     image_type: str = "附图",
     request_id: Optional[int] = None,
 ) -> Dict:
-    """把一张图片按 ASIN 写入图片上传多维表记录并上传图片附件。
+    """把一张图片按紫鸟账号写入图片上传多维表记录并上传图片附件。
+
+    同一紫鸟账号多个站点合并为一条记录，「站点」为多选字段（站点列表）。
 
     request_id：媒体任务单据 ID，写入「单据ID」（文本）字段，供影刀 RPA 精确回写数据库状态。
     entries 由 _load_platform_sku_entries 提供，字段：asin / ziniao_account / store_name / site。
@@ -66,15 +109,22 @@ async def create_sku_image_records(
         except Exception as e:
             raise RuntimeError(f"图片下载或上传飞书附件失败：{str(e)[:160]}") from e
 
-        for idx, e in enumerate(entries, 1):
-            label = f"{name} → {e.get('sku') or f'第{idx}条'}（{e.get('site') or '-'}）"
+        for idx, g in enumerate(_group_entries_by_account(entries), 1):
+            site_label = "、".join(s for s in g["sites"] if s) or "-"
+            label = f"{name} → {g.get('sku') or f'第{idx}条'}（{site_label}）"
             fields = {
-                "ASIN": e.get("asin") or "",
-                "紫鸟账号": e.get("ziniao_account") or "",
-                "店铺": e.get("store_name") or "",
-                "站点": e.get("site") or "",
+                # 多维表字段为「SKU」（原 ASIN 字段已改名）
+                "SKU": g.get("sku") or g.get("asin") or "",
+                "紫鸟账号": g.get("ziniao_account") or "",
+                "店铺": g.get("store_name") or "",
                 "类型": image_type or "附图",
             }
+            # 「站点」为多维表多选字段：单站点存字符串，多站点存数组
+            sites = [s for s in (g.get("sites") or []) if s]
+            if len(sites) == 1:
+                fields["站点"] = sites[0]
+            elif sites:
+                fields["站点"] = sites
             if request_id is not None:
                 fields["单据ID"] = str(request_id)
             fields = {k: v for k, v in fields.items() if v not in ("", None)}
