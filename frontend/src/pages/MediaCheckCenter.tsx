@@ -22,7 +22,6 @@ const STATE_COLOR: Record<string, string> = {
   申请中: 'orange',
   未检测: 'default',
   验证码拦截: 'orange',
-  详情页不存在: 'default',
   检测异常: 'gold',
 }
 
@@ -33,7 +32,6 @@ const STATE_LABELS: { key: string; label: string }[] = [
   { key: '正常', label: '正常' },
   { key: '未检测', label: '未检测' },
   { key: '验证码拦截', label: '验证码拦截' },
-  { key: '详情页不存在', label: '详情页不存在' },
   { key: '检测异常', label: '检测异常' },
 ]
 

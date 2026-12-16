@@ -1,7 +1,7 @@
 """媒体创作中心 · 视频需求流转
 
 运营提报 →（提交时按需求类型自动拆单）→ 美工生成 → 美工审核成片
-→ 运营二次审核 → 待高清（视频，强制 Topaz 超分）→ 自动绑定产品 → 待上传
+→ 运营二次审核 → 自动绑定产品（高清环节已取消）→ 待上传
 → Amazon / Ozon 真实上传 → 已上传
 
 数据落库到 media_requests / media_request_logs；生成复用 AI 视频（MiniMax H3），
@@ -37,9 +37,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/media-requests", tags=["media_requests"])
 
-STAGES = ["待提交", "待生成", "已生成", "待确认", "待高清", "待上传", "已上传"]
-# 旧 AI 生图链路的需求类型（ai_image_tasks / generate-image）：仅作存量单据的兼容判断，
-# 新提报不再提供这些选项（V1.1：需求类型只保留视频两类 + 新版图片业务线两类）
+STAGES = ["待提交", "待生成", "已生成", "待确认", "待上传", "已上传"]
+# 图片类需求类型：与 AI 生图模块（ai_image_service.GEN_TYPES / APLUS_SPECS）对齐
 IMAGE_TYPES = ["白底图", "场景图（不带人物）", "场景图（带人物）", "特写图", "特写白底图", "卖点图", "高级A+图", "普通A+图", "手机A+图"]
 # 新版图片业务线对应的需求类型选项（待提交行内下拉选择，提交拆单时映射到 image_business_type）
 IMAGE_BIZ_DEMANDS = ["Listing 图片", "普通 A+ 图片"]
@@ -387,6 +386,18 @@ def _sync_upscale(db: Session, tenant_id: int) -> None:
     高清是绑定前的强制门禁：成片必须先完成高清（或明确失败可重试），
     才允许进入绑定环节。
     """
+    # 待高清环节已取消：历史遗留的「待高清」单据（无进行中的高清任务）直接绑定产品并进入「待上传」
+    legacy = db.execute(text("""
+        SELECT id FROM media_requests
+        WHERE tenant_id = :tid AND stage = '待高清'
+          AND (hd_status IS NULL OR hd_status != '高清中') AND deleted_at IS NULL
+    """), {"tid": tenant_id}).fetchall()
+    for r in legacy:
+        _auto_bind_and_advance(db, tenant_id, r[0], is_image=False,
+                               note="待高清环节已取消，成片自动写入产品并进入「待上传」")
+    if legacy:
+        db.commit()
+
     rows = db.execute(text("""
         SELECT id, hd_task_id FROM media_requests
         WHERE tenant_id = :tid AND hd_status = '高清中'
@@ -396,7 +407,6 @@ def _sync_upscale(db: Session, tenant_id: int) -> None:
         return
 
     from models.video_upscale_task import VideoUpscaleTask
-
     task_ids = [r[1] for r in rows]
     tasks = {
         t.id: t for t in db.query(VideoUpscaleTask).filter(VideoUpscaleTask.id.in_(task_ids)).all()
@@ -1722,17 +1732,20 @@ async def confirm_media_request(
                                    note="图片需求免高清，自动写入产品图集并进入「待上传」")
             db.commit()
             return {"success": True, "message": "二次审核通过；图片已自动绑定产品，进入「待上传」"}
+        # 待高清环节已取消：二次审核通过后视频直接自动绑定产品并进入「待上传」
         db.execute(text("""
             UPDATE media_requests
-            SET stage = '待高清', reviewer_id = :uid, reviewer_name = :uname,
+            SET reviewer_id = :uid, reviewer_name = :uname,
                 reviewer_at = NOW(), updated_at = NOW()
             WHERE id = :id AND tenant_id = :tid
         """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
                "id": request_id, "tid": current_user.tenant_id})
         _add_log(db, current_user.tenant_id, request_id, current_user, "运营确认通过",
-                 "二次审核通过，进入「待高清」（高清为绑定前强制环节）")
+                 "二次审核通过；已取消待高清环节，直接绑定产品")
+        _auto_bind_and_advance(db, current_user.tenant_id, request_id, is_image=False,
+                               note="二次审核通过，成片自动写入产品并进入「待上传」")
         db.commit()
-        return {"success": True, "message": "二次审核通过，已进入「待高清」"}
+        return {"success": True, "message": "二次审核通过；视频已自动绑定产品，进入「待上传」"}
 
     db.execute(text("""
         UPDATE media_requests
@@ -1747,66 +1760,6 @@ async def confirm_media_request(
              (body.reason or "二次审核未通过，退回重新生成")[:1000])
     db.commit()
     return {"success": True, "message": "已驳回，退回「待生成」重新生成"}
-
-
-# ==================== 待高清 → 提交超分（强制门禁） ====================
-
-class UpscaleBody(BaseModel):
-    scale: float = 2.0
-
-
-@router.post("/{request_id}/upscale")
-async def upscale_media_request(
-    request_id: int,
-    body: UpscaleBody = UpscaleBody(),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(GEN_PERM),
-):
-    """待高清页提交超分任务（Topaz 星光 2.6，档位按输出长边 1280/1472/1920 换算）：完成后自动绑定产品并进入「待上传」。"""
-    row = _load_row(db, current_user.tenant_id, request_id)
-    if row.stage != "待高清":
-        raise HTTPException(status_code=400, detail="只有「待高清」的单据可以提交高清")
-    if row.hd_status == "高清中":
-        raise HTTPException(status_code=400, detail="该单据正在高清处理中，请等待完成")
-    scale = float(body.scale or 2.0)
-    if not (1.0 <= scale <= 4.0):
-        raise HTTPException(status_code=400, detail="放大倍数需在 ×1.0 ~ ×4.0 之间")
-    media_url = (row.media_url or "").strip()
-    if not media_url:
-        raise HTTPException(status_code=400, detail="单据缺少成片地址，无法提交高清")
-
-    from services.upscale_service import submit_upscale_task, UpscaleError
-
-    try:
-        task = await run_in_threadpool(
-            submit_upscale_task,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            creator_name=current_user.nickname or current_user.username,
-            title=f"{row.product_code or ''} 高清处理".strip()[:200] or "高清处理任务",
-            source_video_url=media_url,
-            scale=scale,
-            # 媒体任务中心单据本身已走「提报→主管审核→生成→内容审核」流程，
-            # 提交高清是流程内的强制门禁步骤，不再二次走变高清审批，直接入队。
-            require_approval=False,
-        )
-    except UpscaleError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.exception("媒体单据 %s 提交高清失败", request_id)
-        raise HTTPException(status_code=500, detail=f"提交高清失败：{str(e)[:200]}")
-
-    db.execute(text("""
-        UPDATE media_requests
-        SET hd_status = '高清中', hd_task_id = :task_id, hd_url = NULL,
-            hd_time = NOW(), updated_at = NOW()
-        WHERE id = :id AND tenant_id = :tid
-    """), {"task_id": task.get("id"), "id": request_id, "tid": current_user.tenant_id})
-    _add_log(db, current_user.tenant_id, request_id, current_user, "提交高清",
-             f"超分任务 #{task.get('id')} · {round(scale, 2)}x")
-    db.commit()
-    return {"success": True, "message": "已提交高清处理，完成后自动绑定产品并进入「待上传」",
-            "data": _serialize(_load_row(db, current_user.tenant_id, request_id))}
 
 
 # ==================== 待上传 → 平台上传 ====================
@@ -1831,6 +1784,8 @@ async def upload_media_request(
         raise HTTPException(status_code=400, detail="只有「待上传」的单据可以上传")
     if (row.upload_status or "").strip() in ("上传排队中", "上传中"):
         raise HTTPException(status_code=400, detail="该单据正在由 RPA 处理（排队中/上传中），请勿重复提交")
+    if (row.upload_status or "").strip() == "已有图片需人工处理":
+        raise HTTPException(status_code=400, detail="该单据为「已有图片需人工处理」，请人工处理后在「更多」中标记已完成")
     # 绑定门禁：成片必须已写入产品才允许上传。自动绑定失败的单据（bind_status='绑定失败'）
     # 在此自愈重试：成功则正常上传，仍失败则明确报错
     if row.bind_status != "已通过":
@@ -1932,6 +1887,28 @@ async def upload_media_request(
         return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
                 "data": {"queued": True},
                 "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
+
+@router.post("/{request_id}/mark-completed")
+async def mark_request_completed(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(UPLOAD_PERM),
+):
+    """人工处理完成后标记为已完成（RPA 把 upload_status 置为「已有图片需人工处理」后，人工在此确认收尾）。"""
+    row = _load_row(db, current_user.tenant_id, request_id)
+    if (row.upload_status or "").strip() != "已有图片需人工处理":
+        raise HTTPException(status_code=400, detail="只有「已有图片需人工处理」的单据可以标记已完成")
+    db.execute(text("""
+        UPDATE media_requests
+        SET stage = '已上传', upload_status = '人工已完成', upload_time = NOW(), updated_at = NOW()
+        WHERE id = :id AND tenant_id = :tid
+    """), {"id": request_id, "tid": current_user.tenant_id})
+    _add_log(db, current_user.tenant_id, request_id, current_user, "标记已完成",
+             "人工处理完成，单据标记为已完成")
+    db.commit()
+    return {"success": True, "message": "已标记为已完成",
+            "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
 
 
 async def _write_image_records_background(

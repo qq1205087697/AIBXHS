@@ -2600,7 +2600,7 @@ export interface OzonTaskStatusResult {
 /** ==================== 媒体创作中心 · 视频需求流转 ==================== */
 export type MediaStage =
   | "待提交" | "待生成" | "已生成" | "待确认"
-  | "待高清" | "待上传" | "已上传";
+  | "待上传" | "已上传";
 
 /** 提报时选中的目标平台 SKU（后端落库的展示字段） */
 export interface MediaPlatformItem {
@@ -2854,21 +2854,9 @@ export const mediaRequestApi = {
   /** 美工审核成片 → 待确认 / 退回待生成 */
   genReview: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
-  /** 运营二次审核 → 待高清 / 退回待生成 */
+  /** 运营二次审核 → 自动绑定产品进入待上传 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
-  /** 图片工作台自动编排状态回写（新版图片业务线）：start=开始生成 / complete=全部完成（带成片地址） / fail=失败 */
-  workbenchCallback: (id: number, event: 'start' | 'complete' | 'fail', media_urls?: string[]) =>
-    apiClient.post<{ success: boolean; data: MediaRequestItem }>(
-      `/media-requests/${id}/workbench-callback`,
-      { event, ...(media_urls ? { media_urls } : {}) },
-    ),
-  /** 待高清 → 提交超分任务（强制高清门禁；scale 按 0.3 档高清输出档换算，完成后自动绑定产品进入待上传） */
-  upscale: (id: number, scale?: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
-      `/media-requests/${id}/upscale`,
-      scale ? { scale } : undefined,
-    ),
   /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
    * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
    * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
@@ -2879,6 +2867,11 @@ export const mediaRequestApi = {
         confirm_language_mismatch: confirmLanguageMismatch,
         confirm_language_unknown: confirmLanguageUnknown,
       },
+    ),
+  /** 标记已完成：RPA 置为「已有图片需人工处理」后，人工确认完成收尾 */
+  markCompleted: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; item?: MediaRequestItem }>(
+      `/media-requests/${id}/mark-completed`,
     ),
 };
 
