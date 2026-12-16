@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Spin,
-  Switch, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
+  Switch, Table, Tabs, Tag, Timeline, Tooltip, message,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import type { MenuProps } from 'antd'
@@ -24,30 +24,28 @@ import {
   type LanguageMismatchInfo,
   type LanguageUnknownInfo,
 } from '../utils/languageMismatch'
-import { strictDims } from '../utils/videoAspect'
 
 /**
  * 媒体任务中心
  *
  * 运营提报（提交时按需求类型自动拆单）→ 美工微调提示词并生成 → 美工审核成片
- * → 运营二次审核 → 待高清（强制 Topaz 超分，图片类免高清）→ 自动绑定产品 → 待上传
+ * → 运营二次审核 → 自动绑定产品（高清环节已取消）→ 待上传
  * → Amazon（飞书 + RPA）/ Ozon（Seller API）上传 → 已上传
  *
- * 单据存 media_requests，生成走 AI 视频（MiniMax H3），高清复用超分服务，
- * 成片在高清完成/图片确认通过/已有素材提报时自动写入产品（不单独审核绑定），
+ * 单据存 media_requests，生成走 AI 视频（MiniMax H3），
+ * 成片在二次审核通过/图片确认通过/已有素材提报时自动写入产品（不单独审核绑定），
  * 上传走 video_bindings 统一通道。门禁在后端强校验：未绑定产品的成片不能上传。
  */
 
-const STAGES: MediaStage[] = ['待提交', '待生成', '已生成', '待确认', '待高清', '待上传', '已上传']
+const STAGES: MediaStage[] = ['待提交', '待生成', '已生成', '待确认', '待上传', '已上传']
 
 const STAGE_HINT: Record<MediaStage, string> = {
   待提交: '运营提报视频需求：选择产品与目标平台 SKU，填写需求类型与需求描述后提交；提交后直接进入「待生成」（多需求类型自动拆单）。可在此阶段修改需求描述/需求类型。',
   待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后自动进入已生成。',
   已生成: '美工审核成片内容：通过后进入待确认；不通过退回待生成，需重新生成。',
-  待确认: '运营二次审核内容：通过后视频进入待高清、图片类免高清直接绑定产品进入待上传；驳回退回待生成重新生成。',
-  待高清: '强制高清门禁：成片必须先完成高清处理（Topaz 超分，档位可选）；高清完成后自动绑定产品并进入待上传，失败可重新提交。',
-  待上传: '成片已绑定产品，按提报时选择的平台 SKU 上传：Amazon 写飞书多维表由 RPA 上传，Ozon 走 Seller API 直传（异步审核）。点「上传」后单据变为「上传排队中」（按钮置灰），RPA/平台完成上传后自动进入已上传。',
-  已上传: '流程结束：RPA/平台完成上传后进入本页签，可查看上传时间与上传结果。',
+  待确认: '运营二次审核内容：通过后自动绑定产品并进入待上传；驳回退回待生成重新生成。',
+  待上传: '成片已绑定产品，按提报时选择的平台 SKU 上传：Amazon 写飞书多维表由 RPA 上传，Ozon 走 Seller API 直传（异步审核）。点「上传」后单据变为「上传排队中」（按钮置灰），RPA/平台完成上传后自动进入已上传。「已有图片需人工处理」的单据由人工处理后，在「更多」中标记已完成。',
+  已上传: '流程结束（已完成）：RPA/平台完成上传后进入本页签，可查看上传时间与上传结果。',
 }
 
 // 图片类需求类型：与 AI 生图模块的类型清单对齐（白底/场景/特写/卖点/A+）
@@ -100,47 +98,6 @@ const nwCell = () => ({ style: { whiteSpace: 'nowrap' as const } })
 // 弹窗统一：垂直居中，内容超高时在弹窗内部滚动（外部页面不滚动）
 const MODAL_BODY_STYLE = { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' as const }
 
-// ===== 高清放大弹窗（与 AI 创作中心「视频高清放大」同款逻辑） =====
-// 源视频分辨率按生成参数推算（H3 官方尺寸表 + 画面比例）；
-// 档位以输出长边定义：720P（1280）+ 原 0.3 高清 ×2 输出档（1472）+ 1080P（1920）
-const { Text } = Typography
-const HD_UPSCALE_OUTPUT_LONG_EDGES = [1280, 1472, 1920] as const
-const HD_H3_SIZE: Record<string, [number, number]> = {
-  '0.3': [736, 416], '0.5': [960, 544], '0.9': [1280, 736],
-}
-const hdSourceRes = (ratio?: string | null, resolution?: string | null): { w: number; h: number } => {
-  const base = HD_H3_SIZE[resolution || '0.5'] || HD_H3_SIZE['0.5']
-  const r = ratio || '16:9'
-  let res: { w: number; h: number }
-  if (r === '16:9') {
-    res = { w: base[0], h: base[1] }
-  } else if (r === '9:16') {
-    res = { w: base[1], h: base[0] }
-  } else {
-    const rv = r === '1:1' ? 1 : r === '3:4' ? 3 / 4 : 9 / 16
-    const h = Math.max(32, Math.round(Math.sqrt((base[0] * base[1]) / rv) / 32) * 32)
-    const w = Math.max(32, Math.round((base[0] * base[1]) / h / 32) * 32)
-    res = { w, h }
-  }
-  // 成片上传前已按严格比例裁剪，展示与超分提交统一使用裁剪后的尺寸
-  return strictDims(res.w, res.h, r)
-}
-const hdFormatMp = (w: number, h: number) => `${((w * h) / 1000000).toFixed(1)}MP`
-// 各输出档对应的实际放大倍数与产出分辨率；目标长边小于源长边时按 1.0（只增强不缩小）
-type HdTierOption = { scale: number; w: number; h: number }
-const hdTierOptions = (ratio?: string | null, resolution?: string | null): HdTierOption[] => {
-  const source = hdSourceRes(ratio, resolution)
-  const longEdge = Math.max(source.w, source.h)
-  return HD_UPSCALE_OUTPUT_LONG_EDGES.map((target) => {
-    const scale = Number(Math.max(1, target / longEdge).toFixed(4))
-    return { scale, w: hdEven(source.w * scale), h: hdEven(source.h * scale) }
-  })
-}
-const hdEven = (v: number) => Math.max(2, Math.round(v / 2) * 2)
-// 耗时估算（分钟，实测拟合）：耗时 ≈ 4.05 × 输出MP × 时长秒/5
-const hdCostMinutes = (w: number, h: number, scale: number, duration: number) =>
-  (((w * h) / 1000000) * scale * scale * 4.05 * duration) / 5
-
 const VideoUploadCenter: React.FC = () => {
   const { hasPermission } = useAuth()
   const canReport = hasPermission('media_task:report') || hasPermission('product:edit')
@@ -189,8 +146,6 @@ const VideoUploadCenter: React.FC = () => {
   const [logItem, setLogItem] = useState<MediaRequestItem | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [planLoadingId, setPlanLoadingId] = useState<number | null>(null)
-  // 高清放大弹窗（单行 / 批量共用）；tierIdx 表示输出长边档位下标（1280/1472/1920）
-  const [hdModal, setHdModal] = useState<{ ids: number[]; label: string; tierIdx: number } | null>(null)
   const [planModal, setPlanModal] = useState<{ open: boolean; plan?: MediaPlan | null; item?: MediaRequestItem | null }>({ open: false })
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerLoading, setPickerLoading] = useState(false)
@@ -460,44 +415,6 @@ const VideoUploadCenter: React.FC = () => {
     } catch (e: any) { message.error(errText(e)) }
   }
 
-  // 打开高清放大弹窗（单行 / 批量共用），确认后在弹窗内选输出档位提交
-  const openHdModal = (ids: number[], label: string) => {
-    if (!ids.length) { message.warning('请先勾选要提交高清的单据'); return }
-    // 默认选「原 0.3 高清 ×2」档（长边 1472），与历史默认一致
-    setHdModal({ ids, label, tierIdx: 1 })
-  }
-
-  // 单据对应的实际放大倍数：按该单据源分辨率换算，保证各档输出长边一致
-  const hdScaleForItem = (id: number, tierIdx: number) => {
-    const item = items.find((i) => i.id === id)
-    if (!item) return hdTierOptions('16:9', '0.5')[tierIdx]?.scale ?? 1
-    return hdTierOptions(item.ratio, item.resolution)[tierIdx]?.scale ?? 1
-  }
-
-  const submitHdModal = async () => {
-    if (!hdModal) return
-    setBatchLoading(true)
-    try {
-      if (hdModal.ids.length === 1) {
-        const r = await mediaRequestApi.upscale(hdModal.ids[0], hdScaleForItem(hdModal.ids[0], hdModal.tierIdx))
-        message.success(r.data?.message || '已提交高清处理，可随时查看进度')
-      } else {
-        let ok = 0
-        let fail = 0
-        for (const id of hdModal.ids) {
-          try { await mediaRequestApi.upscale(id, hdScaleForItem(id, hdModal.tierIdx)); ok += 1 } catch { fail += 1 }
-        }
-        message.info(`批量高清提交完成：成功 ${ok} 条${fail ? `，失败 ${fail} 条` : ''}`)
-      }
-      setHdModal(null)
-      load()
-    } catch (e: any) {
-      message.error(errText(e))
-    } finally {
-      setBatchLoading(false)
-    }
-  }
-
   // 真正发起上传；两个 confirmed 分别表示已确认「语言不匹配」「语言无法识别」弹窗
   const runUpload = async (id: number, languageConfirmed = false, unknownConfirmed = false) => {
     try {
@@ -519,14 +436,30 @@ const VideoUploadCenter: React.FC = () => {
     }
   }
 
+  // 「已有图片需人工处理」的人工收尾：标记为已完成（进入已上传/已完成页签）
+  const doMarkCompleted = (id: number) => {
+    const target = items.find((i) => i.id === id)
+    Modal.confirm({
+      title: '确认标记为已完成？',
+      content: `单据 ${target?.seq || id}（${target?.product_name || ''}）将结束流程并进入「已完成」页签。`,
+      okText: '标记已完成',
+      onOk: async () => {
+        try {
+          const r = await mediaRequestApi.markCompleted(id)
+          await refreshAfter(r.data?.message || '已标记为已完成')
+        } catch (e: any) { message.error(errText(e)) }
+      },
+    })
+  }
+
   const doUpload = (id: number) => {
     const target = items.find((i) => i.id === id)
     const isImage = target?.media_type === 'image'
     Modal.confirm({
       title: '确认上传至所属平台？',
       content: isImage
-        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已上传。Ozon 图片上传暂未接入。'
-        : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已上传。',
+        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。Ozon 图片上传暂未接入。'
+        : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已完成。',
       okText: '开始上传',
       cancelText: '取消',
       onOk: () => runUpload(id),
@@ -1320,22 +1253,11 @@ const VideoUploadCenter: React.FC = () => {
       base.push({ title: '生成时间', dataIndex: 'gen_time', width: 150, render: (v) => v || '-' })
     }
 
-    if (stage === '待高清') {
-      base.push({
-        title: '高清状态', dataIndex: 'hd_status', width: 110,
-        render: (_, r) => r.hd_status === '高清中'
-          ? <Tag color="processing">高清中</Tag>
-          : r.hd_status === '失败'
-            ? <Tag color="error">高清失败</Tag>
-            : <Tag>待高清</Tag>,
-      })
-    }
-
-    if (['待高清', '待上传', '已上传'].includes(stage)) {
+    if (['待上传', '已上传'].includes(stage)) {
       base.push({ title: '高清时间', dataIndex: 'hd_time', width: 150, render: (v) => v || '-' })
     }
 
-    if (['已生成', '待确认', '待高清'].includes(stage)) {
+    if (['已生成', '待确认'].includes(stage)) {
       base.push({
         title: '成片', dataIndex: 'media_url', width: 120,
         render: (_, r) => mediaThumb(r.media_url, r),
@@ -1357,12 +1279,14 @@ const VideoUploadCenter: React.FC = () => {
 
     if (stage === '待上传' || stage === '已上传') {
       base.push({
-        title: '上传状态', dataIndex: 'upload_status', width: 110,
+        title: '上传状态', dataIndex: 'upload_status', width: 160,
         render: (v) => v === '上传失败'
           ? <Tag color="error">上传失败</Tag>
-          : v === '上传排队中' || v === '上传中'
-            ? <Tag color="processing">{v}</Tag>
-            : v ? <Tag color="success">{v}</Tag> : <Tag>待上传</Tag>,
+          : v === '已有图片需人工处理'
+            ? <Tag color="warning">{v}</Tag>
+            : v === '上传排队中' || v === '上传中'
+              ? <Tag color="processing">{v}</Tag>
+              : v ? <Tag color="success">{v}</Tag> : <Tag>待上传</Tag>,
       })
       base.push({ title: '上传时间', dataIndex: 'upload_time', width: 150, render: (v) => v || '-' })
     }
@@ -1442,29 +1366,16 @@ const VideoUploadCenter: React.FC = () => {
             <Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
           )
         }
-        if (stage === '待高清' && canGenerate) {
-          const hdBusy = r.hd_status === '高清中'
-          primary.push(
-            <Tooltip key="hd" title={r.media_url ? '' : '缺少成片地址，无法提交高清'}>
-              <Button
-                size="small" type="primary" icon={<ThunderboltOutlined />}
-                loading={hdBusy} disabled={hdBusy || !r.media_url}
-                onClick={() => openHdModal([r.id], r.product_name || `单据 #${r.id}`)}
-              >
-                {hdBusy ? '高清中…' : r.hd_status === '失败' ? '重新高清' : '提交高清'}
-              </Button>
-            </Tooltip>,
-          )
-        }
         if (stage === '待上传' && canUpload) {
           const bound = r.bind_status === '已通过'
           const queued = r.upload_status === '上传排队中'
           const running = r.upload_status === '上传中'
+          const manual = r.upload_status === '已有图片需人工处理'
           primary.push(
-            <Tooltip key="upload" title={queued ? '已提交上传、排队等待 RPA 处理' : running ? 'RPA 正在上传中，完成后自动进入已上传' : bound ? '' : '成片尚未绑定到产品（自动绑定失败），点「上传」会先重试绑定'}>
+            <Tooltip key="upload" title={manual ? '已有图片需人工处理，不能上传平台；人工处理后请在「更多」中标记已完成' : queued ? '已提交上传、排队等待 RPA 处理' : running ? 'RPA 正在上传中，完成后自动进入已完成' : bound ? '' : '成片尚未绑定到产品（自动绑定失败），点「上传」会先重试绑定'}>
               <Button
                 size="small" type="primary" icon={<CloudUploadOutlined />}
-                disabled={queued || running} onClick={() => doUpload(r.id)}
+                disabled={queued || running || manual} onClick={() => doUpload(r.id)}
               >
                 {queued ? '排队中…' : running ? '上传中…' : r.upload_status === '上传失败' ? '重新上传' : '上传'}
               </Button>
@@ -1477,6 +1388,12 @@ const VideoUploadCenter: React.FC = () => {
           { key: 'log', label: '日志', onClick: () => openLog(r.id) },
           { key: 'detail', label: '详情', onClick: () => openDetail(r.id) },
         )
+        if (stage === '待上传' && canUpload && r.upload_status === '已有图片需人工处理') {
+          more.push(
+            { type: 'divider' },
+            { key: 'mark-completed', label: '标记已完成', onClick: () => doMarkCompleted(r.id) },
+          )
+        }
         if (stage === '待提交' && canReport) {
           more.push(
             { type: 'divider' },
@@ -1578,17 +1495,26 @@ const VideoUploadCenter: React.FC = () => {
         onClick: () => askReason('批量运营驳回（退回待生成）', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
       })
     }
-    if (stage === '待高清' && canGenerate) {
-      list.push({
-        label: '批量高清', type: 'primary',
-        onClick: () => openHdModal(
-          items.filter((i) => selectedRowKeys.includes(i.id)).map((i) => i.id),
-          `${selectedRowKeys.length} 条单据`,
-        ),
-      })
-    }
     if (stage === '待上传' && canUpload) {
       list.push({ label: '批量上传', type: 'primary', onClick: () => runBatchUpload() })
+      list.push({
+        label: '批量标记已完成',
+        onClick: () => {
+          // 仅「已有图片需人工处理」的单据可标记已完成（后端同样校验），其余自动跳过
+          const sel = items.filter((i) => selectedRowKeys.includes(i.id))
+          const manual = sel.filter((i) => i.upload_status === '已有图片需人工处理')
+          const skipped = sel.filter((i) => i.upload_status !== '已有图片需人工处理')
+          if (!manual.length) { message.warning('所选单据中没有「已有图片需人工处理」的单据'); return }
+          if (skipped.length) message.info(`已自动跳过 ${skipped.length} 条非「已有图片需人工处理」的单据`)
+          const ids = manual.map((i) => i.id)
+          Modal.confirm({
+            title: '确认批量标记为已完成？',
+            content: `所选 ${ids.length} 条「已有图片需人工处理」单据将结束流程并进入「已完成」页签。`,
+            okText: '标记已完成',
+            onOk: () => runBatch('批量标记已完成', async (id) => { await mediaRequestApi.markCompleted(id) }, ids),
+          })
+        },
+      })
     }
     return list
   }, [stage, selectedRowKeys, canReport, canReview, canGenerate, canUpload, load, items])
@@ -1643,7 +1569,7 @@ const VideoUploadCenter: React.FC = () => {
             setStage(key as MediaStage)
             setPage(1)
           }}
-          items={STAGES.map((s) => ({ key: s, label: `${s}${counts[s] ? ` (${counts[s]})` : ''}` }))}
+          items={STAGES.map((s) => ({ key: s, label: `${s === '已上传' ? '已完成' : s}${counts[s] ? ` (${counts[s]})` : ''}` }))}
         />
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12, flexShrink: 0 }}>
@@ -1950,7 +1876,9 @@ const VideoUploadCenter: React.FC = () => {
                 <Descriptions.Item label="生成时间" contentStyle={NW}>{detailItem.gen_time || '-'}</Descriptions.Item>
                 {(detailItem.upload_status || detailItem.upload_time) && (
                   <Descriptions.Item label="上传状态" contentStyle={NW}>
-                    <Tag color={detailItem.upload_status === '上传失败' ? 'error' : ['上传排队中', '上传中'].includes(detailItem.upload_status || '') ? 'processing' : 'success'}>
+                    <Tag color={detailItem.upload_status === '上传失败' ? 'error'
+                      : detailItem.upload_status === '已有图片需人工处理' ? 'warning'
+                      : ['上传排队中', '上传中'].includes(detailItem.upload_status || '') ? 'processing' : 'success'}>
                       {detailItem.upload_status || '已完成'}
                     </Tag>
                   </Descriptions.Item>
@@ -2112,65 +2040,6 @@ const VideoUploadCenter: React.FC = () => {
             />
           </Space>
         ) : <Empty description="暂无方案" />}
-      </Modal>
-
-      {/* ===== 高清放大（待高清 → Topaz 超分）：与 AI 创作中心「视频高清放大」同款 ===== */}
-      <Modal
-        open={!!hdModal}
-        title="视频高清放大"
-        okText="提交任务"
-        cancelText="取消"
-        centered
-        width={480}
-        confirmLoading={batchLoading}
-        onOk={submitHdModal}
-        onCancel={() => setHdModal(null)}
-      >
-        {hdModal && (() => {
-          const row = hdModal.ids.length === 1 ? items.find((i) => i.id === hdModal.ids[0]) : null
-          const res = row ? hdSourceRes(row.ratio, row.resolution) : null
-          const optionItem = row || items.find((i) => i.id === hdModal.ids[0])
-          const options = optionItem ? hdTierOptions(optionItem.ratio, optionItem.resolution) : []
-          const selOpt = options[hdModal.tierIdx]
-          return (
-            <>
-              <div style={{ marginBottom: 12 }}><Text strong>品名：</Text><Text>{hdModal.label}</Text></div>
-              {res ? (
-                <div style={{ marginBottom: 8 }}>
-                  <Text strong>当前分辨率：</Text>
-                  <Text>{res.w}×{res.h}（{hdFormatMp(res.w, res.h)}）</Text>
-                </div>
-              ) : (
-                <div style={{ marginBottom: 8 }}><Text type="secondary">批量提交：按各单据成片参数分别计算</Text></div>
-              )}
-              <div style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px 8px' }}>
-                <div style={{ marginBottom: 2 }}>
-                  <Text strong style={{ fontSize: 13 }}>高清档位</Text>
-                </div>
-                <Radio.Group
-                  value={hdModal.tierIdx}
-                  onChange={(e) => setHdModal({ ...hdModal, tierIdx: e.target.value })}
-                >
-                  {options.map((o, idx) => (
-                    <Radio.Button key={`${o.w}x${o.h}`} value={idx}>{o.w}×{o.h}</Radio.Button>
-                  ))}
-                </Radio.Group>
-                <div style={{ marginTop: 6 }}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {row && selOpt
-                      ? `高清后分辨率：${selOpt.w}×${selOpt.h}（${hdFormatMp(selOpt.w, selOpt.h)}）`
-                      : `批量提交：各单据按自身源分辨率换算倍数，输出长边统一为 ${HD_UPSCALE_OUTPUT_LONG_EDGES[hdModal.tierIdx]}`}
-                  </Text>
-                </div>
-                {res && row && selOpt && (
-                  <div><Text type="secondary" style={{ fontSize: 12 }}>
-                    预计耗时：约 {Math.max(1, Math.round(hdCostMinutes(res.w, res.h, selOpt.scale, row.duration || 15)))} 分钟
-                  </Text></div>
-                )}
-              </div>
-            </>
-          )
-        })()}
       </Modal>
 
       {/* ===== 产品图库选参考图 ===== */}
