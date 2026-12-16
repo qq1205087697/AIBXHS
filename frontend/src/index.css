@@ -376,7 +376,8 @@ code {
 .oa-dash-scroll {
   max-height: 320px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  /* 不用 contain：contain 会阻断滚轮链，区块内滚到底后页面无法继续跟随滚轮 */
+  overscroll-behavior: auto;
   padding-right: 4px;
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
