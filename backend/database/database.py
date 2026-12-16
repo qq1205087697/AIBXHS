@@ -205,6 +205,11 @@ def init_db():
                  "ALTER TABLE finance_records ADD COLUMN status VARCHAR(10) NULL COMMENT '状态：支出-待支付/已支付/部分支付/待审批；收入-待收款/已收款/部分收款'"),
                 ("oa_interviews", "candidate_id",
                  "ALTER TABLE oa_interviews ADD COLUMN candidate_id INT NULL COMMENT '关联候选人ID（oa_recruit_candidates.id）'"),
+                # 差评表：ASIN 当前总评分与评论数（RPA 抓取差评时一并写入）
+                ("reviews", "asin_rating",
+                 "ALTER TABLE reviews ADD COLUMN asin_rating FLOAT NULL COMMENT 'ASIN当前总评分（RPA抓取写入）'"),
+                ("reviews", "asin_review_num",
+                 "ALTER TABLE reviews ADD COLUMN asin_review_num INT NULL COMMENT 'ASIN评论数（RPA抓取写入）'"),
             ])
             # OA入职表新增入职资料字段（2026-10-26）
             onboarding_columns = [
