@@ -160,13 +160,14 @@ const demoSmsBindings = [
   { id: nid(), username: "zhangwei", nickname: "张伟", phone: "138****0002", created_at: dt(-25) },
 ]
 const demoForwarders: { id: number; name: string; phone: string; token: string; enabled: number; remark: string; creator?: string; created_at?: string }[] = [
-  { id: nid(), name: "前台手机", phone: "138****0001", token: "demo-front-desk-01", enabled: 1, remark: "演示用转发器", creator: "演示管理员", created_at: dt(-5) },
+  // 手机号与真实转发器配置保持一致（展示时脱敏为 191****3155 格式）
+  { id: nid(), name: "F账号手机", phone: "19146453155", token: "demo-front-desk-01", enabled: 1, remark: "演示用转发器", creator: "演示管理员", created_at: dt(-5) },
 ]
 
 const demoSms = [
-  { id: nid(), title: "阿里云验证码", content: "验证码 582914，您正在登录演示系统，5 分钟内有效。", phone: "138****0001", read: false, sent_at: dt(0, "10:21") },
-  { id: nid(), title: "银行动态验证码", content: "验证码 306488，您正在进行身份验证，请勿泄露。", phone: "138****0002", read: false, sent_at: dt(-1, "16:40") },
-  { id: nid(), title: "快递取件码", content: "您的取件码 8-2-3012，已存放至丰巢柜。", phone: "138****0001", read: true, sent_at: dt(-2, "14:05") },
+  { id: nid(), title: "阿里云验证码", content: "验证码 582914，您正在登录演示系统，5 分钟内有效。", phone: "19146453155", read: false, sent_at: dt(0, "10:21") },
+  { id: nid(), title: "银行动态验证码", content: "验证码 306488，您正在进行身份验证，请勿泄露。", phone: "19129548647", read: false, sent_at: dt(-1, "16:40") },
+  { id: nid(), title: "快递取件码", content: "您的取件码 8-2-3012，已存放至丰巢柜。", phone: "19068610271", read: true, sent_at: dt(-2, "14:05") },
 ]
 
 // 招聘板块展示数据库灌入的真实简历（TOS 公网 URL，可直接在线查看/下载）
@@ -322,28 +323,110 @@ const demoOaTasks = [
 const demoReportTypes = [
   { id: 1, name: "日报", sort: 1, enabled: true, due_day: null, sections: [{ name: "今日完成" }, { name: "明日计划" }], allow_attachment: false, rich_text: false },
   { id: 2, name: "周报", sort: 2, enabled: true, due_day: 2, sections: [{ name: "本周总结" }, { name: "下周计划" }], allow_attachment: true, rich_text: false },
-  { id: 3, name: "月报", sort: 3, enabled: true, due_day: 5, sections: [{ name: "本月业绩" }, { name: "问题与改进" }], allow_attachment: true, rich_text: false },
+  { id: 3, name: "月报", sort: 3, enabled: true, due_day: 5, sections: [{ name: "本月业绩情况" }, { name: "本月工作大纲" }, { name: "本月遇到的问题" }], allow_attachment: true, rich_text: false },
   { id: 4, name: "自由汇报", sort: 4, enabled: true, due_day: null, sections: [{ name: "汇报内容" }], allow_attachment: true, rich_text: true },
 ]
 
 const mkReport = (i: number) => {
   const u = demoUsers[(i % (demoUsers.length - 1)) + 1]
+  const rtypes = ["周报", "月报", "日报"] as const
+  const rtype = rtypes[i % 3]
+  const sections =
+    rtype === "月报"
+      ? [
+          { name: "本月业绩情况", text: `完成月度销售目标 ${85 + (i * 3) % 15}%，重点客户跟进有序推进。` },
+          { name: "本月工作大纲", text: "月初制定计划并拆解到周，中旬集中执行与复盘，月末汇总数据并输出月报。" },
+          { name: "本月遇到的问题", text: "跨部门协作响应偏慢，已建议建立固定沟通机制。" },
+        ]
+      : rtype === "日报"
+        ? [
+            { name: "今日完成", text: "完成店铺日常运营与数据整理，处理售后工单。" },
+            { name: "明日计划", text: "跟进新品上架进度，优化 listing 文案。" },
+          ]
+        : [
+            { name: "本周总结", text: "完成店铺日常运营、广告数据整理与周报输出。" },
+            { name: "下周计划", text: "跟进新品上架进度，优化 listing 文案。" },
+          ]
   return {
     id: nid(), user_id: u.id, username: u.username, nickname: u.nickname, month: new Date().toISOString().slice(0, 7),
-    rtype: "周报", title: `第 ${i + 1} 周工作汇报`,
-    content: "【本周总结】完成店铺日常运营与数据整理。\n【下周计划】跟进新品上架进度。",
-    sections: [
-      { name: "本周总结", text: "完成店铺日常运营、广告数据整理与周报输出。" },
-      { name: "下周计划", text: "跟进新品上架进度，优化 listing 文案。" },
-    ],
-    status: i % 3 === 0 ? "草稿" : "已提交",
+    rtype, title: rtype === "月报" ? "宝鑫华盛科技有限公司工作月报" : rtype === "周报" ? `第 ${i + 1} 周工作汇报` : `${d(0).slice(5)} 工作日报`,
+    content: sections.map((s) => `【${s.name}】${s.text}`).join("\n"),
+    sections,
+    status: i % 5 === 0 ? "草稿" : "已提交",
     attachments: [],
-    comments: [],
-    created_at: dt(-i - 1),
+    likes: (i * 2) % 5,
+    reads: 3 + ((i * 3) % 9),
+    comments:
+      i % 3 === 1
+        ? [{ nickname: "演示管理员", username: "demo", text: "收到，继续保持，注意跟进节奏。", created_at: dt(-i - 1, "10:20") }]
+        : [],
+    created_at: dt(-((i * 3) + 1) % 28 - 1),
   }
 }
 
-const demoPerformanceAll = demoUsers.slice(1).map((u, i) => ({
+// 用户 1（演示管理员）的示例月报（飞书汇报风格示例数据）
+const adminExampleReport = {
+  id: nid(), user_id: demoUsers[0].id, username: demoUsers[0].username, nickname: demoUsers[0].nickname,
+  month: new Date().toISOString().slice(0, 7),
+  rtype: "月报", title: "宝鑫华盛科技有限公司工作月报",
+  content:
+    "【本月业绩情况】上月主要任务：开发OA系统，泽通第二批项目，维护过往开发项目。\n【本月工作大纲】月初开始开发泽通第二批项目，开发的同时第一批项目泽通对部分需求进行改动，进行了维护，月底泽通五个项目交付完成，继续对oa系统进行开发。\n【本月遇到的问题】项目在多端适配时出现样式不一致问题，已统一部分组件规范后解决。",
+  sections: [
+    { name: "本月业绩情况", text: "上月主要任务：开发OA系统，泽通第二批项目，维护过往开发项目。" },
+    { name: "本月工作大纲", text: "月初开始开发泽通第二批项目，开发的同时第一批项目泽通对部分需求进行改动，进行了维护，月底泽通五个项目交付完成，继续对oa系统进行开发。" },
+    { name: "本月遇到的问题", text: "项目在多端适配时出现样式不一致问题，已统一部分组件规范后解决。" },
+  ],
+  status: "已提交",
+  attachments: [],
+  likes: 3,
+  reads: 6,
+  comments: [
+    { nickname: "张伟", username: "zhangwei", text: "本月交付很扎实，辛苦了！", created_at: dt(-1, "10:20") },
+    { nickname: "李婷", username: "liting", text: "OA 系统新功能大家反馈很好，继续保持。", created_at: dt(-1, "15:42") },
+  ],
+  created_at: dt(-1),
+}
+
+// 每人一条测试月报（宝鑫华盛科技有限公司工作月报）
+const mkMonthlyReport = (u: { id: number; username: string; nickname: string }, i: number) => {
+  const sections = [
+    { name: "本月业绩情况", text: `完成月度目标 ${85 + ((i * 7) % 15)}%，主要工作按计划推进。` },
+    { name: "本月工作大纲", text: i % 2 === 0
+      ? "月初制定工作计划并拆解到周，中旬集中执行与复盘，月末汇总数据并输出月报。"
+      : "本月重点跟进店铺日常运营与活动准备，同步完成了数据整理与周报输出。" },
+    { name: "本月遇到的问题", text: i % 3 === 0
+      ? "跨部门协作响应偏慢，已建议建立固定沟通机制。"
+      : "部分需求变更较多，已在周会中同步优先级并调整排期。" },
+  ]
+  return {
+    id: nid(), user_id: u.id, username: u.username, nickname: u.nickname,
+    month: new Date().toISOString().slice(0, 7),
+    rtype: "月报", title: "宝鑫华盛科技有限公司工作月报",
+    content: sections.map((s) => `【${s.name}】${s.text}`).join("\n"),
+    sections,
+    status: "已提交",
+    attachments: [],
+    likes: (i * 2) % 4,
+    reads: 4 + ((i * 5) % 8),
+    comments: [],
+    created_at: dt(-(i % 5) - 1),
+  }
+}
+
+const demoPerformanceAll = [
+  // 用户 1（演示管理员）示例数据
+  {
+    user_id: demoUsers[0].id,
+    username: demoUsers[0].username,
+    nickname: demoUsers[0].nickname,
+    department: demoUsers[0].department_names,
+    scores: [
+      { id: nid(), category: "业绩", score: 92, month: new Date().toISOString().slice(0, 7), items: [{ name: "项目交付", value: "5 个" }], remark: "" },
+      { id: nid(), category: "协作", score: 90, month: new Date().toISOString().slice(0, 7), items: [], remark: "" },
+    ],
+    reports: [adminExampleReport, mkMonthlyReport(demoUsers[0], 0), mkReport(2), mkReport(5), mkReport(8)],
+  },
+  ...demoUsers.slice(1).map((u, i) => ({
   user_id: u.id,
   username: u.username,
   nickname: u.nickname,
@@ -352,8 +435,9 @@ const demoPerformanceAll = demoUsers.slice(1).map((u, i) => ({
     { id: nid(), category: "业绩", score: 80 + ((i * 3) % 15), month: new Date().toISOString().slice(0, 7), items: [{ name: "销售额", value: `${20 + i * 2} 万` }], remark: "" },
     { id: nid(), category: "协作", score: 85 + ((i * 5) % 10), month: new Date().toISOString().slice(0, 7), items: [], remark: "" },
   ],
-  reports: [mkReport(i), mkReport(i + 3)],
-}))
+  reports: [mkMonthlyReport(u, i + 3), mkReport(i + 1), mkReport(i + 4), mkReport(i + 7)],
+  })),
+]
 
 const demoAttendance = (month: string) => {
   const records: { date: string; status: string; remark?: string }[] = []

@@ -488,7 +488,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     {
       key: "/oa",
       icon: <ClipboardList size={20} />,
-      label: "行政OA系统",
+      label: "宝鑫华盛行政OA系统",
       shortLabel: "行政",
     },
     ...(hasPermission("product:view")
@@ -726,7 +726,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/product-selection": "选品机器人",
       "/development": "开发机器人",
       "/admin-robot": "行政机器人",
-      "/oa": "行政OA系统",
+      "/oa": "宝鑫华盛行政OA系统",
       "/development/new": "添加新品",
       '/ai-creation': 'AI视频',
       '/ai-image-aplus': 'A+套图',

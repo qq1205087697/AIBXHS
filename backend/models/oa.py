@@ -52,6 +52,38 @@ class OaSupplyRecord(BaseModel):
     item_name = Column(String, comment="物品名称（纸巾/饮品/纸张/打印墨盒等）")
     quantity = Column(Integer, default=0, comment="领用数量")
     note = Column(Text, comment="用途/备注")
+    status = Column(String(20), default="待审批", comment="状态：待审批/已通过/已驳回")
+    reviewer_name = Column(String(64), comment="审批人姓名")
+    review_note = Column(String(255), comment="审批意见（驳回原因等）")
+    reviewed_at = Column(DateTime(timezone=True), comment="审批时间")
+
+
+class OaAdminDoc(BaseModel):
+    """OA行政资料库（文件打印留存/合同留存/发票留存 + 打印需求通知行政）"""
+    __tablename__ = "oa_admin_docs"
+    __table_args__ = {"comment": "OA行政资料库"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    category = Column(String(20), nullable=False, comment="分类：打印留存/合同留存/发票留存/其他留存/打印需求")
+    title = Column(String(200), nullable=False, comment="标题")
+    note = Column(String(500), default="", comment="备注（打印要求等）")
+    file_url = Column(String(500), default="", comment="附件URL")
+    file_name = Column(String(255), default="", comment="附件原名")
+    requester = Column(String(64), comment="提交人账号")
+    requester_name = Column(String(64), comment="提交人姓名")
+    status = Column(String(20), default="已归档", comment="状态：已归档/待打印/已打印")
+
+
+class OaAdminDocCategory(BaseModel):
+    """OA行政资料库自定义留存分类（管理员维护）"""
+    __tablename__ = "oa_admin_doc_categories"
+    __table_args__ = {"comment": "OA行政资料库自定义留存分类"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, comment="租户ID")
+    name = Column(String(50), nullable=False, comment="分类名称")
+    creator = Column(String(64), comment="创建人")
 
 
 class OaCompDay(BaseModel):
