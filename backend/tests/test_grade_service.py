@@ -516,6 +516,30 @@ def test_pool_summary(db_session):
 
 # ===== attach_grades =====
 
+def test_current_grade_period_is_latest(db_session):
+    """跨期漂移回归（2026-12-11）：get_current_grade_period 曾缺 ORDER BY，
+    MySQL 返回旧期 → 库存机器人「按等级筛选」用旧期、列表展示用最新期 → 筛 A 混出 C/B 行。
+    此处断言：当前期必须是最新期，且 attach_grades 与筛选同源。"""
+    from datetime import datetime
+
+    db_session.add_all([
+        ProductSalesGrade(tenant_id=TENANT, period="2026-09", asin="B0SPAN", account="S-1",
+                          grade="A", monthly_sales=150, sales_source="product_sales",
+                          computed_at=datetime(2026, 10, 1), deleted_at=None),
+        ProductSalesGrade(tenant_id=TENANT, period="2026-10", asin="B0SPAN", account="S-1",
+                          grade="C", monthly_sales=20, sales_source="product_sales",
+                          computed_at=datetime(2026, 11, 1), deleted_at=None),
+    ])
+    db_session.commit()
+
+    period, _ = svc.get_current_grade_period(db_session, TENANT)
+    assert period == "2026-10", f"当前期应为最新期，实得 {period}"
+
+    items = [{"asin": "B0SPAN", "account": "S-1"}]
+    svc.attach_grades(db_session, TENANT, items)
+    assert items[0]["grade"] == "C", "展示等级必须来自最新期（与筛选同源）"
+
+
 def test_attach_grades_merges_into_items(db_session):
     svc.recompute_grades(db_session, TENANT, period=PERIOD)
     items = [

@@ -7,6 +7,7 @@ from models.user import User
 from pydantic import BaseModel, Field
 from typing import Optional
 import ast
+import asyncio
 import json
 import logging
 import httpx
@@ -130,6 +131,12 @@ class UpdateNeedReplyRequest(BaseModel):
 class AIReplyRequest(BaseModel):
     """AI生成回复请求"""
     requirements: Optional[str] = Field(None, description="自定义回复需求（为空则根据邮件上下文自动生成）")
+
+
+class TranslateRequest(BaseModel):
+    """AI翻译请求"""
+    text: str = Field(..., description="要翻译的文本")
+    direction: str = Field("to_zh", description="翻译方向：to_zh=译为中文，to_en=译为英文")
 
 
 @router.get("/")
@@ -365,6 +372,43 @@ async def get_unfollowed_count(
         raise HTTPException(status_code=500, detail=f"获取未跟进邮件数量失败: {str(e)}")
 
 
+@router.post("/translate")
+async def translate_reply_text(
+    request: TranslateRequest,
+    current_user: User = Depends(get_current_user)
+):
+    """AI翻译文本：中英互译（to_zh=译为中文，to_en=译为英文）"""
+    if not ai_client:
+        raise HTTPException(status_code=503, detail="AI服务未配置")
+
+    text_content = (request.text or "").strip()
+    if not text_content:
+        raise HTTPException(status_code=400, detail="翻译内容不能为空")
+
+    if request.direction == "to_en":
+        system_prompt = "你是一个专业翻译助手，请将以下文本翻译成地道的英文，只输出翻译结果，不要解释。"
+    else:
+        system_prompt = "你是一个专业翻译助手，请将以下文本翻译成中文，只输出翻译结果，不要解释。"
+
+    try:
+        # OpenAI SDK 同步客户端为阻塞调用，放入线程池执行，避免阻塞事件循环导致全站请求排队
+        response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
+            model=settings.OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": text_content}
+            ],
+            temperature=0.3,
+            timeout=60
+        )
+        translated = response.choices[0].message.content.strip() if response.choices else ""
+        return {"success": True, "data": {"translated_text": translated}}
+    except Exception as e:
+        logger.error(f"AI翻译失败: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"AI翻译失败: {str(e)}")
+
+
 @router.post("/{email_id}/ai-reply")
 async def generate_ai_reply(
     email_id: str,
@@ -450,7 +494,9 @@ async def generate_ai_reply(
 
         logger.info(f"AI生成回复: 邮件ID={email_id}, 需求={requirements[:100] if requirements else '(自动生成)'}")
 
-        response = ai_client.chat.completions.create(
+        # OpenAI SDK 同步客户端为阻塞调用，放入线程池执行，避免阻塞事件循环导致全站请求排队
+        response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
             model=settings.OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -462,7 +508,8 @@ async def generate_ai_reply(
 
         reply_text = response.choices[0].message.content.strip() if response.choices else ""
 
-        translate_response = ai_client.chat.completions.create(
+        translate_response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
             model=settings.OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": "你是一个专业翻译助手，请将以下文本翻译成中文，只输出翻译结果。"},

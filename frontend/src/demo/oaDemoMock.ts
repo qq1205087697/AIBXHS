@@ -159,6 +159,9 @@ const demoSmsBindings = [
   { id: nid(), username: "demo", nickname: "演示管理员", phone: "138****0001", created_at: dt(-30) },
   { id: nid(), username: "zhangwei", nickname: "张伟", phone: "138****0002", created_at: dt(-25) },
 ]
+const demoForwarders: { id: number; name: string; phone: string; token: string; enabled: number; remark: string; creator?: string; created_at?: string }[] = [
+  { id: nid(), name: "前台手机", phone: "138****0001", token: "demo-front-desk-01", enabled: 1, remark: "演示用转发器", creator: "演示管理员", created_at: dt(-5) },
+]
 
 const demoSms = [
   { id: nid(), title: "阿里云验证码", content: "验证码 582914，您正在登录演示系统，5 分钟内有效。", phone: "138****0001", read: false, sent_at: dt(0, "10:21") },
@@ -480,6 +483,7 @@ const getRoutes: [RegExp, (cfg: Cfg) => unknown][] = [
   [/\/oa\/hiring-requests$/, (c) => (c.params?.scope === "all" ? demoHiringRequests : demoHiringRequests.filter((h) => h.username === me.username || h.status === "待审批"))],
   [/\/oa\/supplies$/, () => list(demoSupplies)],
   [/\/oa\/sms\/bindings$/, () => list(demoSmsBindings)],
+  [/\/oa\/sms\/forwarders$/, () => list(demoForwarders)],
   [/\/oa\/sms$/, () => list(demoSms)],
   [/\/oa\/recruit$/, () => list(demoRecruit)],
   [/\/oa\/background-checks$/, () => list(demoBackgroundChecks)],
@@ -535,6 +539,13 @@ const mockResponse = (cfg: any, data: unknown) => ({
   request: {},
 })
 
+const mockError = (cfg: any, status: number, detail: string) => {
+  const err: any = new Error(detail)
+  err.response = { status, data: { detail }, config: cfg }
+  err.config = cfg
+  throw err
+}
+
 const demoAdapter = async (cfg: any) => {
   // 文件下载类请求（导出/附件）不走模拟，直接交给原生 adapter
   if (cfg.responseType === "blob" || cfg.responseType === "arraybuffer") {
@@ -551,10 +562,42 @@ const demoAdapter = async (cfg: any) => {
       // 未注册的 GET 也返回空数据，避免 demo 报错
       return mockResponse(cfg, null)
     }
-    // 写操作：按接口做内存态处理（面试记录等，保证 demo 内刷新可见），其余返回成功桩
+    // 写操作：按接口做内存态处理（面试记录/短信转发器等，保证 demo 内刷新可见），其余返回成功桩
     const body = (() => {
       try { return typeof cfg.data === "string" ? JSON.parse(cfg.data || "{}") : cfg.data || {} } catch { return {} }
     })()
+    // 短信转发器配置：内存态增删改（demo）
+    const mFwd = path.match(/^\/oa\/sms\/forwarders(?:\/(\d+))?$/)
+    if (mFwd) {
+      if (method === "post") {
+        const token = String(body.token || "").trim() || `demo${Math.random().toString(16).slice(2, 18)}`
+        if (demoForwarders.some((x) => x.token === token)) return mockError(cfg, 400, "URL 标识已存在，请换一个")
+        const row = {
+          id: nid(), name: body.name || "转发器", phone: body.phone || "", token,
+          enabled: body.enabled === false ? 0 : 1, remark: body.remark || "",
+          creator: me.nickname, created_at: dt(0),
+        }
+        demoForwarders.unshift(row)
+        return mockResponse(cfg, { id: row.id, token: row.token })
+      }
+      const fid = Number(mFwd[1] || 0)
+      const row = demoForwarders.find((x) => x.id === fid)
+      if (method === "patch") {
+        if (row) Object.assign(row, {
+          ...(body.name ? { name: body.name } : {}),
+          ...(body.phone !== undefined ? { phone: body.phone } : {}),
+          ...(body.token ? { token: body.token } : {}),
+          ...(body.remark !== undefined ? { remark: body.remark } : {}),
+          ...(body.enabled !== undefined ? { enabled: body.enabled ? 1 : 0 } : {}),
+        })
+        return mockResponse(cfg, row || {})
+      }
+      if (method === "delete") {
+        const i = demoForwarders.findIndex((x) => x.id === fid)
+        if (i >= 0) demoForwarders.splice(i, 1)
+        return mockResponse(cfg, {})
+      }
+    }
     // 开始面试：为岗位下每位候选人生成一条待面试记录（返回 created 数量，与真实接口一致）
     const mStart = path.match(/^\/oa\/recruit\/(\d+)\/interviews$/)
     if (method === "post" && mStart) {
@@ -607,8 +650,19 @@ const demoAdapter = async (cfg: any) => {
   return originalAdapter!(cfg)
 }
 
+/** demo mock 总开关：2026-12-15 demo 数据已全部迁移至真实数据库（租户6），
+ * 关闭前端 mock 拦截，避免 mock 旧数据遮蔽真实接口返回（如下午茶菜单/点单） */
+const DEMO_MOCK_ENABLED = false
+
 /** 按当前登录身份安装/卸载 demo 适配器（在 AuthContext 中调用） */
 export const installDemoMock = (user?: { tenant_id?: number | null; username?: string } | null) => {
+  if (!DEMO_MOCK_ENABLED) {
+    if (originalAdapter) {
+      apiClient.defaults.adapter = originalAdapter
+      originalAdapter = null
+    }
+    return
+  }
   if (isDemoUser(user)) {
     if (!originalAdapter) originalAdapter = axios.getAdapter(apiClient.defaults.adapter)
     apiClient.defaults.adapter = demoAdapter

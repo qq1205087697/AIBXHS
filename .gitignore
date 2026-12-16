@@ -33,6 +33,9 @@ __pycache__/
 *.png
 *.jpg
 *.jpeg
+# 例外：前端 public 下的静态图片是运行时资源（品牌头像、风格预设参考板），
+# 必须进仓库，否则部署后 style-presets 404、内置风格无法选用。
+!frontend/public/**/*.png
 
 # Backup files
 backup_*.csv
@@ -53,17 +56,12 @@ docs/
 # 前端构建产物（backend/static 是 frontend/dist 的部署拷贝，由 npm run build 生成，
 # 不入库；部署时执行：cd frontend && npm run build && cp -r dist/* ../backend/static/）
 #
-# 例外：图片工作台子应用（backend/static/image-workbench/）产物入库。
-# 原因：它的源码是独立开源项目（amazon-image-studio），不在本仓库，服务器无法构建，
-# 只能靠产物随 git 一起下发，否则线上 /image-workbench/index.html 会 404 并被 SPA
-# fallback 成 ERP 外壳（表现为 iframe 内一片空白）。
-#
 # 写法注意：必须用 `backend/static/*` 而不是 `backend/static/`——目录被整体排除后，
 # git 不会进入该目录，其内部的否定规则一律不生效。
-# 另外全局的 *.png / *.jpg 规则会命中工作台图标与风格预设图，需一并放行。
+#
+# 2026-12-10：图片工作台已并入 ERP 前端（B 方案，原生页面），
+# 旧子应用产物 backend/static/image-workbench/ 与它的例外规则一并移除。
 backend/static/*
-!backend/static/image-workbench/
-!backend/static/image-workbench/**
 
 # 库存导入子进程的运行时状态文件（跨进程进度同步用，不入库）
 backend/.import_status.json

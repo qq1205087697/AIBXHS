@@ -176,7 +176,12 @@ export const inventoryApi = {
     apiClient.put(`/inventory/${id}`, data),
 
   // ========== Restock (补货) API ==========
-  getOverview: () => apiClient.get("/restock/overview"),
+  getOverview: (params?: {
+    keyword?: string;
+    holiday_filter?: string;
+    account?: string[];
+    country?: string[];
+  }) => apiClient.get("/restock/overview", { params }),
   calculate: (params?: { snapshot_ids?: string }) =>
     apiClient.post("/restock/calculate", params),
   getCalculateStatus: (taskId: string) =>
@@ -200,7 +205,13 @@ export const inventoryApi = {
     risk_level?: string[];
     account?: string[];
     country?: string[];
+    /** 节日/产品状态筛选（必须与列表同口径转发，否则导出与页面不一致） */
+    holiday_filter?: string;
     fields?: string[];
+    product_lib_filter?: "all" | "missing";
+    sales_window?: number;
+    min_sales?: number;
+    exclude_summary?: boolean;
   }) => {
     const searchParams = new URLSearchParams();
     if (params?.keyword) searchParams.append("keyword", params.keyword);
@@ -210,20 +221,39 @@ export const inventoryApi = {
       params.account.forEach((a) => searchParams.append("account", a));
     if (params?.country)
       params.country.forEach((c) => searchParams.append("country", c));
+    if (params?.holiday_filter)
+      searchParams.append("holiday_filter", params.holiday_filter);
     if (params?.fields)
       params.fields.forEach((f) => searchParams.append("fields", f));
+    if (params?.product_lib_filter)
+      searchParams.append("product_lib_filter", params.product_lib_filter);
+    if (params?.sales_window !== undefined)
+      searchParams.append("sales_window", String(params.sales_window));
+    if (params?.min_sales !== undefined)
+      searchParams.append("min_sales", String(params.min_sales));
+    if (params?.exclude_summary !== undefined)
+      searchParams.append("exclude_summary", String(params.exclude_summary));
     return apiClient.get(`/restock/export?${searchParams.toString()}`, {
       responseType: "blob",
     });
   },
   syncFeishuInbound: () => apiClient.post("/restock/sync-feishu-inbound"),
   getSyncFeishuStatus: () => apiClient.get("/restock/sync-feishu-status"),
+  // 海外仓：飞书多维表 → 数据库（按 SKU+品名 去重覆盖，回写主行）
+  syncOverseasInventory: () => apiClient.post("/restock/sync-overseas"),
+  getSyncOverseasStatus: () => apiClient.get("/restock/sync-overseas-status"),
+  getOverseasSummary: () => apiClient.get("/restock/overseas-summary"),
   updateInspectionQuantity: (snapshotId: number, quantity: number) =>
     apiClient.put("/restock/inspection-quantity", null, {
       params: { snapshot_id: snapshotId, inspection_quantity: quantity },
     }),
   getSummaryChildren: (asin: string, account?: string) =>
     apiClient.get("/restock/summary-children", { params: { asin, account } }),
+  autoReplenishment: (data: { force?: boolean; group_ids?: number[] | null; skip_existing?: boolean }) =>
+    apiClient.post("/restock/auto-replenishment", data),
+  // 自动补货预检（只读）：可见分组/行数/跳过数/预计单数（网络抖动时 60s 内失败可重试）
+  autoReplenishmentPreview: (data: { group_ids?: number[] | null; skip_existing?: boolean }) =>
+    apiClient.post("/restock/auto-replenishment/preview", data, { timeout: 60000 }),
   markHoliday: (snapshotIds: number[], isHoliday: boolean) =>
     apiClient.post("/restock/mark-holiday", {
       snapshot_ids: snapshotIds,
@@ -331,6 +361,7 @@ export const reviewsApi = {
     keyword?: string;
     star_max?: number;
   }) => apiClient.get("/reviews/low-star-listings", { params }),
+  // 手动触发低分产品统计（后台执行8~10分钟，与每日3:30定时任务互斥）
   runLowStarStats: () => apiClient.post("/reviews/low-star-stats/run"),
   getLowStarStatsStatus: () => apiClient.get("/reviews/low-star-stats/status"),
 };
@@ -478,6 +509,8 @@ export const productPageInfoApi = {
     store_filter?: string | null;
     rating_status?: number | null;
     low_score?: boolean | null;
+    rated_no_video?: boolean | null;
+    pending?: boolean | null;
   }) => apiClient.get("/product-page-info/", { params: params }),
   getById: (id: number) => apiClient.get(`/product-page-info/${id}`),
   getStoreOptions: () => apiClient.get("/product-page-info/stores/options"),
@@ -498,9 +531,10 @@ export const productPageInfoApi = {
   refreshInventory: () => apiClient.post("/product-page-info/refresh-inventory"),
   submitEdit: (data: { item_id: number; store: string; field_type: string; sku: string; content: string; reset_rating: boolean }) =>
     apiClient.post("/product-page-info/submit-edit", data),
+  // AI生成+翻译两段调用，慢响应+SDK重试可能远超全局180s超时，单独放宽到600s
   aiWrite: (data: { item_id: number; field_type: string; content: string; suggestion?: string }) =>
-    apiClient.post("/product-page-info/ai-write", data),
-  aiSuggestLog: (itemId: number, suggestions: Record<string, string>) =>
+    apiClient.post("/product-page-info/ai-write", data, { timeout: 600000 }),
+  aiSuggestLog: (itemId: number, suggestions: Record<string, unknown>) =>
     apiClient.post(`/product-page-info/${itemId}/ai-suggest-log`, { suggestions }),
   updateRatingStatus: (id: number, ratingStatus: number) =>
     apiClient.put(`/product-page-info/${id}/rating-status`, { rating_status: ratingStatus }),
@@ -533,6 +567,8 @@ export const storesApi = {
     name_search?: string;
     site_search?: string;
     search?: string;
+    platform?: string;
+    site?: string;
     assignment_fallback?: boolean;
   }) => apiClient.get("/stores/", { params }),
   getAll: () => apiClient.get("/stores/all"),
@@ -936,8 +972,44 @@ export const oaApi = {
   listSms: (params?: { keyword?: string; only_unread?: boolean }) =>
     apiClient.get("/oa/sms", { params }),
   markSmsRead: (id: number) => apiClient.patch(`/oa/sms/${id}/read`),
+  confirmSms: (id: number) => apiClient.patch(`/oa/sms/${id}/confirm`),
   markAllSmsRead: () => apiClient.post("/oa/sms/read-all"),
   deleteSms: (id: number) => apiClient.delete(`/oa/sms/${id}`),
+  // 短信转发器配置（多手机号，URL 前端自定义）
+  listSmsForwarders: () => apiClient.get("/oa/sms/forwarders"),
+  createSmsForwarder: (data: { name: string; phone?: string; token?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.post("/oa/sms/forwarders", data),
+  updateSmsForwarder: (id: number, data: { name: string; phone?: string; token?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.patch(`/oa/sms/forwarders/${id}`, data),
+  deleteSmsForwarder: (id: number) => apiClient.delete(`/oa/sms/forwarders/${id}`),
+  // 会议室预约
+  listMeetingRooms: () => apiClient.get("/oa/meeting/rooms"),
+  createMeetingRoom: (data: { name: string; capacity?: number; location?: string; equipment?: string; owner?: string; owner_name?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.post("/oa/meeting/rooms", data),
+  updateMeetingRoom: (id: number, data: { name: string; capacity?: number; location?: string; equipment?: string; owner?: string; owner_name?: string; remark?: string; enabled?: boolean }) =>
+    apiClient.patch(`/oa/meeting/rooms/${id}`, data),
+  deleteMeetingRoom: (id: number) => apiClient.delete(`/oa/meeting/rooms/${id}`),
+  listMeetingBookings: (date: string) => apiClient.get("/oa/meeting/bookings", { params: { date } }),
+  createMeetingBooking: (data: { room_id: number; title: string; start_time: string; end_time: string; participants?: string; note?: string; force?: boolean }) =>
+    apiClient.post("/oa/meeting/bookings", data),
+  cancelMeetingBooking: (id: number) => apiClient.patch(`/oa/meeting/bookings/${id}/cancel`),
+  // 客人接待
+  listGuestVisits: () => apiClient.get("/oa/guest/visits"),
+  createGuestVisit: (data: {
+    guest_name: string; guest_company?: string; arrive_time: string; place?: string;
+    receptionist?: string; receptionist_name?: string; note?: string;
+    tasks?: { assignee?: string; assignee_name?: string; content: string }[];
+  }) => apiClient.post("/oa/guest/visits", data),
+  updateGuestVisit: (id: number, data: {
+    guest_name: string; guest_company?: string; arrive_time: string; place?: string;
+    receptionist?: string; receptionist_name?: string; note?: string;
+    tasks?: { assignee?: string; assignee_name?: string; content: string }[];
+  }) => apiClient.patch(`/oa/guest/visits/${id}`, data),
+  setGuestVisitStatus: (id: number, status: string) => apiClient.patch(`/oa/guest/visits/${id}/status`, { status }),
+  deleteGuestVisit: (id: number) => apiClient.delete(`/oa/guest/visits/${id}`),
+  doneGuestTask: (id: number) => apiClient.patch(`/oa/guest/tasks/${id}/done`),
+  addGuestTask: (visitId: number, data: { assignee?: string; assignee_name?: string; content: string }) =>
+    apiClient.post(`/oa/guest/visits/${visitId}/tasks`, data),
   listSmsBindings: () => apiClient.get("/oa/sms/bindings"),
   bindPhone: (data: { phone: string; username?: string }) =>
     apiClient.post("/oa/sms/bindings", data),
@@ -1061,6 +1133,30 @@ export const socialPriceApi = {
   readChanges: () => apiClient.post("/oa/social-price/changes/read"),
 };
 
+// ========== 团建活动报名 ==========
+export const teamBuildingApi = {
+  list: () => apiClient.get("/oa/team-building"),
+  create: (data: Record<string, unknown>) => apiClient.post("/oa/team-building", data),
+  update: (id: number, data: Record<string, unknown>) => apiClient.put(`/oa/team-building/${id}`, data),
+  saveExpense: (id: number, data: { items: { name: string; amount: number }[]; attachments: { name: string; url: string }[] }) =>
+    apiClient.post(`/oa/team-building/${id}/expense`, data),
+  createBill: (id: number) => apiClient.post(`/oa/team-building/${id}/bill`),
+  review: (id: number, data: { status: string; note?: string }) => apiClient.post(`/oa/team-building/${id}/review`, data),
+  signup: (id: number) => apiClient.post(`/oa/team-building/${id}/signup`),
+  setStatus: (id: number, data: { status: string; actual_cost?: number; photo_url?: string }) =>
+    apiClient.post(`/oa/team-building/${id}/status`, data),
+  remove: (id: number) => apiClient.delete(`/oa/team-building/${id}`),
+};
+
+// ========== 公司聚餐申请审批 ==========
+export const dinnerApi = {
+  list: (scope?: string) => apiClient.get("/oa/dinner", { params: scope ? { scope } : undefined }),
+  create: (data: Record<string, unknown>) => apiClient.post("/oa/dinner", data),
+  review: (id: number, data: { status: string; note?: string }) => apiClient.post(`/oa/dinner/${id}/review`, data),
+  withdraw: (id: number) => apiClient.post(`/oa/dinner/${id}/withdraw`),
+  reimburse: (id: number, data?: Record<string, unknown>) => apiClient.post(`/oa/dinner/${id}/reimburse`, data || {}),
+};
+
 // ========== Store Groups API ==========
 export const storeGroupsApi = {
   getList: () => apiClient.get("/store-groups/"),
@@ -1082,6 +1178,7 @@ export const storeGroupsApi = {
     apiClient.get(`/store-groups/${groupId}/members`),
   setMembers: (groupId: number, data: { user_ids: number[] }) =>
     apiClient.put(`/store-groups/${groupId}/members`, data),
+  getPlatformOwners: () => apiClient.get("/store-groups/platform-owners"),
 };
 
 // ========== Tenants API ==========
@@ -1538,6 +1635,8 @@ export const emailsApi = {
     apiClient.put("/emails/batch/follow-up", { email_ids, follow_up_status }),
   getDepartmentTodos: () => apiClient.get("/emails/department-todos"),
   reRunRobot: (id: string) => apiClient.post(`/emails/${id}/re-run`),
+  translateText: (text: string, direction: "to_zh" | "to_en") =>
+    apiClient.post("/emails/translate", { text, direction }, { timeout: 120000 }),
 };
 
 // ========== Business Settings API ==========
@@ -1576,6 +1675,44 @@ export const businessSettingsApi = {
     apiClient.post<BusinessSetting>(`/business-settings/reset/${settingType}`),
 };
 
+// ========== Forbidden Words API（违禁词库） ==========
+export interface ForbiddenWordItem {
+  id: number;
+  main_word: string;
+  applicable_sites: string[];
+  applicable_positions: string[];
+  recommended_action: string;
+  replacement_suggestion: string;
+  status: string;
+  effective_time: string;
+  expiration_time: string;
+  created_by: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface ForbiddenWordPayload {
+  main_word: string;
+  applicable_sites: string[];
+  applicable_positions: string[];
+  recommended_action: string;
+  replacement_suggestion?: string;
+  status: string;
+  effective_time?: string;
+  expiration_time?: string;
+}
+
+export const forbiddenWordsApi = {
+  getList: () => apiClient.get<{ success: boolean; data: ForbiddenWordItem[] }>("/forbidden-words"),
+  create: (data: ForbiddenWordPayload) =>
+    apiClient.post("/forbidden-words", data),
+  update: (id: number, data: ForbiddenWordPayload) =>
+    apiClient.put(`/forbidden-words/${id}`, data),
+  setStatus: (id: number, status: string) =>
+    apiClient.put(`/forbidden-words/${id}/status`, { status }),
+  remove: (id: number) => apiClient.delete(`/forbidden-words/${id}`),
+};
+
 // ========== Product Bindings API ==========
 export const productBindingsApi = {
   getByFinished: (productId: number) =>
@@ -1601,7 +1738,7 @@ export const productBindingsApi = {
 
 // ========== Product Selection API ==========
 export const productSelectionApi = {
-  getTypes: () => apiClient.get("/product-selection/types"),
+  getTypes: (site?: string) => apiClient.get("/product-selection/types", { params: site ? { site } : {} }),
   getDates: (site?: string) => apiClient.get("/product-selection/dates", { params: site ? { site } : {} }),
   getSites: () => apiClient.get("/product-selection/sites"),
   getList: (params?: {
@@ -1611,6 +1748,8 @@ export const productSelectionApi = {
     product_type?: string;
     site?: string;
     date_filter?: string;
+    start_date?: string;
+    end_date?: string;
     status?: string[];
     sort_by?: string;
     sort_order?: string;
@@ -1619,6 +1758,7 @@ export const productSelectionApi = {
   getById: (id: number) => apiClient.get(`/product-selection/${id}`),
   submitForApproval: (id: number, data?: {
     ali_1688_url?: string;
+    ali_1688_urls?: string[];
     purchase_price?: number;
     purchase_quantity?: number;
     store_group_id?: number;
@@ -1629,6 +1769,8 @@ export const productSelectionApi = {
     moq?: number;
   }) =>
     apiClient.post(`/product-selection/${id}/submit-for-approval`, data || {}),
+  groupBuy: (id: number, quantity: number) =>
+    apiClient.post(`/product-selection/${id}/group-buy`, { quantity }),
   getProfitSettings: () => apiClient.get("/product-selection/profit-settings"),
   saveProfitSettings: (data: {
     site: string;
@@ -1671,6 +1813,8 @@ export const productSelectionApi = {
     traffic_trend?: string;
     category?: string[];
   }) => apiClient.post("/product-selection/", data),
+  importFromAmazon: (data: { site: string; asins: string[] }) =>
+    apiClient.post("/product-selection/import-from-amazon", data, { timeout: 300000 }),
   update: (
     id: number,
     data: {
@@ -1700,8 +1844,10 @@ export const productSelectionApi = {
     apiClient.post("/product-selection/batch-analyze", ids, { timeout: 30000 }),
   batchAnalyzeProgress: (batchId: string) =>
     apiClient.get(`/product-selection/batch-analyze/progress/${batchId}`),
-  recalcScores: () =>
-    apiClient.post("/product-selection/recalc-scores", {}, { timeout: 60000 }),
+  recalcScores: (ids?: number[]) =>
+    apiClient.post("/product-selection/recalc-scores", ids && ids.length > 0 ? { ids } : {}, { timeout: 60000 }),
+  rescrapeFbaFees: (ids?: number[]) =>
+    apiClient.post("/product-selection/rescrape-fba-fees", ids && ids.length > 0 ? { ids } : {}, { timeout: 30000 }),
   switchRate: (useRealtime: boolean) =>
     apiClient.post(
       "/product-selection/switch-rate",
@@ -2107,6 +2253,8 @@ export const developmentBotApi = {
     seasonality?: string;
     developer?: string;
     date?: string;
+    date_start?: string;
+    date_end?: string;
     status?: string;
     missing?: string;
   }) => apiClient.get("/product-development/projects", { params }),
@@ -2132,6 +2280,13 @@ export const developmentBotApi = {
     const form = new FormData();
     form.append("file", file);
     return apiClient.post("/product-development/import-projects", form, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+  },
+  parseImportProjects: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return apiClient.post("/product-development/import-projects/parse", form, {
       headers: { "Content-Type": "multipart/form-data" },
     });
   },
@@ -2504,11 +2659,24 @@ export interface MediaRequestItem {
   resolution: string;
   duration: number;
   video_type?: string | null;
-  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+  /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式；
+   *  新版图片业务线（Listing/普通A+）另存：策划文案与工作台同步的生成参数 */
   gen_options?: {
     aplus_layout_ids?: string[];
     aplus_image_count?: number;
     aplus_text_mode?: string;
+    /** 标题/五点描述文案（图片业务线智能策划输入） */
+    title_bullets?: string;
+    /** 品牌说明（普通 A+ 选填） */
+    brand_note?: string;
+    /** 品牌名（普通 A+ 生成时必填） */
+    brand_name?: string;
+    /** 生图分辨率：2K / 4K（与工作台一致） */
+    resolution?: string;
+    /** 视觉风格预设 id（workbench STYLE_PRESETS：clean-tech/natural-warm/premium-contrast/bright-retail） */
+    style?: string;
+    /** 图片张数（Listing，默认 7） */
+    image_count?: number;
   } | null;
   stage: MediaStage;
   gen_status?: string | null;
@@ -2521,6 +2689,14 @@ export interface MediaRequestItem {
   media_type?: string | null;
   /** 图片素材用途：主图 / 附图 / A+ */
   media_style?: string | null;
+  /** 新版图片业务线：listing=Amazon Listing 图片 / aplus_standard=Amazon 普通 A+ 图片（空=旧流程） */
+  image_business_type?: string | null;
+  /** 新版图片流程版本标识（如 v1） */
+  image_workflow_version?: string | null;
+  /** 最终图片确认时间（新版图片业务线） */
+  image_final_confirmed_at?: string | null;
+  /** 最终确认人姓名（列表展示用） */
+  image_final_confirmed_by?: number | null;
   hd_status?: string | null;
   hd_task_id?: number | null;
   hd_url?: string | null;
@@ -2607,7 +2783,8 @@ export const mediaRequestApi = {
         limit?: number;
       };
     }>("/media-requests/aplus-layouts"),
-  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传） */
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传）。
+   *  传 image_business_type（listing/aplus_standard）走新版图片业务线：按站点拆单、不写视频参数 */
   create: (data: {
     product_id: number;
     demand_types: string[];
@@ -2619,7 +2796,16 @@ export const mediaRequestApi = {
     media_kind?: 'video' | 'image';
     /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
     media_style?: string;
-  }) => apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>("/media-requests", data),
+    /** 新版图片业务线：listing=Amazon Listing 图片 / aplus_standard=Amazon 普通 A+ 图片 */
+    image_business_type?: 'listing' | 'aplus_standard';
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      message: string;
+      data: MediaRequestItem;
+      /** 站点拆单时返回全部新建单据 ID（含首张） */
+      created_ids?: number[];
+    }>("/media-requests", data),
   /** 待提交改需求描述/类型；待生成改提示词/参考图/参数 */
   update: (
     id: number,
@@ -2631,11 +2817,18 @@ export const mediaRequestApi = {
       ratio?: string;
       resolution?: string;
       duration?: number;
-      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式 */
+      /** 图片类需求生图参数（A+）：版式 / 张数 / 无文字模式；
+       *  新版图片业务线（Listing/普通A+）：策划文案与工作台同步的生成参数 */
       gen_options?: {
         aplus_layout_ids?: string[];
         aplus_image_count?: number;
         aplus_text_mode?: string;
+        title_bullets?: string;
+        brand_note?: string;
+        brand_name?: string;
+        resolution?: string;
+        style?: string;
+        image_count?: number;
       };
     },
   ) => apiClient.patch<{ success: boolean; data: MediaRequestItem }>(`/media-requests/${id}`, data),
@@ -2800,7 +2993,7 @@ export const schedulerSettingsApi = {
 
 export const videoBindingApi = {
   /** 提交绑定申请（ai_video:use） */
-  submit: (data: { product_id: number; video_url: string; source?: string; task_title?: string }) =>
+  submit: (data: { product_id: number; video_url: string; source?: string; media_type?: "video" | "image"; task_title?: string }) =>
     apiClient.post<{ success: boolean; message: string }>("/video-bindings", data),
   /** 申请列表（media_task:center 媒体任务中心），status 不传查全部；status_counts 为各状态计数（页签括号展示） */
   getList: (params: { status?: string; search?: string; page?: number; page_size?: number }) =>
@@ -2824,8 +3017,185 @@ export const videoBindingApi = {
   /** 拒绝申请（可带原因） */
   reject: (id: number, reason?: string) =>
     apiClient.post<{ success: boolean; message: string }>(`/video-bindings/${id}/reject`, { reason }),
+  getAmazonSkus: (productId: number) =>
+    apiClient.get<{ success: boolean; data: { items: AmazonSkuEntry[] } }>(
+      "/video-bindings/amazon-skus",
+      { params: { product_id: productId } },
+    ),
+  /** 视频直传飞书多维表 SKU 记录（记录数=视频数×SKU数；video_urls 多视频或 video_url 单视频） */
+  uploadSkuToFeishu: (data: {
+    product_id: number;
+    video_url?: string;
+    video_urls?: string[];
+    items: { pp_id: number; store_id: number }[];
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      message: string;
+      data?: { success: number; failed: number; errors: string[] };
+    }>("/video-bindings/feishu-sku-upload", data),
+  /** 产品 AMAZON+OZON 平台 SKU×店铺列表（视频统一上传数据源，分平台返回） */
+  getPlatformSkus: (productId: number) =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        amazon: PlatformSkuEntry[];
+        ozon: PlatformSkuEntry[];
+        feishu_video_configured: boolean;
+        ozon_trace_configured: boolean;
+      };
+    }>("/video-bindings/platform-skus", { params: { product_id: productId } }),
+  /** 视频统一上传：按勾选 SKU 平台自动路由（amazon→飞书RPA，ozon→attributes/update+飞书留痕） */
+  uploadSkuVideos: (data: {
+    product_id: number;
+    video_url?: string;
+    video_urls?: string[];
+    items: { pp_id: number; store_id: number }[];
+    /** 已确认「视频语言与目标站点语言不匹配」警告后重试 */
+    confirm_language_mismatch?: boolean;
+    /** 已确认「无法识别视频语言」提醒后重试 */
+    confirm_language_unknown?: boolean;
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      message: string;
+      data?: {
+        amazon?: { success?: number; failed?: number; errors?: string[]; error?: string } | null;
+        ozon?: {
+          results?: OzonUploadResult[];
+          batch_no?: string;
+          feishu_traced?: boolean;
+          trace?: { success?: number; failed?: number; errors?: string[] } | null;
+        } | null;
+      };
+    }>("/video-bindings/sku-video-upload", data),
+  /** 查询 Ozon 视频任务处理结果（终态时自动回写飞书留痕表） */
+  getOzonUploadStatus: (tasks: { store_id: number; task_id: number; batch_no?: string }[]) =>
+    apiClient.post<{ success: boolean; data: { results: OzonTaskStatusResult[] } }>(
+      "/video-bindings/ozon-upload-status",
+      { tasks },
+    ),
 };
 
+// ========== Finance API（财务机器人） ==========
+export interface FinanceRecordItem {
+  id: number;
+  category: string;
+  categoryId: number | null;
+  subCategoryId: number | null;
+  subCategoryName: string;
+  flowType: "收入" | "支出";
+  status?: string; // 后端已接入；旧数据为空时前端按收支类型给演示状态
+  recordDate: string;
+  amount: number;
+  description: string;
+  createdBy: string;
+  createdAt: string | null;
+}
+
+export const financeApi = {
+  /** 查询财务流水（按板块/日期范围过滤），附带二级分类名 */
+  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
+    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
+  /** 登记一条财务流水（挂分类 ID，可带状态） */
+  create: (data: {
+    category_id: number;
+    sub_category_id?: number;
+    flow_type: string;
+    record_date: string;
+    amount: number;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
+  /** 编辑财务流水（全量可选字段） */
+  update: (id: number, data: {
+    record_date?: string;
+    amount?: number;
+    flow_type?: string;
+    category_id?: number | null;
+    sub_category_id?: number | null;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.put<{ success: boolean; data: FinanceRecordItem }>(`/finance/records/${id}`, data),
+  /** 更新流水状态（表格状态 Tag 快捷编辑） */
+  updateStatus: (id: number, status: string) =>
+    apiClient.patch<{ success: boolean; data: { id: number; status: string } }>(`/finance/records/${id}/status`, { status }),
+  /** 删除财务流水（软删除） */
+  remove: (id: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
+  /** 查询流水附件列表 */
+  listAttachments: (recordId: number) =>
+    apiClient.get<{ success: boolean; data: FinanceAttachmentItem[] }>(`/finance/records/${recordId}/attachments`),
+  /** 上传流水附件（multipart 多文件，图片/PDF） */
+  uploadAttachments: (recordId: number, files: File[]) => {
+    const fd = new FormData();
+    files.forEach(f => fd.append("files", f));
+    return apiClient.post<{ success: boolean; data: FinanceAttachmentItem[] }>(
+      `/finance/records/${recordId}/attachments`, fd,
+      { headers: { "Content-Type": "multipart/form-data" } },
+    );
+  },
+  /** 删除单个附件（软删 + 清理 TOS 文件） */
+  removeAttachment: (attId: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/attachments/${attId}`),
+  /** 收款人常用标签：查询（租户首访自动种子演示标签） */
+  listPayeeTags: () =>
+    apiClient.get<{ success: boolean; data: FinancePayeeTagItem[] }>("/finance/payee-tags"),
+  /** 收款人常用标签：新增（同名幂等） */
+  addPayeeTag: (name: string) =>
+    apiClient.post<{ success: boolean; data: FinancePayeeTagItem }>("/finance/payee-tags", { name }),
+};
+
+// ========== Finance Categories API（财务机器人分类，一级+二级共用一张表） ==========
+export interface FinancePayeeTagItem {
+  id: number;
+  name: string;
+}
+
+export interface FinanceAttachmentItem {
+  id: number;
+  recordId: number;
+  fileName: string;
+  fileType: 'image' | 'pdf';
+  fileUrl: string;
+  fileSize: number | null;
+}
+
+export interface FinanceCategoryItem {
+  id: number;
+  parentId: number | null; // null=一级分类
+  name: string;
+  sort: number;
+  isSystem: boolean;
+  remark: string;
+  icon: string;
+  color: string;
+}
+
+export const financeCategoryApi = {
+  /** 查询分类平铺列表（租户首次访问自动初始化种子数据） */
+  list: () =>
+    apiClient.get<{ success: boolean; data: FinanceCategoryItem[] }>("/finance/categories"),
+  /** 新增分类（parentId 为空=一级分类） */
+  create: (data: { name: string; parent_id?: number | null; sort?: number }) =>
+    apiClient.post<{ success: boolean; data: FinanceCategoryItem }>("/finance/categories", data),
+  /** 编辑分类（重命名/排序；一级改名会同步流水冗余文本） */
+  update: (id: number, data: { name?: string; sort?: number; remark?: string }) =>
+    apiClient.put<{ success: boolean; data: FinanceCategoryItem }>(`/finance/categories/${id}`, data),
+  /** 批量调整排序（ids 按新顺序排列） */
+  reorder: (ids: number[]) =>
+    apiClient.put<{ success: boolean }>("/finance/categories/reorder", { ids }),
+  /** 删除分类（内置分类/有子级/被流水引用会被后端拦截） */
+  /** 删除分类；reassign=true 时先把引用流水归入「其他」分类再删除。
+   *  未带 reassign 且被引用时返回 409：detail = { code, count, samples } */
+  remove: (id: number, reassign?: boolean) =>
+    apiClient.delete<{ success: boolean; data: { id: number; reassigned: boolean } }>(
+      `/finance/categories/${id}`,
+      reassign ? { params: { reassign: true } } : undefined,
+    ),
+};
 export const aiCreationApi = {
   /** 新方案：一次生成产品信息卡 + 3 套口播视频提示词方案。
  * 生成耗时 1~5 分钟以上，走 SSE 流式响应（15 秒心跳）防止网关读超时 504 */
@@ -2995,6 +3365,13 @@ export const aiCreationApi = {
     ),
   /** 智能恢复失败的视频任务：先查 ComfyUI history/queue，能接续就不重新提交。
    *  action="resumed" 已接续原任务（后台收片回填）；action="resubmit" 需走重新提交流程 */
+  prioritizeVideoTask: (taskId: number, mode: "interrupt" | "wait") =>
+    apiClient.post<{ success: boolean; action: string; message: string }>(
+      `/ai-creation/video-tasks/${taskId}/prioritize`,
+      { mode },
+    ),
+  /** 智能重试失败的视频任务（原记录重试）：能接续 ComfyUI 就接续收片，
+   *  否则服务端直接取历史参考图原位重新提交，无需前端取图 */
   recoverVideoTask: (taskId: number) =>
     apiClient.post<{ success: boolean; action: "resumed" | "resubmit"; message: string }>(
       `/ai-creation/video-tasks/${taskId}/recover`,
@@ -3419,17 +3796,6 @@ export interface AplusDesignResult {
   };
 }
 
-export interface FinanceRecordItem {
-  id: number;
-  category: string;
-  flowType: "收入" | "支出";
-  recordDate: string;
-  amount: number;
-  description: string;
-  createdBy: string;
-  createdAt: string | null;
-}
-
 export interface GradePoolItem {
   snapshot_id: number;
   asin: string;
@@ -3774,24 +4140,6 @@ export interface GradeSummary {
   fallback_ratio: number;
   integrity_warning?: string | null;
 }
-export const financeApi = {
-  /** 查询财务流水（按板块/日期范围过滤） */
-  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
-    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
-  /** 登记一条财务流水 */
-  create: (data: {
-    category: string;
-    flow_type: string;
-    record_date: string;
-    amount: number;
-    description?: string;
-  }) =>
-    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
-  /** 删除财务流水（软删除） */
-  remove: (id: number) =>
-    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
-};
-
 export const gradeApi = {
   /** 等级池列表（可见性=库存页同口径；grade 逗号分隔多选） */
   getPool: (params: {

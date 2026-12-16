@@ -48,6 +48,9 @@ import {
     TableOutlined,
     ContactsOutlined,
     VideoCameraOutlined,
+    AlertOutlined,
+    WalletOutlined,
+    BookOutlined,
     FileImageOutlined,
     RocketOutlined,
     ProfileOutlined,
@@ -56,7 +59,6 @@ import {
     DownOutlined,
     RightOutlined,
     SettingOutlined,
-    WalletOutlined,
     ReconciliationOutlined,
 } from "@ant-design/icons";
 import { permissionsApi } from "../api";
@@ -460,6 +462,8 @@ const PermissionManagement: React.FC = () => {
         '媒体任务中心': { icon: <ProfileOutlined />, color: '#1677ff' },
         '媒体检测中心': { icon: <FileSearchOutlined />, color: '#52c41a' },
         '开发机器人': { icon: <RobotOutlined />, color: '#1677ff' },
+        '数据驾驶舱': { icon: <AlertOutlined />, color: '#fa541c' },
+        '知识库': { icon: <BookOutlined />, color: '#13c2c2' },
         '财务机器人': { icon: <WalletOutlined />, color: '#fa8c16' },
         '盘点管理': { icon: <ReconciliationOutlined />, color: '#13c2c2' },
     };

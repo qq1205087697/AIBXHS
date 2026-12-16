@@ -17,7 +17,7 @@ import {
   Modal,
   Breadcrumb,
 } from "antd";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, Outlet } from "react-router-dom";
 import {
   Home,
   Package,
@@ -67,6 +67,7 @@ import {
   X,
   Send,
   Wallet,
+  BookOpen,
   FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
@@ -83,7 +84,8 @@ const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
 interface MainLayoutProps {
-  children: React.ReactNode;
+  /** 布局路由（<Route element={<MainLayout />}>）下不传，改用 <Outlet /> 渲染子路由 */
+  children?: React.ReactNode;
 }
 
 interface Notification {
@@ -106,6 +108,7 @@ const HOME_TAB: PageTab = { path: "/", title: "首页" };
 
 // 不在侧边栏菜单中的页面：补充面包屑层级（不含首页）
 const EXTRA_PAGE_TRAILS: Record<string, string[]> = {
+  "/knowledge/forbidden-words": ["知识库", "违禁词库"],
   "/business-settings": ["系统设置", "业务设置"],
   "/scheduled-tasks": ["系统设置", "定时任务设置"],
   "/development/new": ["开发机器人", "添加新品"],
@@ -472,6 +475,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    ...(hasPermission("finance:view")
+      ? [
+          {
+            key: "/finance",
+            icon: <Wallet size={20} />,
+            label: "财务机器人",
+            shortLabel: "财务",
+          },
+        ]
+      : []),
     {
       key: "/oa",
       icon: <ClipboardList size={20} />,
@@ -488,6 +501,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    {
+      // 知识库：侧边栏可展开收起的分组（子项页面暂未开放，点击无反应）
+      key: "knowledge-base-group",
+      icon: <BookOpen size={20} />,
+      label: "知识库",
+      shortLabel: "知识",
+      children: [
+        {
+          key: "/knowledge/forbidden-words",
+          icon: <Shield size={18} />,
+          label: "违禁词库",
+        },
+      ],
+    },
     {
       key: "inventory-group",
       icon: <Boxes size={20} />,
@@ -753,6 +780,10 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     if (index === -1) return;
     const nextTabs = pageTabs.filter((tab) => tab.path !== path);
     setPageTabs(nextTabs);
+    // 立即落盘：下面可能 navigate 到别的路由，而每个路由各挂一个 MainLayout 实例，
+    // 换路由 = 旧实例卸载、新实例挂载并从 sessionStorage 恢复。若等 effect 落盘，
+    // 新实例会读回旧列表，刚关掉的页签就"复活"了（实测：关闭激活页签后页签仍在）。
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
     // 关闭的是当前页时，切到相邻页签（优先右侧，没有则左侧）
     if (location.pathname === path) {
       const fallback = nextTabs[Math.min(index, nextTabs.length - 1)];
@@ -761,16 +792,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   };
 
   const closeOtherTabs = () => {
-    setPageTabs((prev) =>
-      prev.filter(
-        (tab) =>
-          tab.path === HOME_TAB.path || tab.path === location.pathname,
-      ),
+    const nextTabs = pageTabs.filter(
+      (tab) => tab.path === HOME_TAB.path || tab.path === location.pathname,
     );
+    setPageTabs(nextTabs);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
   };
 
   const closeAllTabs = () => {
     setPageTabs([HOME_TAB]);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify([HOME_TAB]));
     if (location.pathname !== HOME_TAB.path) navigate(HOME_TAB.path);
   };
 
@@ -1380,7 +1411,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           >
             {/* 页面级错误边界：单个页面崩溃不影响侧边栏/顶栏，切换路由自动重置 */}
             <ErrorBoundary resetKey={location.pathname}>
-              {children}
+              {children ?? <Outlet />}
             </ErrorBoundary>
             {/* keep-alive宿主：常驻缓存页面，切换路由仅隐藏不卸载；独立错误边界避免被页面崩溃波及 */}
             <ErrorBoundary>

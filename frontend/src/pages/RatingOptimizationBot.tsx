@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { Card, Button, Input, Select, Space, Tag, message, Modal, Drawer, Spin, Row, Col, Pagination, Radio, Checkbox, Dropdown, Tooltip } from 'antd'
+import { Card, Button, Input, Select, Space, Tag, message, Modal, Drawer, Spin, Row, Col, Pagination, Radio, Checkbox, Tooltip } from 'antd'
 import {
   Search,
   RefreshCw,
@@ -10,6 +10,7 @@ import {
 import { CopyOutlined, TrophyOutlined } from '@ant-design/icons'
 import { productPageInfoApi, operationLogsApi } from '../api'
 import { useAuth } from '../contexts/AuthContext'
+import GradeBadge, { GRADE_ORDER, GRADE_LABEL } from '../components/GradeBadge'
 
 interface RatingItem {
   id: number
@@ -39,12 +40,14 @@ interface RatingItem {
   competitor_price_rank: number
   competitor_price_score: number
   rating_status?: number
+  pending_rating?: number
   total_score: number
   traffic_keywords?: string | null
   updated_at?: string | null
   gross_margin?: number | null
   main_image_url?: string | null
   main_image_thumb_url?: string | null
+  grade?: string | null
 }
 
 interface RatingDetail extends RatingItem {
@@ -77,6 +80,8 @@ const RatingOptimizationBot: React.FC = () => {
   const [asinSearch, setAsinSearch] = useState('')
   const [skuSearch, setSkuSearch] = useState('')
   const [storeFilter, setStoreFilter] = useState<string | undefined>(undefined)
+  // 月销量等级筛选（S/A/B/C/D/E 多选，与库存机器人等级池同源）
+  const [gradeFilter, setGradeFilter] = useState<string[]>([])
   const [ratingStatusFilter, setRatingStatusFilter] = useState<string>('all') // 'all', 'rated', 'unrated'
   const [storeList, setStoreList] = useState<{ label: string; value: string }[]>([])
 
@@ -94,9 +99,14 @@ const RatingOptimizationBot: React.FC = () => {
   // AI建议
   const [aiSuggestLoading, setAiSuggestLoading] = useState(false)
   const [aiSuggestData, setAiSuggestData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
+  // AI生成内容对应的中文翻译（生成时同步产出，展示在侧拉窗口；随日志保存）
+  const [aiTransData, setAiTransData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
+  const [aiTransDrawerOpen, setAiTransDrawerOpen] = useState(false)
   const [aiCheckedFields, setAiCheckedFields] = useState<string[]>([])
   // 旧AI建议内容（从最近一次AI建议操作日志读取；null=日志中无旧建议，不显示导入按钮）
   const [aiOldSuggestData, setAiOldSuggestData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
+  // 旧AI建议对应的中文翻译（从日志恢复）
+  const [aiOldTransData, setAiOldTransData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
   const [aiCheckAd, setAiCheckAd] = useState(true)
   // 已提交应用的基础信息字段和广告区（应用后从视图中隐藏，页面不关闭）
   const [submittedFields, setSubmittedFields] = useState<string[]>([])
@@ -161,14 +171,14 @@ const RatingOptimizationBot: React.FC = () => {
 
   useEffect(() => {
     fetchData(true)
-  }, [currentPage, pageSize, ratingStatusFilter])
+  }, [currentPage, pageSize, ratingStatusFilter, gradeFilter])
 
   useEffect(() => {
     fetchStoreList()
   }, [])
 
   const fetchData = async (forceRefresh = false) => {
-    const cacheKey = `${ratingStatusFilter}-${asinSearch}-${skuSearch}-${storeFilter}-${currentPage}-${pageSize}`
+    const cacheKey = `${ratingStatusFilter}-${asinSearch}-${skuSearch}-${storeFilter}-${gradeFilter.join(',')}-${currentPage}-${pageSize}`
 
     if (!forceRefresh && dataCache.current.has(cacheKey)) {
       const cached = dataCache.current.get(cacheKey)!
@@ -190,9 +200,11 @@ const RatingOptimizationBot: React.FC = () => {
         asin_search: asinSearch || undefined,
         sku_search: skuSearch || undefined,
         store_filter: storeFilter || undefined,
+        grade: gradeFilter.length > 0 ? gradeFilter.join(',') : undefined,
         rating_status: ratingStatusValue,
         low_score: ratingStatusFilter === 'low_score' ? true : undefined,
         rated_no_video: ratingStatusFilter === 'rated_no_video' ? true : undefined,
+        pending: ratingStatusFilter === 'pending' ? true : undefined,
       }
       console.log('[DEBUG] fetchData 请求参数:', JSON.stringify(params))
       const res = await productPageInfoApi.getList(params)
@@ -472,15 +484,19 @@ const RatingOptimizationBot: React.FC = () => {
           .then(res => [f.key, {
             content: res.data?.success ? (res.data.data?.content || '') : '',
             hits: (res.data?.data?.forbidden_hits || []) as string[],
+            translation: res.data?.success ? (res.data.data?.translation || '') : '',
           }] as const)
       ))
       const data = Object.fromEntries(results.map(([k, v]) => [k, v.content])) as Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>>
+      // 收集各字段中文翻译，展示在侧拉窗口并随日志保存
+      const transData = Object.fromEntries(results.map(([k, v]) => [k, v.translation])) as Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>>
       setAiSuggestData(data)
+      setAiTransData(transData)
       // 生成完成后默认全选所有字段
       setAiCheckedFields(AI_BASIC_FIELDS.map(f => f.key))
-      // 生成完成后记录到操作日志
+      // 生成完成后记录到操作日志（含中文翻译，供下次沿用和侧拉窗口回看）
       try {
-        await productPageInfoApi.aiSuggestLog(record.id, data)
+        await productPageInfoApi.aiSuggestLog(record.id, { ...data, translations: transData })
       } catch (e) {
         console.error('记录AI建议日志失败:', e)
       }
@@ -510,6 +526,7 @@ const RatingOptimizationBot: React.FC = () => {
     setSubmittedFields([])
     setAdSubmitted(false)
     setAiSuggestData(null)
+    setAiTransData(null)
     setAiCheckedFields([])
     setAiOldSuggestData(null)
     // 广告区表单不做预填，仅SKU预填当前产品
@@ -542,6 +559,7 @@ const RatingOptimizationBot: React.FC = () => {
     }
     // 读取最近一次AI建议日志，提取旧建议内容：点击"生成新Listing内容"时若有记录会提示沿用
     let oldData: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null = null
+    let oldTrans: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null = null
     try {
       const res = await operationLogsApi.getList({
         page: 1,
@@ -563,18 +581,30 @@ const RatingOptimizationBot: React.FC = () => {
             if (typeof v === 'string' && v) restored[f.key] = v
           })
           if (Object.keys(restored).length > 0) oldData = restored
+          // 恢复日志中保存的中文翻译
+          const rawTrans = (after as any).translations
+          if (rawTrans && typeof rawTrans === 'object') {
+            const restoredTrans: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> = {}
+            AI_BASIC_FIELDS.forEach(f => {
+              const v = (rawTrans as any)[f.key]
+              if (typeof v === 'string' && v) restoredTrans[f.key] = v
+            })
+            if (Object.keys(restoredTrans).length > 0) oldTrans = restoredTrans
+          }
         }
       }
     } catch (error) {
       console.error('读取AI建议日志失败:', error)
     }
     setAiOldSuggestData(oldData)
+    setAiOldTransData(oldTrans)
   }
 
-  // 导入旧建议：把最近一次AI建议日志中的旧建议内容载入AI生成内容区
+  // 导入旧建议：把最近一次AI建议日志中的旧建议内容载入AI生成内容区（翻译一并恢复）
   const handleImportOldSuggest = () => {
     if (!aiOldSuggestData || aiSuggestLoading) return
     setAiSuggestData(aiOldSuggestData)
+    setAiTransData(aiOldTransData)
     setAiCheckedFields(AI_BASIC_FIELDS.filter(f => !!aiOldSuggestData[f.key]).map(f => f.key))
     message.success('已载入上次生成的内容')
   }
@@ -693,8 +723,10 @@ const RatingOptimizationBot: React.FC = () => {
       const res = await productPageInfoApi.submitRating(selectedIds)
       if (res.data.success) {
         message.success(`成功提交 ${res.data.data.count} 条数据到飞书`)
-        // 清空选中状态
+        // 清空选中状态并刷新列表（记录已标记为待评分）
         setSelectedIds([])
+        dataCache.current.clear()
+        fetchData(true)
       } else {
         message.error(res.data.message || '提交失败')
       }
@@ -988,6 +1020,25 @@ const RatingOptimizationBot: React.FC = () => {
               options={storeList}
               style={{ width: 180 }}
             />
+            <Tooltip title="按月销量等级筛选（S 爆款 / A 热销 / B 稳定动销 / C 缓慢动销 / E 微量动销 / D 未动销）；等级池每月 3 号按上月销量更新">
+              <Select
+                mode="multiple"
+                allowClear
+                maxTagCount={2}
+                placeholder="筛选等级"
+                style={{ minWidth: 150 }}
+                value={gradeFilter}
+                options={GRADE_ORDER.map((g) => ({
+                  value: g,
+                  label: `${g} · ${GRADE_LABEL[g]}`,
+                }))}
+                onChange={(v) => {
+                  dataCache.current.clear()
+                  setGradeFilter(v)
+                  setCurrentPage(1)
+                }}
+              />
+            </Tooltip>
             <Radio.Group
               value={ratingStatusFilter}
               onChange={(e) => {
@@ -1002,6 +1053,7 @@ const RatingOptimizationBot: React.FC = () => {
               <Radio.Button value="low_score"><Tooltip title="低于60分记录">低分</Tooltip></Radio.Button>
               <Radio.Button value="rated_no_video"><Tooltip title="已评分但无视频记录">无视频</Tooltip></Radio.Button>
               <Radio.Button value="unrated">未评分</Radio.Button>
+              <Radio.Button value="pending"><Tooltip title="已提交到待评分队列的记录">待评分</Tooltip></Radio.Button>
             </Radio.Group>
             <Button type="primary" icon={<Search size={14} />} onClick={handleSearch}>
               搜索
@@ -1039,28 +1091,22 @@ const RatingOptimizationBot: React.FC = () => {
               已选择 <span style={{ color: '#1890ff', fontWeight: 600 }}>{selectedIds.length}</span> 条
             </span>
           </div>
-          <Dropdown
-            disabled={selectedIds.length === 0}
-            menu={{
-              items: [
-                {
-                  key: 'submit',
-                  label: '提交评分',
-                  onClick: handleSubmitRating,
-                },
-                {
-                  key: 'delete',
-                  label: '删除记录',
-                  danger: true,
-                  onClick: handleDeleteRecords,
-                },
-              ],
-            }}
-          >
-            <Button type="primary" disabled={selectedIds.length === 0}>
-              操作
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Button
+              type="primary"
+              disabled={selectedIds.length === 0}
+              onClick={handleSubmitRating}
+            >
+              提交待评分队列
             </Button>
-          </Dropdown>
+            <Button
+              danger
+              disabled={selectedIds.length === 0}
+              onClick={handleDeleteRecords}
+            >
+              删除产品卡片
+            </Button>
+          </div>
         </div>
       </Card>
 
@@ -1141,6 +1187,7 @@ const RatingOptimizationBot: React.FC = () => {
                               }}
                             />
                             <span style={{ flex: 1 }} />
+                            <GradeBadge grade={item.grade} size="small" />
                             <span className="rating-site-tag">{item.store || '-'}</span>
                           </div>
                           {/* 行2：ASIN + 复制图标 | 评分数字 */}
@@ -1445,11 +1492,16 @@ const RatingOptimizationBot: React.FC = () => {
                     if (Number.isNaN(n)) return 'rating-badge-text'
                     return n <= 3 ? 'rating-badge-low' : n <= 6 ? 'rating-badge-medium' : 'rating-badge-high'
                   }
+                  // 评分展示统一取整：只显示整数，不出小数点
+                  const fmtScore = (val: string | number | null | undefined) => {
+                    const n = typeof val === 'number' ? val : parseFloat(String(val ?? ''))
+                    return Number.isNaN(n) ? String(val ?? '') : String(Math.round(n))
+                  }
                   const badge = (val: string | number | null | undefined, unit = '/10') =>
                     val === null || val === undefined || val === '' ? (
                       <span className="rating-badge rating-badge-text">字段为空</span>
                     ) : (
-                      <span className={`rating-badge ${badgeCls(val)}`}>{val}{unit}</span>
+                      <span className={`rating-badge ${badgeCls(val)}`}>{fmtScore(val)}{unit}</span>
                     )
                   // 参考关键词拆分为独立标签
                   const keywordList = (r.traffic_keywords || '').split(/[\n,，;；]+/).map(s => s.trim()).filter(Boolean)
@@ -1487,7 +1539,13 @@ const RatingOptimizationBot: React.FC = () => {
                           </div>
                         </div>
                         <div className="rating-overview-card">
-                          <div className="rating-overview-label">毛利率</div>
+                          <div className="rating-overview-label">月销等级</div>
+                          <div style={{ padding: '5px 0' }}>
+                            <GradeBadge grade={r.grade} emptyTip="等级池未生成或该产品上月无数据（每月 3 号按上月销量更新）" />
+                          </div>
+                        </div>
+                        <div className="rating-overview-card">
+                          <div className="rating-overview-label">毛利率（近60天）</div>
                           {r.gross_margin !== null && r.gross_margin !== undefined ? (
                             <div className="rating-overview-value" style={{ color: '#1890ff' }}>
                               {r.gross_margin.toFixed(2)}
@@ -1510,7 +1568,7 @@ const RatingOptimizationBot: React.FC = () => {
                           <span className="rating-score-item-label">星级评分</span>
                           {r.star !== null && r.star !== undefined && r.star !== '' ? (
                             <span className={`rating-badge ${badgeCls(r.star_rating ?? r.star)}`}>
-                              {r.star} <span style={{ color: 'inherit', opacity: 0.7, fontWeight: 400 }}>({r.star_rating ?? '-'}/10)</span>
+                              {r.star} <span style={{ color: 'inherit', opacity: 0.7, fontWeight: 400 }}>({fmtScore(r.star_rating ?? '')}/10)</span>
                             </span>
                           ) : (
                             <span className="rating-badge rating-badge-text">字段为空</span>
@@ -1709,6 +1767,13 @@ const RatingOptimizationBot: React.FC = () => {
                     <Space size={8}>
                       <Button
                         size="small"
+                        disabled={!aiSuggestData || !Object.values(aiTransData || {}).some(v => v)}
+                        onClick={() => setAiTransDrawerOpen(true)}
+                      >
+                        中文翻译
+                      </Button>
+                      <Button
+                        size="small"
                         type="primary"
                         loading={aiSuggestLoading}
                         onClick={handleGenerateNewSuggest}
@@ -1795,6 +1860,53 @@ const RatingOptimizationBot: React.FC = () => {
           </div>
         )}
         </>
+        )}
+      </Drawer>
+
+      {/* AI生成内容中文翻译侧拉窗口 */}
+      <Drawer
+        title="AI生成内容 · 中文翻译"
+        placement="right"
+        width={520}
+        open={aiTransDrawerOpen}
+        onClose={() => setAiTransDrawerOpen(false)}
+        maskClosable={true}
+      >
+        {aiSuggestLoading ? (
+          <div style={{ textAlign: 'center', padding: 48 }}>
+            <Spin />
+            <div style={{ marginTop: 12, color: '#999', fontSize: 13 }}>AI正在生成内容及翻译，请稍候...</div>
+          </div>
+        ) : aiTransData && Object.values(aiTransData).some(v => v) ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {AI_BASIC_FIELDS.map(f => (
+              <div key={f.key}>
+                <div style={{ fontSize: 13, fontWeight: 600, color: '#374151', marginBottom: 6 }}>{f.label}（中文翻译）</div>
+                <div
+                  style={{
+                    background: '#fff7e6',
+                    border: '1px solid #ffe7ba',
+                    borderRadius: 8,
+                    padding: 10,
+                    fontSize: 13,
+                    lineHeight: 1.7,
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    color: '#595959',
+                  }}
+                >
+                  {aiTransData[f.key] || '（该字段暂无翻译）'}
+                </div>
+              </div>
+            ))}
+            <div style={{ fontSize: 12, color: '#9ca3af' }}>
+              翻译内容已随生成记录保存到操作日志，下次沿用旧内容时可一并恢复。
+            </div>
+          </div>
+        ) : (
+          <div style={{ color: '#999', textAlign: 'center', padding: 48 }}>
+            暂无翻译内容，请先生成Listing内容
+          </div>
         )}
       </Drawer>
 

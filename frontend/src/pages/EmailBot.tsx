@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { Card, Row, Col, List, Button, Tag, Divider, Space, Avatar, Modal, Pagination, message, Input, Form, Select, Statistic, Checkbox, Dropdown, Empty, Image } from 'antd'
 import type { MenuProps } from 'antd'
 import { Mail, Eye, Search, FileEdit, FileText, XCircle, Repeat, Truck, HelpCircle, Palette, MessageCircle, AlertCircle, ChevronDown } from 'lucide-react'
+import { ArrowRightOutlined, ArrowLeftOutlined } from '@ant-design/icons'
 import { emailsApi } from '../api'
 import dayjs from 'dayjs'
 import { useAuth } from '../contexts/AuthContext'
@@ -97,10 +98,15 @@ const EmailBot: React.FC = () => {
   const [replyText, setReplyText] = useState('')
   const [form] = Form.useForm()
   const [storeNames, setStoreNames] = useState<string[]>([])
+  // 店铺下拉选项（value/label 对象形式）：antd v5 下 JSX 子组件写法 filterOption 拿不到 option.label，导致搜索永远「暂无数据」
+  const storeOptions = useMemo(() => storeNames.map(name => ({ value: name, label: name })), [storeNames])
   const [unfollowedCount, setUnfollowedCount] = useState<number>(0)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [aiReplyGenerating, setAiReplyGenerating] = useState(false)
-  const [aiReplyResult, setAiReplyResult] = useState<{ reply_text: string; reply_text_chinese: string } | null>(null)
+  // 右侧中文翻译框内容（可编辑）
+  const [replyTextChinese, setReplyTextChinese] = useState('')
+  // 翻译进行中方向：to_zh=左→右，to_en=右→左
+  const [translating, setTranslating] = useState<null | 'to_zh' | 'to_en'>(null)
   const [reRunLoading, setReRunLoading] = useState(false)
 
   const fetchStoreNames = useCallback(async () => {
@@ -252,7 +258,7 @@ const EmailBot: React.FC = () => {
   const handleOpenNeedReply = () => {
     form.resetFields()
     setReplyText('')
-    setAiReplyResult(null)
+    setReplyTextChinese('')
     setReplyModalVisible(true)
   }
 
@@ -285,9 +291,9 @@ const EmailBot: React.FC = () => {
       const response = await emailsApi.aiReply(selectedEmail.id, '')
       if (response.data.success) {
         const result = response.data.data
-        setAiReplyResult(result)
         form.setFieldsValue({ replyText: result.reply_text })
         setReplyText(result.reply_text)
+        setReplyTextChinese(result.reply_text_chinese || '')
         message.success('AI回复已生成并填入')
       }
     } catch (error) {
@@ -295,6 +301,37 @@ const EmailBot: React.FC = () => {
       message.error('AI生成回复失败，请重试')
     } finally {
       setAiReplyGenerating(false)
+    }
+  }
+
+  // 双向翻译：to_zh=左侧回复内容译成中文填入右侧，to_en=右侧中文译成英文填入左侧
+  // 源文本框无内容时不可翻译，点击提示先生成AI回复
+  const handleTranslate = async (direction: 'to_zh' | 'to_en') => {
+    const source = direction === 'to_zh' ? replyText : replyTextChinese
+    if (!source.trim()) {
+      message.warning('请先生成AI回复')
+      return
+    }
+    setTranslating(direction)
+    try {
+      const response = await emailsApi.translateText(source, direction)
+      if (response.data.success) {
+        const translated = response.data.data.translated_text
+        if (direction === 'to_zh') {
+          setReplyTextChinese(translated)
+        } else {
+          setReplyText(translated)
+          form.setFieldsValue({ replyText: translated })
+        }
+        message.success('翻译完成')
+      } else {
+        message.error(response.data.message || '翻译失败')
+      }
+    } catch (error) {
+      console.error('AI翻译失败:', error)
+      message.error('AI翻译失败，请重试')
+    } finally {
+      setTranslating(null)
     }
   }
 
@@ -436,15 +473,16 @@ const EmailBot: React.FC = () => {
                     onChange={handleStoreNameChange}
                     allowClear
                     showSearch
-                    filterOption={(input, option) =>
-                      (option?.label as string)?.toLowerCase().includes(input.toLowerCase())
-                    }
+                    options={storeOptions}
+                    filterOption={(input, option) => {
+                      const kw = (input || '').trim().toLowerCase()
+                      if (!kw) return true
+                      const label = String(option?.label ?? '').toLowerCase()
+                      // 模糊匹配：输入按空格拆成多个片段，店铺名包含全部片段即视为相关（与顺序无关、忽略大小写）
+                      return kw.split(/\s+/).every(token => label.includes(token))
+                    }}
                     style={{ width: '100%' }}
-                  >
-                    {storeNames.map(name => (
-                      <Select.Option key={name} value={name}>{name}</Select.Option>
-                    ))}
-                  </Select>
+                  />
                 </Col>
                 <Col xs={24} sm={12} md={5}>
                   <Select
@@ -774,8 +812,8 @@ const EmailBot: React.FC = () => {
           layout="vertical"
           onFinish={handleSubmitNeedReply}
         >
-          <Row gutter={16}>
-            <Col span={14}>
+          <Row gutter={12} align="middle">
+            <Col span={11}>
               <Form.Item
                 name="replyText"
                 label="回复内容"
@@ -789,29 +827,31 @@ const EmailBot: React.FC = () => {
                 />
               </Form.Item>
             </Col>
-            <Col span={10}>
+            {/* 中间双向翻译按钮：→ 将左侧译成中文填入右侧，← 将右侧译成英文填入左侧 */}
+            <Col span={2} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', gap: 8, paddingBottom: 8 }}>
+              <Button
+                icon={<ArrowRightOutlined />}
+                title="将左侧回复内容翻译成中文，填入右侧"
+                loading={translating === 'to_zh'}
+                onClick={() => handleTranslate('to_zh')}
+              />
+              <Button
+                icon={<ArrowLeftOutlined />}
+                title="将右侧中文翻译成英文，填入左侧"
+                loading={translating === 'to_en'}
+                onClick={() => handleTranslate('to_en')}
+              />
+            </Col>
+            <Col span={11}>
               <Form.Item label="中文翻译（参考）">
-                <div
-                  style={{
-                    background: '#fff7e6',
-                    border: '1px solid #ffd591',
-                    borderRadius: 8,
-                    padding: 12,
-                    whiteSpace: 'pre-wrap',
-                    color: '#666',
-                    fontSize: 13,
-                    lineHeight: 1.6,
-                    height: 200,
-                    overflowY: 'auto',
-                    wordBreak: 'break-word',
-                  }}
-                >
-                  {aiReplyGenerating
+                <Input.TextArea
+                  rows={8}
+                  value={replyTextChinese}
+                  onChange={(e) => setReplyTextChinese(e.target.value)}
+                  placeholder={aiReplyGenerating
                     ? 'AI正在生成回复，请稍候...'
-                    : aiReplyResult?.reply_text_chinese
-                      ? aiReplyResult.reply_text_chinese
-                      : '点击右上角「AI回复」按钮，将根据对话记录自动生成回复并填入左侧输入框，对应的中文翻译会显示在这里'}
-                </div>
+                    : '点击右上角「AI回复」按钮，将根据对话记录自动生成回复并填入左侧输入框，对应的中文翻译会显示在这里；也可点击中间箭头按钮将左侧内容翻译成中文'}
+                />
               </Form.Item>
             </Col>
           </Row>

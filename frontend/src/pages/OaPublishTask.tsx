@@ -24,9 +24,10 @@ import {
   FileTextOutlined,
   CheckCircleOutlined,
   TagsOutlined,
+  UserOutlined,
 } from "@ant-design/icons"
 import dayjs from "dayjs"
-import apiClient from "../api"
+import apiClient, { teamBuildingApi } from "../api"
 
 const { Text } = Typography
 const { TextArea } = Input
@@ -44,6 +45,7 @@ interface OaTaskItem {
   description: string
   eventTypes: string[]
   assignees: string[]
+  assigner: string
   priority: string
   deadline: string
   created_at: string
@@ -110,6 +112,9 @@ const computeTaskProgress = (task: OaTaskItem): number => {
   return Math.round(sum / fbs.length)
 }
 
+// 团建任务标记（展示时剔除，逻辑层保留用于关联活动）
+const stripTbMarker = (s: string) => (s || "").replace(/\s*#TB:\d+#\s*/, "").trim()
+
 // 任务状态由进度自动推导：0% → 待开始；100% → 已完成；其余 → 进行中
 const deriveTaskStatus = (task: OaTaskItem): "pending" | "in_progress" | "done" => {
   const progress = computeTaskProgress(task)
@@ -128,6 +133,7 @@ const mapApiTask = (t: Record<string, unknown>): OaTaskItem => {
     description: (t.body as string) || "",
     eventTypes: Array.isArray(t.platforms) ? (t.platforms as string[]) : [],
     assignees: assignees.map((a) => (a.user_name as string) || "").filter(Boolean),
+    assigner: (t.assigner as string) || "",
     priority: CN_TO_PRIO[t.priority as string] || "medium",
     deadline: ((t.deadline as string) || "").slice(0, 10) || "-",
     created_at: (t.created_at as string) || "",
@@ -173,6 +179,48 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
   const [loading, setLoading] = useState(true)
   const [modalOpen, setModalOpen] = useState(false)
   const [detailTask, setDetailTask] = useState<OaTaskItem | null>(null)
+  // 团建任务：关联的团建活动（弹窗内可报名）
+  const [tbInfo, setTbInfo] = useState<any | null>(null)
+  const [tbLoading, setTbLoading] = useState(false)
+
+  // 任务描述里的团建标记 → 关联团建活动
+  const tbIdOf = (t: OaTaskItem | null): number | null => {
+    const m = t?.description?.match(/#TB:(\d+)#/)
+    return m ? Number(m[1]) : null
+  }
+
+  useEffect(() => {
+    const id = tbIdOf(detailTask)
+    setTbInfo(null)
+    if (!id) return
+    setTbLoading(true)
+    teamBuildingApi
+      .list()
+      .then((r: any) => {
+        const acts: any[] = r?.data?.data || []
+        const a = acts.find((x) => x.id === id)
+        setTbInfo(a || null)
+      })
+      .catch(() => setTbInfo(null))
+      .finally(() => setTbLoading(false))
+  }, [detailTask])
+
+  const tbSignup = async () => {
+    if (!tbInfo) return
+    setTbLoading(true)
+    try {
+      const r: any = await teamBuildingApi.signup(tbInfo.id)
+      message.success(r?.data?.data?.message || "操作成功")
+      const res: any = await teamBuildingApi.list()
+      const acts: any[] = res?.data?.data || []
+      setTbInfo(acts.find((x) => x.id === tbInfo.id) || null)
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败")
+    } finally {
+      setTbLoading(false)
+    }
+  }
+
   const [editingTask, setEditingTask] = useState<OaTaskItem | null>(null)
   const [form] = Form.useForm()
   // 同租户在职用户（选择负责人用）
@@ -303,9 +351,10 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
           {record.description && (
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                {record.description.length > 40
-                  ? record.description.slice(0, 40) + "…"
-                  : record.description}
+                {(() => {
+                  const d = stripTbMarker(record.description)
+                  return d.length > 40 ? d.slice(0, 40) + "…" : d
+                })()}
               </Text>
             </div>
           )}
@@ -319,19 +368,19 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
       render: (_: unknown, record: OaTaskItem) => eventTypeTags(record.eventTypes),
     },
     {
-      title: "负责人",
-      dataIndex: "assignees",
-      key: "assignees",
+      title: "发起人",
+      dataIndex: "assigner",
+      key: "assigner",
       width: 180,
-      render: (names: string[]) => (
-        <Space size={4} wrap>
-          {names.map((name) => (
-            <Tag key={name} style={{ marginInlineEnd: 0 }}>
-              {name}
-            </Tag>
-          ))}
-        </Space>
-      ),
+      render: (name: string) =>
+        name ? (
+          <Tag style={{ marginInlineEnd: 0 }}>
+            <UserOutlined style={{ marginRight: 3 }} />
+            {name}
+          </Tag>
+        ) : (
+          <Text type="secondary">-</Text>
+        ),
     },
     {
       title: "优先级",
@@ -421,7 +470,7 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
     if (!compact) return true
     // 紧凑模式只保留核心列
     const key = String(c.key ?? (c as { dataIndex?: string }).dataIndex ?? "")
-    return ["title", "eventTypes", "assignees", "priority", "deadline"].includes(key)
+    return ["title", "eventTypes", "assigner", "priority", "deadline"].includes(key)
   })
 
   // 紧凑模式：工作台任务栏（与我相关的任务）
@@ -472,9 +521,9 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                       <ClockCircleOutlined style={{ marginRight: 2 }} />
                       {t.deadline}
                     </Text>
-                    {t.assignees.length > 0 && (
+                    {t.assigner && (
                       <Text type="secondary" style={{ fontSize: 12 }}>
-                        负责人：{t.assignees.join("、")}
+                        发起人：{t.assigner}
                       </Text>
                     )}
                   </Space>
@@ -614,6 +663,21 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
           footer={
             <Space>
               <Button onClick={() => setDetailTask(null)}>关闭</Button>
+              {tbInfo && (
+                <Button
+                  type="primary"
+                  loading={tbLoading}
+                  danger={tbInfo.my_signed}
+                  disabled={tbInfo.status !== "报名中" || (!tbInfo.my_signed && (tbInfo.max_people || 0) > 0 && tbInfo.signup_count >= tbInfo.max_people)}
+                  onClick={tbSignup}
+                >
+                  {tbInfo.my_signed
+                    ? "取消报名"
+                    : (tbInfo.max_people || 0) > 0 && tbInfo.signup_count >= tbInfo.max_people
+                      ? "已满员"
+                      : "参加活动"}
+                </Button>
+              )}
               {detailTask?.is_publisher && (
                 <Button
                   type="primary"
@@ -633,6 +697,52 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
         >
           {detailTask && (
             <>
+              {/* 团建活动信息卡 */}
+              {tbIdOf(detailTask) && (
+                <div
+                  style={{
+                    border: "1px solid #91caff",
+                    background: "#e6f4ff",
+                    borderRadius: 8,
+                    padding: "10px 14px",
+                    marginBottom: 12,
+                    fontSize: 13,
+                  }}
+                >
+                  {tbLoading ? (
+                    <Text type="secondary">团建活动信息加载中…</Text>
+                  ) : tbInfo ? (
+                    <>
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                        团建活动：{tbInfo.title}
+                        <Tag style={{ marginLeft: 8 }} color={tbInfo.status === "报名中" ? "blue" : "default"}>
+                          {tbInfo.status}
+                        </Tag>
+                      </div>
+                      <div>时间：{tbInfo.start_at || "待定"} ~ {tbInfo.end_at || "待定"}</div>
+                      <div>地点：{tbInfo.location || "待定"}　预算：{tbInfo.budget ? `${tbInfo.budget} 元/人` : "—"}</div>
+                      <div>
+                        已报名 {tbInfo.signup_count}
+                        {tbInfo.max_people ? ` / ${tbInfo.max_people}` : ""} 人
+                        {tbInfo.deadline ? `　报名截止：${tbInfo.deadline}` : ""}
+                      </div>
+                      {tbInfo.signups?.length > 0 && (
+                        <div style={{ marginTop: 4 }}>
+                          <Space size={4} wrap>
+                            {tbInfo.signups.map((s: any) => (
+                              <Tag key={s.username} style={{ marginInlineEnd: 0 }}>
+                                {s.name || s.username}
+                              </Tag>
+                            ))}
+                          </Space>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <Text type="secondary">关联的团建活动不存在或已被删除</Text>
+                  )}
+                </div>
+              )}
               {/* 基本信息 */}
               <div
                 style={{
@@ -671,7 +781,7 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                   任务描述
                 </Text>
                 <div style={{ marginTop: 4 }}>
-                  {detailTask.description || <Text type="secondary">暂无描述</Text>}
+                  {stripTbMarker(detailTask.description) || <Text type="secondary">暂无描述</Text>}
                 </div>
               </div>
 
@@ -684,46 +794,38 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                   {eventTypeTags(detailTask.eventTypes)}
                 </div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  负责人
+                  发起人
                 </Text>
                 <div style={{ marginTop: 6 }}>
-                  <Space size={4} wrap>
-                    {detailTask.assignees.map((name) => (
-                      <Tag key={name} style={{ marginInlineEnd: 0 }}>
-                        {name}
-                      </Tag>
-                    ))}
-                  </Space>
+                  {detailTask.assigner ? (
+                    <Tag style={{ marginInlineEnd: 0 }}>
+                      <UserOutlined style={{ marginRight: 3 }} />
+                      {detailTask.assigner}
+                    </Tag>
+                  ) : (
+                    <Text type="secondary">-</Text>
+                  )}
                 </div>
               </div>
 
-              {/* 反馈情况 */}
-              <div
-                style={{
-                  borderTop: "1px dashed #e8e8e8",
-                  paddingTop: 12,
-                }}
-              >
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  反馈情况（{detailTask.feedbacks.length} 人）
-                </Text>
-                {detailTask.feedbacks.length === 0 ? (
-                  <div style={{ textAlign: "center", padding: "24px 0" }}>
-                    <Text type="secondary">暂无反馈，负责人尚未开始任务</Text>
-                  </div>
-                ) : (
-                  <div style={{ marginTop: 8 }}>
-                    {[...detailTask.feedbacks]
-                      .sort((a, b) => {
-                        const w: Record<FeedbackItem["status"], number> = {
-                          none: 0,
-                          received: 1,
-                          in_progress: 2,
-                          done: 3,
-                        }
-                        return w[a.status] - w[b.status]
-                      })
-                      .map((fb) => {
+              {/* 反馈情况（只显示参加的人，没人参加则整块隐藏） */}
+              {(() => {
+                const participants = detailTask.feedbacks.filter(
+                  (fb) => fb.status === "in_progress" || fb.status === "done" || fb.content
+                )
+                if (participants.length === 0) return null
+                return (
+                  <div
+                    style={{
+                      borderTop: "1px dashed #e8e8e8",
+                      paddingTop: 12,
+                    }}
+                  >
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      反馈情况（{participants.length} 人参加）
+                    </Text>
+                    <div style={{ marginTop: 8 }}>
+                      {participants.map((fb) => {
                         const cfg = feedbackStatusConfig[fb.status]
                         return (
                           <div
@@ -754,9 +856,10 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
                           </div>
                         )
                       })}
+                    </div>
                   </div>
-                )}
-              </div>
+                )
+              })()}
             </>
           )}
         </Modal>

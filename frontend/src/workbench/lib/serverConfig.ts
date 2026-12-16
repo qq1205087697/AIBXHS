@@ -127,6 +127,14 @@ export function isServerConfigLoaded(): boolean {
   return loaded
 }
 
+/** 换账号时清空托管状态：`configured` 是按租户/账号下发的，沿用会把上一个账号的
+ *  代理地址与「已配置」判断带到新账号。 */
+export function resetServerConfig(): void {
+  states = []
+  loading = null
+  loaded = false
+}
+
 /**
  * 把 profile 改成走服务端代理。
  *

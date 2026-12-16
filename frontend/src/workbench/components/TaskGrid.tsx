@@ -1,18 +1,29 @@
-import { useMemo, useRef, useState, useEffect } from 'react'
-import { useStore, reuseConfig, editOutputs, removeTask } from '../store'
-import { matchesTaskHistoryFilters } from '../lib/taskHistory'
+import { useRef, useState, useEffect } from 'react'
+import { useStore, reuseConfig, editOutputs, removeTask, loadTasks } from '../store'
 import TaskCard from './TaskCard'
+import Pagination from './Pagination'
 import { useStudioCanDelete } from '../lib/studioUser'
+import { getImageMetas } from '../lib/db'
 
 export default function TaskGrid() {
+  // tasks 只持有**当前页**（服务端已按条件筛选并按 created_at DESC, id DESC 排序），
+  // 前端不再做任何过滤，否则会和分页打架（筛掉当前页 = 看起来丢数据）。
   const tasks = useStore((s) => s.tasks)
-  const searchQuery = useStore((s) => s.searchQuery)
-  const filterStatus = useStore((s) => s.filterStatus)
-  const filterFavorite = useStore((s) => s.filterFavorite)
-  const filterProductTitle = useStore((s) => s.filterProductTitle)
-  const filterWorkflow = useStore((s) => s.filterWorkflow)
-  const filterAspect = useStore((s) => s.filterAspect)
+  const hasNewTasks = useStore((s) => s.hasNewTasks)
+  const pageLoading = useStore((s) => s.taskPage.loading)
+  const total = useStore((s) => s.taskPage.total)
   const setDetailTaskId = useStore((s) => s.setDetailTaskId)
+
+  // 首批元数据预取：一次 /assets?ids=a,b,c 取回前 8 张卡的 CDN 地址。
+  // 逐卡调 getImageMeta 时，卡片分帧挂载（实测间隔 ~100ms）永远攒不满 24ms 合批窗口，
+  // 首屏因此退化成 5 个单 ID 请求。这里在列表层一次性取完，TaskCard 直接命中缓存。
+  useEffect(() => {
+    const ids = tasks
+      .slice(0, 8)
+      .map((t) => t.outputImages?.[0])
+      .filter((id): id is string => Boolean(id))
+    if (ids.length) void getImageMetas(ids).catch(() => {})
+  }, [tasks])
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const canDelete = useStudioCanDelete()
   const selectedTaskIds = useStore((s) => s.selectedTaskIds)
@@ -34,18 +45,7 @@ export default function TaskGrid() {
   const initialSelection = useRef<string[]>([])
   const isMac = /Mac|iPod|iPhone|iPad/.test(navigator.platform)
 
-  const filteredTasks = useMemo(() => {
-    const sorted = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
-    
-    return sorted.filter((task) => matchesTaskHistoryFilters(task, {
-      searchQuery,
-      filterStatus,
-      filterFavorite,
-      filterProductTitle,
-      filterWorkflow,
-      filterAspect,
-    }))
-  }, [tasks, searchQuery, filterStatus, filterFavorite, filterProductTitle, filterWorkflow, filterAspect])
+  const filteredTasks = tasks
 
   const handleDelete = (task: typeof tasks[0]) => {
     setConfirmDialog({
@@ -257,9 +257,24 @@ export default function TaskGrid() {
   }, [clearSelection, isMac])
 
   if (!filteredTasks.length) {
+    // 有总记录但当前页为空（例如删到最后一页空了）：提示回上一页，而不是"去生图"
+    if (total > 0) {
+      return (
+        <div className="flex flex-col items-center gap-3 py-20 text-gray-400 dark:text-gray-500">
+          <p className="text-sm">当前页没有记录</p>
+          <button
+            type="button"
+            onClick={() => void loadTasks(1)}
+            className="ios-button bg-[hsl(var(--muted))] px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-200"
+          >
+            回到第 1 页
+          </button>
+        </div>
+      )
+    }
     return (
       <div className="text-center py-20 text-gray-400 dark:text-gray-500">
-        {searchQuery || filterFavorite || filterStatus !== 'all' || filterProductTitle || filterWorkflow !== 'all' || filterAspect !== 'all' ? (
+        {false ? (
           <p className="text-sm">没有找到匹配的记录</p>
         ) : (
           <>
@@ -293,11 +308,27 @@ export default function TaskGrid() {
           嵌入 ERP 后视口比内容区宽 ~250px，按 sm:/xl: 算会多出一列，
           卡片被压窄、文案被截断（实测 443px → 293px）。容器断点以
           「内容区宽度」为判断依据，与独立版同宽时列数完全一致。 */}
-      <div ref={gridRef} className="wb-task-grid grid gap-4 pb-10 animate-fade-in">
-        {filteredTasks.map((task) => (
+      {hasNewTasks && (
+        <button
+          type="button"
+          onClick={() => void loadTasks(1)}
+          className="ios-button mb-3 inline-flex items-center gap-1.5 bg-blue-50 px-3 py-2 text-sm font-medium text-blue-600 hover:bg-blue-100 dark:bg-blue-400/10 dark:text-blue-300"
+        >
+          <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+          有新的生成记录，点击刷新
+        </button>
+      )}
+      <div
+        ref={gridRef}
+        className={`wb-task-grid grid gap-4 pb-10 animate-fade-in transition-opacity ${pageLoading ? 'pointer-events-none opacity-50' : ''}`}
+      >
+        {filteredTasks.map((task, index) => (
           <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
             <TaskCard
               task={task}
+              priority={index < 8}
               onClick={(e) => {
                 if (Date.now() < suppressClickUntil.current) {
                   e.preventDefault()
@@ -320,6 +351,7 @@ export default function TaskGrid() {
           </div>
         ))}
       </div>
+      <Pagination />
       {selectionBox && (
         <div
           className="fixed bg-blue-500/20 border border-blue-500/50 pointer-events-none z-[30]"

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { BrowserRouter as Router, Routes, Route, Navigate, Outlet, useLocation } from "react-router-dom";
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider } from "./contexts/AuthContext";
 import ProtectedRoute from "./components/ProtectedRoute";
 import MainLayout from "./components/Layout/MainLayout";
@@ -11,6 +11,8 @@ import InventoryBot from "./pages/InventoryBot";
 import BusinessSettings from "./pages/BusinessSettings";
 import ReviewBot from "./pages/ReviewBot";
 import EmailBot from "./pages/EmailBot";
+import ForbiddenWords from "./pages/ForbiddenWords";
+import AdBotPage from "./pages/AdBot";
 import DataAlertBot from "./pages/DataAlertBot";
 import FinanceBot from "./pages/FinanceBot";
 import OrgManagement from "./pages/OrgManagement";
@@ -157,21 +159,6 @@ function AppRoutes() {
           </ProtectedRoute>
         }
       />
-      {/* 图片工作台：独立子应用（amazon-image-studio）iframe 内嵌，由 KeepAliveHost 常驻渲染，
-          切换页签不卸载，生图/策划的进行中状态不会被重载清掉。
-          权限：image_workbench:use（2026-12-09 从 ai_image:use 拆出），无权限直接回首页。 */}
-      <Route
-        path="/image-workbench"
-        element={
-          <ProtectedRoute>
-            <PermissionRoute code="image_workbench:use">
-              <MainLayout>
-                {null}
-              </MainLayout>
-            </PermissionRoute>
-          </ProtectedRoute>
-        }
-      />
       <Route
         path="/data-alert"
         element={
@@ -208,6 +195,16 @@ function AppRoutes() {
           <ProtectedRoute>
             <MainLayout>
               <StoreManagement />
+            </MainLayout>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/knowledge/forbidden-words"
+        element={
+          <ProtectedRoute>
+            <MainLayout>
+              <ForbiddenWords />
             </MainLayout>
           </ProtectedRoute>
         }
@@ -313,16 +310,6 @@ function AppRoutes() {
         }
       />
       <Route
-        path="/supplier-documents"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <SupplierDocuments />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
         path="/warehouses"
         element={
           <ProtectedRoute>
@@ -373,24 +360,6 @@ function AppRoutes() {
         }
       />
       <Route
-        path="/admin-robot"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <AdminRobot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/oa"
-        element={
-          <ProtectedRoute>
-            <OASystem />
-          </ProtectedRoute>
-        }
-      />
-      <Route
         path="/development"
         element={
           <ProtectedRoute>
@@ -435,31 +404,108 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <MainLayout>
-              <ProtectedRoute permission={["upscale:view", "upscale:approve"]}>
-                <UpscaleCenter />
-              </ProtectedRoute>
+              <UpscaleCenter />
             </MainLayout>
           </ProtectedRoute>
         }
       />
-      {/* AI生图（A+套图 / 主副图）已由「图片工作台」替代，入口下线（AI_IMAGE_STUDIO_ENABLED=false）。
-          开关为 true 时恢复原「两页共用同一布局实例」的行为；为 false 时下面把老地址重定向到工作台。
-          后端 routers/ai_image.py 与 services/ai_image_service.py 未删除，仍在服务媒体任务中心与 AI视频。 */}
-      {AI_IMAGE_STUDIO_ENABLED && (
+      {/* AI生图两页共用同一个布局实例：切换 A+套图 ↔ 主副图 时侧边栏/通知不重挂载，
+          只换页面内容，配合页面进场动效避免生硬跳变 */}
+
+      {/*
+        布局路由：MainLayout 只挂载一次，切换路由只替换 <Outlet /> 的内容。
+
+        以前是「每个路由各挂一个 <MainLayout>」，切路由会把整棵布局卸载重挂，
+        连带 KeepAliveHost（常驻缓存宿主）一起销毁 —— 于是每次进图片工作台都要
+        重新拉 tasks/assets/projects、重新渲染，用户体感就是"每次都要重新加载"。
+        提升为布局路由后，布局与 KeepAliveHost 常驻，缓存页面只 display:none 隐藏。
+      */}
+      <Route
+        element={
+          <ProtectedRoute>
+            <MainLayout />
+          </ProtectedRoute>
+        }
+      >
+        <Route path="/" element={<Dashboard />} />
+        <Route path="/todo" element={<Home />} />
+        <Route path="/chat" element={<ChatBot />} />
+        <Route path="/dashboard" element={<Dashboard />} />
+        <Route path="/inventory" element={<InventoryBot />} />
+        <Route path="/grade-pool" element={<GradePool />} />
+        <Route path="/business-settings" element={<BusinessSettings />} />
+        <Route path="/review" element={<ReviewBot />} />
+        <Route path="/email" element={<EmailBot />} />
+        {/* 页面优化机器人由 KeepAliveHost 常驻渲染，切换路由不卸载 */}
+        <Route path="/rating-optimization" element={null} />
+        {/* 图片工作台：同样由 KeepAliveHost 常驻渲染，保留生图/策划的进行中状态。
+            权限：image_workbench:use（2026-12-09 从 ai_image:use 拆出），无权限直接回首页。 */}
         <Route
+          path="/image-workbench"
+          element={<PermissionRoute code="image_workbench:use">{null}</PermissionRoute>}
+        />
+        <Route path="/data-alert" element={<DataAlertBot />} />
+        <Route path="/finance" element={<FinanceBot />} />
+        <Route path="/org" element={<OrgManagement />} />
+        <Route path="/stores" element={<StoreManagement />} />
+        <Route path="/products" element={<ProductManagement />} />
+        <Route path="/inbound" element={<InboundManagement />} />
+        <Route path="/outbound" element={<OutboundManagement />} />
+        <Route path="/purchase" element={<PurchaseManagement />} />
+        <Route path="/replenishment" element={<ReplenishmentManagement />} />
+        <Route path="/operation-logs" element={<OperationLogs />} />
+        <Route path="/stock-transfer" element={<StockTransferManagement />} />
+        <Route path="/dead-stock" element={<DeadStockManagement />} />
+        <Route path="/shipment" element={<ShipmentManagement />} />
+        <Route path="/suppliers" element={<SupplierManagement />} />
+        <Route path="/warehouses" element={<WarehouseManagement />} />
+        <Route path="/base-table" element={<BaseTableManagement />} />
+        <Route path="/tenants" element={<TenantManagement />} />
+        <Route path="/product-selection" element={<ProductSelection />} />
+        <Route path="/development/new" element={<ProductDevelopmentCreate />} />
+        <Route path="/admin-robot" element={<AdminRobot />} />
+        <Route path="/development" element={<ProductDevelopmentBot />} />
+        <Route path="/permissions" element={<PermissionManagement />} />
+        <Route path="/inventory/allocate-test" element={<AllocateShipmentTest />} />
+        <Route path="/ai-creation" element={<AICreationCenter />} />
+        <Route
+          path="/upscale-center"
           element={
-            <ProtectedRoute>
-              <MainLayout>
-                <Outlet />
-              </MainLayout>
+            <ProtectedRoute permission={["upscale:view", "upscale:approve"]}>
+              <UpscaleCenter />
             </ProtectedRoute>
           }
-        >
-          <Route path="/ai-image-aplus" element={<AIImageStudio mode="aplus" />} />
-          <Route path="/ai-image-main" element={<AIImageStudio mode="main" />} />
-        </Route>
-      )}
-      {/* 旧路径兼容：书签/探针脚本仍指向 /ai-image */}
+        />
+        {/* AI生图（A+套图 / 主副图）已由「图片工作台」替代，入口下线（AI_IMAGE_STUDIO_ENABLED=false）。
+            开关为 true 时恢复原两页；为 false 时下面把老地址重定向到工作台。
+            后端 routers/ai_image.py 与 services/ai_image_service.py 未删除，仍在服务媒体任务中心与 AI视频。 */}
+        {AI_IMAGE_STUDIO_ENABLED && (
+          <>
+            <Route path="/ai-image-aplus" element={<AIImageStudio mode="aplus" />} />
+            <Route path="/ai-image-main" element={<AIImageStudio mode="main" />} />
+          </>
+        )}
+        <Route path="/video-binding-review" element={<VideoUploadCenter />} />
+        <Route path="/video-upload" element={<VideoUploadCenter />} />
+        <Route path="/media-check" element={<MediaCheckCenter />} />
+        <Route path="/scheduled-tasks" element={<ScheduledTasks />} />
+        <Route path="/publish-task" element={<PublishTask />} />
+        {/* 供应商资料（上游 12-11 新增，挂在主布局下） */}
+        <Route path="/supplier-documents" element={<SupplierDocuments />} />
+      </Route>
+
+      {/* 不使用主布局的独立页（自带全屏布局） */}
+      <Route
+        path="/oa"
+        element={
+          <ProtectedRoute>
+            <OASystem />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* 旧路径兼容：书签/探针脚本仍指向 /ai-image、/tags */}
+      <Route path="/tags" element={<Navigate to="/inventory" replace />} />
       <Route
         path="/ai-image"
         element={<Navigate to={AI_IMAGE_STUDIO_ENABLED ? "/ai-image-aplus" : "/image-workbench"} replace />}
@@ -470,57 +516,6 @@ function AppRoutes() {
           <Route path="/ai-image-main" element={<Navigate to="/image-workbench" replace />} />
         </>
       )}
-      <Route
-        path="/video-binding-review"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              {/* 旧路径兼容：待绑定页签已取消，与 /video-upload 渲染同一页面 */}
-              <VideoUploadCenter />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/video-upload"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <VideoUploadCenter />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/media-check"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <MediaCheckCenter />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/scheduled-tasks"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ScheduledTasks />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/publish-task"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <PublishTask />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
     </Routes>
   );
 }

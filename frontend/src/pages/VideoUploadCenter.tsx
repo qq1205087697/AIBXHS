@@ -15,6 +15,7 @@ import {
 import AIImageLayoutPicker from '../components/AIImageLayoutPicker'
 import TosUpload from '../components/TosUpload'
 import { useAuth } from '../contexts/AuthContext'
+import { STYLE_PRESETS } from '../workbench/lib/stylePresets'
 import {
   confirmLanguageMismatch,
   confirmLanguageUnknown,
@@ -48,11 +49,21 @@ const STAGE_HINT: Record<MediaStage, string> = {
 }
 
 // 图片类需求类型：与 AI 生图模块的类型清单对齐（白底/场景/特写/卖点/A+）
+// 旧 AI 生图链路需求类型：仅作存量单据判断（isImageDemand 等），不再提供新选项
 const IMAGE_TYPES = ['白底图', '场景图（不带人物）', '场景图（带人物）', '特写图', '特写白底图', '卖点图', '高级A+图', '普通A+图', '手机A+图']
-const DEMAND_TYPES = ['口播带货视频', '产品展示视频', ...IMAGE_TYPES]
+// 新版图片业务线需求类型（待提交行内下拉选择，提交后映射 image_business_type）
+const IMAGE_BIZ_DEMANDS = ['Listing 图片', '普通 A+ 图片']
+const DEMAND_TYPES = ['口播带货视频', '产品展示视频', ...IMAGE_BIZ_DEMANDS]
+// 与图片工作台 lib/stylePresets.ts 同步的视觉风格预设（生成参数「风格」下拉）
+const isImageBizDemand = (t?: string | null) => !!t && IMAGE_BIZ_DEMANDS.includes(t)
+// 新版图片业务线（V1.1 P1）：走 Image Studio 新链路的整条业务线，与 demand_types 需求类型不同义
+const IMAGE_BIZ_LABEL: Record<string, string> = { listing: 'Listing 图片', aplus_standard: '普通A+图片' }
+const IMAGE_BIZ_COLOR: Record<string, string> = { listing: 'geekblue', aplus_standard: 'purple' }
 const DEMAND_COLOR: Record<string, string> = {
   口播带货视频: 'purple',
   产品展示视频: 'blue',
+  'Listing 图片': 'geekblue',
+  '普通 A+ 图片': 'purple',
   白底图: 'gold',
   '场景图（不带人物）': 'cyan',
   '场景图（带人物）': 'geekblue',
@@ -874,8 +885,16 @@ const VideoUploadCenter: React.FC = () => {
         },
       },
       {
-        title: '需求类型', dataIndex: 'demand_type', width: 190,
+        title: '需求 / 业务类型', dataIndex: 'demand_type', width: 190,
         render: (_, r) => {
+          // 新版图片业务线（V1.1 P1）：展示业务类型标签，无需需求类型（生成内容由工作台策划决定）
+          if (r.image_business_type) {
+            return (
+              <Tag color={IMAGE_BIZ_COLOR[r.image_business_type] || 'default'}>
+                {IMAGE_BIZ_LABEL[r.image_business_type] || r.image_business_type}
+              </Tag>
+            )
+          }
           const types = r.demand_type ? [r.demand_type] : (r.demand_types || [])
           if (stage === '待提交') {
             // 行内下拉多选：勾选即静默保存；已选类型直接展示在单元格内
@@ -958,41 +977,76 @@ const VideoUploadCenter: React.FC = () => {
         render: (_, r) => editable
           ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <Input.TextArea
-                key={`${r.id}-${r.prompt || ''}`}
-                defaultValue={r.prompt || ''}
-                placeholder={isImageDemand(r.demand_type) ? 'AI生图提示词（选填，也可在 AI生图 页填写）' : '填写/微调视频提示词，或点下方 AI 生成方案'}
-                autoSize={{ minRows: 2, maxRows: 4 }}
-                style={{ width: 250, fontSize: 12 }}
-                onBlur={(e) => savePrompt(r, e.target.value)}
-              />
-              {!isImageDemand(r.demand_type) && (
-                <Space size={4} wrap>
-                  <Button
-                    size="small" type="link" icon={<BulbOutlined />}
-                    loading={planLoadingId === r.id}
-                    onClick={() => doGeneratePlan(r)}
-                  >
-                    {r.plan ? '重新生成方案' : 'AI生成方案'}
-                  </Button>
-                  {r.plan && (
-                    <Button size="small" type="link" onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
-                      查看方案
-                    </Button>
+              {isImageBizDemand(r.demand_type) ? (
+                <>
+                  <Input.TextArea
+                    key={`${r.id}-tb-${r.gen_options?.title_bullets || ''}`}
+                    defaultValue={r.gen_options?.title_bullets || ''}
+                    placeholder="填写 Amazon 标题与五点描述文案，点击「生成」后 AI 智能策划使用"
+                    autoSize={{ minRows: 2, maxRows: 5 }}
+                    style={{ width: 250, fontSize: 12 }}
+                    onBlur={(e) => patch(r.id, { gen_options: { ...(r.gen_options || {}), title_bullets: e.target.value } }, '文案已保存')}
+                  />
+                  {r.demand_type === '普通 A+ 图片' && (
+                    <Input.TextArea
+                      key={`${r.id}-bn-${r.gen_options?.brand_note || ''}`}
+                      defaultValue={r.gen_options?.brand_note || ''}
+                      placeholder="填写品牌说明（选填），如品牌调性、视觉规范"
+                      autoSize={{ minRows: 1, maxRows: 3 }}
+                      style={{ width: 250, fontSize: 12 }}
+                      onBlur={(e) => patch(r.id, { gen_options: { ...(r.gen_options || {}), brand_note: e.target.value } }, '品牌说明已保存')}
+                    />
                   )}
-                </Space>
+                </>
+              ) : (
+                <>
+                  <Input.TextArea
+                    key={`${r.id}-${r.prompt || ''}`}
+                    defaultValue={r.prompt || ''}
+                    placeholder={isImageDemand(r.demand_type) ? 'AI生图提示词（选填，也可在 AI生图 页填写）' : '填写/微调视频提示词，或点下方 AI 生成方案'}
+                    autoSize={{ minRows: 2, maxRows: 4 }}
+                    style={{ width: 250, fontSize: 12 }}
+                    onBlur={(e) => savePrompt(r, e.target.value)}
+                  />
+                  {!isImageDemand(r.demand_type) && (
+                    <Space size={4} wrap>
+                      <Button
+                        size="small" type="link" icon={<BulbOutlined />}
+                        loading={planLoadingId === r.id}
+                        onClick={() => doGeneratePlan(r)}
+                      >
+                        {r.plan ? '重新生成方案' : 'AI生成方案'}
+                      </Button>
+                      {r.plan && (
+                        <Button size="small" type="link" onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
+                          查看方案
+                        </Button>
+                      )}
+                    </Space>
+                  )}
+                </>
               )}
             </div>
           )
           : (
             <div>
-              <Tooltip title={r.prompt || ''} placement="topLeft">
-                <div style={{ maxHeight: 44, overflow: 'hidden', lineHeight: 1.55, color: r.prompt ? undefined : '#bfbfbf' }}>{r.prompt || '未填写'}</div>
-              </Tooltip>
-              {r.plan && (
-                <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
-                  查看方案
-                </Button>
+              {isImageBizDemand(r.demand_type) ? (
+                <Tooltip title={r.gen_options?.title_bullets || ''} placement="topLeft">
+                  <div style={{ maxHeight: 44, overflow: 'hidden', lineHeight: 1.55, color: r.gen_options?.title_bullets ? undefined : '#bfbfbf' }}>
+                    {r.gen_options?.title_bullets || '未填写文案'}
+                  </div>
+                </Tooltip>
+              ) : (
+                <>
+                  <Tooltip title={r.prompt || ''} placement="topLeft">
+                    <div style={{ maxHeight: 44, overflow: 'hidden', lineHeight: 1.55, color: r.prompt ? undefined : '#bfbfbf' }}>{r.prompt || '未填写'}</div>
+                  </Tooltip>
+                  {r.plan && (
+                    <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setPlanModal({ open: true, plan: r.plan, item: r })}>
+                      查看方案
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           ),
@@ -1038,6 +1092,69 @@ const VideoUploadCenter: React.FC = () => {
       base.push({
         title: '参数', dataIndex: 'ratio', width: 210,
         render: (_, r) => {
+          // 新版图片业务线（V1.1）：与图片工作台同步的生成参数
+          if (isImageBizDemand(r.demand_type)) {
+            const opts = r.gen_options || {}
+            const isAplus = r.image_business_type === 'aplus_standard'
+            const firstSite = (r.platform_items || [])[0]?.site || ''
+            const styleLabel = STYLE_PRESETS.find((s) => s.id === (opts.style || 'natural-warm'))?.label || '自然暖调'
+            const save = (next: Record<string, unknown>, ok: string) =>
+              patch(r.id, { gen_options: { ...opts, ...next } }, ok)
+            if (!editable) {
+              return (
+                <span style={{ fontSize: 12 }}>
+                  {isAplus ? `品牌：${opts.brand_name || '未填'}` : `${opts.image_count || 7} 张`}
+                  {' · '}{opts.resolution || '2K'}{' · '}{styleLabel}
+                  {firstSite ? ` · ${firstSite}` : ''}
+                </span>
+              )
+            }
+            return (
+              <Space direction="vertical" size={4} style={{ width: 190 }}>
+                <Space size={4} align="center">
+                  {firstSite && <Tag style={{ margin: 0 }} color="blue">{firstSite}</Tag>}
+                  <span style={{ fontSize: 11, color: '#8c8c8c' }}>生图站点</span>
+                </Space>
+                {isAplus && (
+                  <Input
+                    size="small"
+                    placeholder="品牌名（必填）"
+                    defaultValue={opts.brand_name || ''}
+                    style={{ width: 190 }}
+                    onBlur={(e) => save({ brand_name: e.target.value.trim() }, '品牌名已保存')}
+                  />
+                )}
+                <Space size={4} align="center">
+                  {!isAplus && (
+                    <>
+                      <span style={{ fontSize: 12, color: '#8c8c8c' }}>张数</span>
+                      <Select
+                        size="small"
+                        value={opts.image_count || 7}
+                        style={{ width: 62 }}
+                        options={Array.from({ length: 10 }, (_, i) => ({ value: i + 1, label: `${i + 1}` }))}
+                        onChange={(v) => save({ image_count: Number(v) }, '张数已保存')}
+                      />
+                    </>
+                  )}
+                  <Select
+                    size="small"
+                    value={opts.resolution || '2K'}
+                    style={{ width: 64 }}
+                    options={[{ value: '2K', label: '2K' }, { value: '4K', label: '4K' }]}
+                    onChange={(v) => save({ resolution: v }, '分辨率已保存')}
+                  />
+                  <Select
+                    size="small"
+                    value={opts.style || 'natural-warm'}
+                    style={{ width: 92 }}
+                    options={STYLE_PRESETS.map((s) => ({ value: s.id, label: s.label }))}
+                    onChange={(v) => save({ style: v }, '风格已保存')}
+                  />
+                </Space>
+              </Space>
+            )
+          }
           if (isImageDemand(r.demand_type)) {
             if (!isAplusDemand(r.demand_type)) return <span style={{ color: '#bfbfbf' }}>—</span>
             const opts = r.gen_options || {}
@@ -1188,22 +1305,54 @@ const VideoUploadCenter: React.FC = () => {
           )
         }
         if (stage === '待生成' && canGenerate) {
-          // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
-          const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
-          const isImg = isImageDemand(r.demand_type)
-          primary.push(
-            <Tooltip
-              key="gen"
-              title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「已生成」' : undefined}
-            >
-              <Button
-                size="small" type="primary" icon={<ThunderboltOutlined />}
-                loading={busy} disabled={busy} onClick={() => (isImg ? doGenerateImage(r.id) : doGenerate(r.id))}
+          // 新版图片业务线（Listing/普通A+）：跳转图片工作台，携带提报单上下文
+          // （media_request_id），工作台载入文案/站点/参数后走已有智能策划与生图路径
+          if (isImageBizDemand(r.demand_type)) {
+            const isAplusBiz = r.image_business_type === 'aplus_standard'
+            primary.push(
+              <Tooltip key="gen" title="进入图片工作台：载入文案与参数后 AI 智能策划并生成">
+                <Button
+                  size="small" type="primary" icon={<ThunderboltOutlined />}
+                  onClick={async () => {
+                    if (!(r.gen_options?.title_bullets || '').trim()) {
+                      message.warning('请先在「提示词/方案」列填写标题与五点描述文案')
+                      return
+                    }
+                    if (isAplusBiz && !(r.gen_options?.brand_name || '').trim()) {
+                      message.warning('普通 A+ 需要先在「参数」列填写品牌名（必填）')
+                      return
+                    }
+                    try {
+                      // 先置「生成中」再跳转：媒体中心立即显示进行中，并防止重复发起
+                      await mediaRequestApi.workbenchCallback(r.id, 'start')
+                      window.location.href = `/image-workbench?media_request_id=${r.id}`
+                    } catch (e: any) {
+                      message.error(errText(e))
+                    }
+                  }}
+                >
+                  {r.gen_status === '失败' ? '重新生成' : '生成'}
+                </Button>
+              </Tooltip>,
+            )
+          } else {
+            // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
+            const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
+            const isImg = isImageDemand(r.demand_type)
+            primary.push(
+              <Tooltip
+                key="gen"
+                title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「已生成」' : undefined}
               >
-                {r.gen_status === '排队中' ? '排队中…' : busy ? '生成中…' : r.gen_status === '失败' ? '重新生成' : '生成'}
-              </Button>
-            </Tooltip>,
-          )
+                <Button
+                  size="small" type="primary" icon={<ThunderboltOutlined />}
+                  loading={busy} disabled={busy} onClick={() => (isImg ? doGenerateImage(r.id) : doGenerate(r.id))}
+                >
+                  {r.gen_status === '排队中' ? '排队中…' : busy ? '生成中…' : r.gen_status === '失败' ? '重新生成' : '生成'}
+                </Button>
+              </Tooltip>,
+            )
+          }
         }
         if (stage === '已生成' && canReview) {
           primary.push(
@@ -1707,8 +1856,10 @@ const VideoUploadCenter: React.FC = () => {
                 <Descriptions.Item label="产品名称" contentStyle={NW}>{detailItem.product_name}</Descriptions.Item>
                 <Descriptions.Item label="运营" contentStyle={NW}>{detailItem.submitter_name || '-'}</Descriptions.Item>
                 <Descriptions.Item label="提交时间" contentStyle={NW}>{detailItem.submit_time || '-'}</Descriptions.Item>
-                <Descriptions.Item label="需求类型" span={2} contentStyle={NW}>
-                  {(detailItem.demand_type ? [detailItem.demand_type] : detailItem.demand_types).map((t) => <Tag key={t} color={DEMAND_COLOR[t]}>{t}</Tag>)}
+                <Descriptions.Item label={detailItem.image_business_type ? '业务类型' : '需求类型'} span={2} contentStyle={NW}>
+                  {detailItem.image_business_type
+                    ? <Tag color={IMAGE_BIZ_COLOR[detailItem.image_business_type]}>{IMAGE_BIZ_LABEL[detailItem.image_business_type] || detailItem.image_business_type}</Tag>
+                    : (detailItem.demand_type ? [detailItem.demand_type] : detailItem.demand_types).map((t) => <Tag key={t} color={DEMAND_COLOR[t]}>{t}</Tag>)}
                 </Descriptions.Item>
                 <Descriptions.Item label="需求描述" span={2}>{detailItem.description || '—'}</Descriptions.Item>
                 <Descriptions.Item label="提示词" span={2}>{detailItem.prompt || '—'}</Descriptions.Item>

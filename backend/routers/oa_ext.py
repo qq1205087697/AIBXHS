@@ -312,7 +312,35 @@ def get_leave_quota(username: str = "", db: Session = Depends(get_db), current_u
     row = db.execute(text(
         "SELECT annual_days FROM oa_leave_quota WHERE tenant_id = :t AND username = :u AND `year` = :y"
     ), {"t": current_user.tenant_id, "u": target, "y": year}).fetchone()
-    annual_days = float(row[0]) if row else 0.0
+    if row:
+        # 手动设置额度优先（个人中心/管理员设置为准）
+        annual_days = float(row[0])
+    else:
+        # 自动计算：按花名册入职时间，入职满24个月 1 天，之后每满 12 个月 +1 天
+        annual_days = 0.0
+        hire = db.execute(text(
+            "SELECT hire_date FROM oa_employee_profiles WHERE tenant_id = :t AND username = :u "
+            "AND hire_date IS NOT NULL AND hire_date != '' ORDER BY hire_date DESC LIMIT 1"
+        ), {"t": current_user.tenant_id, "u": target}).fetchone()
+        if hire and hire[0]:
+            try:
+                _s = str(hire[0]).strip().replace(".", "-").replace("/", "-")
+                hd = None
+                for _fmt in ("%Y-%m-%d", "%Y-%m", "%Y%m", "%Y"):
+                    try:
+                        hd = datetime.strptime(_s[:10] if _fmt == "%Y-%m-%d" else _s, _fmt)
+                        break
+                    except ValueError:
+                        continue
+                if hd:
+                    today = datetime.now()
+                    months = (today.year - hd.year) * 12 + (today.month - hd.month)
+                    if today.day < hd.day:
+                        months -= 1  # 未满整月不计
+                    if months >= 24:
+                        annual_days = float(1 + (months - 24) // 12)
+            except Exception:
+                annual_days = 0.0
     ext_rows = db.execute(text(
         "SELECT e.duration, e.unit FROM oa_leave_ext e JOIN oa_leave_requests r ON r.id = e.leave_id "
         "WHERE e.tenant_id = :t AND e.username = :u AND r.leave_type = '年假' "
