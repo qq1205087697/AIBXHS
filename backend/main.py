@@ -434,8 +434,8 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    # 健康检查、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
-    if path in ("/api/health", "/api/notifications/unread-count") or path.endswith("/status") and (
+    # 健康检查、前端版本轮询、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
+    if path in ("/api/health", "/api/system/frontend-version", "/api/notifications/unread-count") or path.endswith("/status") and (
         path.startswith("/api/products/sync-platform-info/")
         or path.startswith("/api/products/sync-product-images")
     ):
