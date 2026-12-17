@@ -2552,7 +2552,7 @@ const AICreationCenter: React.FC = () => {
 // 「详情 / 绑定至产品 / 变高清」点击后能正常弹出
 const renderHistoryModals = () => (
   <>
-      {/* 绑定至产品：选择产品后提交绑定申请，审核通过才写入产品详情（无视频小窗） */}
+      {/* 绑定至产品：选择产品后直接绑定写入产品详情（绑定审核页已取消，无视频小窗） */}
       <BindProductModal
         open={bindModalOpen}
         videoUrl={bindTask?.video_url || ''}

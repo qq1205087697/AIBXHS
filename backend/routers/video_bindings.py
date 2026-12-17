@@ -174,10 +174,13 @@ async def submit_video_binding(
     body: VideoBindingSubmit,
     db: Session = Depends(get_db),
     # 任一媒体权限即可提交：生图权限的人也要能把生成的图绑到产品上，
-    # 否则「有生图权限但没视频权限」的角色（美工）生成完无法落地。审核走 media_task:approve（审批）。
+    # 否则「有生图权限但没视频权限」的角色（美工）生成完无法落地。
     current_user: User = Depends(PermissionChecker("ai_video:use", "image_workbench:use", "upscale:use")),
 ):
-    """提交「绑定至产品」审核申请（AI视频 / 高清处理 / AI生图），审核通过后才真正绑定"""
+    """「绑定至产品」直接绑定（AI视频 / 高清处理 / AI生图）。
+
+    绑定审核页已取消：选中产品后直接写入产品详情，不再生成待审核申请。
+    """
     media_url = body.video_url.strip()
     if not media_url:
         raise HTTPException(status_code=400, detail="媒体地址不能为空")
@@ -185,70 +188,23 @@ async def submit_video_binding(
     # 图片多版式：首图 + 附加图一起去重；视频忽略附加地址
     extra_urls = ([u.strip() for u in (body.media_urls or []) if u and u.strip()]
                   if media_type == "image" else [])
-    bind_urls = list(dict.fromkeys([media_url] + extra_urls))
-    kind = MEDIA_LABELS[media_type]
     if body.source not in SOURCE_LABELS:
         body.source = "ai_image" if media_type == "image" else "ai_video"
 
     product = db.execute(text("""
-        SELECT id, product_code, name, video_url, videos, images FROM products
+        SELECT id, name FROM products
         WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL
     """), {"pid": body.product_id, "tid": current_user.tenant_id}).fetchone()
     if not product:
         raise HTTPException(status_code=404, detail="商品不存在")
 
-    if media_type == "image":
-        existing = _parse_json_images(product[5])
-        limit = MAX_PRODUCT_IMAGES
-    else:
-        # 已绑定过的视频不再受理（兼容历史单视频字段）
-        existing = _parse_json_images(product[4])
-        if not existing and product[3]:
-            existing = [product[3]]
-        limit = MAX_PRODUCT_VIDEOS
-
-    new_urls = [u for u in bind_urls if u not in existing]
-    if not new_urls:
-        raise HTTPException(status_code=400, detail=f"该{kind}已绑定至该产品")
-    if limit and len(existing) + len(new_urls) > limit:
-        raise HTTPException(
-            status_code=400,
-            detail=f"产品{kind}数量不足（已绑定 {len(existing)} 个，本次 {len(new_urls)} 个，上限 {limit} 个）",
-        )
-
-    pending_rows = db.execute(text("""
-        SELECT video_url FROM video_binding_requests
-        WHERE tenant_id = :tid AND product_id = :pid
-          AND media_type = :mtype AND status = 'pending' AND deleted_at IS NULL
-    """), {"tid": current_user.tenant_id, "pid": body.product_id,
-           "mtype": media_type}).fetchall()
-    pending_urls = {r[0] for r in pending_rows}
-    if any(u in pending_urls for u in new_urls):
-        raise HTTPException(status_code=400, detail=f"该{kind}已提交过绑定申请，请等待审核")
-
-    db.execute(text("""
-        INSERT INTO video_binding_requests
-            (tenant_id, video_url, media_urls, media_type, product_id, product_code, product_name, source, task_title,
-             status, requester_id, requester_name, created_at, updated_at)
-        VALUES
-            (:tid, :url, :urls, :mtype, :pid, :pcode, :pname, :source, :title,
-             'pending', :uid, :uname, NOW(), NOW())
-    """), {
-        "tid": current_user.tenant_id,
-        # 首图作为主地址，其余附加图落 media_urls（审核通过后一并绑定）
-        "url": new_urls[0],
-        "urls": json.dumps(new_urls[1:], ensure_ascii=False) if len(new_urls) > 1 else None,
-        "mtype": media_type,
-        "pid": product[0],
-        "pcode": product[1],
-        "pname": product[2],
-        "source": body.source,
-        "title": (body.task_title or "").strip()[:200] or None,
-        "uid": current_user.id,
-        "uname": current_user.nickname or current_user.username,
-    })
+    # 直接写入产品详情（重复绑定 / 数量上限校验在 _do_bind_media 内）
+    _do_bind_media(
+        db, current_user.tenant_id, body.product_id, media_url,
+        media_type, extra_urls=extra_urls,
+    )
     db.commit()
-    return {"success": True, "message": "绑定申请已提交，等待审核"}
+    return {"success": True, "message": f"已绑定至产品「{product[1]}」"}
 
 
 @router.get("/pending-count")
