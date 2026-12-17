@@ -49,6 +49,7 @@ import {
   Home,
   LayoutGrid,
   LogOut,
+  Menu as MenuIcon,
   PartyPopper,
   Plus,
   Search,
@@ -60,7 +61,9 @@ import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
 import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, dinnerApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi, teamBuildingApi } from "../api";
+import { useIsMobile } from "../hooks/useIsMobile";
 import OaPublishTask from "./OaPublishTask";
+import "../styles/oa-mobile.css";
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -7465,7 +7468,7 @@ function OutingModule() {
         <span style={{ fontSize: 16, fontWeight: 600 }}>外出</span>
         <div style={{ fontSize: 12, color: "#8c8c8c" }}>发起外出申请</div>
       </div>
-      <div style={{ border: "1px solid #e5e6eb", borderRadius: 8, padding: "16px 20px", maxWidth: 640, background: "#fff" }}>
+      <div className="oa-approval-form" style={{ border: "1px solid #e5e6eb", borderRadius: 8, padding: "16px 20px", maxWidth: 640, background: "#fff" }}>
         <div style={{ fontWeight: 600, marginBottom: 14 }}>申请详情</div>
         <Form form={form} layout="vertical" style={{ maxWidth: 560 }}>
           <Form.Item
@@ -8305,21 +8308,46 @@ function LeaveRequestModule() {
 function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (v: string) => void }) {
   const emit = (v: string) => onChange?.(v);
   const ref = useRef<HTMLDivElement>(null);
+  const imgInputRef = useRef<HTMLInputElement>(null);
+  const [imgUploading, setImgUploading] = useState(false);
   useEffect(() => {
     if (ref.current && ref.current.innerHTML !== (value || "")) ref.current.innerHTML = value || "";
   }, [value]);
+  const insertImgUrl = (url: string) => {
+    ref.current?.focus();
+    document.execCommand("insertImage", false, url);
+    emit(ref.current?.innerHTML || "");
+  };
   const exec = (cmd: string, arg?: string) => {
     if (cmd === "__img__") {
-      const url = window.prompt("输入图片链接（建议 http/https 公网可访问，QQ 官方机器人仅支持外链图片）");
-      if (!url) return;
-      ref.current?.focus();
-      document.execCommand("insertImage", false, url);
-      emit(ref.current?.innerHTML || "");
+      // 本地上传图片（附件方式）：选择文件 → 上传服务器 → 插入图片
+      imgInputRef.current?.click();
       return;
     }
     ref.current?.focus();
     document.execCommand(cmd, false, arg);
     emit(ref.current?.innerHTML || "");
+  };
+  const uploadImg = async (file: File) => {
+    if (!file.type.startsWith("image/")) { message.warning("请选择图片文件"); return; }
+    if (file.size > 10 * 1024 * 1024) { message.warning("图片大小不能超过 10MB"); return; }
+    setImgUploading(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r: any = await apiClient.post("/upload/image", fd, { headers: { "Content-Type": "multipart/form-data" } });
+      const url = pickUrl(r);
+      if (url) {
+        insertImgUrl(url);
+        message.success("图片已上传并插入");
+      } else {
+        message.error("上传失败");
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "图片上传失败");
+    } finally {
+      setImgUploading(false);
+    }
   };
   const btn = (label: React.ReactNode, cmd: string, arg?: string, title?: string) => (
     <Button
@@ -8344,7 +8372,7 @@ function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (
         {btn("•", "insertUnorderedList", undefined, "无序列表")}
         {btn("1.", "insertOrderedList", undefined, "有序列表")}
         {btn("❝", "formatBlock", "<blockquote>", "引用")}
-        {btn("🖼", "__img__", undefined, "插入图片（QQ 官方机器人要求公网可访问链接）")}
+        {btn(imgUploading ? "⏳" : "🖼", "__img__", undefined, "上传图片（本地选择，≤10MB）")}
         {btn("↺", "undo", undefined, "撤销")}
         {btn("↻", "redo", undefined, "重做")}
         {btn(<span style={{ color: "#d03a3f" }}>✕</span>, "removeFormat", undefined, "清除格式")}
@@ -8356,6 +8384,17 @@ function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (
         style={{ minHeight: 96, padding: "8px 12px", fontSize: 13, outline: "none", lineHeight: 1.7 }}
         onInput={() => emit(ref.current?.innerHTML || "")}
         onBlur={() => emit(ref.current?.innerHTML || "")}
+      />
+      <input
+        ref={imgInputRef}
+        type="file"
+        accept="image/*"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) uploadImg(f);
+          e.target.value = "";
+        }}
       />
     </div>
   );
@@ -10818,6 +10857,15 @@ function OASystemInner() {
   const [recruitTab, setRecruitTab] = useState<string>("position");
   const [categories, setCategories] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ hr: true, admin: true });
+  const isMobile = useIsMobile();
+  const [navOpen, setNavOpen] = useState(false);
+
+  // 手机端给 body 挂作用域类：Modal / Drawer 挂载在 body 下，需要该作用域才能应用移动端样式
+  useEffect(() => {
+    if (!isMobile) return;
+    document.body.classList.add("oa-mobile-body");
+    return () => document.body.classList.remove("oa-mobile-body");
+  }, [isMobile]);
 
   // 权限设置联动：我的可见板块（null=未配置默认全部可见；管理员返回 null）
   const [myNavModules, setMyNavModules] = useState<string[] | null>(null);
@@ -10945,6 +10993,12 @@ function OASystemInner() {
     setActive(key);
   };
 
+  // 导航选择：手机端点击后自动收起抽屉
+  const selectActive = (key: string) => {
+    handleNavigate(key);
+    setNavOpen(false);
+  };
+
   const currentLabel = useMemo(() => {
     for (const sec of navSections) {
       for (const s of sec.subs) {
@@ -11015,18 +11069,16 @@ function OASystemInner() {
     return <Empty description="请选择左侧板块" />;
   };
 
-  return (
-    <div style={{ display: "flex", height: "100vh", overflow: "hidden", background: "#f5f6f8" }}>
-      {/* 侧边栏（飞书式白底） */}
-      <div style={{ width: 220, background: "#ffffff", color: "#1f2329", flexShrink: 0, display: "flex", flexDirection: "column", borderRight: "1px solid #e5e6eb" }}>
-        <div style={{ padding: "18px 16px", display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #f0f1f5", color: "#3370ff" }}>
-          <Building2 size={20} />
-          <span style={{ fontSize: 16, fontWeight: 600, color: "#1f2329" }}>宝鑫华盛行政OA系统</span>
-        </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: "8px 0" }}>
+  const navContent = (
+    <>
+      <div className="oa-nav-header" style={{ padding: "18px 16px", display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #f0f1f5", color: "#3370ff", flexShrink: 0 }}>
+        <Building2 size={20} />
+        <span style={{ fontSize: 16, fontWeight: 600, color: "#1f2329" }}>宝鑫华盛行政OA系统</span>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "8px 0" }}>
           {/* 工作台 */}
           <div
-            onClick={() => setActive("dashboard")}
+            onClick={() => selectActive("dashboard")}
             style={{
               margin: "2px 8px",
               padding: "9px 12px",
@@ -11057,7 +11109,7 @@ function OASystemInner() {
               <div key={sec.key}>
                 <div
                   onClick={() => {
-                    if (single) setActive(sec.subs[0].key);
+                    if (single) selectActive(sec.subs[0].key);
                     setExpanded((p) => ({ ...p, [sec.key]: !isOpen }));
                   }}
                   style={{
@@ -11087,7 +11139,7 @@ function OASystemInner() {
                     return (
                       <div
                         key={s.key}
-                        onClick={() => setActive(s.key)}
+                        onClick={() => selectActive(s.key)}
                         style={{
                           margin: "2px 8px 2px 28px",
                           padding: "8px 12px",
@@ -11110,39 +11162,87 @@ function OASystemInner() {
             );
           })}
         </div>
-        <div style={{ padding: 12, borderTop: "1px solid #f0f1f5" }}>
-          <Button
-            block
-            icon={<LogOut size={14} />}
-            style={{ color: "#4e5969", borderColor: "#e5e6eb" }}
-            onClick={() => {
-              logout();
-              navigate("/login");
-            }}
-          >
-            退出登录
-          </Button>
-        </div>
+      <div style={{ padding: 12, borderTop: "1px solid #f0f1f5", flexShrink: 0 }}>
+        {isMobile && (
+          <div style={{ fontSize: 13, color: "#4e5969", marginBottom: 8, padding: "0 2px" }}>
+            当前用户：{user?.nickname || user?.username}
+          </div>
+        )}
+        <Button
+          block
+          icon={<LogOut size={14} />}
+          style={{ color: "#4e5969", borderColor: "#e5e6eb" }}
+          onClick={() => {
+            logout();
+            navigate("/oa/login");
+          }}
+        >
+          退出登录
+        </Button>
       </div>
+    </>
+  );
+
+  return (
+    <div className={`oa-root${isMobile ? " oa-mobile" : ""}`} style={{ display: "flex", overflow: "hidden", background: "#f5f6f8" }}>
+      {/* 手机端导航抽屉 */}
+      {isMobile && (
+        <Drawer
+          placement="left"
+          open={navOpen}
+          onClose={() => setNavOpen(false)}
+          width={260}
+          closable={false}
+          rootClassName="oa-nav-drawer"
+          styles={{ body: { padding: 0, display: "flex", flexDirection: "column", height: "100%" } }}
+        >
+          {navContent}
+        </Drawer>
+      )}
+
+      {/* 侧边栏（桌面端，飞书式白底） */}
+      {!isMobile && (
+        <div style={{ width: 220, background: "#ffffff", color: "#1f2329", flexShrink: 0, display: "flex", flexDirection: "column", borderRight: "1px solid #e5e6eb" }}>
+          {navContent}
+        </div>
+      )}
 
       {/* 主内容 */}
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
-        <div style={{ height: 56, background: "#fff", borderBottom: "1px solid #e5e6eb", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 24px", flexShrink: 0 }}>
-          <Text strong style={{ fontSize: 16 }}>
-            {currentLabel || "宝鑫华盛行政OA系统"}
-          </Text>
-          <Space>
-            <Text type="secondary">{user?.nickname || user?.username}</Text>
-            <Button
-              size="small"
-              style={{ color: "#3370ff", borderColor: "#3370ff" }}
-              onClick={() => navigate("/")}
-            >
-              返回系统
-            </Button>
-          </Space>
+        <div style={{ height: isMobile ? 52 : 56, background: "#fff", borderBottom: "1px solid #e5e6eb", display: "flex", alignItems: "center", justifyContent: "space-between", padding: isMobile ? "0 12px" : "0 24px", flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+            {isMobile && (
+              <Button
+                type="text"
+                size="small"
+                aria-label="打开导航"
+                icon={<MenuIcon size={20} />}
+                onClick={() => setNavOpen(true)}
+                style={{ padding: 4, flexShrink: 0 }}
+              />
+            )}
+            <Text strong ellipsis style={{ fontSize: isMobile ? 15 : 16, minWidth: 0 }}>
+              {currentLabel || "宝鑫华盛行政OA系统"}
+            </Text>
+          </div>
+          {isMobile ? (
+            <Text type="secondary" ellipsis style={{ fontSize: 12, marginLeft: 8, maxWidth: 96, flexShrink: 0 }}>
+              {user?.nickname || user?.username}
+            </Text>
+          ) : (
+            <Space>
+              <Text type="secondary">{user?.nickname || user?.username}</Text>
+              <Button
+                size="small"
+                style={{ color: "#3370ff", borderColor: "#3370ff" }}
+                onClick={() => navigate("/")}
+              >
+                返回系统
+              </Button>
+            </Space>
+          )}
         </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: 20 }}>
+        <div className="oa-content" style={{ flex: 1, overflowY: "auto", padding: isMobile ? 12 : 20 }}>
           {renderContent()}
         </div>
       </div>

@@ -73,7 +73,10 @@ apiClient.interceptors.response.use(
       const url = error.config?.url || "";
       // 登录/注册请求的 401 是「账号密码错」，不是会话失效
       const isAuthEntry = url.includes("/auth/login") || url.includes("/auth/register");
-      if (!isAuthEntry && window.location.pathname !== "/login" && !error.config?._retried401) {
+      const pathname = window.location.pathname;
+      const isOaArea = pathname === "/oa" || pathname.startsWith("/oa/");
+      const isLoginPage = pathname === "/login" || pathname === "/oa/login";
+      if (!isAuthEntry && !isLoginPage && !error.config?._retried401) {
         try {
           // 复核：用当前 token 裸 axios 调 me（不走本实例拦截器，避免递归）
           const token = localStorage.getItem("token");
@@ -96,7 +99,8 @@ apiClient.interceptors.response.use(
             localStorage.removeItem("token");
             // 除 token 外还要清页签等用户级缓存，避免换账号后残留上一个账号的痕迹
             clearUserScopedCache();
-            window.location.assign("/login?expired=1");
+            // OA 板块内过期回 OA 独立登录页，总系统仍回总系统登录页
+            window.location.assign(isOaArea ? "/oa/login?expired=1" : "/login?expired=1");
           }
           // 复核失败但非 401（网络抖动/5xx）：保留登录态，原错误交由调用方兜底
         }

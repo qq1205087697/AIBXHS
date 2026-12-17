@@ -48,6 +48,7 @@ import GradePool from './pages/GradePool';
 import PublishTask from './pages/PublishTask';
 import Login from "./pages/Login";
 import Register from "./pages/Register";
+import OaLogin from "./pages/OaLogin";
 import { AI_IMAGE_STUDIO_ENABLED } from "./config/featureFlags";
 import PermissionRoute from "./components/PermissionRoute";
 
@@ -56,6 +57,8 @@ function AppRoutes() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/register" element={<Register />} />
+      {/* OA 独立登录页：同账号体系，登录后停留 /oa，不经过总系统登录页 */}
+      <Route path="/oa/login" element={<OaLogin />} />
       <Route
         path="/"
         element={
@@ -498,7 +501,7 @@ function AppRoutes() {
       <Route
         path="/oa"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute loginPath="/oa/login">
             <OASystem />
           </ProtectedRoute>
         }

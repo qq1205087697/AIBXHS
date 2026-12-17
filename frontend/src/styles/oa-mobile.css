@@ -1,0 +1,228 @@
+/* OA 独立登录页（移动端优先） */
+.oa-login-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+  background:
+    radial-gradient(circle at 15% 0%, rgba(51, 112, 255, 0.18), transparent 46%),
+    radial-gradient(circle at 90% 10%, rgba(51, 112, 255, 0.12), transparent 40%),
+    linear-gradient(180deg, #eef3ff 0%, #f7f9fc 55%, #ffffff 100%);
+  overflow-y: auto;
+}
+
+.oa-login-card {
+  width: 100%;
+  max-width: 400px;
+  background: #ffffff;
+  border-radius: 18px;
+  padding: 28px 22px 20px;
+  box-shadow: 0 18px 48px rgba(31, 35, 41, 0.1);
+  border: 1px solid rgba(51, 112, 255, 0.08);
+}
+
+.oa-login-brand {
+  text-align: center;
+  margin-bottom: 22px;
+}
+
+.oa-login-logo {
+  display: inline-flex;
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%);
+  box-shadow: 0 10px 22px rgba(51, 112, 255, 0.32);
+  margin-bottom: 14px;
+}
+
+.oa-login-title.ant-typography {
+  margin: 0 !important;
+  font-size: 20px;
+  font-weight: 700;
+  color: #1f2329;
+}
+
+.oa-login-sub.ant-typography {
+  display: block;
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.oa-login-submit.ant-btn {
+  height: 48px;
+  font-size: 16px;
+  font-weight: 600;
+  background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%);
+  border: none;
+  box-shadow: 0 8px 18px rgba(51, 112, 255, 0.28);
+}
+
+.oa-login-tip {
+  text-align: center;
+  margin-top: 10px;
+}
+
+.oa-login-footer {
+  margin-top: 20px;
+  font-size: 12px;
+  color: #9aa0a6;
+}
+
+/* ========== OA 手机端壳层与模块适配 ========== */
+
+.oa-root {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.oa-root.oa-mobile .oa-content {
+  padding: 12px !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+.oa-root.oa-mobile .oa-nav-header {
+  padding: 14px 12px !important;
+}
+
+/* 侧边栏抽屉 */
+.oa-mobile-body .oa-nav-drawer .ant-drawer-content {
+  border-radius: 0 14px 14px 0;
+  overflow: hidden;
+}
+.oa-mobile-body .oa-nav-drawer .ant-drawer-body {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+.oa-mobile-body .oa-nav-drawer .oa-drawer-user {
+  padding: 10px 14px;
+  font-size: 13px;
+  color: #4e5969;
+  border-bottom: 1px solid #f0f1f5;
+}
+
+/* 卡片与表单：手机端收紧留白，避免内容被挤压 */
+.oa-root.oa-mobile .ant-card .ant-card-body {
+  padding: 12px;
+}
+.oa-root.oa-mobile .ant-card .ant-card-head {
+  padding: 0 12px;
+  min-height: 42px;
+}
+.oa-root.oa-mobile .ant-card .ant-card-head .ant-card-head-title {
+  padding: 10px 0;
+  font-size: 14px;
+}
+.oa-root.oa-mobile .ant-form-item {
+  margin-bottom: 14px;
+}
+.oa-root.oa-mobile .ant-space {
+  flex-wrap: wrap;
+}
+
+/* 表格：手机端横向滚动，不压缩列宽 */
+.oa-root.oa-mobile .ant-table-wrapper {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.oa-root.oa-mobile .ant-table .ant-table-content {
+  overflow-x: auto !important;
+}
+.oa-root.oa-mobile .ant-table .ant-table-content > table {
+  width: max-content !important;
+  min-width: 100% !important;
+  table-layout: auto !important;
+}
+.oa-root.oa-mobile .ant-table .ant-table-cell-ellipsis {
+  max-width: 180px;
+}
+.oa-root.oa-mobile .ant-pagination {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+/* Tabs / Segmented：可横向滑动，不换行挤压 */
+.oa-root.oa-mobile .ant-tabs .ant-tabs-nav-list {
+  flex-wrap: nowrap;
+}
+.oa-root.oa-mobile .ant-tabs .ant-tabs-nav-wrap {
+  overflow-x: auto;
+}
+.oa-root.oa-mobile .ant-segmented {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* 内联双列 / 固定列网格在手机端降为单列 */
+.oa-root.oa-mobile [style*="grid-template-columns: 1fr 1fr"],
+.oa-root.oa-mobile [style*="grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)"],
+.oa-root.oa-mobile [style*="grid-template-columns: 220px 1fr"],
+.oa-root.oa-mobile [style*="grid-template-columns: repeat(auto-fit, minmax(320px"],
+.oa-root.oa-mobile [style*="grid-template-columns: repeat(auto-fill, minmax(340px"],
+.oa-root.oa-mobile [style*="grid-template-columns: repeat(auto-fill, minmax(360px"] {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+/* 手机端固定宽表单区域（审批申请卡片等）自动收缩 */
+.oa-root.oa-mobile .oa-approval-form {
+  max-width: 100% !important;
+  padding: 14px 12px !important;
+}
+
+/* 弹窗（Antd Modal 挂载在 body 下，通过 oa-mobile-body 作用域生效） */
+.oa-mobile-body .ant-modal {
+  max-width: calc(100vw - 16px) !important;
+  width: calc(100vw - 16px) !important;
+  top: 12px !important;
+  margin: 0 auto !important;
+  padding-bottom: 16px;
+}
+.oa-mobile-body .ant-modal .ant-modal-content {
+  padding: 14px;
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  border-radius: 12px;
+}
+.oa-mobile-body .ant-modal .ant-modal-header {
+  margin-bottom: 12px;
+}
+.oa-mobile-body .ant-modal .ant-modal-title {
+  font-size: 15px;
+  line-height: 1.5;
+  padding-right: 24px;
+  word-break: break-word;
+}
+.oa-mobile-body .ant-modal .ant-modal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+.oa-mobile-body .ant-modal .ant-modal-footer .ant-btn {
+  margin-inline-start: 0 !important;
+  min-height: 38px;
+}
+.oa-mobile-body .ant-modal .ant-input,
+.oa-mobile-body .ant-modal .ant-input-number,
+.oa-mobile-body .ant-modal .ant-picker,
+.oa-mobile-body .ant-modal .ant-select {
+  max-width: 100%;
+}
+.oa-mobile-body .ant-modal .ant-form-item {
+  margin-bottom: 14px;
+}
+
+/* 图片预览 / 上传组件适配 */
+.oa-mobile-body .ant-image-preview-root .ant-image-preview-img {
+  max-width: 100%;
+}
