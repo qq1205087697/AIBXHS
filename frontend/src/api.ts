@@ -2541,7 +2541,7 @@ export interface VideoUpscaleTask {
   cost_seconds?: number | null;
 }
 
-/** 视频绑定审核申请（AI视频 / 高清处理「绑定至产品」先审后绑） */
+/** 视频绑定记录（AI视频 / 高清处理「绑定至产品」，现为直接绑定；历史审核申请数据结构保留） */
 export interface VideoBindingRequest {
   id: number;
   video_url: string;
@@ -3013,7 +3013,7 @@ export const schedulerSettingsApi = {
 };
 
 export const videoBindingApi = {
-  /** 提交绑定申请（ai_video:use） */
+  /** 直接绑定至产品（ai_video:use）；绑定审核页已取消，提交即写入产品详情 */
   submit: (data: { product_id: number; video_url: string; source?: string; media_type?: "video" | "image"; task_title?: string }) =>
     apiClient.post<{ success: boolean; message: string }>("/video-bindings", data),
   /** 申请列表（media_task:center 媒体任务中心），status 不传查全部；status_counts 为各状态计数（页签括号展示） */

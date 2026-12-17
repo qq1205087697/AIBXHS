@@ -269,6 +269,17 @@ code {
   z-index: 1050 !important;
 }
 
+/* 下拉菜单弹层按内容自适应宽度、菜单项不折行：
+   antd 弹层靠近视口右缘时宽度会被压缩，「绑定至产品」等较长菜单项会折成两行 */
+.ant-dropdown {
+  width: max-content;
+  max-width: 100vw;
+}
+
+.ant-dropdown-menu-item {
+  white-space: nowrap;
+}
+
 /* AutoComplete下拉弹窗最小宽度确保选项完整显示 */
 .ant-select-dropdown {
   min-width: 180px !important;
