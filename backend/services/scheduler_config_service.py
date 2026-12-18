@@ -78,6 +78,8 @@ def get_registry() -> List[Dict[str, Any]]:
              desc="每周媒体缺失检测", params=_MEDIA_PARAMS),
         cron("e_grade_page_info_push", "产品", day=3, hour=0,
              desc="每月E等级推送待评分队列"),
+        cron("oa_social_security_monthly", "OA", day=10, hour=9, minute=0,
+             desc="每月10号自动生成社保公积金缴纳报销单并提交报销审批"),
     ]
 
     # 各任务的详细描述（系统设置页描述列展示）
@@ -104,6 +106,7 @@ def get_registry() -> List[Dict[str, Any]]:
         "product_selection_favorite_notify": "扫描选品收藏夹的定时提醒，推送站内铃铛与飞书消息",
         "media_gap_scan": "每周日凌晨实时爬取 Amazon，检测产品视频/图片/A+ 缺失情况，可自动生成媒体任务",
         "e_grade_page_info_push": "每月 3 日凌晨筛选月销量等级为 E 的页面优化记录，自动推送到飞书待评分队列",
+        "oa_social_security_monthly": "每月 10 日自动为在职员工生成当月社保公积金缴纳明细（沿用最近月份明细），并生成普通报销单（类型：社保公积金）走报销审批流程、通知审批人",
     }
     for item in registry:
         item["desc"] = details.get(item["id"], "")
