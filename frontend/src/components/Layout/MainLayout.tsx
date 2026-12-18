@@ -1092,19 +1092,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 flexShrink: 0,
               }}
             >
-              <Bot size={collapsed ? 28 : 32} color={currentTheme.primary} />
-              {!collapsed && (
-                <span
-                  style={{
-                    marginLeft: 8,
-                    fontSize: 18,
-                    fontWeight: "bold",
-                    color: currentTheme.primary,
-                  }}
-                >
-                  宝鑫华盛AI
-                </span>
-              )}
+              <img
+                src={collapsed ? "/logo-icon.png" : "/logo2.png"}
+                alt="宝鑫华盛"
+                style={{
+                  width: "100%",
+                  height: collapsed ? 26 : undefined,
+                  maxHeight: collapsed ? undefined : 40,
+                  objectFit: "contain",
+                  display: "block",
+                }}
+              />
             </div>
 
             {/* 菜单搜索框（折叠时显示搜索图标，点击展开侧边栏） */}
@@ -1148,6 +1146,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             ) : (
               <Menu
                 mode="inline"
+                /* 折叠态由自定义菜单渲染，禁用 Menu 内置折叠动画：Sider 内部状态晚一帧同步，
+                   不显式关闭会导致展开瞬间菜单先套用 collapsed 样式，文字淡入闪烁 */
+                inlineCollapsed={false}
                 inlineIndent={16}
                 selectedKeys={[location.pathname.startsWith("/development") ? "/development" : location.pathname]}
                 openKeys={isMenuSearching ? searchedOpenKeys : openKeys}

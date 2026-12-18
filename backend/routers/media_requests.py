@@ -515,6 +515,27 @@ def _stage_counts(db: Session, tenant_id: int) -> Dict[str, int]:
     return counts
 
 
+def _stage_pending_counts(db: Session, tenant_id: int) -> Dict[str, int]:
+    """KPI 待处理数：媒体任务中心各流程的待处理单据数。
+
+    不统计「已上传/已完成」；「待上传」中已点击上传、等待 RPA/平台执行的
+    （upload_status 为上传排队中/上传中）也不计入待处理。
+    """
+    rows = db.execute(text("""
+        SELECT stage, upload_status, COUNT(*) FROM media_requests
+        WHERE tenant_id = :tid AND deleted_at IS NULL
+        GROUP BY stage, upload_status
+    """), {"tid": tenant_id}).fetchall()
+    counts = {s: 0 for s in STAGES if s != "已上传"}
+    for stage, upload_status, n in rows:
+        if stage not in counts:
+            continue
+        if stage == "待上传" and (upload_status or "").strip() in ("上传排队中", "上传中"):
+            continue
+        counts[stage] += int(n)
+    return counts
+
+
 # ==================== 请求体 ====================
 
 class PlatformItemIn(BaseModel):
@@ -758,6 +779,17 @@ async def get_media_request_counts(
     _sync_generation(db, current_user.tenant_id)
     _sync_upscale(db, current_user.tenant_id)
     return {"success": True, "data": _stage_counts(db, current_user.tenant_id)}
+
+
+@router.get("/pending-counts")
+async def get_media_request_pending_counts(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(READ_PERM),
+):
+    """各流程待处理数（KPI 卡片用：不含已完成/已上传、已点上传等待 RPA 执行的记录）。"""
+    _sync_generation(db, current_user.tenant_id)
+    _sync_upscale(db, current_user.tenant_id)
+    return {"success": True, "data": _stage_pending_counts(db, current_user.tenant_id)}
 
 
 @router.get("/{request_id}")
