@@ -479,20 +479,22 @@ interface PayrollRoleItem {
 const netOf = (r: { base?: number; commission?: number; socialPersonal?: number; fundPersonal?: number; attendance?: number; other?: number }): number =>
   (r.base || 0) + (r.commission || 0) - (r.socialPersonal || 0) - (r.fundPersonal || 0) - (r.attendance || 0) - (r.other || 0);
 
-// 演示数据：8 名员工 × 2026-09/10/11 三个月 = 24 条
-const PAYROLL_MONTHS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'];
+// 演示数据：租户6 demo 员工 9 人 × 2026-10/11/12 三个月 = 27 条
+// 部门字段=角色；社保公积金取 OA 社保公积金缴纳记录（单位/个人：440/110、公积金 220/220）；
+// late 为该月随机模拟考勤迟到次数，考勤扣款 = 迟到次数 × 50
+const PAYROLL_MONTHS = ['2026-10', '2026-11', '2026-12'];
 const PAYROLL_STAFF = [
-  { name: '张伟', dept: '运营', base: 8500, comm: 2600, socialP: 760, socialRatio: 2.0, fundP: 600, fundRatio: 1.7, att: 0, other: 0 },
-  { name: '李娜', dept: '客服', base: 6200, comm: 1500, socialP: 480, socialRatio: 1.8, fundP: 380, fundRatio: 1.5, att: 0, other: 0 },
-  { name: '王强', dept: '运营', base: 7800, comm: 2100, socialP: 680, socialRatio: 2.1, fundP: 540, fundRatio: 1.8, att: 100, other: 0 },
-  { name: '刘洋', dept: '仓储', base: 6400, comm: 1700, socialP: 520, socialRatio: 1.9, fundP: 420, fundRatio: 1.6, att: 0, other: 0 },
-  { name: '陈静', dept: '客服', base: 5600, comm: 1200, socialP: 440, socialRatio: 1.7, fundP: 340, fundRatio: 1.5, att: 0, other: 0 },
-  { name: '赵芳', dept: '财务', base: 9000, comm: 900, socialP: 760, socialRatio: 2.0, fundP: 580, fundRatio: 1.7, att: 0, other: 100 },
-  { name: '孙磊', dept: '运营', base: 6800, comm: 1900, socialP: 600, socialRatio: 1.8, fundP: 500, fundRatio: 1.6, att: 200, other: 0 },
-  { name: '黄磊', dept: '仓储', base: 5800, comm: 1400, socialP: 460, socialRatio: 1.9, fundP: 400, fundRatio: 1.8, att: 0, other: 0 },
+  { name: '王明远', dept: '管理员', base: 12000, comm: 2000, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 1, 1], other: 0 },
+  { name: '林晓芸', dept: 'HR', base: 8500, comm: 800, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [1, 0, 1], other: 0 },
+  { name: '陈志豪', dept: '运营-主管', base: 10000, comm: 3000, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 0, 0], other: 0 },
+  { name: '张雨欣', dept: '运营', base: 7000, comm: 2000, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 0, 0], other: 0 },
+  { name: '刘浩然', dept: '运营', base: 7000, comm: 1800, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [1, 0, 0], other: 0 },
+  { name: '赵思琪', dept: '运营', base: 6800, comm: 1900, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 1, 0], other: 0 },
+  { name: '孙梦洁', dept: '美工', base: 7500, comm: 800, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 0, 1], other: 0 },
+  { name: '李国栋', dept: '采购', base: 7200, comm: 1000, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 1, 0], other: 0 },
+  { name: '周天宇', dept: '仓库', base: 6000, comm: 900, socialC: 440, socialP: 110, fundC: 220, fundP: 220, late: [0, 0, 0], other: 0 },
 ];
 const mockStaffByName = new Map(PAYROLL_STAFF.map(s => [s.name, s]));
-const MONTH_COMM_DELTA = [0, 300, -400, 200, -300, 150];
 
 const buildMockPayrolls = (): PayrollRecord[] => {
   const list: PayrollRecord[] = [];
@@ -507,12 +509,12 @@ const buildMockPayrolls = (): PayrollRecord[] => {
         name: s.name,
         dept: s.dept,
         base: s.base,
-        commission: Math.max(0, s.comm + MONTH_COMM_DELTA[mi]),
-        socialCompany: Math.round(s.socialP * s.socialRatio),
+        commission: s.comm,
+        socialCompany: s.socialC,
         socialPersonal: s.socialP,
-        fundCompany: Math.round(s.fundP * s.fundRatio),
+        fundCompany: s.fundC,
         fundPersonal: s.fundP,
-        attendance: isLast && s.att > 0 ? s.att + 100 : s.att,
+        attendance: (s.late[mi] || 0) * 50,
         other: s.other,
         status,
       });
@@ -583,7 +585,7 @@ interface EmpFixedVal {
   fundPersonal?: number;
 }
 
-const FIXED_KEY = 'fin_employee_fixed_vals';
+const FIXED_KEY = 'fin_employee_fixed_vals_v2';
 
 const buildDefaultFixed = (): EmpFixedVal[] => {
   const mock = buildMockPayrolls();
@@ -2400,7 +2402,7 @@ const FinanceBot: React.FC = () => {
         title={
           <Space size={8} wrap>
             <span style={{ fontWeight: 600 }}>工资明细</span>
-            <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>测试数据，后端接入后展示真实记录</Text>
+            <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>租户6演示员工数据 · 部门=角色 · 社保公积金/考勤同步自OA</Text>
           </Space>
         }
         extra={

@@ -2226,6 +2226,144 @@ def push_e_grade_page_info_job():
         db.close()
 
 
+def social_security_monthly_job():
+    """每月10号自动生成当月社保公积金缴纳明细（沿用上月明细）并生成普通报销单走报销审批流程"""
+    db = None
+    lock_key = "social_security_monthly"
+    try:
+        from datetime import datetime as _dt
+        from database.database import SessionLocal
+        from sqlalchemy import text
+        from routers import oa_ext
+
+        db = SessionLocal()
+        if not acquire_distributed_lock(db, lock_key, timeout_minutes=30):
+            return
+        month = _dt.now().strftime("%Y-%m")
+        tenants = [r[0] for r in db.execute(text(
+            "SELECT DISTINCT tenant_id FROM users WHERE tenant_id IS NOT NULL "
+            "AND deleted_at IS NULL AND status = 'active'"
+        )).fetchall()]
+        for tenant_id in tenants:
+            try:
+                res = generate_social_security_month(db, oa_ext, tenant_id, month)
+                db.commit()
+                if res:
+                    logger.info(
+                        f"[社保月度自动生成] 租户 {tenant_id} {month} 生成明细 {res['inserted']} 条，"
+                        f"报销单 #{res['reimbursement_id']}，审批实例 #{res['instance_id']}，"
+                        f"共 {res['total_count']} 人 / 合计 {res['total_amount']:.2f} 元"
+                    )
+            except Exception as e:
+                db.rollback()
+                logger.error(f"[社保月度自动生成] 租户 {tenant_id} 失败: {e}", exc_info=True)
+    except Exception as e:
+        logger.error(f"[社保月度自动生成] 任务执行失败: {e}", exc_info=True)
+    finally:
+        try:
+            if db is not None:
+                release_distributed_lock(db, lock_key)
+                db.close()
+        except Exception:
+            pass
+
+
+def generate_social_security_month(db, oa_ext, tenant_id: int, month: str):
+    """为单个租户生成当月社保公积金缴纳明细并提交确认单审批（不 commit，由调用方提交）。
+
+    规则：在职员工全员生成；已有当月记录的不覆盖；缺失人员沿用其最近月份明细（无历史则默认未缴纳）。
+    若当月确认单已处于「待审批/已通过」，跳过避免重复发起。
+    """
+    from types import SimpleNamespace
+    from sqlalchemy import text
+    from services.approval_service import ensure_default_flows
+
+    ensure_default_flows(db, tenant_id)
+    rb = db.execute(text(
+        "SELECT id, status FROM oa_reimbursements WHERE tenant_id=:t AND type='社保公积金' "
+        "AND reason LIKE :pat ORDER BY id DESC LIMIT 1"
+    ), {"t": tenant_id, "pat": f"{month} 社保公积金缴纳%"}).mappings().first()
+    if rb and (rb["status"] or "") in ("待审批", "已通过"):
+        logger.info(f"[社保月度自动生成] 租户 {tenant_id} {month} 已存在社保公积金报销单（{rb['status']}），跳过")
+        return None
+
+    users = db.execute(text("""
+        SELECT u.id, u.username, COALESCE(NULLIF(u.nickname, ''), u.username) AS name,
+               COALESCE(GROUP_CONCAT(DISTINCT d.name ORDER BY d.name SEPARATOR ', '), '') AS department
+        FROM users u
+        LEFT JOIN user_departments ud ON ud.user_id = u.id AND ud.tenant_id = u.tenant_id AND ud.deleted_at IS NULL
+        LEFT JOIN departments d ON d.id = ud.department_id AND d.deleted_at IS NULL
+        WHERE u.tenant_id=:t AND u.deleted_at IS NULL AND u.status='active'
+        GROUP BY u.id, u.username, u.nickname
+        ORDER BY u.id
+    """), {"t": tenant_id}).mappings().all()
+    if not users:
+        logger.info(f"[社保月度自动生成] 租户 {tenant_id} 无在职用户，跳过")
+        return None
+
+    existing_names = {r[0] for r in db.execute(text(
+        "SELECT username FROM oa_social_security_records WHERE tenant_id=:t AND `year_month`=:m"
+    ), {"t": tenant_id, "m": month}).fetchall()}
+    prev_rows = db.execute(text(
+        "SELECT r.* FROM oa_social_security_records r "
+        "JOIN (SELECT username, MAX(`year_month`) AS ym FROM oa_social_security_records "
+        "      WHERE tenant_id=:t AND `year_month` < :m GROUP BY username) p "
+        "ON p.username = r.username AND p.ym = r.`year_month` "
+        "WHERE r.tenant_id=:t"
+    ), {"t": tenant_id, "m": month}).mappings().all()
+    prev_map = {r["username"]: r for r in prev_rows}
+
+    inserted = 0
+    for u in users:
+        uname = u["username"]
+        if not uname or uname in existing_names:
+            continue
+        p = prev_map.get(uname)
+        db.execute(text(
+            "INSERT IGNORE INTO oa_social_security_records (tenant_id, `year_month`, username, name, "
+            "department, company, social_tier, social_amount, social_unit_amount, social_person_amount, "
+            "social_status, fund_amount, fund_unit_amount, fund_person_amount, fund_status, note, operator) "
+            "VALUES (:t, :m, :u, :n, :d, :co, :st, :sa, :sua, :spa, :ss, :fa, :fua, :fpa, :fs, :no, :op)"
+        ), {
+            "t": tenant_id, "m": month, "u": uname, "n": u["name"] or uname,
+            "d": (p["department"] if p and p["department"] else (u["department"] or "未分配")),
+            "co": p["company"] if p else None,
+            "st": p["social_tier"] if p else None,
+            "sa": float(p["social_amount"] or 0) if p else 0,
+            "sua": float(p["social_unit_amount"] or 0) if p else 0,
+            "spa": float(p["social_person_amount"] or 0) if p else 0,
+            "ss": (p["social_status"] if p else "未缴纳") or "未缴纳",
+            "fa": float(p["fund_amount"] or 0) if p else 0,
+            "fua": float(p["fund_unit_amount"] or 0) if p else 0,
+            "fpa": float(p["fund_person_amount"] or 0) if p else 0,
+            "fs": (p["fund_status"] if p else "未缴纳") or "未缴纳",
+            "no": p["note"] if p else None,
+            "op": "系统自动生成",
+        })
+        inserted += 1
+
+    actor_row = db.execute(text("""
+        SELECT u.id, u.tenant_id, u.username, COALESCE(NULLIF(u.nickname, ''), u.username) AS nickname
+        FROM users u LEFT JOIN roles r ON r.id = u.role_id AND r.deleted_at IS NULL
+        WHERE u.tenant_id=:t AND u.deleted_at IS NULL AND u.status='active'
+        ORDER BY CASE WHEN LOWER(COALESCE(r.code, '')) IN ('admin', 'administrator', 'hr') THEN 0 ELSE 1 END, u.id
+        LIMIT 1
+    """), {"t": tenant_id}).mappings().first()
+    if not actor_row:
+        logger.warning(f"[社保月度自动生成] 租户 {tenant_id} 未找到可用发起人，跳过")
+        return None
+    actor = SimpleNamespace(
+        id=actor_row["id"], tenant_id=actor_row["tenant_id"],
+        username=actor_row["username"], nickname=actor_row["nickname"],
+    )
+    totals = oa_ext._ss_month_totals(db, tenant_id, month)
+    if totals["total_count"] <= 0:
+        logger.warning(f"[社保月度自动生成] 租户 {tenant_id} {month} 无缴纳明细，跳过")
+        return None
+    res = oa_ext._submit_ss_reimbursement(db, actor, month)
+    return {**res, "inserted": inserted}
+
+
 _JOB_FUNCS = {
     "inventory_check": check_inventory_job,
     "reviews_check": check_reviews_job,
@@ -2249,6 +2387,7 @@ _JOB_FUNCS = {
     "product_selection_favorite_notify": product_selection_favorite_notify_job,
     "media_gap_scan": media_gap_scan_job,
     "e_grade_page_info_push": push_e_grade_page_info_job,
+    "oa_social_security_monthly": social_security_monthly_job,
 }
 
 

@@ -22,7 +22,7 @@ from dependencies import get_current_user
 from models.oa import OaRecruitCandidate, OaRecruitPosition
 from routers import oa as _oa
 from services.oa_audit import log_oa_action
-from services.approval_service import create_instance, review_via_approval
+from services.approval_service import create_instance, review_via_approval, notify_instance_approvers, cancel_open_instance
 
 router = APIRouter(prefix="/oa", tags=["oa-ext"])
 
@@ -518,6 +518,192 @@ except Exception as _e:
     if "1060" not in str(_e):
         print("创建 oa_social_security_records 表失败: ", _e)
 
+_SSC_DDL = """
+CREATE TABLE IF NOT EXISTS oa_social_security_confirmations (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  `year_month` VARCHAR(7) NOT NULL COMMENT '月份 YYYY-MM',
+  status VARCHAR(20) NOT NULL DEFAULT '待审批' COMMENT '待审批/已通过/已驳回/已撤回',
+  total_count INT NOT NULL DEFAULT 0 COMMENT '明细人数',
+  ss_count INT NOT NULL DEFAULT 0 COMMENT '已缴社保险人数',
+  fund_count INT NOT NULL DEFAULT 0 COMMENT '已缴公积金人数',
+  ss_total DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '社保合计（单位+个人）',
+  fund_total DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '公积金合计（单位+个人）',
+  total_amount DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '合计金额',
+  applicant_username VARCHAR(100) NULL,
+  applicant_nickname VARCHAR(100) NULL,
+  approver VARCHAR(100) NULL,
+  approve_note VARCHAR(255) NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_ss_conf (tenant_id, `year_month`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='社保公积金月度缴纳确认单'
+"""
+
+try:
+    with engine.connect() as _conn:
+        _conn.execute(text(_SSC_DDL))
+        _conn.commit()
+except Exception as _e:
+    if "1060" not in str(_e):
+        print("创建 oa_social_security_confirmations 表失败: ", _e)
+
+
+def _ss_month_totals(db: Session, tenant_id: int, month: str) -> dict:
+    r = db.execute(text("""
+        SELECT COUNT(*) AS total_count,
+               COALESCE(SUM(CASE WHEN COALESCE(social_status, '未缴纳') <> '未缴纳' THEN 1 ELSE 0 END), 0) AS ss_count,
+               COALESCE(SUM(CASE WHEN COALESCE(fund_status, '未缴纳') <> '未缴纳' THEN 1 ELSE 0 END), 0) AS fund_count,
+               COALESCE(SUM(CASE WHEN COALESCE(social_status, '未缴纳') <> '未缴纳'
+                    THEN COALESCE(social_unit_amount, 0) + COALESCE(social_person_amount, 0) ELSE 0 END), 0) AS ss_total,
+               COALESCE(SUM(CASE WHEN COALESCE(fund_status, '未缴纳') <> '未缴纳'
+                    THEN COALESCE(fund_unit_amount, 0) + COALESCE(fund_person_amount, 0) ELSE 0 END), 0) AS fund_total
+        FROM oa_social_security_records WHERE tenant_id = :t AND `year_month` = :m
+    """), {"t": tenant_id, "m": month}).mappings().first()
+    ss_total = float(r["ss_total"] or 0)
+    fund_total = float(r["fund_total"] or 0)
+    return {
+        "total_count": int(r["total_count"] or 0),
+        "ss_count": int(r["ss_count"] or 0),
+        "fund_count": int(r["fund_count"] or 0),
+        "ss_total": round(ss_total, 2),
+        "fund_total": round(fund_total, 2),
+        "total_amount": round(ss_total + fund_total, 2),
+    }
+
+
+def _ss_build_reimburse_details(db: Session, tenant_id: int, month: str) -> list:
+    """把当月社保公积金明细转换为报销费用明细 [{content,date,amount}]（每人分社保/公积金两行）"""
+    day = f"{month}-10"
+    rows = db.execute(text(
+        "SELECT name, username, social_status, social_unit_amount, social_person_amount, "
+        "fund_status, fund_unit_amount, fund_person_amount "
+        "FROM oa_social_security_records WHERE tenant_id=:t AND `year_month`=:m ORDER BY id"
+    ), {"t": tenant_id, "m": month}).mappings().all()
+    details = []
+    for r in rows:
+        nm = r["name"] or r["username"] or ""
+        if (r["social_status"] or "未缴纳") != "未缴纳":
+            u = float(r["social_unit_amount"] or 0)
+            p = float(r["social_person_amount"] or 0)
+            if u + p > 0:
+                details.append({
+                    "content": f"社保-{nm}（单位{u:.2f}+个人{p:.2f}）"[:200],
+                    "date": day,
+                    "amount": round(u + p, 2),
+                })
+        if (r["fund_status"] or "未缴纳") != "未缴纳":
+            u = float(r["fund_unit_amount"] or 0)
+            p = float(r["fund_person_amount"] or 0)
+            if u + p > 0:
+                details.append({
+                    "content": f"公积金-{nm}（单位{u:.2f}+个人{p:.2f}）"[:200],
+                    "date": day,
+                    "amount": round(u + p, 2),
+                })
+    return details
+
+
+def _ss_build_detail_table(db: Session, tenant_id: int, month: str) -> dict:
+    """生成社保公积金缴纳情况页面同款表格的明细快照（用于报销单明细展示）"""
+    rows = db.execute(text(
+        "SELECT username, name, department, company, social_tier, social_unit_amount, social_person_amount, "
+        "social_amount, social_status, fund_unit_amount, fund_person_amount, fund_amount, fund_status, note "
+        "FROM oa_social_security_records WHERE tenant_id=:t AND `year_month`=:m ORDER BY id"
+    ), {"t": tenant_id, "m": month}).mappings().all()
+    table_rows = []
+    for r in rows:
+        su = float(r["social_unit_amount"] or 0)
+        sp = float(r["social_person_amount"] or 0)
+        fu = float(r["fund_unit_amount"] or 0)
+        fp = float(r["fund_person_amount"] or 0)
+        table_rows.append({
+            "username": r["username"],
+            "name": r["name"] or r["username"] or "",
+            "department": r["department"] or "",
+            "company": r["company"] or "",
+            "social_tier": r["social_tier"] or "",
+            "social_unit_amount": round(su, 2),
+            "social_person_amount": round(sp, 2),
+            "social_amount": round(float(r["social_amount"] or 0) or (su + sp), 2),
+            "social_status": r["social_status"] or "未缴纳",
+            "fund_unit_amount": round(fu, 2),
+            "fund_person_amount": round(fp, 2),
+            "fund_amount": round(float(r["fund_amount"] or 0) or (fu + fp), 2),
+            "fund_status": r["fund_status"] or "未缴纳",
+            "note": r["note"] or "",
+        })
+    return {"kind": "social_security", "month": month, "rows": table_rows}
+
+
+def _submit_ss_reimbursement(db: Session, user, month: str) -> dict:
+    """将当月社保公积金缴纳生成为普通报销单（type=社保公积金）并走报销审批流程（reimburse）"""
+    t = user.tenant_id
+    totals = _ss_month_totals(db, t, month)
+    if totals["total_count"] <= 0:
+        raise HTTPException(status_code=400, detail="该月暂无缴纳明细，无法提交报销")
+    details = _ss_build_reimburse_details(db, t, month)
+    if not details:
+        raise HTTPException(status_code=400, detail="该月暂无可提交报销的社保公积金缴纳金额")
+    detail_table = _ss_build_detail_table(db, t, month)
+    detail_table_json = json.dumps(detail_table, ensure_ascii=False)
+    total = round(sum(d["amount"] for d in details), 2)
+    reason = (f"{month} 社保公积金缴纳（共 {totals['total_count']} 人，社保 {totals['ss_count']} 人 "
+              f"¥{totals['ss_total']:.2f}，公积金 {totals['fund_count']} 人 ¥{totals['fund_total']:.2f}，"
+              f"系统到期自动生成）")[:500]
+    rb_type = "社保公积金"
+    applicant_username = getattr(user, "username", "")
+    applicant_nickname = getattr(user, "nickname", None) or applicant_username
+    existing = db.execute(text(
+        "SELECT id, status FROM oa_reimbursements WHERE tenant_id=:t AND type=:ty AND reason LIKE :pat "
+        "ORDER BY id DESC LIMIT 1"
+    ), {"t": t, "ty": rb_type, "pat": f"{month} 社保公积金缴纳%"}).mappings().first()
+    title = f"报销申请（{rb_type} {month} {total:.2f}元）"[:255]
+    summary = (f"{month} 社保 {totals['ss_count']} 人 {totals['ss_total']:.2f} 元；"
+               f"公积金 {totals['fund_count']} 人 {totals['fund_total']:.2f} 元")[:200]
+    if existing:
+        rb_id = int(existing["id"])
+        was_pending = (existing["status"] or "") == "待审批"
+        db.execute(text(
+            "UPDATE oa_reimbursements SET username=:u, nickname=:n, type=:ty, reason=:r, details_json=:dj, "
+            "detail_table_json=:dtj, total=:to, status='待审批', approver=NULL, approve_note=NULL WHERE id=:i"
+        ), {"u": applicant_username, "n": applicant_nickname, "ty": rb_type, "r": reason,
+            "dj": json.dumps(details, ensure_ascii=False), "dtj": detail_table_json, "to": total, "i": rb_id})
+    else:
+        was_pending = False
+        db.execute(text(
+            "INSERT INTO oa_reimbursements (tenant_id, username, nickname, type, reason, details_json, "
+            "detail_table_json, total, attachment_url, attachment_name, status) "
+            "VALUES (:t, :u, :n, :ty, :r, :dj, :dtj, :to, '', '', '待审批')"
+        ), {"t": t, "u": applicant_username, "n": applicant_nickname, "ty": rb_type, "r": reason,
+            "dj": json.dumps(details, ensure_ascii=False), "dtj": detail_table_json, "to": total})
+        rb_id = int(db.execute(text("SELECT LAST_INSERT_ID()")).scalar() or 0)
+
+    open_inst = db.execute(text(
+        "SELECT id FROM oa_approval_instances WHERE tenant_id=:t AND biz_type='reimburse' "
+        "AND biz_id=:b AND status='审批中' ORDER BY id DESC LIMIT 1"
+    ), {"t": t, "b": rb_id}).scalar()
+    if was_pending and open_inst:
+        db.execute(text(
+            "UPDATE oa_approval_instances SET title=:title, summary=:sm, updated_at=NOW() WHERE id=:i"
+        ), {"title": title, "sm": summary, "i": open_inst})
+        inst_id = int(open_inst)
+        created = False
+    else:
+        if open_inst:
+            cancel_open_instance(db, t, "reimburse", rb_id, user, "重新提交社保公积金报销")
+        inst_id = create_instance(db, user, "reimburse", rb_id, title=title, summary=summary)
+        notify_instance_approvers(db, inst_id)
+        created = True
+    log_oa_action(db, user, "提交社保公积金报销单", target_type="reimbursement", target_id=rb_id,
+                  target_name=f"{month} 社保公积金",
+                  summary=f"提交 {month} 社保公积金报销单（共 {totals['total_count']} 人，合计 {total:.2f} 元）")
+    return {
+        "reimbursement_id": rb_id, "instance_id": inst_id, "created_instance": created,
+        "detail_count": len(details), "total": total, "total_amount": total,
+        **{k: totals[k] for k in ("total_count", "ss_count", "fund_count", "ss_total", "fund_total")},
+    }
+
 
 @router.get("/social-security")
 def list_social_security(month: str = "", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
@@ -593,8 +779,14 @@ def save_social_security(payload: dict = Body(...), db: Session = Depends(get_db
                   after_data={"month": month, "saved": saved, "changes": "；".join(diff_parts)[:1000]},
                   summary=f"保存 {month} 社保公积金缴纳明细 {saved} 条"
                           + (f"，金额变动：{'；'.join(diff_parts)[:200]}" if diff_parts else ""))
+    reimbursement = None
+    if payload.get("submit_approval"):
+        totals = _ss_month_totals(db, current_user.tenant_id, month)
+        if totals["total_count"] <= 0:
+            raise HTTPException(status_code=400, detail="该月暂无缴纳明细，无法提交审批")
+        reimbursement = _submit_ss_reimbursement(db, current_user, month)
     db.commit()
-    return {"success": True, "data": {"saved": saved, "changes": "；".join(diff_parts)}}
+    return {"success": True, "data": {"saved": saved, "changes": "；".join(diff_parts), "reimbursement": reimbursement}}
 
 
 # ==================== 社保价目 ====================
@@ -1142,6 +1334,7 @@ CREATE TABLE IF NOT EXISTS oa_reimbursements (
   type VARCHAR(50) NOT NULL COMMENT '报销类型',
   reason VARCHAR(500) NULL COMMENT '报销事由',
   details_json TEXT NULL COMMENT '费用明细JSON [{content,date,amount}]',
+  detail_table_json TEXT NULL COMMENT '扩展明细表格JSON（如社保公积金缴纳明细快照）',
   total DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '费用汇总',
   attachment_url VARCHAR(500) NULL,
   attachment_name VARCHAR(255) NULL,
@@ -1157,6 +1350,13 @@ CREATE TABLE IF NOT EXISTS oa_reimbursements (
 try:
     with engine.connect() as _conn:
         _conn.execute(text(_RB_DDL))
+        try:
+            _conn.execute(text(
+                "ALTER TABLE oa_reimbursements ADD COLUMN detail_table_json TEXT NULL "
+                "COMMENT '扩展明细表格JSON（如社保公积金缴纳明细快照）'"
+            ))
+        except Exception:
+            pass
         _conn.commit()
 except Exception as _e:
     if "1060" not in str(_e):
@@ -1171,9 +1371,17 @@ def _rb_serialize(r: dict) -> dict:
             details = json.loads(_json)
         except Exception:
             details = []
+    detail_table = None
+    _tjson = r.get("detail_table_json")
+    if _tjson:
+        try:
+            detail_table = json.loads(_tjson)
+        except Exception:
+            detail_table = None
     return {
         "id": r["id"], "username": r["username"], "nickname": r["nickname"],
         "type": r["type"], "reason": r["reason"], "details": details,
+        "detail_table": detail_table,
         "total": float(r["total"] or 0),
         "attachment_url": r["attachment_url"], "attachment_name": r["attachment_name"],
         "status": r["status"], "approver": r["approver"], "approve_note": r["approve_note"],
@@ -1181,7 +1389,7 @@ def _rb_serialize(r: dict) -> dict:
     }
 
 
-_RB_COLS = "id, username, nickname, type, reason, details_json, NULL, total, attachment_url, attachment_name, status, approver, approve_note, created_at"
+_RB_COLS = "id, username, nickname, type, reason, details_json, detail_table_json, total, attachment_url, attachment_name, status, approver, approve_note, created_at"
 
 
 @router.get("/reimbursements")
@@ -1231,9 +1439,13 @@ def create_reimbursement(body: ReimburseCreate, db: Session = Depends(get_db), c
         "n": getattr(current_user, "nickname", None), "ty": _type[:50], "r": reason[:500],
         "dj": json.dumps(details, ensure_ascii=False), "to": total,
         "au": (body.attachment_url or "")[:255], "an": (body.attachment_name or "")[:255]})
-    new_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
-    create_instance(db, current_user, "reimburse", int(new_id),
-                    title=f"报销申请（{_type} {total}元）", summary=reason[:200])
+    new_id = int(db.execute(text("SELECT LAST_INSERT_ID()")).scalar())
+    inst_id = create_instance(db, current_user, "reimburse", new_id,
+                              title=f"报销申请（{_type} {total}元）", summary=reason[:200])
+    notify_instance_approvers(db, inst_id)
+    log_oa_action(db, current_user, "提交报销申请", target_type="reimbursement", target_id=new_id,
+                  target_name=f"{_type} {total}元",
+                  summary=f"提交报销申请（{_type}，合计 {total:.2f} 元）")
     db.commit()
     return {"success": True, "message": "报销申请已提交，等待财务审批"}
 
@@ -1252,7 +1464,7 @@ def review_reimbursement(rb_id: int, body: ReimburseReview, db: Session = Depend
     if not row:
         raise HTTPException(status_code=404, detail="报销申请不存在")
     review_via_approval(db, "reimburse", rb_id, current_user, body.status, (body.approve_note or "").strip())
-    return {"success": True, "message": "已" + body.status + "该报销申请"}
+    return {"success": True, "message": body.status + "该报销申请"}
 
 
 @router.put("/reimbursements/{rb_id}")
@@ -1652,7 +1864,7 @@ except Exception as _e:
     if "1060" not in str(_e):
         print("创建 oa_tea_menus 表失败: ", _e)
 
-TEA_BRAND_ALL = ("霸王茶姬", "喜茶", "奈雪的茶", "古茗", "茶百道", "沪上阿姨", "一点点", "瑞幸咖啡", "茉莉奶白")
+TEA_BRAND_ALL = ("霸王茶姬", "喜茶", "奈雪的茶", "古茗", "瑞幸咖啡", "茉莉奶白")
 
 DEFAULT_TEA_MENUS = [
     {"brand": "霸王茶姬", "items": [
@@ -1694,26 +1906,6 @@ DEFAULT_TEA_MENUS = [
         {"name": "椰椰芒芒", "price": 15, "desc": "椰乳·芒果"},
         {"name": "轻乳茶·茉莉云雾", "price": 12, "desc": "茉莉·轻乳"},
         {"name": "板栗坚果奶茶", "price": 14, "desc": "板栗·坚果碎"},
-    ]},
-    {"brand": "茶百道", "items": [
-        {"name": "杨枝甘露", "price": 16, "desc": "芒果·西柚·西米"},
-        {"name": "豆乳玉麒麟", "price": 13, "desc": "豆乳·乌龙"},
-        {"name": "招牌芋圆奶茶", "price": 13, "desc": "芋圆·奶茶"},
-        {"name": "超级杯水果茶", "price": 17, "desc": "多果粒大杯"},
-        {"name": "茉莉白桃子", "price": 14, "desc": "白桃·茉莉"},
-        {"name": "乌龙小方", "price": 12, "desc": "奶霜乌龙"},
-        {"name": "熊猫呆呆·轻乳茶", "price": 12, "desc": "轻乳·茉莉"},
-        {"name": "黑糖波波鲜奶茶", "price": 13, "desc": "黑糖·波波"},
-    ]},
-    {"brand": "沪上阿姨", "items": [
-        {"name": "血糯米奶茶", "price": 12, "desc": "招牌血糯米"},
-        {"name": "五谷茶乳", "price": 13, "desc": "燕麦·红豆"},
-        {"name": "厚芋泥啵啵奶茶", "price": 14, "desc": "芋泥·啵啵"},
-        {"name": "鲜橙金钻凤梨", "price": 14, "desc": "凤梨果茶"},
-        {"name": "茉莉青提", "price": 13, "desc": "青提·茉莉"},
-        {"name": "烤奶（黑糖珍珠）", "price": 12, "desc": "黑糖烤奶"},
-        {"name": "五谷轻乳茶", "price": 12, "desc": "五谷·轻乳"},
-        {"name": "杨枝甘露", "price": 15, "desc": "芒果·西柚"},
     ]},
 ]
 
@@ -1949,10 +2141,7 @@ _BRAND_URL_HINTS = {
     "喜茶": ("heytea",),
     "奈雪的茶": ("nayuki", "naixue"),
     "古茗": ("guming", "goodme"),
-    "茶百道": ("chabaidao",),
     "霸王茶姬": ("chagee", "bawang"),
-    "沪上阿姨": ("hushang", "auntea", "hsay"),
-    "一点点": ("alittle", "yidiandian"),
     "瑞幸咖啡": ("luckin", "lkcoffee"),
     "茉莉奶白": ("moli", "jasmine"),
 }
