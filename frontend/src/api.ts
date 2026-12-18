@@ -1065,6 +1065,8 @@ export const oaApi = {
     position_name: string;
     requirement?: string;
     salary?: string;
+    department?: string | null;
+    status?: string;
     candidates?: { name: string; resume_url?: string | null }[];
   }) => apiClient.post("/oa/recruit", data),
   updatePosition: (id: number, data: Record<string, any>) => apiClient.patch(`/oa/recruit/${id}`, data),
@@ -1076,10 +1078,18 @@ export const oaApi = {
   updateInterview: (id: number, data: { result?: string; situation?: string; interview_time?: string; interviewer?: string }) =>
     apiClient.patch(`/oa/recruit/interviews/${id}`, data),
   deleteInterview: (id: number) => apiClient.delete(`/oa/recruit/interviews/${id}`),
-  uploadResume: (file: File) => {
+  uploadResume: (file: File, onProgress?: (percent: number) => void) => {
     const fd = new FormData();
     fd.append("file", file);
-    return apiClient.post("/oa/recruit/resume", fd, { headers: { "Content-Type": "multipart/form-data" } });
+    return apiClient.post("/oa/recruit/resume", fd, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 180000,
+      onUploadProgress: (e: any) => {
+        if (onProgress && e?.total) {
+          onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+        }
+      },
+    });
   },
   // OA 背景调查 / 入职
   listBackgroundChecks: () => apiClient.get("/oa/background-checks"),
@@ -1170,7 +1180,7 @@ export const candidateApi = {
 
 export const socialSecurityApi = {
   list: (month?: string) => apiClient.get("/oa/social-security", { params: month ? { month } : undefined }),
-  save: (data: { month: string; items: any[] }) => apiClient.post("/oa/social-security", data),
+  save: (data: { month: string; items: any[]; submit_approval?: boolean }) => apiClient.post("/oa/social-security", data),
 };
 
 export const socialPriceApi = {
@@ -1513,7 +1523,8 @@ export const operationLogsApi = {
     search?: string;
   }) => apiClient.get("/operation-logs/export", { params, responseType: "blob" }),
   getModules: () => apiClient.get("/operation-logs/modules"),
-  getActions: () => apiClient.get("/operation-logs/actions"),
+  getActions: (module?: string) =>
+    apiClient.get("/operation-logs/actions", { params: module ? { module } : {} }),
 };
 
 // ========== Permissions API ==========

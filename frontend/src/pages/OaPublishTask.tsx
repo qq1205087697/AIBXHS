@@ -262,7 +262,15 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
       .get(compact ? "/tasks/oa/mine" : "/tasks/oa/published")
       .then((res) => {
         const data = res.data?.data
-        setTasks(Array.isArray(data) ? data.map(mapApiTask) : [])
+        const list = Array.isArray(data) ? data.map(mapApiTask) : []
+        // 新任务在上：按发布时间倒序（无时间时按 id 倒序兜底）
+        list.sort((a, b) => {
+          const ta = String(a.created_at || "")
+          const tb = String(b.created_at || "")
+          if (ta !== tb) return tb.localeCompare(ta)
+          return (Number(b.id) || 0) - (Number(a.id) || 0)
+        })
+        setTasks(list)
         setLoading(false)
       })
       .catch(() => {
@@ -281,7 +289,15 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
       .listAdminDocs()
       .then((res: any) => {
         const list: any[] = res?.data?.data || res?.data || []
-        setPendingPrints(list.filter((x) => x.category === "打印需求" && (x.status || "待打印") === "待打印"))
+        const pending = list
+          .filter((x) => x.category === "打印需求" && (x.status || "待打印") === "待打印")
+          .sort((a, b) => {
+            const ta = String(a.created_at || "")
+            const tb = String(b.created_at || "")
+            if (ta !== tb) return tb.localeCompare(ta)
+            return (Number(b.id) || 0) - (Number(a.id) || 0)
+          })
+        setPendingPrints(pending)
       })
       .catch(() => setPendingPrints([]))
   }
@@ -566,12 +582,13 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
 
   // 紧凑模式：工作台任务栏（与我相关的任务）
   if (compact) {
-    const shown = tasks.slice(0, 5)
+    const hasContent = tasks.length > 0 || (isAdmin && pendingPrints.length > 0)
     return (
       <>
         <Card
           size="small"
           title="任务中心"
+          style={{ height: "100%" }}
           extra={
             <Space size={8}>
               <Button size="small" type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
@@ -580,50 +597,52 @@ const OaPublishTask: React.FC<{ compact?: boolean }> = ({ compact = false }) => 
             </Space>
           }
         >
-          {renderPrintItems(5)}
           {loading ? (
             <div style={{ textAlign: "center", padding: "16px 0", color: "#8c8c8c" }}>加载中…</div>
-          ) : shown.length === 0 ? (
+          ) : !hasContent ? (
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无与我相关的任务" />
           ) : (
-            shown.map((t) => {
-              const st = statusConfig[deriveTaskStatus(t)]
-              return (
-                <div
-                  key={t.id}
-                  onClick={() => setDetailTask(t)}
-                  style={{
-                    padding: "8px 0",
-                    borderBottom: "1px solid #f0f0f0",
-                    cursor: "pointer",
-                  }}
-                >
-                  <Space wrap size={6}>
-                    <Text strong>{t.title}</Text>
-                    {t.eventTypes.slice(0, 2).map((et) => (
-                      <Tag key={et} color="geekblue" style={{ marginInlineEnd: 0, fontSize: 12 }}>
-                        {et}
+            <div className="oa-approval-scroll">
+              {renderPrintItems(999)}
+              {tasks.map((t) => {
+                const st = statusConfig[deriveTaskStatus(t)]
+                return (
+                  <div
+                    key={t.id}
+                    onClick={() => setDetailTask(t)}
+                    style={{
+                      padding: "8px 0",
+                      borderBottom: "1px solid #f0f0f0",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Space wrap size={6}>
+                      <Text strong>{t.title}</Text>
+                      {t.eventTypes.slice(0, 2).map((et) => (
+                        <Tag key={et} color="geekblue" style={{ marginInlineEnd: 0, fontSize: 12 }}>
+                          {et}
+                        </Tag>
+                      ))}
+                      <Tag color={priorityConfig[t.priority]?.color} style={{ marginInlineEnd: 0 }}>
+                        {priorityConfig[t.priority]?.label}
                       </Tag>
-                    ))}
-                    <Tag color={priorityConfig[t.priority]?.color} style={{ marginInlineEnd: 0 }}>
-                      {priorityConfig[t.priority]?.label}
-                    </Tag>
-                    <Tag color={st?.color} style={{ marginInlineEnd: 0 }}>{st?.label}</Tag>
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      <ClockCircleOutlined style={{ marginRight: 2 }} />
-                      {t.deadline}
-                    </Text>
-                    {t.assigner && (
+                      <Tag color={st?.color} style={{ marginInlineEnd: 0 }}>{st?.label}</Tag>
                       <Text type="secondary" style={{ fontSize: 12 }}>
-                        发起人：{t.assigner}
+                        <ClockCircleOutlined style={{ marginRight: 2 }} />
+                        {t.deadline}
                       </Text>
-                    )}
-                  </Space>
-                </div>
-              )
-            })
+                      {t.assigner && (
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          发起人：{t.assigner}
+                        </Text>
+                      )}
+                    </Space>
+                  </div>
+                )
+              })}
+            </div>
           )}
-          {tasks.length > shown.length && (
+          {tasks.length > 5 && (
             <div style={{ paddingTop: 8, textAlign: "center" }}>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 共 {tasks.length} 条任务，前往通知中心 · 任务中心查看全部
