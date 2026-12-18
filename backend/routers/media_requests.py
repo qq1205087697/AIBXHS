@@ -9,11 +9,12 @@
 上传复用 video_bindings 的统一上传通道（Amazon 写飞书 RPA / Ozon Seller API）。
 """
 
-from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, UploadFile, File, Form
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 import asyncio
+import hashlib
 import json
 import logging
 
@@ -23,7 +24,9 @@ from starlette.concurrency import run_in_threadpool
 
 from database.database import get_db, SessionLocal
 from dependencies import PermissionChecker, get_current_user
+from models.ai_studio import AIStudioAsset, AIStudioTask
 from models.user import User
+from services import ai_studio_service
 from routers.products import _parse_json_images
 from routers.video_bindings import (
     _load_platform_sku_entries,
@@ -43,6 +46,7 @@ IMAGE_TYPES = ["白底图", "场景图（不带人物）", "场景图（带人�
 # 新版图片业务线对应的需求类型选项（待提交行内下拉选择，提交拆单时映射到 image_business_type）
 IMAGE_BIZ_DEMANDS = ["Listing 图片", "普通 A+ 图片"]
 DEMAND_TO_IBT = {"Listing 图片": "listing", "普通 A+ 图片": "aplus_standard"}
+IBT_TO_DEMAND = {v: k for k, v in DEMAND_TO_IBT.items()}
 DEMAND_TYPES = ["口播带货视频", "产品展示视频"] + IMAGE_BIZ_DEMANDS
 # 已有素材图片提报的用途类型（写图片上传多维表「类型」字段）
 IMAGE_STYLES = ["主图", "附图", "A+"]
@@ -553,7 +557,10 @@ class MediaRequestCreate(BaseModel):
     # 已有素材提报：运营直接上传成片，跳过生成/审核/高清，自动绑定产品后落在「待上传」
     media_url: Optional[str] = None
     media_kind: Optional[str] = None  # video / image
-    media_style: Optional[str] = None  # 图片用途：主图 / 附图 / A+（写图片表「类型」字段）
+    media_style: Optional[str] = None  # 旧版图片用途：主图 / 附图 / A+（仅存量兼容；新提报图片用 image_business_type）
+    # 已有素材图片（V1.1）：多选本地图片上传后的 URL 列表；配合 image_business_type=listing/aplus_standard 使用，
+    # 创建后直接进入「待确认」选择最终角色与待上传图片
+    media_urls: List[str] = []
     # 新版图片业务线（V1.1 P1）：listing / aplus_standard；非空走 Image Studio 新链路，
     # 创建时按站点分组拆单，demand_types 留空、不写视频参数，仅支持 Amazon 平台 SKU
     image_business_type: Optional[str] = None
@@ -761,10 +768,12 @@ async def list_media_requests(
         LIMIT :limit OFFSET :offset
     """), {**params, "limit": page_size, "offset": (page - 1) * page_size}).fetchall()
 
+    items = [_serialize(r) for r in rows]
+    _attach_has_image_assets(db, current_user.tenant_id, items)
     return {
         "success": True,
         "data": {
-            "items": [_serialize(r) for r in rows],
+            "items": items,
             "total": int(total),
             "counts": _stage_counts(db, current_user.tenant_id),
         },
@@ -807,6 +816,7 @@ async def get_media_request(
         ORDER BY id ASC
     """), {"rid": request_id, "tid": current_user.tenant_id}).fetchall()
     item = _serialize(row)
+    _attach_has_image_assets(db, current_user.tenant_id, [item])
     item["logs"] = [
         {"id": l[0], "actor_name": l[1], "action": l[2], "note": l[3], "created_at": _fmt(l[4])}
         for l in logs
@@ -815,6 +825,51 @@ async def get_media_request(
 
 
 # ==================== 运营提报 ====================
+
+def _register_external_image_assets(
+    db: Session, tenant_id: int, user_id: int, request_id: int, urls: List[str],
+) -> int:
+    """已有素材图片提报：把本地已上传到 TOS 的图片 URL 登记为该单据的本地上传资产。
+
+    同一用户同一 URL 复用 ai_studio_assets 行（client_key=URL sha256）；
+    每个创建出来的单据（含站点拆单）各挂一条 media_request_assets（source_type='uploaded'）。
+    """
+    ext_mime = {
+        "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+        "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp",
+    }
+    added = 0
+    for url in urls:
+        client_key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        asset = db.query(AIStudioAsset).filter(
+            AIStudioAsset.tenant_id == tenant_id,
+            AIStudioAsset.user_id == user_id,
+            AIStudioAsset.client_key == client_key,
+        ).first()
+        if asset is None:
+            path = url.split("?")[0]
+            ext = path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+            asset = AIStudioAsset(
+                tenant_id=tenant_id, user_id=user_id, client_key=client_key,
+                url=url, source="upload", mime=ext_mime.get(ext),
+            )
+            db.add(asset)
+            db.flush()
+        elif asset.deleted_at is not None:
+            asset.deleted_at = None
+            asset.url = url
+        db.execute(text("""
+            INSERT INTO media_request_assets
+                (tenant_id, request_id, asset_id, asset_client_key, source_task_id,
+                 source_type, source_slot, parent_asset_id, version_no, created_by)
+            VALUES (:tid, :rid, :aid, :akey, NULL, 'uploaded', NULL, NULL, 1, :uid)
+        """), {
+            "tid": tenant_id, "rid": request_id, "aid": asset.id,
+            "akey": client_key, "uid": user_id,
+        })
+        added += 1
+    return added
+
 
 @router.post("")
 async def create_media_request(
@@ -868,24 +923,43 @@ async def create_media_request(
         "has_credentials": bool(e.get("has_credentials")),
     } for e in entries]
 
-    # 已有素材提报：跳过生成/审核/高清，视频把 hd_url 置为素材地址（视为已是成片，通过高清门禁）；
-    # 创建后自动绑定产品并进入「待上传」，图片绑定走 media_url
-    external = bool((body.media_url or "").strip())
-    media_url_val: Optional[str] = None
+    # 已有素材提报：
+    # - 视频：跳过生成/审核/高清，hd_url 置为素材地址，自动绑定产品并进入「待上传」（原行为不变）；
+    # - 图片（V1.1）：只支持 Listing图片 / 普通A+（image_business_type），多选本地图片 URL 落成本地上传资产，
+    #   跳过生成/审核，直接进入「待确认」选择最终角色与待上传图片，不回写产品图集。
     media_kind = (body.media_kind or "video").lower()
+    external_urls: List[str] = []
+    for raw in (body.media_urls or []):
+        if isinstance(raw, str) and raw.strip():
+            external_urls.append(raw.strip())
+    single_media_url = (body.media_url or "").strip()
+    if single_media_url and single_media_url not in external_urls:
+        external_urls.insert(0, single_media_url)
+    # 去重保序
+    external_urls = list(dict.fromkeys(external_urls))
+    external = bool(external_urls)
+    media_url_val: Optional[str] = external_urls[0] if external else None
+    media_urls_val: Optional[str] = None
     media_style_val: Optional[str] = None
+    existing_image_biz = False
     if external:
-        media_url_val = body.media_url.strip()
         if media_kind not in ("video", "image"):
             raise HTTPException(status_code=400, detail="素材类型只支持 video / image")
-        if not media_url_val.lower().startswith(("http://", "https://")):
-            raise HTTPException(status_code=400, detail="素材地址无效")
-        if media_kind == "image":
-            media_style_val = (body.media_style or "附图").strip()
-            if media_style_val not in IMAGE_STYLES:
-                raise HTTPException(status_code=400, detail="图片类型只支持：主图 / 附图 / A+")
-    if ibt and external:
-        raise HTTPException(status_code=400, detail="新版图片业务线暂不支持已有素材提报")
+        for u in external_urls:
+            if not u.lower().startswith(("http://", "https://")):
+                raise HTTPException(status_code=400, detail="素材地址无效")
+        if media_kind == "video":
+            if ibt:
+                raise HTTPException(status_code=400, detail="新版图片业务线仅支持已有图片素材提报")
+            if len(external_urls) > 1:
+                raise HTTPException(status_code=400, detail="已有素材视频仅支持上传 1 个视频")
+        else:
+            # 图片已有素材只分为 Listing图片 / 普通A+；不再支持旧版主图/附图/A+ 分类
+            if not ibt:
+                raise HTTPException(status_code=400,
+                                    detail="已有素材图片仅支持 Listing图片 / 普通A+，请选择业务类型后上传")
+            existing_image_biz = True
+            media_urls_val = _dumps(external_urls)
 
     # 站点分组拆单（V1.1 P1）：新版图片业务线按 stores.site 分组，一个站点一张单；
     # 首张 seq=no，其余 seq=no-i 并以首张为父单；旧流程（ibt 为空）保持单张单不变。
@@ -897,23 +971,24 @@ async def create_media_request(
         site_groups[""] = safe_items
 
     ibt_label = IMAGE_BUSINESS_LABEL.get(ibt) if ibt else None
+    existing_demand = IBT_TO_DEMAND.get(ibt) if (existing_image_biz and ibt) else None
     created_ids: List[int] = []
     first_id: Optional[int] = None
     for gi, (site, group_items) in enumerate(site_groups.items()):
         result = db.execute(text("""
             INSERT INTO media_requests
                 (tenant_id, no, seq, parent_id, product_id, product_code, product_name, product_image,
-                 platform, platform_items, demand_types, description, prompt, ref_images,
+                 platform, platform_items, demand_types, demand_type, description, prompt, ref_images,
                  ratio, resolution, duration, video_type, stage,
                  image_business_type, image_workflow_version,
-                 media_url, media_type, media_style, hd_url,
+                 media_url, media_urls, media_type, media_style, hd_url,
                  submitter_id, submitter_name, created_at, updated_at)
             VALUES
                 (:tid, :no, :seq, :parent_id, :pid, :pcode, :pname, :pimg,
-                 :platform, :items, :types, :desc, :prompt, :refs,
+                 :platform, :items, :types, :demand_type, :desc, :prompt, :refs,
                  :ratio, :resolution, :duration, :vtype, :stage,
                  :ibt, :wfver,
-                 :media_url, :media_type, :media_style, :hd_url,
+                 :media_url, :media_urls, :media_type, :media_style, :hd_url,
                  :uid, :uname, NOW(), NOW())
         """), {
             "tid": current_user.tenant_id,
@@ -926,7 +1001,8 @@ async def create_media_request(
             "pimg": product_image,
             "platform": (group_items[0]["platform"] or "").lower(),
             "items": _dumps(group_items),
-            "types": _dumps(demand_types),
+            "types": _dumps([existing_demand]) if existing_demand else _dumps(demand_types),
+            "demand_type": existing_demand,
             "desc": (body.description or "").strip(),
             "prompt": (body.prompt or "").strip(),
             "refs": _dumps(ref_images),
@@ -935,10 +1011,11 @@ async def create_media_request(
             "resolution": None if (external or ibt) else "0.5",
             "duration": None if (external or ibt) else 15,
             "vtype": VIDEO_TYPE_MAP.get(demand_types[0], "") if demand_types else "",
-            "stage": "待提交",
+            "stage": "待确认" if existing_image_biz else "待提交",
             "ibt": ibt,
             "wfver": "v1" if ibt else None,
             "media_url": media_url_val,
+            "media_urls": media_urls_val,
             "media_type": media_kind if external else None,
             "media_style": media_style_val,
             "hd_url": media_url_val if (external and media_kind == "video") else None,
@@ -947,9 +1024,23 @@ async def create_media_request(
         })
         rid = result.lastrowid
         created_ids.append(rid)
+        if existing_image_biz:
+            # 跳过提交/生成/成片审核：补齐提交人与提交时间，并把本地图片登记为单据资产
+            db.execute(text("""
+                UPDATE media_requests SET submit_time = NOW()
+                WHERE id = :id AND tenant_id = :tid
+            """), {"id": rid, "tid": current_user.tenant_id})
+            _register_external_image_assets(
+                db, current_user.tenant_id, current_user.id, rid, external_urls
+            )
         if gi == 0:
             first_id = rid
-            if external:
+            if existing_image_biz:
+                _add_log(db, current_user.tenant_id, rid, current_user, "创建提报（已有素材）",
+                         f"运营上传已有图片（{existing_demand}，共 {len(external_urls)} 张），"
+                         f"跳过生成/审核，进入「待确认」选择角色及待上传图片；目标 SKU {len(group_items)} 个")
+                message = "素材提报已创建，已进入「待确认」选择最终角色与待上传图片"
+            elif external:
                 kind_label = "图片" if media_kind == "image" else "视频"
                 style_label = f"（{media_style_val}）" if media_style_val else ""
                 _add_log(db, current_user.tenant_id, rid, current_user, "创建提报（已有素材）",
@@ -972,8 +1063,12 @@ async def create_media_request(
 
     if ibt and len(site_groups) > 1:
         sites_label = "、".join(site_groups.keys())
-        message = f"{ibt_label}提报已按站点拆为 {len(site_groups)} 张单（{sites_label}），请逐张填写需求后提交"
-    elif ibt:
+        if existing_image_biz:
+            message = (f"{ibt_label}提报已按站点拆为 {len(site_groups)} 张单（{sites_label}），"
+                       "已进入「待确认」选择角色与待上传图片")
+        else:
+            message = f"{ibt_label}提报已按站点拆为 {len(site_groups)} 张单（{sites_label}），请逐张填写需求后提交"
+    elif ibt and not existing_image_biz:
         message = f"{ibt_label}提报已创建，请填写需求后提交"
 
     row = _load_row(db, current_user.tenant_id, created_ids[0])
@@ -1584,10 +1679,81 @@ class UploadMediaBody(BaseModel):
     media_url: str
 
 
+class WorkbenchAssetItem(BaseModel):
+    """工作台回调携带的产出资产（V1.1 §6.6 归集）"""
+    task_client_id: str  # 来源 ai_studio_tasks.client_id
+    asset_client_key: str  # 图片资产 ai_studio_assets.client_key
+    source_type: str = "generated"  # generated/edited/uploaded
+
+
 class WorkbenchCallbackBody(BaseModel):
     """图片工作台自动编排回写参数（V1.1 P2/P3）"""
     event: str  # start=开始生成 / complete=全部完成 / fail=失败
     media_urls: Optional[List[str]] = None
+    assets: Optional[List[WorkbenchAssetItem]] = None
+
+
+# 资产来源白名单（media_request_assets.source_type）
+ASSET_SOURCE_TYPES = {"generated", "edited", "uploaded"}
+
+
+def _collect_workbench_assets(db: Session, tenant_id: int, request_id: int,
+                              items: Optional[List[WorkbenchAssetItem]], user_id: int) -> int:
+    """把工作台产出的图片资产归集到提报单（V1.1 §6.6 / P3）。
+
+    - 来源任务必须已关联当前单据（ai_studio_tasks.media_request_id = request_id），
+      否则跳过——防止把其他单据/独立使用工作台产出的图串进来。
+    - 槽位从任务 payload.category.amazonSlot 解析（编排提交生图时已随任务落库）。
+    - 幂等：唯一键 (tenant, request, asset, source_type) 命中即跳过，
+      重复回调/前端刷新不会重复登记。
+    - 初次归集 version_no=1；编辑/替换版本由编辑与上传链路递增。
+    """
+    if not items:
+        return 0
+    added = 0
+    for item in items:
+        task_client_id = (item.task_client_id or "").strip()
+        asset_client_key = (item.asset_client_key or "").strip()
+        source_type = (item.source_type or "generated").strip().lower()
+        if not task_client_id or not asset_client_key or source_type not in ASSET_SOURCE_TYPES:
+            continue
+        task = db.query(AIStudioTask).filter(
+            AIStudioTask.tenant_id == tenant_id,
+            AIStudioTask.client_id == task_client_id,
+            AIStudioTask.media_request_id == request_id,
+        ).first()
+        if task is None:
+            continue
+        asset = db.query(AIStudioAsset).filter(
+            AIStudioAsset.tenant_id == tenant_id,
+            AIStudioAsset.client_key == asset_client_key,
+            AIStudioAsset.deleted_at.is_(None),
+        ).first()
+        if asset is None:
+            continue
+        dup = db.execute(text("""
+            SELECT id FROM media_request_assets
+            WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid AND source_type = :stype
+        """), {"tid": tenant_id, "rid": request_id, "aid": asset.id, "stype": source_type}).first()
+        if dup:
+            continue
+        slot: Optional[str] = None
+        try:
+            payload = json.loads(task.payload or "{}")
+            slot = ((payload.get("category") or {}).get("amazonSlot") or "").strip() or None
+        except Exception:
+            slot = None
+        db.execute(text("""
+            INSERT INTO media_request_assets
+                (tenant_id, request_id, asset_id, asset_client_key, source_task_id,
+                 source_type, source_slot, parent_asset_id, version_no, created_by)
+            VALUES (:tid, :rid, :aid, :akey, :stid, :stype, :slot, NULL, 1, :uid)
+        """), {
+            "tid": tenant_id, "rid": request_id, "aid": asset.id, "akey": asset_client_key,
+            "stid": task.id, "stype": source_type, "slot": slot, "uid": user_id,
+        })
+        added += 1
+    return added
 
 
 @router.post("/{request_id}/workbench-callback")
@@ -1618,6 +1784,9 @@ async def workbench_callback(
     if event == "start":
         if row.gen_status == "生成中" and (row.gen_user_id or 0) not in (0, current_user.id):
             raise HTTPException(status_code=409, detail="该单据正在由其他用户生成，请勿重复发起")
+        # 同一用户重复 start 幂等：已是生成中则直接返回，不重置 gen_time/media_urls、不重复记日志
+        if row.gen_status == "生成中" and (row.gen_user_id or 0) == current_user.id:
+            return {"success": True, "data": _serialize(_load_row(db, current_user.tenant_id, request_id))}
         db.execute(text("""
             UPDATE media_requests
             SET gen_status = '生成中', gen_kind = 'image', gen_user_id = :uid,
@@ -1638,6 +1807,7 @@ async def workbench_callback(
                 gen_status = NULL, gen_time = NOW(), updated_at = NOW()
             WHERE id = :id AND tenant_id = :tid
         """), {"url": urls[0], "urls": _dumps(urls), "id": request_id, "tid": current_user.tenant_id})
+        _collect_workbench_assets(db, current_user.tenant_id, request_id, body.assets, current_user.id)
         _add_log(db, current_user.tenant_id, request_id, current_user, "工作台生成完成",
                  f"工作台自动生成 {len(urls)} 张成片，进入「已生成」审核")
     elif event == "fail":
@@ -1655,6 +1825,418 @@ async def workbench_callback(
 
     db.commit()
     return {"success": True, "data": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
+
+# ==================== 提报单图片资产（V1.1 P3：归集列表 / 本地上传） ====================
+
+def _require_image_business_row(db: Session, tenant_id: int, request_id: int):
+    """资产接口共用的单据校验：存在 + 同租户 + 新版图片业务线。"""
+    row = _load_row(db, tenant_id, request_id)
+    if not (row.image_business_type or "").strip():
+        raise HTTPException(status_code=400, detail="仅新版图片业务线（Listing/普通A+）单据支持图片资产管理")
+    return row
+
+
+def _serialize_request_asset(r) -> Dict[str, Any]:
+    return {
+        "id": r["id"],  # media_request_assets.id（父子版本关系引用它）
+        "asset_id": r["asset_id"],
+        "client_key": r["asset_client_key"],
+        "source_task_id": r["source_task_id"],
+        "task_client_id": r["task_client_id"],
+        "task_status": r["task_status"],
+        "source_type": r["source_type"],
+        "source_slot": r["source_slot"],
+        "parent_asset_id": r["parent_asset_id"],
+        "version_no": r["version_no"],
+        "created_by": r["created_by"],
+        "created_at": _fmt(r["created_at"]),
+        "url": r["url"],
+        "thumb_url": r["thumb_url"],
+        "width": r["width"],
+        "height": r["height"],
+        "mime": r["mime"],
+        # 当前被选中的最终角色（如 MAIN/SIZE/BRAND_BANNER；同一资产不会承担多个最终角色）
+        "final_roles": [s for s in (r["final_roles"] or "").split(",") if s],
+        # 资产本体被软删（孤儿清理）时保留归集行但标记不可用，前端显示占位
+        "available": bool(r["url"]) and r["asset_deleted"] is None,
+    }
+
+
+_ASSET_SELECT = """
+    SELECT mra.id, mra.asset_id, mra.asset_client_key, mra.source_task_id, mra.source_type,
+           mra.source_slot, mra.parent_asset_id, mra.version_no, mra.created_by, mra.created_at,
+           a.url, a.thumb_url, a.width, a.height, a.mime,
+           a.deleted_at AS asset_deleted,
+           t.client_id AS task_client_id, t.status AS task_status,
+           (SELECT GROUP_CONCAT(x.role_code) FROM media_request_final_images x
+             WHERE x.tenant_id = mra.tenant_id AND x.request_id = mra.request_id
+               AND x.asset_id = mra.asset_id AND x.is_current = 1) AS final_roles
+    FROM media_request_assets mra
+    LEFT JOIN ai_studio_assets a ON a.id = mra.asset_id
+    LEFT JOIN ai_studio_tasks t ON t.id = mra.source_task_id
+"""
+
+
+@router.get("/{request_id}/assets")
+def list_media_request_assets(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(READ_PERM),
+):
+    """提报单图片资产列表（生成/编辑/上传全部历史，含版本与父子关系）。
+
+    被拒绝、被替换的图片不删除；资产本体被孤儿清理软删时保留行并标记 available=false。
+    """
+    _require_image_business_row(db, current_user.tenant_id, request_id)
+    rows = db.execute(text(_ASSET_SELECT + """
+        WHERE mra.tenant_id = :tid AND mra.request_id = :rid
+        ORDER BY mra.source_slot, mra.version_no, mra.id
+    """), {"tid": current_user.tenant_id, "rid": request_id}).mappings().fetchall()
+    items = [_serialize_request_asset(r) for r in rows]
+    return {"items": items, "count": len(items)}
+
+
+UPLOAD_IMAGE_MIMES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+
+
+@router.post("/{request_id}/assets/upload")
+async def upload_media_request_asset(
+    request_id: int,
+    file: UploadFile = File(...),
+    source_slot: Optional[str] = Form(None),
+    parent_asset_id: Optional[int] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(REPORT_PERM),
+):
+    """本地上传图片进入提报单资产（V1.1 §7.3）。
+
+    - 转 TOS 存储、登记 ai_studio_assets（内容哈希幂等，同一张图重复上传复用资产）；
+    - source_type=uploaded；可选 parent_asset_id 指定替换来源（新版本，旧记录保留）；
+    - source_slot 可指定槽位（替换时不传则继承父资产槽位）。
+    """
+    row = _require_image_business_row(db, current_user.tenant_id, request_id)
+    if row.stage not in ("待生成", "已生成"):
+        raise HTTPException(status_code=400,
+                            detail=f"单据当前状态为「{row.stage}」，仅「待生成/已生成」可上传图片")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="图片内容为空")
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="单张图片不能超过 20MB")
+    mime = (file.content_type or "").lower().split(";")[0]
+    if mime not in UPLOAD_IMAGE_MIMES:
+        raise HTTPException(status_code=400, detail="仅支持 PNG / JPEG / WebP 图片")
+
+    client_key = hashlib.sha256(data).hexdigest()
+    try:
+        asset = ai_studio_service.upsert_asset(
+            db, current_user, client_key=client_key, data=data,
+            filename=file.filename or "image.png", source="upload", mime=mime,
+        )
+    except ai_studio_service.AIStudioError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:  # noqa: BLE001 TOS 故障单独提示
+        logger.error("[媒体任务中心] 本地图片转存失败: %s", e)
+        raise HTTPException(status_code=502, detail=f"图片转存失败：{e}")
+
+    asset_row = db.query(AIStudioAsset).filter(
+        AIStudioAsset.tenant_id == current_user.tenant_id,
+        AIStudioAsset.user_id == current_user.id,
+        AIStudioAsset.client_key == client_key,
+    ).first()
+
+    # 幂等：同一张图重复上传到同一单据，直接返回既有归集行
+    dup = db.execute(text("""
+        SELECT id FROM media_request_assets
+        WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid AND source_type = 'uploaded'
+    """), {"tid": current_user.tenant_id, "rid": request_id, "aid": asset_row.id}).first()
+
+    parent = None
+    if parent_asset_id:
+        parent = db.execute(text("""
+            SELECT id, source_slot, version_no FROM media_request_assets
+            WHERE tenant_id = :tid AND request_id = :rid AND id = :pid
+        """), {"tid": current_user.tenant_id, "rid": request_id, "pid": parent_asset_id}).mappings().first()
+        if parent is None:
+            raise HTTPException(status_code=400, detail="替换来源资产不属于当前提报单")
+
+    if dup is None:
+        slot = ((source_slot or "").strip() or (parent["source_slot"] if parent else None)) or None
+        version_no = (parent["version_no"] + 1) if parent else 1
+        db.execute(text("""
+            INSERT INTO media_request_assets
+                (tenant_id, request_id, asset_id, asset_client_key, source_task_id,
+                 source_type, source_slot, parent_asset_id, version_no, created_by)
+            VALUES (:tid, :rid, :aid, :akey, NULL, 'uploaded', :slot, :parent, :vno, :uid)
+        """), {
+            "tid": current_user.tenant_id, "rid": request_id, "aid": asset_row.id,
+            "akey": client_key, "slot": slot, "parent": parent["id"] if parent else None,
+            "vno": version_no, "uid": current_user.id,
+        })
+        _add_log(db, current_user.tenant_id, request_id, current_user, "上传本地图",
+                 f"本地上传图片进入资产列表（槽位 {slot or '未指定'}，版本 v{version_no}）")
+        db.commit()
+    else:
+        db.rollback()  # upsert_asset 内部已 commit；无新增时回滚本事务残余
+
+    fresh = db.execute(text(_ASSET_SELECT + """
+        WHERE mra.tenant_id = :tid AND mra.request_id = :rid AND mra.asset_id = :aid AND mra.source_type = 'uploaded'
+        ORDER BY mra.id DESC LIMIT 1
+    """), {"tid": current_user.tenant_id, "rid": request_id, "aid": asset_row.id}).mappings().first()
+    return {"success": True, "data": _serialize_request_asset(fresh)}
+
+
+@router.delete("/{request_id}/assets/{asset_row_id}")
+async def remove_uploaded_request_asset(
+    request_id: int,
+    asset_row_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(REPORT_PERM),
+):
+    """从单据资产中移除本地上传的图片（V1.1 补充）。
+
+    - 仅 source_type=uploaded 可移除（生成/编辑归集资产不可删）；
+    - 仅「待生成/已生成」阶段可移除（与上传阶段限制一致）；
+    - 删除归集行，同时取消该资产在当前单据的最终角色/待上传池当前选择；
+    - 不删除工作台资产本体（ai_studio_assets）——可能被其他任务引用。
+    """
+    row = _require_image_business_row(db, current_user.tenant_id, request_id)
+    if row.stage not in ("待生成", "已生成"):
+        raise HTTPException(status_code=400,
+                            detail=f"单据当前状态为「{row.stage}」，仅「待生成/已生成」可移除资产")
+    hit = db.execute(text("""
+        SELECT id, asset_id, source_type, source_slot FROM media_request_assets
+        WHERE tenant_id = :tid AND request_id = :rid AND id = :aid
+    """), {"tid": current_user.tenant_id, "rid": request_id, "aid": asset_row_id}).mappings().first()
+    if hit is None:
+        raise HTTPException(status_code=404, detail="资产记录不存在或不属于当前提报单")
+    if hit["source_type"] != "uploaded":
+        raise HTTPException(status_code=400, detail="仅本地上传的图片支持从资产中移除")
+    db.execute(text("DELETE FROM media_request_assets WHERE id = :id"), {"id": hit["id"]})
+    db.execute(text("""
+        UPDATE media_request_final_images SET is_current = 0
+        WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid AND is_current = 1
+    """), {"tid": current_user.tenant_id, "rid": request_id, "aid": hit["asset_id"]})
+    _add_log(db, current_user.tenant_id, request_id, current_user, "移除资产",
+             f"移除本地上传图片（槽位 {hit['source_slot'] or '未指定'}）")
+    db.commit()
+    return {"success": True, "message": "已移除该上传图片"}
+
+
+# ==================== 最终图片角色确认（V1.1 P4：§8.3 / 8.4 / 8.5 / 8.6） ====================
+
+# 图片业务线允许的最终角色（按 image_business_type 白名单）
+# UPLOAD=待上传池（多选 toggle）：Listing 主图+尺寸图+待上传 ≥7 张（池≥5）；
+# 普通 A+ 品牌横幅+待上传 A+ 图 ≥5 张（池≥4）才允许 confirm 通过
+FINAL_ROLE_BY_IBT = {
+    "listing": {"MAIN", "SIZE", "UPLOAD"},
+    "aplus_standard": {"BRAND_BANNER", "UPLOAD"},
+}
+
+
+class FinalImageBody(BaseModel):
+    """保存最终图片角色选择参数"""
+    role_code: str  # MAIN / SIZE / BRAND_BANNER
+    asset_id: int  # 被选中的资产 ai_studio_assets.id
+
+
+def _current_final_roles(db: Session, tenant_id: int, request_id: int) -> Dict[str, Dict[str, Any]]:
+    """当前有效（is_current=1）的最终角色 → {role: 行}"""
+    rows = db.execute(text("""
+        SELECT id, role_code, asset_id, source_slot, selected_at
+        FROM media_request_final_images
+        WHERE tenant_id = :tid AND request_id = :rid AND is_current = 1
+    """), {"tid": tenant_id, "rid": request_id}).mappings().fetchall()
+    return {r["role_code"]: dict(r) for r in rows}
+
+
+def _validate_final_roles_for_confirm(db: Session, tenant_id: int, request_id: int, row_ibt: str) -> None:
+    """confirm 通过前的最终角色校验（§8.5）：缺角色 / MAIN=SIZE / 资产不属于本单一律 400。
+
+    Listing 追加（V1.1 补充）：待上传池（UPLOAD）至少 5 张——主图 + 尺寸图 + 待上传合计至少 7 张。
+    """
+    current = _current_final_roles(db, tenant_id, request_id)
+    if row_ibt == "listing":
+        if "MAIN" not in current:
+            raise HTTPException(status_code=400, detail="Listing 最终确认前必须先选择 MAIN 主图")
+        if "SIZE" not in current:
+            raise HTTPException(status_code=400, detail="Listing 最终确认前必须先选择 SIZE 尺寸图")
+        if current["MAIN"]["asset_id"] == current["SIZE"]["asset_id"]:
+            raise HTTPException(status_code=400, detail="MAIN 与 SIZE 不能是同一张图片，请重新选择")
+        # 待上传池：至少 5 张（不含已承担 MAIN/SIZE 的资产）
+        upload_rows = db.execute(text("""
+            SELECT asset_id FROM media_request_final_images
+            WHERE tenant_id = :tid AND request_id = :rid AND role_code = 'UPLOAD' AND is_current = 1
+        """), {"tid": tenant_id, "rid": request_id}).fetchall()
+        upload_ids = [r.asset_id for r in upload_rows]
+        if len(upload_ids) < 5:
+            raise HTTPException(status_code=400, detail=(
+                f"待上传图片还需从资产中选定 {5 - len(upload_ids)} 张："
+                "主图 + 尺寸图 + 待上传合计至少 7 张才允许通过"))
+        if set(upload_ids) & {current["MAIN"]["asset_id"], current["SIZE"]["asset_id"]}:
+            raise HTTPException(status_code=400,
+                                detail="待上传图片不能与主图/尺寸图重复，请重新选择")
+    elif row_ibt == "aplus_standard":
+        if "BRAND_BANNER" not in current:
+            raise HTTPException(status_code=400, detail="普通 A+ 最终确认前必须先选择 BRAND_BANNER 横幅图")
+        # A+ 待上传池：至少 4 张 A+ 图（品牌横幅 + 待上传合计 ≥5 张）
+        upload_rows = db.execute(text("""
+            SELECT asset_id FROM media_request_final_images
+            WHERE tenant_id = :tid AND request_id = :rid AND role_code = 'UPLOAD' AND is_current = 1
+        """), {"tid": tenant_id, "rid": request_id}).fetchall()
+        upload_ids = [r.asset_id for r in upload_rows]
+        if len(upload_ids) < 4:
+            raise HTTPException(status_code=400, detail=(
+                f"待上传 A+ 图片还需从资产中选定 {4 - len(upload_ids)} 张："
+                "品牌横幅 + 待上传 A+ 图合计至少 5 张才允许通过"))
+        if set(upload_ids) & {current["BRAND_BANNER"]["asset_id"]}:
+            raise HTTPException(status_code=400,
+                                detail="待上传图片不能与品牌横幅重复，请重新选择")
+    # 所选资产必须仍属于当前提报单（防止单据被退回重建资产后残留失效选择；含待上传池全部行）
+    all_current = db.execute(text("""
+        SELECT role_code, asset_id FROM media_request_final_images
+        WHERE tenant_id = :tid AND request_id = :rid AND is_current = 1
+    """), {"tid": tenant_id, "rid": request_id}).fetchall()
+    for r in all_current:
+        hit = db.execute(text("""
+            SELECT id FROM media_request_assets
+            WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid
+        """), {"tid": tenant_id, "rid": request_id, "aid": r.asset_id}).first()
+        if hit is None:
+            raise HTTPException(status_code=400,
+                                detail=f"角色 {r.role_code} 选中的图片不属于当前提报单，请重新选择")
+
+
+@router.post("/{request_id}/final-images")
+def save_final_image(
+    request_id: int,
+    body: FinalImageBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(APPROVE_PERM),
+):
+    """保存最终图片角色选择（§8.3 / 8.4 / 8.6）。
+
+    - 角色白名单按业务类型：Listing 仅 MAIN/SIZE，普通 A+ 仅 BRAND_BANNER；
+    - 可选图片来自当前单据资产列表（生成/编辑/上传均可）；
+    - Listing 的 MAIN 与 SIZE 不能是同一资产（保存时即校验，含既有当前选择）；
+    - 同角色旧当前记录置 is_current=0 保留历史，事务内完成，不覆盖历史选择。
+    阶段限制：已生成（美工预选）/ 待确认（运营最终确认前选择与更换）。
+    """
+    row = _require_image_business_row(db, current_user.tenant_id, request_id)
+    if row.stage not in ("已生成", "待确认"):
+        raise HTTPException(status_code=400,
+                            detail=f"单据当前状态为「{row.stage}」，仅「已生成/待确认」可设置最终图片")
+    row_ibt = (row.image_business_type or "").strip().lower()
+    role = (body.role_code or "").strip().upper()
+    if role not in FINAL_ROLE_BY_IBT.get(row_ibt, set()):
+        allowed = "、".join(sorted(FINAL_ROLE_BY_IBT.get(row_ibt, set())))
+        raise HTTPException(status_code=400, detail=f"该业务类型最终角色仅支持：{allowed}")
+
+    hit = db.execute(text("""
+        SELECT id, source_slot FROM media_request_assets
+        WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid
+        ORDER BY id DESC LIMIT 1
+    """), {"tid": current_user.tenant_id, "rid": request_id, "aid": body.asset_id}).mappings().first()
+    if hit is None:
+        raise HTTPException(status_code=400, detail="所选图片不属于当前提报单的资产列表")
+
+    # MAIN / SIZE / BRAND_BANNER / UPLOAD 多向互斥：同一资产不能同时承担多个角色（§8.3/8.5）
+    if role in ("MAIN", "SIZE", "BRAND_BANNER", "UPLOAD"):
+        for other in ("MAIN", "SIZE", "BRAND_BANNER", "UPLOAD"):
+            if other == role:
+                continue
+            dup = db.execute(text("""
+                SELECT id FROM media_request_final_images
+                WHERE tenant_id = :tid AND request_id = :rid
+                  AND role_code = :other AND asset_id = :aid AND is_current = 1
+            """), {"tid": current_user.tenant_id, "rid": request_id,
+                   "other": other, "aid": body.asset_id}).first()
+            if dup:
+                raise HTTPException(status_code=400,
+                                    detail=f"该图片已被选为 {other}，同一张图片不能承担多个角色")
+
+    # UPLOAD（待上传池）为多选 toggle：已选则取消（is_current=0），未选则追加一行；
+    # 不重置同角色其他选择——与 MAIN/SIZE 的「同角色替换」语义不同
+    if role == "UPLOAD":
+        existing = db.execute(text("""
+            SELECT id FROM media_request_final_images
+            WHERE tenant_id = :tid AND request_id = :rid
+              AND role_code = 'UPLOAD' AND asset_id = :aid AND is_current = 1
+        """), {"tid": current_user.tenant_id, "rid": request_id, "aid": body.asset_id}).mappings().first()
+        if existing:
+            db.execute(text("UPDATE media_request_final_images SET is_current = 0 WHERE id = :id"),
+                       {"id": existing["id"]})
+            _add_log(db, current_user.tenant_id, request_id, current_user, "待上传池更新",
+                     f"将图片（槽位 {hit['source_slot'] or '未指定'}）移出待上传池")
+            db.commit()
+            return {"success": True, "data": {"action": "removed", "role_code": "UPLOAD",
+                                              "asset_id": body.asset_id}}
+        db.execute(text("""
+            INSERT INTO media_request_final_images
+                (tenant_id, request_id, role_code, asset_id, source_slot, is_current, selected_by, selected_at)
+            VALUES (:tid, :rid, 'UPLOAD', :aid, :slot, 1, :uid, NOW())
+        """), {"tid": current_user.tenant_id, "rid": request_id,
+               "aid": body.asset_id, "slot": hit["source_slot"], "uid": current_user.id})
+        _add_log(db, current_user.tenant_id, request_id, current_user, "待上传池更新",
+                 f"将图片（槽位 {hit['source_slot'] or '未指定'}）加入待上传池")
+        db.commit()
+        return {"success": True, "data": {"action": "added", "role_code": "UPLOAD",
+                                          "asset_id": body.asset_id}}
+
+    # 事务：同角色旧当前记录置 0（保留历史）→ 插入新当前记录
+    db.execute(text("""
+        UPDATE media_request_final_images
+        SET is_current = 0
+        WHERE tenant_id = :tid AND request_id = :rid AND role_code = :role AND is_current = 1
+    """), {"tid": current_user.tenant_id, "rid": request_id, "role": role})
+    db.execute(text("""
+        INSERT INTO media_request_final_images
+            (tenant_id, request_id, role_code, asset_id, source_slot, is_current, selected_by, selected_at)
+        VALUES (:tid, :rid, :role, :aid, :slot, 1, :uid, NOW())
+    """), {"tid": current_user.tenant_id, "rid": request_id, "role": role,
+           "aid": body.asset_id, "slot": hit["source_slot"], "uid": current_user.id})
+    _add_log(db, current_user.tenant_id, request_id, current_user, "最终图片选择",
+             f"将图片（槽位 {hit['source_slot'] or '未指定'}）选为最终角色 {role}")
+    db.commit()
+    cur = db.execute(text("""
+        SELECT id, role_code, asset_id, source_slot, is_current, selected_at
+        FROM media_request_final_images
+        WHERE tenant_id = :tid AND request_id = :rid AND role_code = :role AND is_current = 1
+        ORDER BY id DESC LIMIT 1
+    """), {"tid": current_user.tenant_id, "rid": request_id, "role": role}).mappings().first()
+    return {"success": True, "data": {
+        "id": cur["id"], "role_code": cur["role_code"], "asset_id": cur["asset_id"],
+        "source_slot": cur["source_slot"], "is_current": bool(cur["is_current"]),
+        "selected_at": _fmt(cur["selected_at"]),
+    }}
+
+
+@router.get("/{request_id}/final-images")
+def list_final_images(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(READ_PERM),
+):
+    """最终图片角色选择历史：当前有效（is_current=1）在前，替换历史保留可追溯。"""
+    _require_image_business_row(db, current_user.tenant_id, request_id)
+    rows = db.execute(text("""
+        SELECT fi.id, fi.role_code, fi.asset_id, fi.source_slot, fi.is_current,
+               fi.selected_by, fi.selected_at,
+               a.url, a.thumb_url
+        FROM media_request_final_images fi
+        LEFT JOIN ai_studio_assets a ON a.id = fi.asset_id
+        WHERE fi.tenant_id = :tid AND fi.request_id = :rid
+        ORDER BY fi.is_current DESC, fi.role_code, fi.selected_at DESC, fi.id DESC
+    """), {"tid": current_user.tenant_id, "rid": request_id}).mappings().fetchall()
+    items = [{
+        "id": r["id"], "role_code": r["role_code"], "asset_id": r["asset_id"],
+        "source_slot": r["source_slot"], "is_current": bool(r["is_current"]),
+        "selected_by": r["selected_by"], "selected_at": _fmt(r["selected_at"]),
+        "url": r["url"], "thumb_url": r["thumb_url"],
+    } for r in rows]
+    return {"items": items, "count": len(items)}
 
 
 @router.post("/{request_id}/upload-media")
@@ -1689,6 +2271,89 @@ async def upload_media_for_request(
 
 
 # ==================== 美工审核成片 / 运营二次审核 ====================
+
+def _collect_skip_asset_urls(db: Session, tenant_id: int, request_id: int, row_ibt: str) -> List[str]:
+    """待生成「跳过生成」可用的图片资产 URL 列表（按业务类型过滤，仅可用资产）。
+
+    - 可用：归集行存在 + 资产本体未软删 + 有 url；
+    - Listing：源槽位不是 A+ 模块槽位（MAIN/PTxx，或空槽位的本地上传资产）；
+    - 普通 A+：源槽位是 A+ 模块槽位（`A+` 前缀）或空槽位的本地上传资产。
+    URL 去重保序，跳过生成后写入 media_url/media_urls 供列表成片预览。
+    """
+    rows = db.execute(text("""
+        SELECT a.source_slot, ai.url, ai.deleted_at
+        FROM media_request_assets a
+        LEFT JOIN ai_studio_assets ai ON ai.id = a.asset_id
+        WHERE a.tenant_id = :tid AND a.request_id = :rid
+        ORDER BY a.id
+    """), {"tid": tenant_id, "rid": request_id}).fetchall()
+    urls: List[str] = []
+    seen: set = set()
+    for r in rows:
+        if not r[1] or r[2] is not None:
+            continue
+        slot = (r[0] or "").strip().upper()
+        is_aplus_slot = slot.startswith("A+")
+        matched = (
+            (row_ibt == "listing" and not is_aplus_slot)
+            or (row_ibt == "aplus_standard" and (is_aplus_slot or not slot))
+        )
+        if matched and r[1] not in seen:
+            seen.add(r[1])
+            urls.append(r[1])
+    return urls
+
+
+def _has_image_assets_for_skip(db: Session, tenant_id: int, request_id: int, row_ibt: str) -> bool:
+    """待生成「跳过生成」前的资产判断：是否存在对应业务的可用图片资产。"""
+    return bool(_collect_skip_asset_urls(db, tenant_id, request_id, row_ibt))
+
+
+def _attach_has_image_assets(db: Session, tenant_id: int, items: List[Dict[str, Any]]) -> None:
+    """给待生成的新版图片业务线单据补 has_image_assets（「跳过生成」按钮显隐依据）。"""
+    for it in items:
+        ibt = (it.get("image_business_type") or "").strip().lower()
+        if it.get("stage") == "待生成" and ibt:
+            it["has_image_assets"] = _has_image_assets_for_skip(db, tenant_id, int(it["id"]), ibt)
+
+
+@router.post("/{request_id}/skip-generate")
+async def skip_generate_media_request(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(GEN_PERM),
+):
+    """待生成已有图片资产时跳过生成，直接进入下一审批（成片审核「已生成」）。
+
+    仅新版图片业务线（Listing/普通A+）；旧流程单据不支持。
+    """
+    row = _load_row(db, current_user.tenant_id, request_id)
+    row_ibt = (row.image_business_type or "").strip().lower()
+    if not row_ibt:
+        raise HTTPException(status_code=400, detail="仅新版图片业务线（Listing/普通A+）单据支持跳过生成")
+    if row.stage != "待生成":
+        raise HTTPException(status_code=400, detail=f"单据当前状态为「{row.stage}」，仅「待生成」可跳过生成")
+    if row.gen_status == "生成中":
+        raise HTTPException(status_code=400, detail="单据正在生成中，请等待生成完成后再审核")
+    asset_label = "Listing 图资产" if row_ibt == "listing" else "A+ 图片资产"
+    asset_urls = _collect_skip_asset_urls(db, current_user.tenant_id, request_id, row_ibt)
+    if not asset_urls:
+        raise HTTPException(status_code=400,
+                            detail=f"当前单据没有可用的{asset_label}，无法跳过生成，请先生成或上传图片")
+    # 跳过生成同样补齐生成时间与成片地址（取本业务可用图片资产 URL），
+    # 「已生成」阶段的生成时间列与成片预览不受跳过影响
+    db.execute(text("""
+        UPDATE media_requests
+        SET stage = '已生成', gen_status = NULL, gen_task_id = NULL,
+            gen_time = NOW(), media_url = :url, media_urls = :urls, updated_at = NOW()
+        WHERE id = :id AND tenant_id = :tid
+    """), {"url": asset_urls[0], "urls": _dumps(asset_urls),
+           "id": request_id, "tid": current_user.tenant_id})
+    _add_log(db, current_user.tenant_id, request_id, current_user, "跳过生成",
+             f"单据已有可用{asset_label}，不生成直接进入成片审核")
+    db.commit()
+    return {"success": True, "message": "已跳过生成，进入「已生成」等待成片审核"}
+
 
 @router.post("/{request_id}/gen-review")
 async def review_generated_media(
@@ -1743,6 +2408,8 @@ async def confirm_media_request(
     if body.passed:
         row_ibt = (row.image_business_type or "").strip().lower()
         if row_ibt:
+            # V1.1 §8.5：最终确认前必须完成角色选择（Listing MAIN+SIZE 且不同资产；A+ BRAND_BANNER）
+            _validate_final_roles_for_confirm(db, current_user.tenant_id, request_id, row_ibt)
             # 新版图片业务线（V1.1 文档 §5.6）：确认通过只做状态流转与最终确认留痕，
             # 绝不调用自动绑定（不写 products.images/aplus_images），也不进「待高清」
             db.execute(text("""
@@ -1789,6 +2456,22 @@ async def confirm_media_request(
         db.commit()
         return {"success": True, "message": "二次审核通过；视频已自动绑定产品，进入「待上传」"}
 
+    row_ibt = (row.image_business_type or "").strip().lower()
+    if row_ibt:
+        # 图片业务线（V1.1）：待确认不通过退回「已生成」（美工审核阶段重新处理）；
+        # 成片/资产归集不受影响，旧流程保持退回「待生成」重新生成
+        db.execute(text("""
+            UPDATE media_requests
+            SET stage = '已生成', gen_status = NULL, gen_task_id = NULL,
+                reviewer_id = :uid, reviewer_name = :uname, reviewer_at = NOW(), updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid
+        """), {"uid": current_user.id, "uname": current_user.nickname or current_user.username,
+               "id": request_id, "tid": current_user.tenant_id})
+        _add_log(db, current_user.tenant_id, request_id, current_user, "运营驳回",
+                 (body.reason or "二次审核未通过，退回已生成重新审核")[:1000])
+        db.commit()
+        return {"success": True, "message": "已驳回，退回「已生成」重新审核"}
+
     db.execute(text("""
         UPDATE media_requests
         SET stage = '待生成', media_url = NULL, media_urls = NULL,
@@ -1805,6 +2488,124 @@ async def confirm_media_request(
 
 
 # ==================== 待上传 → 平台上传 ====================
+
+def _collect_final_images_for_upload(
+    db: Session, tenant_id: int, request_id: int, row_ibt: str
+) -> List[Dict[str, str]]:
+    """图片业务线「上传」前的最终图片收集与命名（飞书图片上传表附件名）。
+
+    - Listing：MAIN → MAIN.jpg；SIZE → PT01.jpg；待上传池（UPLOAD）按选择顺序 PT02.jpg、PT03.jpg…
+    - 普通 A+：品牌横幅（BRAND_BANNER）→ 品牌横幅.jpg；待上传池（UPLOAD）按选择顺序
+      A+L02.jpg、A+L03.jpg…（与普通 A+ 模块槽位命名一致）
+    只取当前有效（is_current=1）且资产可用（未软删且有 url）的选择。
+    """
+    rows = db.execute(text("""
+        SELECT fi.role_code, ai.url
+        FROM media_request_final_images fi
+        JOIN ai_studio_assets ai ON ai.id = fi.asset_id
+        WHERE fi.tenant_id = :tid AND fi.request_id = :rid AND fi.is_current = 1
+          AND ai.deleted_at IS NULL AND ai.url IS NOT NULL AND ai.url <> ''
+        ORDER BY fi.id
+    """), {"tid": tenant_id, "rid": request_id}).fetchall()
+    if row_ibt == "aplus_standard":
+        banner = next((r for r in rows if r.role_code == "BRAND_BANNER"), None)
+        if banner is None:
+            return []
+        images: List[Dict[str, str]] = [{"name": "品牌横幅.jpg", "url": banner.url}]
+        slot_no = 2
+        for r in rows:
+            if r.role_code != "UPLOAD":
+                continue
+            images.append({"name": f"A+L{slot_no:02d}.jpg", "url": r.url})
+            slot_no += 1
+        return images
+    images: List[Dict[str, str]] = []
+    main = next((r for r in rows if r.role_code == "MAIN"), None)
+    if main is None:
+        return []
+    images.append({"name": "MAIN.jpg", "url": main.url})
+    slot_no = 1
+    size = next((r for r in rows if r.role_code == "SIZE"), None)
+    if size is not None:
+        images.append({"name": f"PT{slot_no:02d}.jpg", "url": size.url})
+        slot_no += 1
+    for r in rows:
+        if r.role_code != "UPLOAD":
+            continue
+        images.append({"name": f"PT{slot_no:02d}.jpg", "url": r.url})
+        slot_no += 1
+    return images
+
+
+async def _submit_image_business_upload(
+    background_tasks: BackgroundTasks,
+    db: Session, current_user: User, row, request_id: int,
+) -> Dict[str, Any]:
+    """新版图片业务线点击上传：最终选定图片按槽位命名写入对应飞书图片上传表。
+
+    - Listing（listing）：图片表 FEISHU_IMAGE_TABLE_ID，命名 MAIN.jpg / PT01.jpg…
+    - 普通 A+（aplus_standard）：A+ 图片表 FEISHU_APLUS_IMAGE_TABLE_ID，
+      命名 品牌横幅.jpg / A+L02.jpg、A+L03.jpg…
+    不回写产品图集（V1.1 原则）、不过绑定门禁；写入耗时较长放后台，接口先置「上传排队中」。
+    """
+    from services.feishu_image_sku_service import feishu_image_configured, feishu_aplus_image_configured
+
+    ibt = (row.image_business_type or "").strip().lower()
+    is_aplus = ibt == "aplus_standard"
+    if is_aplus:
+        if not feishu_aplus_image_configured():
+            raise HTTPException(status_code=400,
+                                detail="飞书 A+ 图片上传表未配置，请在 backend/.env 填写 FEISHU_IMAGE_BASE_TOKEN / FEISHU_APLUS_IMAGE_TABLE_ID 后重启服务")
+    elif not feishu_image_configured():
+        raise HTTPException(status_code=400,
+                            detail="飞书图片上传表未配置，请在 backend/.env 填写 FEISHU_IMAGE_BASE_TOKEN / FEISHU_IMAGE_TABLE_ID 后重启服务")
+    items = _json(row.platform_items, [])
+    pairs = [{"pp_id": int(i["pp_id"]), "store_id": int(i["store_id"])} for i in items if i.get("pp_id")]
+    if not pairs:
+        raise HTTPException(status_code=400, detail="单据缺少目标平台 SKU")
+    _product, entries = _load_platform_sku_entries(
+        db, current_user.tenant_id, row.product_id, ["amazon"], id_filter=pairs
+    )
+    amazon_entries = [e for e in entries if (e.get("platform") or "").lower() == "amazon"]
+    if not amazon_entries:
+        raise HTTPException(status_code=400, detail="图片上传暂仅支持 Amazon 平台 SKU（Ozon 图片上传未接入）")
+    final_images = _collect_final_images_for_upload(db, current_user.tenant_id, request_id, ibt)
+    if not final_images:
+        raise HTTPException(status_code=400,
+                            detail="单据没有可用的最终确认图片，请先完成最终角色与待上传图片选择后再上传")
+    table_label = "Amazon A+ 图片表" if is_aplus else "Amazon 图片表"
+    message = f"已提交 {len(final_images)} 张图片上传任务，正在写入 {table_label}（命名：{final_images[0]['name']} 等）"
+    db.execute(text("""
+        UPDATE media_requests
+        SET upload_status = '上传排队中', upload_time = NULL,
+            upload_result = :result, updated_at = NOW()
+        WHERE id = :id AND tenant_id = :tid
+    """), {
+        "result": _dumps({"success": True, "message": message,
+                          "data": {"queued": len(final_images)}}),
+        "id": request_id,
+        "tid": current_user.tenant_id,
+    })
+    _add_log(db, current_user.tenant_id, request_id, current_user, "提交上传", message)
+    db.commit()
+    if is_aplus:
+        background_tasks.add_task(
+            _write_final_images_background,
+            current_user.tenant_id, request_id,
+            current_user.id, current_user.nickname or current_user.username,
+            final_images, amazon_entries, True,
+        )
+    else:
+        background_tasks.add_task(
+            _write_final_images_background,
+            current_user.tenant_id, request_id,
+            current_user.id, current_user.nickname or current_user.username,
+            final_images, amazon_entries,
+        )
+    return {"success": True, "message": f"{message}，已进入上传队列（上传排队中）",
+            "data": {"queued": len(final_images)},
+            "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
 
 class UploadConfirmBody(BaseModel):
     # 视频语言与目标站点语言不匹配的警告已确认
@@ -1828,6 +2629,10 @@ async def upload_media_request(
         raise HTTPException(status_code=400, detail="该单据正在由 RPA 处理（排队中/上传中），请勿重复提交")
     if (row.upload_status or "").strip() == "已有图片需人工处理":
         raise HTTPException(status_code=400, detail="该单据为「已有图片需人工处理」，请人工处理后在「更多」中标记已完成")
+    # 新版图片业务线（V1.1）：不回写产品图集（跳过绑定门禁与成片地址依赖），
+    # 按最终确认图片命名（MAIN.jpg / PT01.jpg…）写入飞书 Amazon 图片上传表供 RPA 消费
+    if (row.image_business_type or "").strip():
+        return await _submit_image_business_upload(background_tasks, db, current_user, row, request_id)
     # 绑定门禁：成片必须已写入产品才允许上传。自动绑定失败的单据（bind_status='绑定失败'）
     # 在此自愈重试：成功则正常上传，仍失败则明确报错
     if row.bind_status != "已通过":
@@ -1951,6 +2756,68 @@ async def mark_request_completed(
     db.commit()
     return {"success": True, "message": "已标记为已完成",
             "item": _serialize(_load_row(db, current_user.tenant_id, request_id))}
+
+
+async def _write_final_images_background(
+    tenant_id: int, request_id: int, actor_id: Optional[int], actor_name: str,
+    images: List[Dict[str, str]], entries: List[Dict[str, Any]],
+    is_aplus: bool = False,
+) -> None:
+    """后台把图片业务线最终选定图片写入对应飞书表并回写单据状态。
+
+    - Listing：MAIN.jpg / PT01.jpg… → Amazon 图片表；
+    - 普通 A+：品牌横幅.jpg / A+L02.jpg… → Amazon A+ 图片表。
+    """
+    from services.feishu_image_sku_service import (
+        create_aplus_final_images_sku_records,
+        create_final_images_sku_records,
+    )
+
+    create_records = create_aplus_final_images_sku_records if is_aplus else create_final_images_sku_records
+    table_label = "Amazon A+ 图片表" if is_aplus else "Amazon 图片表"
+    try:
+        part = await create_records(images, entries, request_id=request_id)
+        stats: Dict[str, Any] = {
+            "success": int(part.get("success") or 0),
+            "failed": int(part.get("failed") or 0),
+            "errors": list(part.get("errors") or []),
+        }
+    except Exception as e:
+        logger.exception("媒体单据 %s 图片业务线写入飞书失败", request_id)
+        stats = {"success": 0, "failed": len(entries), "errors": [str(e)[:160]]}
+
+    ok = bool(stats["success"]) and stats["failed"] == 0
+    names = "、".join(img.get("name") or "" for img in images)
+    message = (f"{len(images)} 张图片（{names}）已写入 {stats['success']} 条 {table_label}记录"
+               + (f"，失败 {stats['failed']} 条：{'；'.join(stats['errors'][:3])}" if stats["failed"] else ""))
+    db = SessionLocal()
+    try:
+        db.execute(text("""
+            UPDATE media_requests
+            SET upload_status = :status, upload_result = :result, updated_at = NOW()
+            WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+              AND upload_status = '上传排队中'
+        """), {
+            "status": "上传排队中" if ok else "上传失败",
+            "result": _dumps({"success": ok, "message": message, "data": stats}),
+            "id": request_id,
+            "tid": tenant_id,
+        })
+        db.execute(text("""
+            INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
+            VALUES (:tid, :rid, :uid, :uname, :action, :note)
+        """), {
+            "tid": tenant_id, "rid": request_id, "uid": actor_id,
+            "uname": actor_name or "系统",
+            "action": "写入图片上传表" if ok else "上传失败",
+            "note": message[:1000],
+        })
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("媒体单据 %s 图片业务线上传结果回写失败", request_id)
+    finally:
+        db.close()
 
 
 async def _write_image_records_background(

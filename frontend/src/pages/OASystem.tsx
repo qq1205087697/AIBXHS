@@ -49,6 +49,7 @@ import {
   Home,
   LayoutGrid,
   LogOut,
+  Menu as MenuIcon,
   PartyPopper,
   Plus,
   Search,
@@ -59,8 +60,10 @@ import {
 import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { useAuth } from "../contexts/AuthContext";
-import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, dinnerApi, notificationsApi, notifyApi, oaApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi, teamBuildingApi } from "../api";
+import { adminRobotApi, apiClient, candidateApi, chatApi, departmentsApi, dinnerApi, notificationsApi, notifyApi, oaApi, outingApi, perfApi, permissionsApi, socialPriceApi, socialSecurityApi, teamBuildingApi } from "../api";
+import { useIsMobile } from "../hooks/useIsMobile";
 import OaPublishTask from "./OaPublishTask";
+import "../styles/oa-mobile.css";
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -1107,10 +1110,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       safe(oaApi.listReimbursements("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listHiringRequests("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.hiringNotices(), (r) => r?.data?.data || [], []),
-      safe(adminRobotApi.getTree(), (r) => {
-        const cat = (r?.data?.data?.categories || []).find((c: any) => c.category === "外出");
-        return Object.values(cat?.groups || {}).flatMap((g: any) => (g.items || []).map((x: any) => ({ ...x, group: g.group }))).filter((x: any) => outingStatusOf(x) === "待审批");
-      }, []),
+      safe(outingApi.list("all"), (r) => (r?.data?.data || []).filter((x: any) => (x.status || outingStatusOf(x)) === "待审批"), []),
       safe(dinnerApi.list("all"), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(teamBuildingApi.list(), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listSupplies(), (r) => (r?.data?.data || []).filter((x: any) => (x.status || "待审批") === "待审批"), []),
@@ -1304,10 +1304,8 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     note: string,
   ) => {
     if (kind === "leave") {
+      // 考勤联动、调休扣减/恢复已由后端审批接口在同一事务内完成，前端不再二次调用
       await oaApi.reviewLeave(id, { status, approve_note: note });
-      // 调休请假联动：通过扣调休天数、驳回恢复（天数不传由后端按日期跨度估算）
-      const it = pendingLeaves.find((x) => x.id === id);
-      if (it?.leave_type === "调休") await oaApi.syncCompLeave({ leave_id: id, status }).catch(() => {});
     }
     if (kind === "ot") await oaApi.reviewOvertime(id, { status, approve_note: note });
     if (kind === "rb") await oaApi.reviewReimbursement(id, { status, approve_note: note });
@@ -1330,11 +1328,10 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       }
     }
     if (kind === "outing") {
-      const it = pendingOuting.find((x) => x.id === id);
-      const base = String(it?.note || "").replace(/【状态[：:][^】]*】/, "").replace(/；?审批意见：.*$/, "");
-      const approval = status === "已通过" && !note ? "" : `审批意见：${note || "不批准"}`;
-      const newNote = [base, approval].filter(Boolean).join("；") + `【状态:${status}】`;
-      await adminRobotApi.updateItem(id, { note: newNote });
+      await outingApi.review(id, {
+        status,
+        approve_note: status === "已驳回" ? (note || "不批准") : (note || ""),
+      });
     }
     message.success(status === "已通过" ? "已通过该申请" : "已驳回该申请");
     loadPending();
@@ -1412,7 +1409,11 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               size="small"
               type="primary"
               onClick={async () => {
-                await socialPriceApi.readChanges();
+                try {
+                  await socialPriceApi.readChanges();
+                } catch {
+                  /* 非管理员无权标记已读，不影响跳转查看 */
+                }
                 setPriceChanges([]);
                 onNavigate("sub:social");
               }}
@@ -3354,6 +3355,9 @@ function SupplyModule() {
   const [form] = Form.useForm();
   const [rejectRow, setRejectRow] = useState<any>(null);
   const [rejectNote, setRejectNote] = useState("");
+  const [returnRow, setReturnRow] = useState<any>(null);
+  const [returnNote, setReturnNote] = useState("");
+  const isBorrow = Form.useWatch("is_borrow", form);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -3368,10 +3372,29 @@ function SupplyModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async (v: any) => {
-    await oaApi.createSupply({ item_name: v.item_name, quantity: v.quantity, note: v.note || "" });
-    message.success("领用申请已提交，等待管理员审批");
+    await oaApi.createSupply({
+      item_name: v.item_name,
+      quantity: v.quantity,
+      note: v.note || "",
+      is_borrow: !!v.is_borrow,
+      expected_return_date: v.expected_return_date ? dayjs(v.expected_return_date).format("YYYY-MM-DD") : undefined,
+    });
+    message.success(v.is_borrow ? "借用申请已提交，等待管理员审批" : "领用申请已提交，等待管理员审批");
     form.resetFields();
     load();
+  };
+
+  const doReturn = async () => {
+    if (!returnRow) return;
+    try {
+      await oaApi.returnSupply(returnRow.id, returnNote.trim());
+      message.success("归还已登记");
+      setReturnRow(null);
+      setReturnNote("");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "登记失败");
+    }
   };
 
   const review = async (record: any, status: "已通过" | "已驳回", note = "") => {
@@ -3423,6 +3446,14 @@ function SupplyModule() {
             <Form.Item name="quantity" label="数量" rules={[{ required: true, message: "请输入数量" }]} style={{ width: 100 }}>
               <InputNumber min={1} max={99} style={{ width: "100%" }} />
             </Form.Item>
+            <Form.Item name="is_borrow" label="需归还（借用）" valuePropName="checked" style={{ width: 140 }}>
+              <Switch checkedChildren="借用" unCheckedChildren="领用" />
+            </Form.Item>
+            {isBorrow && (
+              <Form.Item name="expected_return_date" label="预计归还日期" style={{ width: 170 }}>
+                <DatePicker style={{ width: "100%" }} placeholder="选择日期" />
+              </Form.Item>
+            )}
           </div>
           <Form.Item name="note" label="用途说明" rules={[{ required: true, message: "请简要说明用途，便于审批" }]}>
             <Input.TextArea rows={2} placeholder="如：新入职同事办公使用 / 会议室投影替换" />
@@ -3449,6 +3480,25 @@ function SupplyModule() {
               ),
             },
             { title: "用途", dataIndex: "note", ellipsis: true, render: (v) => v || "—" },
+            {
+              title: "类型",
+              width: 90,
+              render: (_, r) => (r.is_borrow ? <Tag color="blue">借用</Tag> : <Tag>领用</Tag>),
+            },
+            {
+              title: "借还状态",
+              width: 130,
+              render: (_, r) => {
+                if (!r.is_borrow) return <Text type="secondary">—</Text>;
+                const bs = r.borrow_status || (r.status === "已通过" ? "借出中" : "");
+                if (!bs) return <Text type="secondary">—</Text>;
+                return (
+                  <Tooltip title={r.expected_return_date ? `预计归还：${r.expected_return_date}` : undefined}>
+                    <Tag color={bs === "已归还" ? "green" : "orange"}>{bs}</Tag>
+                  </Tooltip>
+                );
+              },
+            },
             {
               title: "状态",
               dataIndex: "status",
@@ -3484,6 +3534,10 @@ function SupplyModule() {
                         <Button size="small" danger onClick={() => { setRejectRow(record); setRejectNote(""); }}>驳回</Button>
                       </>
                     )}
+                    {record.is_borrow && st === "已通过" && (record.borrow_status || "借出中") === "借出中"
+                      && (isAdmin || record.username === user?.username) && (
+                      <Button size="small" type="primary" ghost onClick={() => { setReturnRow(record); setReturnNote(""); }}>归还登记</Button>
+                    )}
                     {(isAdmin || record.username === user?.username) && st === "待审批" && (
                       <Popconfirm title="确认撤回该申请？" onConfirm={async () => { await oaApi.deleteSupply(record.id); message.success("已撤回"); load(); }}>
                         <Button size="small">撤回</Button>
@@ -3512,6 +3566,22 @@ function SupplyModule() {
       >
         <Text type="secondary" style={{ fontSize: 12 }}>驳回原因将通知申请人（{rejectRow?.nickname || rejectRow?.username || "—"}）</Text>
         <Input.TextArea rows={3} value={rejectNote} onChange={(e) => setRejectNote(e.target.value)} placeholder="如：该设备已分配给其他同事 / 数量超出预算" style={{ marginTop: 8 }} />
+      </Modal>
+
+      {/* 归还登记弹窗 */}
+      <Modal
+        title={`归还登记「${returnRow?.item_name || ""} ×${returnRow?.quantity || 1}」`}
+        open={!!returnRow}
+        onCancel={() => setReturnRow(null)}
+        onOk={doReturn}
+        okText="确认归还"
+        cancelText="取消"
+      >
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          借用人：{returnRow?.nickname || returnRow?.username || "—"}
+          {returnRow?.expected_return_date ? ` · 预计归还：${returnRow.expected_return_date}` : ""}
+        </Text>
+        <Input.TextArea rows={3} value={returnNote} onChange={(e) => setReturnNote(e.target.value)} placeholder="归还备注（选填），如：设备完好 / 配件齐全" style={{ marginTop: 8 }} />
       </Modal>
     </Spin>
   );
@@ -5059,12 +5129,9 @@ function SocialSecurityModule() {
     try {
       const key = m.format("YYYY-MM");
       const [usersRes, recRes] = await Promise.all([
-        departmentsApi.getAllUsers(),
+        isAdmin ? departmentsApi.getAllUsers() : Promise.resolve(null),
         socialSecurityApi.list(key),
       ]);
-      const users = (usersRes?.data?.data || []).filter(
-        (u: any) => u.status === undefined || u.status === null || u.status === "active",
-      );
       const recList0 = pickList(recRes);
       // 当前月无记录时自动沿用最近历史月份数据（向前找最多 12 个月），保存后写入本月
       let recList = recList0;
@@ -5078,6 +5145,20 @@ function SocialSecurityModule() {
         }
       }
       setInheritedFrom(inheritedMonth);
+      // 管理员/HR：名单来自组织全员；普通员工：仅展示本人一行（后端也仅返回本人记录）
+      let users: any[];
+      if (isAdmin) {
+        users = (usersRes?.data?.data || []).filter(
+          (u: any) => u.status === undefined || u.status === null || u.status === "active",
+        );
+      } else {
+        const own = recList.find((r: any) => r.username === user?.username) || {};
+        users = [{
+          username: user?.username,
+          nickname: own.name || user?.nickname || user?.username,
+          department_names: own.department || (user as any)?.department_names || "未分配",
+        }];
+      }
       const recMap: Record<string, any> = {};
       for (const r of recList) recMap[r.username] = r;
       // 名单 = 系统全员；已有当月记录的回填，新人生成空行
@@ -5107,7 +5188,7 @@ function SocialSecurityModule() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isAdmin, user?.username]);
 
   useEffect(() => { load(month); }, [load, month]);
 
@@ -7365,8 +7446,9 @@ const OUTING_TYPES = ["客户拜访", "商务洽谈", "外勤办事", "上门服
 
 /** 外出申请审批状态解析：后端事项接口不开放 status 写入，状态编码在 note 尾部标记【状态:xx】 */
 function outingStatusOf(it: any): string {
-  const m = String(it?.note || "").match(/【状态[：:](待审批|已通过|已驳回)】/);
-  return m ? m[1] : "待审批";
+  if (it?.status) return it.status;
+  const m = String(it?.note || "").match(/【状态[：:]([^】]*)】/);
+  return m && m[1] ? m[1] : "待审批";
 }
 
 /** 外出申请 note 结构化解析：时间/地址/附件/审批意见 */
@@ -7397,15 +7479,12 @@ function OutingModule() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await adminRobotApi.getTree();
-      const cats: any[] = res?.data?.data?.categories || [];
-      const cat = cats.find((c) => c.category === "外出");
-      const items = Object.values(cat?.groups || {}).flatMap((x: any) => (x.items || []).map((it: any) => ({ ...it, group: x.group })));
-      setRecords(items);
+      const res: any = await outingApi.list(isAdmin ? "all" : "mine");
+      setRecords(res?.data?.data || []);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isAdmin]);
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
@@ -7425,18 +7504,13 @@ function OutingModule() {
           }
         }
       }
-      const noteParts = [
-        v.time ? `时间：${v.time[0].format("YYYY-MM-DD HH:00")} ~ ${v.time[1].format("YYYY-MM-DD HH:00")}` : "",
-        v.address ? `地址：${v.address}` : "",
-        urls.length ? `附件：${urls.join("；")}` : "",
-        "【状态:待审批】",
-      ].filter(Boolean);
-      await adminRobotApi.createItem({
-        category: "外出",
-        item_group: v.type,
-        title: v.reason,
-        note: noteParts.join("；"),
-        assignee: user?.nickname || user?.username || "",
+      await outingApi.create({
+        outing_type: v.type,
+        reason: v.reason,
+        start_at: v.time ? v.time[0].format("YYYY-MM-DD HH:00") : "",
+        end_at: v.time ? v.time[1].format("YYYY-MM-DD HH:00") : "",
+        address: v.address || "",
+        attachments: urls,
       });
       message.success("外出申请已提交，已进入管理员审批流程");
       form.resetFields();
@@ -7447,14 +7521,15 @@ function OutingModule() {
     }
   };
 
-  // 审批：管理员通过/驳回（状态编码在 note 尾部，审批意见并入 note 展示）
+  // 审批：走统一审批引擎（支持多级流程、会签/或签、转交、加签等）
   const review = async (it: any, status: "已通过" | "已驳回") => {
     let note = "";
-    if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
-    const base = String(it.note || "").replace(/【状态[：:][^】]*】/, "").replace(/；?审批意见：.*$/, "");
-    const approval = status === "已通过" && !note ? "" : `审批意见：${note || "不批准"}`;
-    const newNote = [base, approval].filter(Boolean).join("；") + `【状态:${status}】`;
-    await adminRobotApi.updateItem(it.id, { note: newNote });
+    if (status === "已驳回") note = window.prompt("请输入驳回原因") || "";
+    if (status === "已驳回" && !note.trim()) {
+      message.warning("驳回必须填写审批意见");
+      return;
+    }
+    await outingApi.review(it.id, { status, approve_note: status === "已驳回" ? note.trim() : "" });
     message.success(status === "已通过" ? "已通过该外出申请" : "已驳回该外出申请");
     load();
   };
@@ -7465,7 +7540,7 @@ function OutingModule() {
         <span style={{ fontSize: 16, fontWeight: 600 }}>外出</span>
         <div style={{ fontSize: 12, color: "#8c8c8c" }}>发起外出申请</div>
       </div>
-      <div style={{ border: "1px solid #e5e6eb", borderRadius: 8, padding: "16px 20px", maxWidth: 640, background: "#fff" }}>
+      <div className="oa-approval-form" style={{ border: "1px solid #e5e6eb", borderRadius: 8, padding: "16px 20px", maxWidth: 640, background: "#fff" }}>
         <div style={{ fontWeight: 600, marginBottom: 14 }}>申请详情</div>
         <Form form={form} layout="vertical" style={{ maxWidth: 560 }}>
           <Form.Item
@@ -7580,6 +7655,11 @@ function OutingModule() {
                 <div style={{ fontSize: 12, marginTop: 2 }}>
                   <Text type="secondary">审批意见：</Text>
                   <Text style={{ color: st === "已通过" ? "#52c41a" : st === "已驳回" ? "#ff4d4f" : undefined }}>{on.appr[1]}</Text>
+                </div>
+              )}
+              {it.username === user?.username && st === "待审批" && (
+                <div style={{ marginTop: 6 }}>
+                  <Button size="small" onClick={async () => { await outingApi.remove(it.id); message.success("已撤回申请"); load(); }}>撤回</Button>
                 </div>
               )}
               {isAdmin && st === "待审批" && (
@@ -8038,27 +8118,14 @@ function LeaveRequestModule() {
     }
     return `${Math.max(0.5, Math.round((total / 60) * 2) / 2)}小时`;
   };
-  const extDaysOf = (id: number): number | undefined => {
-    const s = extMap[id];
-    const m = s?.match(/([\d.]+)(小时|天)/);
-    if (!m) return undefined;
-    return m[2] === "小时" ? Number(m[1]) / 8 : Number(m[1]);
-  };
-  const syncComp = async (id: number, status: string, days?: number) => {
-    try {
-      await oaApi.syncCompLeave({ leave_id: id, status, days });
-      oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
-    } catch { /* 联动失败不影响审批 */ }
-  };
-
   const review = async (id: number, status: "已通过" | "已驳回") => {
     let note: string | undefined;
     if (status === "已驳回") {
       note = window.prompt("请输入驳回原因（可选）") || undefined;
     }
-    const r = rows.find((x: any) => x.id === id);
+    // 考勤联动、调休扣减/恢复已由后端审批接口在同一事务内完成
     await oaApi.reviewLeave(id, { status, approve_note: note });
-    if (r?.leave_type === "调休") await syncComp(id, status, extDaysOf(id));
+    oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
     message.success(status === "已通过" ? "已通过该请假申请" : "已驳回该请假申请");
     load();
   };
@@ -8160,7 +8227,7 @@ function LeaveRequestModule() {
                         <Button size="small" danger onClick={() => review(r.id, "已驳回")}>驳回</Button>
                       </Space>
                     ) : (
-                      <Button size="small" danger icon={<Trash2 size={13} />} onClick={async () => { await oaApi.deleteLeave(r.id); if (r.leave_type === "调休") await syncComp(r.id, "已删除", extDaysOf(r.id)); message.success("已删除"); load(); }} />
+                      <Button size="small" danger icon={<Trash2 size={13} />} onClick={async () => { await oaApi.deleteLeave(r.id); message.success("已删除"); load(); }} />
                     ),
                 },
               ]
@@ -8305,21 +8372,46 @@ function LeaveRequestModule() {
 function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (v: string) => void }) {
   const emit = (v: string) => onChange?.(v);
   const ref = useRef<HTMLDivElement>(null);
+  const imgInputRef = useRef<HTMLInputElement>(null);
+  const [imgUploading, setImgUploading] = useState(false);
   useEffect(() => {
     if (ref.current && ref.current.innerHTML !== (value || "")) ref.current.innerHTML = value || "";
   }, [value]);
+  const insertImgUrl = (url: string) => {
+    ref.current?.focus();
+    document.execCommand("insertImage", false, url);
+    emit(ref.current?.innerHTML || "");
+  };
   const exec = (cmd: string, arg?: string) => {
     if (cmd === "__img__") {
-      const url = window.prompt("输入图片链接（建议 http/https 公网可访问，QQ 官方机器人仅支持外链图片）");
-      if (!url) return;
-      ref.current?.focus();
-      document.execCommand("insertImage", false, url);
-      emit(ref.current?.innerHTML || "");
+      // 本地上传图片（附件方式）：选择文件 → 上传服务器 → 插入图片
+      imgInputRef.current?.click();
       return;
     }
     ref.current?.focus();
     document.execCommand(cmd, false, arg);
     emit(ref.current?.innerHTML || "");
+  };
+  const uploadImg = async (file: File) => {
+    if (!file.type.startsWith("image/")) { message.warning("请选择图片文件"); return; }
+    if (file.size > 10 * 1024 * 1024) { message.warning("图片大小不能超过 10MB"); return; }
+    setImgUploading(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r: any = await apiClient.post("/upload/image", fd, { headers: { "Content-Type": "multipart/form-data" } });
+      const url = pickUrl(r);
+      if (url) {
+        insertImgUrl(url);
+        message.success("图片已上传并插入");
+      } else {
+        message.error("上传失败");
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "图片上传失败");
+    } finally {
+      setImgUploading(false);
+    }
   };
   const btn = (label: React.ReactNode, cmd: string, arg?: string, title?: string) => (
     <Button
@@ -8344,7 +8436,7 @@ function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (
         {btn("•", "insertUnorderedList", undefined, "无序列表")}
         {btn("1.", "insertOrderedList", undefined, "有序列表")}
         {btn("❝", "formatBlock", "<blockquote>", "引用")}
-        {btn("🖼", "__img__", undefined, "插入图片（QQ 官方机器人要求公网可访问链接）")}
+        {btn(imgUploading ? "⏳" : "🖼", "__img__", undefined, "上传图片（本地选择，≤10MB）")}
         {btn("↺", "undo", undefined, "撤销")}
         {btn("↻", "redo", undefined, "重做")}
         {btn(<span style={{ color: "#d03a3f" }}>✕</span>, "removeFormat", undefined, "清除格式")}
@@ -8356,6 +8448,17 @@ function RichTextEditor({ value = "", onChange }: { value?: string; onChange?: (
         style={{ minHeight: 96, padding: "8px 12px", fontSize: 13, outline: "none", lineHeight: 1.7 }}
         onInput={() => emit(ref.current?.innerHTML || "")}
         onBlur={() => emit(ref.current?.innerHTML || "")}
+      />
+      <input
+        ref={imgInputRef}
+        type="file"
+        accept="image/*"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) uploadImg(f);
+          e.target.value = "";
+        }}
       />
     </div>
   );
@@ -9026,7 +9129,19 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
     </div>
   );
 
-  const selUser = grouped.find((g) => g.user_id === selId) || null;
+  // 管理员：左侧选中员工；普通员工：固定为本人（只读查看个人考勤与绩效）
+  const selUser = useMemo(() => {
+    if (isAdmin) return grouped.find((g) => g.user_id === selId) || null;
+    if (!user?.id) return null;
+    return {
+      user_id: user.id,
+      username: user.username,
+      nickname: user.nickname || user.username,
+      department: (user as any)?.department_names || "",
+      "考勤绩效": mine?.["考勤绩效"] || [],
+      "业绩绩效": mine?.["业绩绩效"] || [],
+    };
+  }, [isAdmin, grouped, selId, user?.id, user?.username, user?.nickname, (user as any)?.department_names, mine]);
 
   // 考勤记录（日历）：panel === "att" 时内容看板下半部分展示，可录入 正常/异常
   const [attRecords, setAttRecords] = useState<Record<string, { status: string; remark?: string }>>({});
@@ -9606,10 +9721,11 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
           <Space size={10}>
             <DatePicker picker="month" value={dayjs(month)} onChange={(d) => d && setMonth(d.format("YYYY-MM"))} allowClear={false} />
             <Text type="secondary" style={{ fontSize: 13 }}>
-              我的{category}记录
+              我的{category}记录{panel === "att" ? "（含个人考勤日历，只读）" : ""}
             </Text>
           </Space>
         </div>
+        {panel === "att" && attAbnormalList}
         <Card title={`${month} ${category}`} styles={{ body: { padding: "16px 20px" } }}>
           {list.length === 0 ? (
             <Empty description="本月暂无该类绩效记录" style={{ padding: "24px 0" }} />
@@ -9617,6 +9733,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
             <div style={{ display: "grid", gap: 10 }}>{list.map(scoreCard)}</div>
           )}
         </Card>
+        {panel === "att" && attCalendar}
       </Spin>
     );
   }
@@ -10818,6 +10935,15 @@ function OASystemInner() {
   const [recruitTab, setRecruitTab] = useState<string>("position");
   const [categories, setCategories] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ hr: true, admin: true });
+  const isMobile = useIsMobile();
+  const [navOpen, setNavOpen] = useState(false);
+
+  // 手机端给 body 挂作用域类：Modal / Drawer 挂载在 body 下，需要该作用域才能应用移动端样式
+  useEffect(() => {
+    if (!isMobile) return;
+    document.body.classList.add("oa-mobile-body");
+    return () => document.body.classList.remove("oa-mobile-body");
+  }, [isMobile]);
 
   // 权限设置联动：我的可见板块（null=未配置默认全部可见；管理员返回 null）
   const [myNavModules, setMyNavModules] = useState<string[] | null>(null);
@@ -10945,6 +11071,12 @@ function OASystemInner() {
     setActive(key);
   };
 
+  // 导航选择：手机端点击后自动收起抽屉
+  const selectActive = (key: string) => {
+    handleNavigate(key);
+    setNavOpen(false);
+  };
+
   const currentLabel = useMemo(() => {
     for (const sec of navSections) {
       for (const s of sec.subs) {
@@ -11015,18 +11147,16 @@ function OASystemInner() {
     return <Empty description="请选择左侧板块" />;
   };
 
-  return (
-    <div style={{ display: "flex", height: "100vh", overflow: "hidden", background: "#f5f6f8" }}>
-      {/* 侧边栏（飞书式白底） */}
-      <div style={{ width: 220, background: "#ffffff", color: "#1f2329", flexShrink: 0, display: "flex", flexDirection: "column", borderRight: "1px solid #e5e6eb" }}>
-        <div style={{ padding: "18px 16px", display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #f0f1f5", color: "#3370ff" }}>
-          <Building2 size={20} />
-          <span style={{ fontSize: 16, fontWeight: 600, color: "#1f2329" }}>宝鑫华盛行政OA系统</span>
-        </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: "8px 0" }}>
+  const navContent = (
+    <>
+      <div className="oa-nav-header" style={{ padding: "18px 16px", display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #f0f1f5", color: "#3370ff", flexShrink: 0 }}>
+        <Building2 size={20} />
+        <span style={{ fontSize: 16, fontWeight: 600, color: "#1f2329" }}>宝鑫华盛行政OA系统</span>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "8px 0" }}>
           {/* 工作台 */}
           <div
-            onClick={() => setActive("dashboard")}
+            onClick={() => selectActive("dashboard")}
             style={{
               margin: "2px 8px",
               padding: "9px 12px",
@@ -11057,7 +11187,7 @@ function OASystemInner() {
               <div key={sec.key}>
                 <div
                   onClick={() => {
-                    if (single) setActive(sec.subs[0].key);
+                    if (single) selectActive(sec.subs[0].key);
                     setExpanded((p) => ({ ...p, [sec.key]: !isOpen }));
                   }}
                   style={{
@@ -11087,7 +11217,7 @@ function OASystemInner() {
                     return (
                       <div
                         key={s.key}
-                        onClick={() => setActive(s.key)}
+                        onClick={() => selectActive(s.key)}
                         style={{
                           margin: "2px 8px 2px 28px",
                           padding: "8px 12px",
@@ -11110,39 +11240,87 @@ function OASystemInner() {
             );
           })}
         </div>
-        <div style={{ padding: 12, borderTop: "1px solid #f0f1f5" }}>
-          <Button
-            block
-            icon={<LogOut size={14} />}
-            style={{ color: "#4e5969", borderColor: "#e5e6eb" }}
-            onClick={() => {
-              logout();
-              navigate("/login");
-            }}
-          >
-            退出登录
-          </Button>
-        </div>
+      <div style={{ padding: 12, borderTop: "1px solid #f0f1f5", flexShrink: 0 }}>
+        {isMobile && (
+          <div style={{ fontSize: 13, color: "#4e5969", marginBottom: 8, padding: "0 2px" }}>
+            当前用户：{user?.nickname || user?.username}
+          </div>
+        )}
+        <Button
+          block
+          icon={<LogOut size={14} />}
+          style={{ color: "#4e5969", borderColor: "#e5e6eb" }}
+          onClick={() => {
+            logout();
+            navigate("/oa/login");
+          }}
+        >
+          退出登录
+        </Button>
       </div>
+    </>
+  );
+
+  return (
+    <div className={`oa-root${isMobile ? " oa-mobile" : ""}`} style={{ display: "flex", overflow: "hidden", background: "#f5f6f8" }}>
+      {/* 手机端导航抽屉 */}
+      {isMobile && (
+        <Drawer
+          placement="left"
+          open={navOpen}
+          onClose={() => setNavOpen(false)}
+          width={260}
+          closable={false}
+          rootClassName="oa-nav-drawer"
+          styles={{ body: { padding: 0, display: "flex", flexDirection: "column", height: "100%" } }}
+        >
+          {navContent}
+        </Drawer>
+      )}
+
+      {/* 侧边栏（桌面端，飞书式白底） */}
+      {!isMobile && (
+        <div style={{ width: 220, background: "#ffffff", color: "#1f2329", flexShrink: 0, display: "flex", flexDirection: "column", borderRight: "1px solid #e5e6eb" }}>
+          {navContent}
+        </div>
+      )}
 
       {/* 主内容 */}
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
-        <div style={{ height: 56, background: "#fff", borderBottom: "1px solid #e5e6eb", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 24px", flexShrink: 0 }}>
-          <Text strong style={{ fontSize: 16 }}>
-            {currentLabel || "宝鑫华盛行政OA系统"}
-          </Text>
-          <Space>
-            <Text type="secondary">{user?.nickname || user?.username}</Text>
-            <Button
-              size="small"
-              style={{ color: "#3370ff", borderColor: "#3370ff" }}
-              onClick={() => navigate("/")}
-            >
-              返回系统
-            </Button>
-          </Space>
+        <div style={{ height: isMobile ? 52 : 56, background: "#fff", borderBottom: "1px solid #e5e6eb", display: "flex", alignItems: "center", justifyContent: "space-between", padding: isMobile ? "0 12px" : "0 24px", flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+            {isMobile && (
+              <Button
+                type="text"
+                size="small"
+                aria-label="打开导航"
+                icon={<MenuIcon size={20} />}
+                onClick={() => setNavOpen(true)}
+                style={{ padding: 4, flexShrink: 0 }}
+              />
+            )}
+            <Text strong ellipsis style={{ fontSize: isMobile ? 15 : 16, minWidth: 0 }}>
+              {currentLabel || "宝鑫华盛行政OA系统"}
+            </Text>
+          </div>
+          {isMobile ? (
+            <Text type="secondary" ellipsis style={{ fontSize: 12, marginLeft: 8, maxWidth: 96, flexShrink: 0 }}>
+              {user?.nickname || user?.username}
+            </Text>
+          ) : (
+            <Space>
+              <Text type="secondary">{user?.nickname || user?.username}</Text>
+              <Button
+                size="small"
+                style={{ color: "#3370ff", borderColor: "#3370ff" }}
+                onClick={() => navigate("/")}
+              >
+                返回系统
+              </Button>
+            </Space>
+          )}
         </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: 20 }}>
+        <div className="oa-content" style={{ flex: 1, overflowY: "auto", padding: isMobile ? 12 : 20 }}>
           {renderContent()}
         </div>
       </div>

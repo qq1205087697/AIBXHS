@@ -160,6 +160,8 @@ def init_db():
         from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
         from models.memo import Memo
         from models.task import Task, TaskAssignee, TaskReply
+        from models.ai_studio import AIStudioProject, AIStudioTask, AIStudioAsset, AIStudioTaskAsset, AIStudioServerConfig
+        from models.product_bound_image import ProductBoundImage
         from models.ad_daily import (
             AdCampaignDaily, AdKeywordDaily, AdSearchTermDaily,
             AdProductDaily, AdOptimizationSuggestion, AdExecutionLog
@@ -333,6 +335,9 @@ def init_db():
                 ("ai_studio_tasks", "product_title",
                  "ALTER TABLE ai_studio_tasks ADD COLUMN product_title VARCHAR(255) NULL "
                  "COMMENT '商品标题（category.productTitle 物化列）'"),
+                ("ai_studio_tasks", "product_name",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN product_name VARCHAR(255) NULL "
+                 "COMMENT '产品名称（category.productName 物化列，旧数据回退 product_title）'"),
                 ("ai_studio_projects", "summary_json",
                  "ALTER TABLE ai_studio_projects ADD COLUMN summary_json TEXT NULL "
                  "COMMENT '列表摘要 JSON（不含 prompt/base64）'"),

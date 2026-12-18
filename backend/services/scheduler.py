@@ -264,7 +264,7 @@ def init_scheduler():
         replace_existing=True
     )
 
-    # 海外仓库存每日自动同步（默认 8:00，可配置）。与 FBA 同步共用同一套后台线程 + 内存状态机，
+    # 海外仓库存每日自动同步（默认 21:00 = 晚上 9 点，可配置）。与 FBA 同步共用同一套后台线程 + 内存状态机，
     # 因此定时触发与手动点击产生的是同一种任务，前端可实时看到同一份进度与结果。
     _overseas_hour = get_settings().OVERSEAS_SYNC_HOUR
     scheduler.add_job(
@@ -280,7 +280,7 @@ def init_scheduler():
     )
 
     # 海外仓快照补写：库存快照按天新建行（新行海外仓默认为 0），
-    # 若当天导入发生在 8:00 同步之后，白天页面会显示全 0。
+    # 若当天导入发生在 21:00 同步之后，白天页面会显示全 0。
     # 每小时做一次廉价自查（快照日期未变时只有 2 条 COUNT 查询），必要时按明细表回写主行。
     scheduler.add_job(
         overseas_backfill_job,
@@ -364,7 +364,7 @@ def init_scheduler():
     except Exception as e:
         logger.warning(f"应用定时任务配置失败（沿用默认配置）: {e}")
 
-    # 启动补跑：服务在 8:00 之后才启动（或当天重启过）时，最近一次同步若早于「最近一个 8:00」，
+    # 启动补跑：服务在 21:00 之后才启动（或当天重启过）时，最近一次同步若早于「最近一个 21:00」，
     # 延迟 60 秒补跑一次，避免用户上午打开页面看到的是昨天的海外仓数据。
     try:
         _schedule_overseas_catch_up()
@@ -384,7 +384,7 @@ def _schedule_overseas_catch_up():
         hour=get_settings().OVERSEAS_SYNC_HOUR, minute=0, second=0, microsecond=0
     )
     if now < boundary:
-        # 今天 8:00 还没到 → 以昨天的 8:00 为基准
+        # 今天 21:00 还没到 → 以昨天的 21:00 为基准
         boundary = boundary - timedelta(days=1)
 
     db = SessionLocal()

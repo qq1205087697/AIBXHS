@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Spin,
+  Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popconfirm, Popover, Radio, Select, Space, Spin,
   Switch, Table, Tabs, Tag, Timeline, Tooltip, message,
 } from 'antd'
 import { useSearchParams } from 'react-router-dom'
@@ -8,14 +8,15 @@ import type { ColumnsType } from 'antd/es/table'
 import type { MenuProps } from 'antd'
 import {
   AppstoreOutlined, CheckCircleOutlined, CloudUploadOutlined, DeleteOutlined, DownOutlined, EyeOutlined,
-  BulbOutlined, MoreOutlined, PictureOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SendOutlined, ThunderboltOutlined, VideoCameraOutlined,
+  BulbOutlined, ForwardOutlined, MoreOutlined, PictureOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SendOutlined, ThunderboltOutlined, VideoCameraOutlined,
 } from '@ant-design/icons'
 import {
-  mediaRequestApi, MediaPlan, MediaRequestItem, MediaStage, ProductSkuEntry, ProductSkuGroup, productsApi,
+  mediaRequestApi, MediaPlan, MediaRequestAssetItem, MediaRequestItem, MediaStage, ProductSkuEntry, ProductSkuGroup, productsApi,
 } from '../api'
 import AIImageLayoutPicker from '../components/AIImageLayoutPicker'
-import TosUpload from '../components/TosUpload'
+import TosUpload, { ImagesUpload } from '../components/TosUpload'
 import { useAuth } from '../contexts/AuthContext'
+import { useNavigate } from 'react-router-dom'
 import { STYLE_PRESETS } from '../workbench/lib/stylePresets'
 import {
   confirmLanguageMismatch,
@@ -57,6 +58,8 @@ const IMAGE_BIZ_DEMANDS = ['Listing 图片', '普通 A+ 图片']
 const DEMAND_TYPES = ['口播带货视频', '产品展示视频', ...IMAGE_BIZ_DEMANDS]
 // 与图片工作台 lib/stylePresets.ts 同步的视觉风格预设（生成参数「风格」下拉）
 const isImageBizDemand = (t?: string | null) => !!t && IMAGE_BIZ_DEMANDS.includes(t)
+// 最终图片角色中文标签（V1.1 P4：Listing MAIN/SIZE；A+ BRAND_BANNER）
+const FINAL_ROLE_LABEL: Record<string, string> = { MAIN: '主图 MAIN', SIZE: '尺寸图 SIZE', BRAND_BANNER: '横幅 BRAND_BANNER', UPLOAD: '待上传图片' }
 // 新版图片业务线（V1.1 P1）：走 Image Studio 新链路的整条业务线，与 demand_types 需求类型不同义
 const IMAGE_BIZ_LABEL: Record<string, string> = { listing: 'Listing 图片', aplus_standard: '普通A+图片' }
 const IMAGE_BIZ_COLOR: Record<string, string> = { listing: 'geekblue', aplus_standard: 'purple' }
@@ -85,6 +88,32 @@ const PAGE_SIZE = 20
 
 const errText = (e: any) => e?.response?.data?.detail || e?.message || '操作失败'
 
+/**
+ * 页内后台生成编排：动态 import 共享编排模块（含工作台 store，避免进入媒体中心首屏），
+ * 后台执行「读单据参数 → AI 策划 → 逐张提交生图 → 完成回写已生成」。
+ * 不跳转工作台；完成后 onDone 刷新列表，失败时单据留在「待生成」可重新发起。
+ */
+function startMediaRequestBackgroundFlow(
+  requestId: number,
+  onDone?: () => void,
+  toast?: (msg: string, type?: 'info' | 'success' | 'error') => void,
+): void {
+  void (async () => {
+    const mod = await import('../workbench/lib/mediaRequestFlow')
+    try {
+      await mod.prepareMediaFlowSettings()
+      // 点生成时已先 POST workbench-callback start（预置生成中并防抢占），编排内不再重复发 start
+      await mod.runMediaRequestAutoFlow({ requestId, hooks: { toast }, skipStartCallback: true })
+      onDone?.()
+    } catch (e) {
+      toast?.(`媒体单据自动生成失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+      mod.postMediaRequestCallback(requestId, 'fail').catch(() => {
+        /* 回调失败不叠加提示：单据保持「生成中」，可回媒体中心重新点生成 */
+      })
+    }
+  })()
+}
+
 const platformMeta = (p?: string | null) => {
   const key = (p || '').toLowerCase()
   if (key === 'ozon') return { label: 'Ozon', color: 'blue' }
@@ -99,8 +128,9 @@ const nwCell = () => ({ style: { whiteSpace: 'nowrap' as const } })
 // 弹窗统一：垂直居中，内容超高时在弹窗内部滚动（外部页面不滚动）
 const MODAL_BODY_STYLE = { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' as const }
 
-const VideoUploadCenter: React.FC = () => {
+const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const { hasPermission } = useAuth()
+  const navigate = useNavigate()
   const canReport = hasPermission('media_task:report') || hasPermission('product:edit')
   const canGenerate = hasPermission('media_task:generate') || hasPermission('product:edit')
   const canReview = hasPermission('media_task:approve') || hasPermission('product:edit')
@@ -149,6 +179,20 @@ const VideoUploadCenter: React.FC = () => {
   // ===== 弹窗 =====
   const [detailItem, setDetailItem] = useState<MediaRequestItem | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
+  // 图片业务线资产列表（V1.1 P3）：生成/编辑/上传全部历史 + 来源/槽位筛选 + 本地上传
+  const [detailAssets, setDetailAssets] = useState<MediaRequestAssetItem[]>([])
+  const [detailAssetsLoading, setDetailAssetsLoading] = useState(false)
+  const [assetSourceFilter, setAssetSourceFilter] = useState<string>('all')
+  const [assetSlotFilter, setAssetSlotFilter] = useState<string>('all')
+  // 本地图片上传占位（异步后台上传：不阻塞下一张，可多张连续上传）
+  const [pendingUploads, setPendingUploads] = useState<Array<{ key: string; fileName: string; status: 'uploading' | 'error'; error?: string }>>([])
+  const assetFileInputRef = useRef<HTMLInputElement>(null)
+  // 最终图片角色（V1.1 P4）：asset_id → 当前角色（MAIN/SIZE/BRAND_BANNER）
+  const [finalRoleByAsset, setFinalRoleByAsset] = useState<Record<number, string>>({})
+  // 待上传池（UPLOAD，多选 toggle）：已标记进池的 asset_id 集合
+  const [uploadMarkedAssets, setUploadMarkedAssets] = useState<Set<number>>(new Set())
+  // 资产卡片按钮 hover 态（与图片工作台一致：悬浮时图标变色 + 浅色背景）
+  const [hoveredAssetAction, setHoveredAssetAction] = useState<{ id: number; kind: 'upload' | 'reuse' | 'more' | 'remove' } | null>(null)
   const [logItem, setLogItem] = useState<MediaRequestItem | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [planLoadingId, setPlanLoadingId] = useState<number | null>(null)
@@ -164,10 +208,13 @@ const VideoUploadCenter: React.FC = () => {
   // ===== 新增提报 =====
   const [createOpen, setCreateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
-  // 已有素材（选填）：上传后跳过生成/审核/高清，自动绑定产品直接落待上传；不上传则走正常生成流程
+  // 已有素材（选填）：
+  // - 视频：上传后跳过生成/审核/高清，自动绑定产品直接落待上传；
+  // - 图片（V1.1）：只分 Listing图片 / 普通A+，可多选本地图片，创建后直接进入待确认选择角色及待上传图片
   const [extKind, setExtKind] = useState<'video' | 'image'>('video')
-  const [extStyle, setExtStyle] = useState<'主图' | '附图' | 'A+'>('附图')
+  const [extImageBiz, setExtImageBiz] = useState<'listing' | 'aplus_standard'>('listing')
   const [extUrl, setExtUrl] = useState<string | undefined>()
+  const [extUrls, setExtUrls] = useState<string[]>([])
   // 提报弹窗：按产品分组（展开选择具体店铺/SKU），选中项落到「待提交」后逐条填写需求
   const [skuGroups, setSkuGroups] = useState<ProductSkuGroup[]>([])
   const [skuTotal, setSkuTotal] = useState(0)
@@ -213,6 +260,25 @@ const VideoUploadCenter: React.FC = () => {
     load()
   }, [load])
 
+  // 页签缓存（keep-alive）返回刷新：首次进入挂载走上方初始化 effect（默认「待提交」第 1 页）；
+  // 从其他页签返回（active false→true）时保留阶段页签/分页/筛选/勾选等全部状态，
+  // 仅静默拉取最新列表与计数（load(true)：不置 loading、失败不弹错，新数据回来无缝替换）。
+  const wasActiveRef = useRef(active)
+  // 表格体滚动位置（display:none 隐藏期间可能丢失）：滚动时记录、返回时恢复
+  const tableScrollTopRef = useRef(0)
+  useEffect(() => {
+    const prev = wasActiveRef.current
+    wasActiveRef.current = active
+    if (!active || prev) return
+    void load(true)
+    const top = tableScrollTopRef.current
+    requestAnimationFrame(() => {
+      const body = tableWrapRef.current?.querySelector('.ant-table-body') as HTMLElement | null
+      if (body) body.scrollTop = top
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
+
   // A+ 版式库加载器：媒体任务中心用户可能没有 ai_image:use 权限，
   // 走 /media-requests/aplus-layouts（READ_PERM）而不是 AI生图 的版式接口。
   const loadAplusLayoutsForPicker = useCallback(async () => {
@@ -220,13 +286,15 @@ const VideoUploadCenter: React.FC = () => {
     return resp.data.data
   }, [])
 
-  // 有「排队中 / 生成中 / 高清中 / 上传排队中」单据时轮询，后台任务完成后会自动流转到下一阶段
+  // 有「排队中 / 生成中 / 高清中 / 上传排队中」单据时轮询，后台任务完成后会自动流转到下一阶段；
+  // 页签隐藏时暂停轮询（节省资源），返回页签时由激活刷新拉取最新状态后自动恢复轮询
   useEffect(() => {
+    if (!active) return
     const busy = items.some((i) => i.gen_status === '排队中' || i.gen_status === '生成中' || i.hd_status === '高清中' || i.upload_status === '上传排队中' || i.upload_status === '上传中')
     if (!busy) return
     const timer = setInterval(() => load(true), 10000)
     return () => clearInterval(timer)
-  }, [items, load])
+  }, [items, load, active])
 
   const skuKeyOf = (e: { pp_id: number; store_id: number }) => `${e.pp_id}_${e.store_id}`
 
@@ -249,7 +317,7 @@ const VideoUploadCenter: React.FC = () => {
   const openCreate = () => {
     setSkuKeyword(''); setSkuKeywordInput(''); setSkuPlatform(undefined)
     setSkuSelected({}); setSkuPage(1)
-    setExtKind('video'); setExtStyle('附图'); setExtUrl(undefined)
+    setExtKind('video'); setExtImageBiz('listing'); setExtUrl(undefined); setExtUrls([])
     setCreateOpen(true)
     loadSkus(1, '', undefined)
   }
@@ -295,8 +363,11 @@ const VideoUploadCenter: React.FC = () => {
   const handleCreate = async () => {
     const selected = Object.values(skuSelected)
     if (!selected.length) { message.warning('请先展开勾选要提报的店铺/SKU'); return }
-    // 已有素材（选填）：上传后跳过生成流程，自动绑定产品直接进「待上传」
-    const isMedia = !!extUrl
+    // 已有素材（选填）：
+    // - 视频：上传后跳过生成流程，自动绑定产品直接进「待上传」；
+    // - 图片：Listing图片 / 普通A+，多选本地图片上传后进入「待确认」选择角色及待上传图片
+    const isVideoExt = extKind === 'video' && !!extUrl
+    const isImageExt = extKind === 'image' && extUrls.length > 0
 
     // 按产品分组：同一产品的多个 SKU 合为一张提报单；需求在添加后逐条填写（提交前必填）
     const byProduct = new Map<number, ProductSkuEntry[]>()
@@ -316,7 +387,11 @@ const VideoUploadCenter: React.FC = () => {
             product_id: pid,
             demand_types: [],
             platform_items: entries.map((e) => ({ pp_id: e.pp_id, store_id: e.store_id })),
-            ...(isMedia ? { media_url: extUrl, media_kind: extKind, media_style: extKind === 'image' ? extStyle : undefined } : {}),
+            ...(isVideoExt
+              ? { media_url: extUrl, media_kind: 'video' as const }
+              : isImageExt
+                ? { image_business_type: extImageBiz, media_kind: 'image' as const, media_urls: extUrls }
+                : {}),
           })
           okCount += 1
         } catch {
@@ -324,7 +399,14 @@ const VideoUploadCenter: React.FC = () => {
         }
       }
       if (okCount) {
-        if (isMedia) {
+        if (isImageExt) {
+          message.success(`已创建 ${okCount} 张素材提报单${failCount ? `，失败 ${failCount} 张` : ''}，已进入「待确认」选择角色及待上传图片`)
+          setCreateOpen(false)
+          resetCreate()
+          setExtUrls([])
+          setStage('待确认'); setPage(1)
+          load()
+        } else if (isVideoExt) {
           message.success(`已创建 ${okCount} 张素材提报单${failCount ? `，失败 ${failCount} 张` : ''}，已自动绑定产品并进入「待上传」`)
           setCreateOpen(false)
           resetCreate()
@@ -418,6 +500,14 @@ const VideoUploadCenter: React.FC = () => {
     try {
       const r = await mediaRequestApi.confirm(id, { passed, reason })
       await refreshAfter(r.data?.message || (passed ? '二次审核通过' : '已驳回'))
+    } catch (e: any) { message.error(errText(e)) }
+  }
+
+  // 待生成已有图片资产：跳过生成直接进入「已生成」成片审核（Listing/普通A+）
+  const doSkipGenerate = async (id: number) => {
+    try {
+      const r = await mediaRequestApi.skipGenerate(id)
+      await refreshAfter(r.data?.message || '已跳过生成，进入「已生成」等待成片审核')
     } catch (e: any) { message.error(errText(e)) }
   }
 
@@ -665,14 +755,179 @@ const VideoUploadCenter: React.FC = () => {
   const openDetail = async (id: number) => {
     setDetailLoading(true)
     setDetailItem(null)
+    setDetailAssets([])
+    setAssetSourceFilter('all')
+    setAssetSlotFilter('all')
     try {
       const resp = await mediaRequestApi.get(id)
-      setDetailItem(resp.data?.data || null)
+      const item = resp.data?.data || null
+      setDetailItem(item)
+      // 图片业务线单据：拉取图片资产列表与最终角色选择
+      if (item?.image_business_type) {
+        void loadDetailAssets(id)
+        void loadFinalImages(id)
+      }
     } catch (e: any) {
       message.error(errText(e))
     } finally {
       setDetailLoading(false)
     }
+  }
+
+  const loadDetailAssets = async (id: number) => {
+    setDetailAssetsLoading(true)
+    try {
+      const resp = await mediaRequestApi.assets(id)
+      setDetailAssets(resp.data?.items || [])
+    } catch {
+      // 资产加载失败不打断详情查看（顶部成片仍可展示）
+    } finally {
+      setDetailAssetsLoading(false)
+    }
+  }
+
+  const dismissPendingUpload = (key: string) => {
+    setPendingUploads((prev) => prev.filter((p) => p.key !== key))
+  }
+
+  /**
+   * 本地图片上传（支持多张）：每个文件先插入占位卡片再独立异步上传——
+   * 互不阻塞（可连续选择下一批）、成功移除占位并刷新资产列表、失败占位转错误态可清除。
+   */
+  const uploadDetailAssets = (files: File[]) => {
+    if (!detailItem || !files.length) return
+    const requestId = detailItem.id
+    for (const file of files) {
+      if (file.size > 20 * 1024 * 1024) {
+        message.error(`${file.name} 超过 20MB，已跳过`)
+        continue
+      }
+      if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+        message.error(`${file.name} 仅支持 PNG / JPEG / WebP，已跳过`)
+        continue
+      }
+      const tempKey = `pending-upload-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      setPendingUploads((prev) => [...prev, { key: tempKey, fileName: file.name, status: 'uploading' }])
+      void mediaRequestApi.uploadAsset(requestId, file).then(() => {
+        setPendingUploads((prev) => prev.filter((p) => p.key !== tempKey))
+        void loadDetailAssets(requestId)
+      }).catch((e: any) => {
+        setPendingUploads((prev) => prev.map((p) => (
+          p.key === tempKey ? { ...p, status: 'error' as const, error: errText(e) } : p
+        )))
+      })
+    }
+  }
+
+  const onAssetFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (!files.length) return
+    uploadDetailAssets(files)
+  }
+
+  // 移除本地上传的资产（仅 uploaded；归集行删除 + 取消该资产在本单据的最终角色/待上传选择）
+  const removeUploadedAsset = async (assetRowId: number, assetId: number) => {
+    if (!detailItem) return
+    try {
+      const r = await mediaRequestApi.removeAsset(detailItem.id, assetRowId)
+      setDetailAssets((prev) => prev.filter((it) => it.id !== assetRowId))
+      setFinalRoleByAsset((prev) => {
+        if (!(assetId in prev)) return prev
+        const next = { ...prev }
+        delete next[assetId]
+        return next
+      })
+      setUploadMarkedAssets((prev) => {
+        if (!prev.has(assetId)) return prev
+        const next = new Set(prev)
+        next.delete(assetId)
+        return next
+      })
+      message.success(r.data?.message || '已移除该上传图片')
+    } catch (e: any) {
+      message.error(errText(e))
+    }
+  }
+
+  const loadFinalImages = async (id: number) => {
+    try {
+      const resp = await mediaRequestApi.finalImages(id)
+      const map: Record<number, string> = {}
+      const uploadSet = new Set<number>()
+      for (const it of resp.data?.items || []) {
+        if (!it.is_current) continue
+        if (it.role_code === 'UPLOAD') uploadSet.add(it.asset_id)
+        else map[it.asset_id] = it.role_code
+      }
+      setFinalRoleByAsset(map)
+      setUploadMarkedAssets(uploadSet)
+    } catch {
+      // 最终角色加载失败不打断详情查看
+    }
+  }
+
+  const saveFinalRole = async (assetId: number, role: string) => {
+    if (!detailItem) return
+    // 待上传池（UPLOAD toggle）：乐观更新 + 后台异步提交——不刷新详情/资产列表，
+    // 不设 loading 阻塞，可连续快速点击多张；失败自动回滚本地标记
+    if (role === 'UPLOAD') {
+      // 已设为最终角色（主图/尺寸图/品牌横幅）的资产不能进待上传池（按钮已置灰，此处兜底）
+      if (finalRoleByAsset[assetId]) return
+      const requestId = detailItem.id
+      const flipLocal = () => setUploadMarkedAssets((prev) => {
+        const next = new Set(prev)
+        if (next.has(assetId)) next.delete(assetId)
+        else next.add(assetId)
+        return next
+      })
+      flipLocal()
+      // 成功不弹提示（连续点选太吵，高亮/Tag 即反馈）；失败回滚并提示
+      void mediaRequestApi.saveFinalImage(requestId, 'UPLOAD', assetId).catch((e: any) => {
+        flipLocal()
+        message.error(errText(e))
+      })
+      return
+    }
+    // 最终角色（MAIN / SIZE / BRAND_BANNER）：乐观更新 + 后台异步——不刷新详情/资产列表，
+    // 连续设置多个角色互不阻塞（参考待上传按钮）；失败仅回滚本次涉及的角色，不覆盖期间其他操作
+    // 已在待上传池中的资产不能设为最终角色（菜单项已禁用，此处兜底）
+    if (uploadMarkedAssets.has(assetId)) {
+      message.warning('该图片已加入待上传池，请先取消待上传再设置最终角色')
+      return
+    }
+    const requestId = detailItem.id
+    const prevRoleOfAsset = finalRoleByAsset[assetId]
+    let displacedAssetId: number | undefined
+    for (const [aid, rc] of Object.entries(finalRoleByAsset)) {
+      if (Number(aid) !== assetId && rc === role) {
+        displacedAssetId = Number(aid)
+        break
+      }
+    }
+    setFinalRoleByAsset((prev) => {
+      const next: Record<number, string> = {}
+      for (const [aid, rc] of Object.entries(prev)) {
+        if (Number(aid) === assetId) continue // 该资产旧角色由新角色覆盖
+        if (rc === role) continue // 同角色原持有者被替换
+        next[Number(aid)] = rc
+      }
+      next[assetId] = role
+      return next
+    })
+    void mediaRequestApi.saveFinalImage(requestId, role, assetId).catch((e: any) => {
+      setFinalRoleByAsset((cur) => {
+        if (cur[assetId] !== role) return cur // 期间已被后续操作改写，不再回滚
+        const next = { ...cur }
+        if (prevRoleOfAsset) next[assetId] = prevRoleOfAsset
+        else delete next[assetId]
+        if (displacedAssetId !== undefined && !next[displacedAssetId]) {
+          next[displacedAssetId] = role
+        }
+        return next
+      })
+      message.error(errText(e))
+    })
   }
 
   const openLog = async (id: number) => {
@@ -815,6 +1070,28 @@ const VideoUploadCenter: React.FC = () => {
 
   const columns: ColumnsType<MediaRequestItem> = (() => {
     const editable = stage === '待生成'
+
+    // 新版图片业务线成片预览（缩略图条 + 全部素材入口）：
+    // 已生成/待确认/待高清 与 待上传/已上传 各阶段统一使用，避免切换阶段后预览丢失
+    const renderImageBizPreview = (r: MediaRequestItem) => {
+      const urls = mediaUrlsOf(r)
+      if (!urls.length) return <span style={{ color: '#bfbfbf' }}>—</span>
+      return (
+        <Tooltip title={`${urls.length} 张成片；点击查看全部图片素材`}>
+          <div
+            style={{ display: 'flex', gap: 4, alignItems: 'center', cursor: 'pointer', flexWrap: 'wrap' }}
+            onClick={() => void openDetail(r.id)}
+          >
+            {urls.slice(0, 3).map((u) => (
+              <img key={u} src={u} alt=""
+                style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }} />
+            ))}
+            {urls.length > 3 && <span style={{ fontSize: 11, color: '#8c8c8c' }}>+{urls.length - 3}</span>}
+            <Button type="link" size="small" style={{ padding: 0, fontSize: 12 }}>全部素材</Button>
+          </div>
+        </Tooltip>
+      )
+    }
 
     const base: ColumnsType<MediaRequestItem> = [
       {
@@ -1266,7 +1543,12 @@ const VideoUploadCenter: React.FC = () => {
     if (['已生成', '待确认'].includes(stage)) {
       base.push({
         title: '成片', dataIndex: 'media_url', width: 120,
-        render: (_, r) => mediaThumb(r.media_url, r),
+        render: (_, r) => {
+          // 新版图片业务线：成片全部展示为缩略图条（P4 归集后 media_urls 含全部成片），
+          // 点击打开详情查看完整资产（含版本/来源/最终角色）与「查看全部素材」
+          if (isImageBizDemand(r.demand_type)) return renderImageBizPreview(r)
+          return mediaThumb(r.media_url, r)
+        },
       })
     }
 
@@ -1275,6 +1557,8 @@ const VideoUploadCenter: React.FC = () => {
       base.push({
         title: '成片', dataIndex: 'hd_url', width: 120,
         render: (_, r) => {
+          // 新版图片业务线：与待确认阶段预览一致（全部成片缩略图条 + 全部素材入口）
+          if (isImageBizDemand(r.demand_type)) return renderImageBizPreview(r)
           const isImage = r.media_type === 'image' || isImageDemand(r.demand_type)
           const url = isImage ? mediaUrlsOf(r)[0] : r.hd_url
           if (url) return mediaThumb(url, r)
@@ -1311,14 +1595,16 @@ const VideoUploadCenter: React.FC = () => {
           )
         }
         if (stage === '待生成' && canGenerate) {
-          // 新版图片业务线（Listing/普通A+）：跳转图片工作台，携带提报单上下文
-          // （media_request_id），工作台载入文案/站点/参数后走已有智能策划与生图路径
+          // 新版图片业务线（Listing/普通A+）：页面内后台生成——不跳转工作台，
+          // 动态加载共享编排模块后台执行（AI 策划 + 逐张生图），完成后自动回写「已生成」
           if (isImageBizDemand(r.demand_type)) {
             const isAplusBiz = r.image_business_type === 'aplus_standard'
+            const busy = r.gen_status === '生成中'
             primary.push(
-              <Tooltip key="gen" title="进入图片工作台：载入文案与参数后 AI 智能策划并生成">
+              <Tooltip key="gen" title={busy ? '页面后台生成中：完成后自动进入「已生成」' : '在页面后台执行：载入文案与参数后 AI 智能策划并逐张生图，完成后自动回写「已生成」'}>
                 <Button
                   size="small" type="primary" icon={<ThunderboltOutlined />}
+                  loading={busy} disabled={busy}
                   onClick={async () => {
                     if (!(r.gen_options?.title_bullets || '').trim()) {
                       message.warning('请先在「提示词/方案」列填写标题与五点描述文案')
@@ -1329,18 +1615,34 @@ const VideoUploadCenter: React.FC = () => {
                       return
                     }
                     try {
-                      // 先置「生成中」再跳转：媒体中心立即显示进行中，并防止重复发起
+                      // 先置「生成中」（同用户幂等）并防他人抢占，再启动后台编排
                       await mediaRequestApi.workbenchCallback(r.id, 'start')
-                      window.location.href = `/image-workbench?media_request_id=${r.id}`
+                      message.info('已开始后台生成：AI 策划与生图将在页面后台执行，完成后自动回写「已生成」')
+                      await load(true)
+                      startMediaRequestBackgroundFlow(r.id, () => { void load(true) }, (m, t) => message[t ?? 'info'](m))
                     } catch (e: any) {
                       message.error(errText(e))
                     }
                   }}
                 >
-                  {r.gen_status === '失败' ? '重新生成' : '生成'}
+                  {busy ? '生成中…' : r.gen_status === '失败' ? '重新生成' : '生成'}
                 </Button>
               </Tooltip>,
             )
+            // 待生成详情已存在本业务的可用图片资产：支持不生成，直接进入成片审核（已生成）
+            if (r.has_image_assets && !busy) {
+              const assetLabel = isAplusBiz ? 'A+ 图片资产' : 'Listing 图资产'
+              primary.push(
+                <Tooltip key="skip-gen" title={`已有可用${assetLabel}：不生成，直接进入「已生成」成片审核`}>
+                  <Button
+                    size="small" icon={<ForwardOutlined />}
+                    onClick={() => doSkipGenerate(r.id)}
+                  >
+                    跳过生成
+                  </Button>
+                </Tooltip>,
+              )
+            }
           } else {
             // 图片类 / 视频类统一用「生成」按钮：图片走 AI生图，视频走 AI视频
             const busy = r.gen_status === '生成中' || r.gen_status === '排队中'
@@ -1369,7 +1671,9 @@ const VideoUploadCenter: React.FC = () => {
         if (stage === '待确认' && canReview) {
           primary.push(
             <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doConfirm(r.id, true)}>通过</Button>,
-            <Button key="reject" size="small" danger onClick={() => askReason('运营驳回（退回待生成）', (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
+            <Button key="reject" size="small" danger onClick={() => askReason(
+              r.image_business_type ? '运营驳回（退回已生成）' : '运营驳回（退回待生成）',
+              (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
           )
         }
         if (stage === '待上传' && canUpload) {
@@ -1498,7 +1802,7 @@ const VideoUploadCenter: React.FC = () => {
       list.push({ label: '批量确认', type: 'primary', onClick: () => runBatch('批量二次审核通过', async (id) => { await mediaRequestApi.confirm(id, { passed: true }) }) })
       list.push({
         label: '批量驳回', danger: true,
-        onClick: () => askReason('批量运营驳回（退回待生成）', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
+        onClick: () => askReason('批量运营驳回', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
       })
     }
     if (stage === '待上传' && canUpload) {
@@ -1618,6 +1922,13 @@ const VideoUploadCenter: React.FC = () => {
         <div
           ref={tableWrapRef}
           className={`media-task-table${items.length ? '' : ' is-empty'}`}
+          onScrollCapture={(e) => {
+            // 记录表格体纵向滚动位置（scroll 不冒泡，用捕获）：切走页签（display:none）后返回时恢复
+            const t = e.target as HTMLElement
+            if (t && t.classList && t.classList.contains('ant-table-body')) {
+              tableScrollTopRef.current = t.scrollTop
+            }
+          }}
           style={{
             flex: 1, minHeight: 0, overflow: 'hidden',
             ...({ '--media-table-body-height': `${tableBodyHeight}px` } as React.CSSProperties),
@@ -1651,7 +1962,7 @@ const VideoUploadCenter: React.FC = () => {
       {/* ===== 新增提报（按产品分组，展开勾选店铺/SKU；需求添加后逐条填写） ===== */}
       <Modal
         open={createOpen}
-        title={<span>新增提报<span style={{ color: '#8c8c8c', fontSize: 12, fontWeight: 400, marginLeft: 10 }}>展开产品勾选店铺/SKU；已有素材选填——上传后自动绑定产品直接进「待上传」，不上传则加入「待提交」走生成流程</span></span>}
+        title={<span>新增提报<span style={{ color: '#8c8c8c', fontSize: 12, fontWeight: 400, marginLeft: 10 }}>展开产品勾选店铺/SKU；已有素材选填——视频上传后自动绑定产品直接进「待上传」；图片（Listing/普通A+）可多选上传后进入「待确认」选择角色；不上传则加入「待提交」走生成流程</span></span>}
         width={1000} centered bodyStyle={MODAL_BODY_STYLE}
         okText="确认添加"
         cancelText="取消"
@@ -1796,28 +2107,31 @@ const VideoUploadCenter: React.FC = () => {
           <Space align="center" style={{ marginBottom: 8 }} wrap>
             <Radio.Group
               size="small" value={extKind}
-              onChange={(e) => { setExtKind(e.target.value); setExtUrl(undefined) }}
+              onChange={(e) => { setExtKind(e.target.value); setExtUrl(undefined); setExtUrls([]) }}
             >
               <Radio.Button value="video">视频</Radio.Button>
               <Radio.Button value="image">图片</Radio.Button>
             </Radio.Group>
             {extKind === 'image' && (
               <Radio.Group
-                size="small" value={extStyle}
-                onChange={(e) => setExtStyle(e.target.value)}
+                size="small" value={extImageBiz}
+                onChange={(e) => setExtImageBiz(e.target.value)}
                 options={[
-                  { value: '主图', label: '主图' },
-                  { value: '附图', label: '附图' },
-                  { value: 'A+', label: 'A+' },
+                  { value: 'listing', label: 'Listing图片' },
+                  { value: 'aplus_standard', label: '普通A+' },
                 ]}
                 optionType="button"
               />
             )}
             <span style={{ color: '#8c8c8c', fontSize: 12 }}>
-              上传后跳过生成/高清，自动绑定产品直接进入「待上传」
+              {extKind === 'image'
+                ? '可多选本地图片；上传后跳过生成/审核，进入「待确认」选择角色（主图/尺寸图/品牌横幅）及待上传图片'
+                : '上传后跳过生成/高清，自动绑定产品直接进入「待上传」'}
             </span>
           </Space>
-          <TosUpload type={extKind} value={extUrl} onChange={(v) => setExtUrl(v)} />
+          {extKind === 'video'
+            ? <TosUpload type="video" value={extUrl} onChange={(v) => setExtUrl(v)} />
+            : <ImagesUpload value={extUrls} onChange={(v) => setExtUrls(v || [])} />}
         </div>
       </Modal>
 
@@ -1942,9 +2256,268 @@ const VideoUploadCenter: React.FC = () => {
               </div>
             )}
 
+            {detailItem.image_business_type && (() => {
+              const ASSET_SOURCE_META: Record<string, { label: string; color: string }> = {
+                generated: { label: '生成', color: 'blue' },
+                edited: { label: '编辑', color: 'purple' },
+                uploaded: { label: '上传', color: 'green' },
+              }
+              const slotOptions = Array.from(new Set(detailAssets.filter((a) => a.available).map((a) => a.source_slot).filter(Boolean))) as string[]
+              // 工作台删除的资产（软删）不再显示失效占位：直接从列表剔除（含版本历史里被清掉的旧版本）
+              const visibleAssets = detailAssets.filter((a) => a.available)
+              const filtered = visibleAssets.filter((a) =>
+                (assetSourceFilter === 'all' || a.source_type === assetSourceFilter)
+                && (assetSlotFilter === 'all' || a.source_slot === assetSlotFilter))
+              const canUploadAsset = ['待生成', '已生成'].includes(detailItem.stage) && canReport
+              // 最终角色（V1.1 P4）：Listing MAIN/SIZE；A+ BRAND_BANNER。已生成（预选）/待确认（最终确认前更换）
+              const applicableRoles = detailItem.image_business_type === 'aplus_standard'
+                ? ['BRAND_BANNER'] : ['MAIN', 'SIZE']
+              const canSetFinalRole = ['已生成', '待确认'].includes(detailItem.stage) && (canReview || canGenerate)
+              // 待上传池阈值：Listing ≥5 张（+主图/尺寸图合计≥7）；普通 A+ ≥4 张（+品牌横幅合计≥5）
+              const uploadPoolNeed = detailItem.image_business_type === 'aplus_standard' ? 4 : 5
+              // 资产卡片图标按钮样式：与图片工作台一致，悬浮时图标变色 + 浅色背景；
+              // 选中态（待上传/已设最终角色）常态保持同色高亮
+              const actionBtnStyle = (assetRowId: number, kind: 'upload' | 'reuse' | 'more' | 'remove', hoverColor: string, hoverBg: string, active = false, disabled = false) => {
+                const hovered = hoveredAssetAction?.id === assetRowId && hoveredAssetAction.kind === kind
+                return {
+                  color: disabled ? '#bfbfbf' : (hovered || active ? hoverColor : '#8c8c8c'),
+                  background: !disabled && (hovered || active) ? hoverBg : undefined,
+                  padding: '2px 4px',
+                  borderRadius: 4,
+                  transition: 'all .15s',
+                }
+              }
+              return (
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {detailItem.image_business_type === 'aplus_standard' ? 'A+ 图片资产' : 'Listing 图片资产'}（{filtered.length}/{visibleAssets.length}）
+                    <Select size="small" value={assetSourceFilter} style={{ width: 104 }} onChange={setAssetSourceFilter}
+                      options={[
+                        { value: 'all', label: '全部来源' },
+                        { value: 'generated', label: '生成' },
+                        { value: 'edited', label: '编辑' },
+                        { value: 'uploaded', label: '上传' },
+                      ]} />
+                    <Select size="small" value={assetSlotFilter} style={{ width: 128 }} onChange={setAssetSlotFilter}
+                      options={[{ value: 'all', label: '全部槽位' }, ...slotOptions.map((s) => ({ value: s, label: s }))]} />
+                    {canUploadAsset && (
+                      <Tooltip title="上传本地图片进入资产列表：可一次选多张，逐张后台上传不阻塞；替换已有图片时旧版本保留">
+                        <Button size="small" icon={<PlusOutlined />}
+                          onClick={() => assetFileInputRef.current?.click()}>
+                          上传本地图
+                        </Button>
+                      </Tooltip>
+                    )}
+                    {detailItem.stage === '待确认' && (() => {
+                      const chosen = new Set(Object.values(finalRoleByAsset))
+                      const missing = applicableRoles.filter((r) => !chosen.has(r))
+                      // 待上传池缺口：Listing ≥5 张（主图+尺寸图+待上传合计≥7）；A+ ≥4 张（品牌横幅+待上传合计≥5）
+                      const uploadNeed = Math.max(0, uploadPoolNeed - uploadMarkedAssets.size)
+                      const notes = missing.map((r) => FINAL_ROLE_LABEL[r] || r)
+                      if (uploadNeed > 0) {
+                        notes.push(`待上传图片还差 ${uploadNeed} 张（${detailItem.image_business_type === 'aplus_standard'
+                          ? '品牌横幅+待上传 A+ 图合计至少 5 张'
+                          : '主图+尺寸图+待上传合计至少 7 张'}）`)
+                      }
+                      return notes.length ? (
+                        <span style={{ fontSize: 12, color: '#fa8c16' }}>
+                          最终确认前需选定：{notes.join('；')}
+                        </span>
+                      ) : null
+                    })()}
+                  </div>
+                  <Spin spinning={detailAssetsLoading}>
+                    {(filtered.length > 0 || pendingUploads.length > 0) ? (
+                      <Image.PreviewGroup>
+                        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                          {/* 本地上传占位卡片：先占位再后台异步上传，不阻塞连续选择下一批 */}
+                          {pendingUploads.map((p) => (
+                            <div key={p.key} style={{ width: 150 }}>
+                              {p.status === 'uploading' ? (
+                                <div style={{ width: 150, height: 110, background: '#fafafa', borderRadius: 6, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#8c8c8c', fontSize: 12, border: '1px dashed #d9d9d9' }}>
+                                  <Spin size="small" />
+                                  <span style={{ marginTop: 6 }}>上传中…</span>
+                                </div>
+                              ) : (
+                                <div title={p.error} style={{ width: 150, height: 110, background: '#fff2f0', borderRadius: 6, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ff4d4f', fontSize: 12, border: '1px solid #ffccc7', padding: 8, textAlign: 'center' }}>
+                                  <span>上传失败</span>
+                                  <span style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2, wordBreak: 'break-all' }}>{p.fileName}</span>
+                                </div>
+                              )}
+                              <div style={{ marginTop: 4, fontSize: 11, color: '#8c8c8c', textAlign: 'center', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {p.status === 'error' ? (
+                                  <Button size="small" type="link" style={{ padding: 0, fontSize: 12 }}
+                                    onClick={() => dismissPendingUpload(p.key)}>清除</Button>
+                                ) : p.fileName}
+                              </div>
+                            </div>
+                          ))}
+                          {filtered.map((a) => (
+                            <div key={a.id} style={{ width: 150 }}>
+                              {a.available ? (
+                                <Image src={a.thumb_url || a.url || ''} width={150} height={110}
+                                  style={{ objectFit: 'cover', borderRadius: 6 }} />
+                              ) : (
+                                <div style={{ width: 150, height: 110, background: '#f5f5f5', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bfbfbf', fontSize: 12 }}>
+                                  图片已失效
+                                </div>
+                              )}
+                              <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center' }}>
+                                <Tag color={ASSET_SOURCE_META[a.source_type]?.color || 'default'} style={{ marginInlineEnd: 0 }}>
+                                  {ASSET_SOURCE_META[a.source_type]?.label || a.source_type}
+                                </Tag>
+                                {a.source_slot && <Tag style={{ marginInlineEnd: 0 }}>{a.source_slot}</Tag>}
+                                <Tag style={{ marginInlineEnd: 0 }}>v{a.version_no}</Tag>
+                              </div>
+                              {/* 生成标签下方的操作按钮行（居中；顺序：待上传 / 复用配置 / 更多）；
+                                  hover 白底黑字简洁提醒 */}
+                              <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+                                {canSetFinalRole && a.available && (() => {
+                                  // 已设为最终角色（主图/尺寸图/品牌横幅）的资产：待上传按钮置灰禁用
+                                  const assetRole = finalRoleByAsset[a.asset_id]
+                                  const uploadLocked = Boolean(assetRole)
+                                  const tip = uploadLocked
+                                    ? `已设为最终${FINAL_ROLE_LABEL[assetRole] || assetRole}，不能再加入待上传池`
+                                    : uploadMarkedAssets.has(a.asset_id) ? '取消待上传' : '待上传'
+                                  return (
+                                    <Tooltip title={tip} color="#fff" styles={{ body: { color: '#1f1f1f' } }}>
+                                      <span>
+                                        <Button
+                                          size="small" type="text"
+                                          disabled={uploadLocked}
+                                          style={actionBtnStyle(a.id, 'upload', '#52c41a', 'rgba(82, 196, 26, 0.12)', uploadMarkedAssets.has(a.asset_id), uploadLocked)}
+                                          onMouseEnter={() => { if (!uploadLocked) setHoveredAssetAction({ id: a.id, kind: 'upload' }) }}
+                                          onMouseLeave={() => setHoveredAssetAction((prev) => (prev?.id === a.id && prev.kind === 'upload' ? null : prev))}
+                                          icon={
+                                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                                              <path d="M12 19V5" />
+                                              <path d="M5 12l7-7 7 7" />
+                                            </svg>
+                                          }
+                                          onClick={() => saveFinalRole(a.asset_id, 'UPLOAD')}
+                                        />
+                                      </span>
+                                    </Tooltip>
+                                  )
+                                })()}
+                                {(a.source_type === 'generated' || a.source_type === 'edited') && a.task_client_id && (
+                                  <Tooltip title="复用配置" color="#fff" styles={{ body: { color: '#1f1f1f' } }}>
+                                    <Button
+                                      size="small" type="text"
+                                      style={actionBtnStyle(a.id, 'reuse', '#1677ff', 'rgba(22, 119, 255, 0.08)')}
+                                      onMouseEnter={() => setHoveredAssetAction({ id: a.id, kind: 'reuse' })}
+                                      onMouseLeave={() => setHoveredAssetAction((prev) => (prev?.id === a.id && prev.kind === 'reuse' ? null : prev))}
+                                      icon={
+                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                                          <path d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6" />
+                                        </svg>
+                                      }
+                                      onClick={() => {
+                                        // 关闭单据详情弹窗后再跳转：返回媒体中心不残留旧弹窗
+                                        setDetailItem(null)
+                                        // SPA 内导航（工作台 keep-alive，不整页重载/不出全屏 loading）；
+                                        // 参数经 sessionStorage + 自定义事件传给工作台的 ReuseTaskLoader：
+                                        // 已挂载时事件立即消费，首次挂载由其初始检查消费；
+                                        // URL 参数保留（刷新/直接打开时 App.tsx 模块级捕获兜底）
+                                        const target =
+                                          `/image-workbench?media_request_id=${detailItem.id}&reuse_task=${encodeURIComponent(a.task_client_id!)}`
+                                        try {
+                                          window.sessionStorage.setItem('wb_media_request_id', String(detailItem.id))
+                                          window.sessionStorage.setItem('wb_reuse_task_id', a.task_client_id!)
+                                        } catch {
+                                          /* sessionStorage 不可用时忽略 */
+                                        }
+                                        window.dispatchEvent(new CustomEvent('wb:reuse-task'))
+                                        navigate(target)
+                                      }}
+                                    />
+                                  </Tooltip>
+                                )}
+                                {canSetFinalRole && a.available && (
+                                  <Tooltip title="最终角色" color="#fff" styles={{ body: { color: '#1f1f1f' } }}>
+                                    <span>
+                                      <Dropdown
+                                        trigger={['click']}
+                                        menu={{
+                                          items: applicableRoles.map((role) => ({
+                                            key: role,
+                                            label: `设为最终${FINAL_ROLE_LABEL[role] || role}`,
+                                            // 已加入待上传池的资产不能再设最终角色（与后端互斥校验一致）
+                                            disabled: finalRoleByAsset[a.asset_id] === role || uploadMarkedAssets.has(a.asset_id),
+                                          })),
+                                          onClick: ({ key }) => saveFinalRole(a.asset_id, key),
+                                        }}
+                                      >
+                                        <Button size="small" type="text"
+                                          style={actionBtnStyle(a.id, 'more', '#faad14', 'rgba(250, 173, 20, 0.14)', Boolean(finalRoleByAsset[a.asset_id]))}
+                                          onMouseEnter={() => setHoveredAssetAction({ id: a.id, kind: 'more' })}
+                                          onMouseLeave={() => setHoveredAssetAction((prev) => (prev?.id === a.id && prev.kind === 'more' ? null : prev))}
+                                          icon={<MoreOutlined />} />
+                                      </Dropdown>
+                                    </span>
+                                  </Tooltip>
+                                )}
+                                {/* 移除本地上传的图片（仅 uploaded；可移除阶段与上传相同） */}
+                                {canUploadAsset && a.source_type === 'uploaded' && (
+                                  <Popconfirm
+                                    title="移除这张上传的图片？"
+                                    okText="移除" cancelText="取消"
+                                    onConfirm={() => removeUploadedAsset(a.id, a.asset_id)}
+                                  >
+                                    <span>
+                                      <Tooltip title="移除" color="#fff" styles={{ body: { color: '#1f1f1f' } }}>
+                                        <Button
+                                          size="small" type="text"
+                                          style={actionBtnStyle(a.id, 'remove', '#ff4d4f', 'rgba(255, 77, 79, 0.10)')}
+                                          onMouseEnter={() => setHoveredAssetAction({ id: a.id, kind: 'remove' })}
+                                          onMouseLeave={() => setHoveredAssetAction((prev) => (prev?.id === a.id && prev.kind === 'remove' ? null : prev))}
+                                          icon={<DeleteOutlined />}
+                                        />
+                                      </Tooltip>
+                                    </span>
+                                  </Popconfirm>
+                                )}
+                              </div>
+                              {/* 状态标签（最终角色 / 待上传）：在按钮行下方单独展示 */}
+                              {(finalRoleByAsset[a.asset_id] || uploadMarkedAssets.has(a.asset_id)) && (
+                                <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center' }}>
+                                  {finalRoleByAsset[a.asset_id] && (
+                                    <Tooltip title="当前最终角色；点下方菜单可更换" color="#fff" styles={{ body: { color: '#1f1f1f' } }}>
+                                      <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                                        最终{FINAL_ROLE_LABEL[finalRoleByAsset[a.asset_id]] || finalRoleByAsset[a.asset_id]}
+                                      </Tag>
+                                    </Tooltip>
+                                  )}
+                                  {uploadMarkedAssets.has(a.asset_id) && (
+                                    <Tooltip title={`已加入待上传池（已选 ${uploadMarkedAssets.size}/${uploadPoolNeed}）；点待上传图标可移出`} color="#fff" styles={{ body: { color: '#1f1f1f' } }}>
+                                      <Tag color="green" style={{ marginInlineEnd: 0 }}>待上传</Tag>
+                                    </Tooltip>
+                                  )}
+                                </div>
+                              )}
+                              <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2, textAlign: 'center' }}>
+                                {a.created_at || ''}{a.parent_asset_id ? ` · 替换自 #${a.parent_asset_id}` : ''}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </Image.PreviewGroup>
+                    ) : (
+                      <div style={{ color: '#8c8c8c', fontSize: 12 }}>
+                        {detailAssetsLoading ? '加载中…' : '暂无图片资产；工作台自动生成完成后将自动归集到此处'}
+                      </div>
+                    )}
+                  </Spin>
+                  <input ref={assetFileInputRef} type="file" accept=".png,.jpg,.jpeg,.webp" multiple
+                    style={{ display: 'none' }} onChange={onAssetFileChange} />
+                </div>
+              )
+            })()}
+
             {(() => {
               const urls = mediaUrlsOf(detailItem)
-              if (!urls.length) return null
+              // 图片业务线：成片已按资产维度展示（含版本/来源），不再重复平铺 media_urls
+              if (!urls.length || detailItem.image_business_type) return null
               const isImage = detailItem.media_type === 'image' || isImageDemand(detailItem.demand_type)
               return (
                 <div>

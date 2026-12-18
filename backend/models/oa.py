@@ -56,6 +56,12 @@ class OaSupplyRecord(BaseModel):
     reviewer_name = Column(String(64), comment="审批人姓名")
     review_note = Column(String(255), comment="审批意见（驳回原因等）")
     reviewed_at = Column(DateTime(timezone=True), comment="审批时间")
+    is_borrow = Column(Integer, default=0, comment="是否借用需归还")
+    expected_return_date = Column(String(20), comment="预计归还日期")
+    borrow_status = Column(String(20), comment="借还状态：借出中/已归还")
+    returned_at = Column(DateTime(timezone=True), comment="归还登记时间")
+    return_note = Column(String(255), comment="归还备注")
+    return_operator = Column(String(100), comment="归还登记人")
 
 
 class OaAdminDoc(BaseModel):
