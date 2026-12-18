@@ -17,7 +17,13 @@
 口径约定（与 coding 文档 §2.2 一致）：
 - 生效快照：调用方传入 latest（通常 MAX(snapshot_date)）
 - 有销量：`sales_{window}d > min_sales`，默认 window=30 / min_sales=0
-- 主行：排除 `summary_flag='共享库存'` 子行（与页面展示口径一致）
+- 扫描范围（2026-12-15 口径）：主行 ∪ `summary_flag='共享库存'` 子行 ∪ 汇总行
+  （exclude_summary=True 时再排除 `summary_flag='是'` 汇总行）
+  - 父行（`summary_flag='是'`）：SKU 是多个子行拼接值，任一段命中即「已收录」
+    → 展示产品整体收录情况
+  - 子行（`summary_flag='共享库存'`）：按自身单店 SKU/ASIN 独立判定
+    → 供父行展开明细与「仅未收录」筛选使用（可能出现父行整体已收录、
+      个别子行未收录的部分映射场景）
 - 已收录：快照 sku（按 、,; 拆分后任一段）或 asin 命中 platform_products 的 sku/asin
 - 分类：品名唯一命中 → 疑似缺平台SKU映射；一名多品 → 品名歧义待确认；不命中 → 疑似未建档
 """
@@ -238,7 +244,8 @@ def find_uncovered_snapshots(db: Session, tenant_id: int, latest, *,
     covered_asin: Set[str] = keys["asin"]
 
     # 阶段1：只取 4 列做比对（带 2 个文本列约 3.4s，去掉后约 1.4s，实测远程库）
-    # 销量阈值与「有标识」条件下推到 SQL：主行 18705 → 有销量约 8524。
+    # 销量阈值与「有标识」条件下推到 SQL：主行 + 共享库存子行都参与判定，
+    # 子行收录情况按自身单店 SKU 独立收集（父行展开明细 / 「仅未收录」筛选需要）。
     q = db.query(
         InventorySnapshot.id,
         InventorySnapshot.sku,
@@ -248,8 +255,6 @@ def find_uncovered_snapshots(db: Session, tenant_id: int, latest, *,
         InventorySnapshot.tenant_id == tenant_id,
         InventorySnapshot.snapshot_date == latest,
         InventorySnapshot.deleted_at.is_(None),
-        or_(InventorySnapshot.summary_flag != "共享库存",
-            InventorySnapshot.summary_flag.is_(None)),
         sales_col > threshold,
         or_(
             and_(InventorySnapshot.sku.isnot(None), InventorySnapshot.sku != ""),

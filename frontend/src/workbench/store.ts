@@ -25,6 +25,7 @@ import type {
 import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_PARAMS } from './types'
 import { canApiProfileGenerateImages, createApiProfileRequestSettings, DEFAULT_SETTINGS, getActiveApiProfile, getAmazonPlannerProfile, getCustomProviderDefinition, getHomeApiProfile, getSeedreamEditorProfile, isImageStreamingEnabled, isVolcengineSeedreamProModel, mergeImportedSettings, normalizeSettings, validateApiProfile } from './lib/apiProfiles'
 import { dismissAllTooltips } from './lib/tooltipDismiss'
+import { getTaskBoundState, MIXED_BOUND_SELECTION_MESSAGE, type TaskBoundState } from './lib/taskBound'
 import { isStudioAdmin, resetStudioUser } from './lib/studioUser'
 import { resetServerConfig } from './lib/serverConfig'
 import { resetStudioSettingsSync } from './lib/studioSettingsSync'
@@ -60,7 +61,7 @@ import {
   invalidateAllCaches,
 } from './lib/db'
 import { callImageApi } from './lib/api'
-import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments, type AgentApiResultImage, type BatchImageCallResult } from './lib/agentApi'
+import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments, type AgentApiResultImage } from './lib/agentApi'
 import { collectAgentRoundOutputImageSlots, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId, replaceAgentPromptImageReferencesForApi } from './lib/agentImageReferences'
 import { IMAGE_FETCH_CORS_HINT } from './lib/imageApiShared'
 import { getFalErrorMessage, getFalQueuedImageResult } from './lib/falAiImageApi'
@@ -148,16 +149,23 @@ function createNextSubmitTaskCategory(task: TaskRecord): NonNullable<TaskRecord[
   const workflow = task.category?.workflow ?? historyCategory.workflow
   if (!isAmazonTaskWorkflow(workflow)) return { workflow: 'gallery' }
 
+  const hasExplicitProductName = Boolean(
+    task.category && Object.prototype.hasOwnProperty.call(task.category, 'productName'),
+  )
   const hasExplicitProductTitle = Boolean(
     task.category && Object.prototype.hasOwnProperty.call(task.category, 'productTitle'),
   )
   const productTitle = hasExplicitProductTitle ? task.category?.productTitle?.trim() ?? '' : historyCategory.productTitle
+  const productName = hasExplicitProductName
+    ? task.category?.productName?.trim() ?? ''
+    : (productTitle || historyCategory.productName)
   const amazonSlot = task.category?.amazonSlot?.trim() || historyCategory.amazonSlot
   const aPlusType = task.category?.aPlusType ?? historyCategory.aPlusType
   const marketplaceId = task.category?.marketplaceId ?? historyCategory.marketplaceId
   const styleReferenceImageId = task.category?.styleReferenceImageId?.trim()
   const category: NonNullable<TaskRecord['category']> = { workflow }
 
+  if (hasExplicitProductName || productName) category.productName = productName
   if (hasExplicitProductTitle || productTitle) category.productTitle = productTitle
   if (amazonSlot) category.amazonSlot = amazonSlot
   if (workflow === 'amazon-aplus' && aPlusType) category.aPlusType = aPlusType
@@ -935,8 +943,11 @@ interface AppState {
   setFilterStatus: (status: AppState['filterStatus']) => void
   filterFavorite: boolean
   setFilterFavorite: (f: boolean) => void
-  filterProductTitle: string
-  setFilterProductTitle: (productTitle: string) => void
+  filterProductName: string
+  setFilterProductName: (productName: string) => void
+  /** 是否已绑定产品：all=全部 / bound=已绑定产品 / unbound=未绑定产品 */
+  filterBound: 'all' | 'bound' | 'unbound'
+  setFilterBound: (bound: AppState['filterBound']) => void
   filterWorkflow: HistoryWorkflowFilter
   setFilterWorkflow: (workflow: HistoryWorkflowFilter) => void
   filterAspect: HistoryAspectFilter
@@ -946,6 +957,9 @@ interface AppState {
   setFilterRange: (range: AppState['filterRange']) => void
   pendingTaskCategory: PendingTaskCategory | null
   setPendingTaskCategory: (category: PendingTaskCategory | null) => void
+  /** 复用历史任务后，一次性回填 AmazonPlanner 策划面板的产品名称输入框 */
+  plannerDraftBackfill: { productName: string; nonce: number } | null
+  setPlannerDraftBackfill: (backfill: AppState['plannerDraftBackfill']) => void
 
   // 多选
   selectedTaskIds: string[]
@@ -1605,8 +1619,10 @@ export const useStore = create<AppState>()(
       setFilterStatus: (filterStatus) => set({ filterStatus }),
       filterFavorite: false,
       setFilterFavorite: (filterFavorite) => set({ filterFavorite }),
-      filterProductTitle: '',
-      setFilterProductTitle: (filterProductTitle) => set({ filterProductTitle }),
+      filterProductName: '',
+      setFilterProductName: (filterProductName) => set({ filterProductName }),
+      filterBound: 'all',
+      setFilterBound: (filterBound) => set({ filterBound }),
       filterWorkflow: 'all',
       setFilterWorkflow: (filterWorkflow) => set({ filterWorkflow }),
       filterAspect: 'all',
@@ -1615,22 +1631,48 @@ export const useStore = create<AppState>()(
       setFilterRange: (filterRange) => set({ filterRange }),
       pendingTaskCategory: null,
       setPendingTaskCategory: (pendingTaskCategory) => set({ pendingTaskCategory }),
+      plannerDraftBackfill: null,
+      setPlannerDraftBackfill: (plannerDraftBackfill) => set({ plannerDraftBackfill }),
 
-      // Selection
+      // Selection（已绑定产品与未绑定产品的任务不能同时选中）
       selectedTaskIds: [],
-      setSelectedTaskIds: (updater) => set((s) => ({
-        selectedTaskIds: typeof updater === 'function' ? updater(s.selectedTaskIds) : updater
-      })),
-      toggleTaskSelection: (id, force) => set((s) => {
-        const isSelected = s.selectedTaskIds.includes(id)
-        const shouldSelect = force !== undefined ? force : !isSelected
-        if (shouldSelect === isSelected) return s
+      setSelectedTaskIds: (updater) => set((s) => {
+        const next = typeof updater === 'function' ? updater(s.selectedTaskIds) : updater
+        // 以新集合中首个可识别任务的状态为准过滤（跨页/不在当前页的任务不参与判断）；
+        // 拖拽框选、全选等入口最终都不会混入另一种绑定状态
+        const stateOf = (id: string): TaskBoundState | null => {
+          const t = s.tasks.find((x) => x.id === id)
+          return t ? getTaskBoundState(t) : null
+        }
+        const refState = next.map(stateOf).find((st): st is TaskBoundState => st !== null) ?? null
+        if (!refState) return { selectedTaskIds: next }
         return {
-          selectedTaskIds: shouldSelect
-            ? [...s.selectedTaskIds, id]
-            : s.selectedTaskIds.filter((x) => x !== id)
+          selectedTaskIds: next.filter((id) => {
+            const st = stateOf(id)
+            return st === null || st === refState
+          }),
         }
       }),
+      toggleTaskSelection: (id, force) => {
+        const s = get()
+        const isSelected = s.selectedTaskIds.includes(id)
+        const shouldSelect = force !== undefined ? force : !isSelected
+        if (shouldSelect === isSelected) return
+        if (!shouldSelect) {
+          set({ selectedTaskIds: s.selectedTaskIds.filter((x) => x !== id) })
+          return
+        }
+        const target = s.tasks.find((t) => t.id === id)
+        const selectedTask = s.selectedTaskIds
+          .map((sid) => s.tasks.find((t) => t.id === sid))
+          .find((t): t is TaskRecord => Boolean(t))
+        if (target && selectedTask
+          && getTaskBoundState(target) !== getTaskBoundState(selectedTask)) {
+          s.showToast(MIXED_BOUND_SELECTION_MESSAGE, 'info')
+          return
+        }
+        set({ selectedTaskIds: [...s.selectedTaskIds, id] })
+      },
       clearSelection: () => set({ selectedTaskIds: [] }),
 
       // UI
@@ -1697,6 +1739,7 @@ export const useStore = create<AppState>()(
 // ===== Actions =====
 
 let uid = 0
+let plannerDraftBackfillNonce = 0
 function genId(): string {
   return Date.now().toString(36) + (++uid).toString(36) + Math.random().toString(36).slice(2, 6)
 }
@@ -2107,7 +2150,8 @@ export function insertNewTask(task: TaskRecord): void {
     !st.searchQuery.trim() &&
     st.filterStatus === 'all' &&
     !st.filterFavorite &&
-    !st.filterProductTitle &&
+    !st.filterProductName &&
+    st.filterBound === 'all' &&
     st.filterWorkflow === 'all' &&
     st.filterAspect === 'all' &&
     st.filterRange === 'all'
@@ -2160,8 +2204,9 @@ export async function loadTasks(page = 1): Promise<void> {
       scope: st.taskScope,
       status: st.filterStatus,
       workflow: st.filterWorkflow,
-      productTitle: st.filterProductTitle || undefined,
+      productName: st.filterProductName || undefined,
       favorite: st.filterFavorite ? true : undefined,
+      bound: st.filterBound === 'bound' ? true : st.filterBound === 'unbound' ? false : undefined,
       aspect: st.filterAspect,
       keyword: st.searchQuery.trim() || undefined,
       createdFrom,
@@ -2202,9 +2247,12 @@ export async function reloadAfterDelete(): Promise<void> {
 }
 
 export async function updateTaskFilters(patch: Partial<Pick<AppState,
-  'searchQuery' | 'filterStatus' | 'filterFavorite' | 'filterProductTitle'
+  'searchQuery' | 'filterStatus' | 'filterFavorite' | 'filterProductName' | 'filterBound'
   | 'filterWorkflow' | 'filterAspect' | 'filterRange'
 >>): Promise<void> {
+  const st = useStore.getState()
+  // 筛选条件变化后当前页任务会替换，旧选中可能不在当前页（无法判断绑定状态），统一清空避免混选残留
+  st.clearSelection()
   useStore.setState(patch)
   await loadTasks(1)
 }
@@ -2583,6 +2631,14 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
     return false
   }
   const category = resolvePendingTaskCategory(pendingTaskCategory, trimmedPrompt)
+  // 媒体单据关联（V1.1）：图片业务线跳转/复用配置会话中（sessionStorage 带 wb_media_request_id），
+  // 手动提交的任务也归集到该单据——upsert_tasks 按 category.mediaRequestId 核验落库
+  try {
+    const mreqRaw = window.sessionStorage.getItem('wb_media_request_id')
+    if (mreqRaw && /^\d+$/.test(mreqRaw)) category.mediaRequestId = Number(mreqRaw)
+  } catch {
+    /* sessionStorage 不可用时跳过注入 */
+  }
   const inputImageLimit = getInputImageLimitForSettings(requestSettings)
   if (inputImages.length > inputImageLimit) {
     showToast(`参考图数量不能超过 ${inputImageLimit} 张`, 'error')
@@ -3252,10 +3308,6 @@ function mergeResponseOutputItems(previous: ResponsesOutputItem[], next: Respons
 }
 
 function countResponseToolCalls(output: ResponsesOutputItem[]) {
-  return output.filter((item) => item.type === 'image_generation_call').length
-}
-
-function countResponseImageCalls(output: ResponsesOutputItem[]) {
   return output.filter((item) => item.type === 'image_generation_call').length
 }
 
@@ -4616,7 +4668,7 @@ export async function reuseConfig(task: TaskRecord) {
     openSeedreamTaskInEditor(task)
     return
   }
-  const { settings, setPrompt, setParams, setInputImages, setMaskDraft, clearMaskDraft, showToast, setConfirmDialog, setReusedTaskApiProfile, setPendingTaskCategory } = useStore.getState()
+  const { settings, setPrompt, setParams, setInputImages, setMaskDraft, clearMaskDraft, showToast, setConfirmDialog, setReusedTaskApiProfile, setPendingTaskCategory, setPlannerDraftBackfill } = useStore.getState()
   const normalizedSettings = normalizeSettings(settings)
   const currentProfile = getHomeApiProfile(settings)
   const candidateProfile = normalizedSettings.reuseTaskApiProfileTemporarily ? getTaskApiProfile(normalizedSettings, task) : null
@@ -4660,6 +4712,11 @@ export async function reuseConfig(task: TaskRecord) {
     mode: 'next-submit',
     category: reusedCategory,
   })
+  const reusedProductName = reusedCategory.productName?.trim() ?? ''
+  if (reusedProductName) {
+    plannerDraftBackfillNonce += 1
+    setPlannerDraftBackfill({ productName: reusedProductName, nonce: plannerDraftBackfillNonce })
+  }
   const maskTargetImageId = task.maskTargetImageId ?? (task.maskImageId ? task.inputImageIds[0] : null)
   if (maskTargetImageId && task.maskImageId && imgs.some((img) => img.id === maskTargetImageId)) {
     const maskDataUrl = await ensureImageCached(task.maskImageId)

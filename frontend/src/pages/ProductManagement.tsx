@@ -417,6 +417,16 @@ const ProductManagement: React.FC = () => {
   const [detailModalOpen, setDetailModalOpen] = useState(false)
   const [detailModalProduct, setDetailModalProduct] = useState<Product | null>(null)
   const [detailActiveTab, setDetailActiveTab] = useState<'basic' | 'platform' | 'accessory' | 'logs'>('basic')
+  // 图片资产（图片工作台绑定的生成图；独立于领星同步的 产品图片 / A+ 图片）
+  const [detailBoundImages, setDetailBoundImages] = useState<{
+    listing: { id: number; url: string; source_slot?: string | null }[]
+    aplus: { id: number; url: string; source_slot?: string | null }[]
+  }>({ listing: [], aplus: [] })
+  const [detailBoundTab, setDetailBoundTab] = useState<'listing' | 'aplus'>('listing')
+  const [detailBoundLoading, setDetailBoundLoading] = useState(false)
+  // 详情弹窗异步请求序号：快速切换产品时丢弃过期响应，避免旧产品数据覆盖当前产品
+  const detailBoundReqRef = useRef(0)
+  const detailProductReqRef = useRef(0)
   const [detailEditMode, setDetailEditMode] = useState(false)
   // 视频上传弹窗（两步向导：勾选产品已有视频 → 分平台勾选 SKU → Amazon 写飞书RPA / Ozon API直传+留痕）
   const [videoUploadOpen, setVideoUploadOpen] = useState(false)
@@ -730,8 +740,30 @@ const productAttributeLabelMap: Record<string, string> = {
   // （aplus_images 等全量字段仅在详情接口返回，列表接口不含）
   const openDetailModal = async (product: Product) => {
     setDetailModalProduct(product)
+    // 图片资产：工作台绑定该产品的生成图（Listing / A+ 分块）
+    setDetailBoundTab('listing')
+    setDetailBoundImages({ listing: [], aplus: [] })
+    setDetailBoundLoading(true)
+    const boundReqId = ++detailBoundReqRef.current
+    productsApi.getBoundImages(product.id)
+      .then((res) => {
+        // 快速切换产品时丢弃过期响应，避免旧产品的图片覆盖当前产品
+        if (boundReqId !== detailBoundReqRef.current) return
+        if (res.data?.success && res.data.data) {
+          setDetailBoundImages({
+            listing: res.data.data.listing || [],
+            aplus: res.data.data.aplus || [],
+          })
+        }
+      })
+      .catch(() => { /* 绑定图片加载失败不影响产品详情其它内容 */ })
+      .finally(() => {
+        if (boundReqId === detailBoundReqRef.current) setDetailBoundLoading(false)
+      })
+    const productReqId = ++detailProductReqRef.current
     try {
       const res = await productsApi.getById(product.id)
+      if (productReqId !== detailProductReqRef.current) return
       if (res.data?.success && res.data.data) setDetailModalProduct(res.data.data)
     } catch {
       // 拉取失败时保持列表行数据兜底
@@ -4291,6 +4323,33 @@ const productAttributeLabelMap: Record<string, string> = {
                     })()}
                     <Card size="small" title={`A+ 图片（${(detailModalProduct.aplus_images || []).length}）`}>
                       <ImageGallery images={detailModalProduct.aplus_images || []} />
+                    </Card>
+                    <Card
+                      size="small"
+                      title={`图片资产（${detailBoundImages.listing.length + detailBoundImages.aplus.length}）`}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+                        <Button
+                          size="small"
+                          type={detailBoundTab === 'listing' ? 'primary' : 'default'}
+                          onClick={() => setDetailBoundTab('listing')}
+                        >
+                          Listing图片（{detailBoundImages.listing.length}）
+                        </Button>
+                        <Button
+                          size="small"
+                          type={detailBoundTab === 'aplus' ? 'primary' : 'default'}
+                          onClick={() => setDetailBoundTab('aplus')}
+                        >
+                          A+图片（{detailBoundImages.aplus.length}）
+                        </Button>
+                        <span style={{ color: '#8c8c8c', fontSize: 12 }}>来自图片工作台绑定的生成图</span>
+                      </div>
+                      <Spin spinning={detailBoundLoading}>
+                        <ImageGallery
+                          images={(detailBoundTab === 'listing' ? detailBoundImages.listing : detailBoundImages.aplus).map((it) => it.url)}
+                        />
+                      </Spin>
                     </Card>
                     {(() => {
                       const galleryVideos = detailModalProduct.videos?.length

@@ -21,6 +21,7 @@ const OUTER_TITLE_WRAPPER_PATTERN = /^[\s"'`“”‘’「」『』《》（）
 const TRAILING_TITLE_NOISE_PATTERN = /(?:\s*(?:\.{2,}|…+|[.。!！?？,，;；:：、|/\\]+)\s*)+$/g
 
 export interface TaskHistoryCategory {
+  productName: string
   productTitle: string
   workflow: TaskWorkflow
   aspect: TaskAspect
@@ -33,7 +34,7 @@ export interface TaskHistoryFilters {
   searchQuery: string
   filterStatus: 'all' | 'running' | 'done' | 'error'
   filterFavorite: boolean
-  filterProductTitle: string
+  filterProductName: string
   filterWorkflow: HistoryWorkflowFilter
   filterAspect: HistoryAspectFilter
 }
@@ -125,12 +126,28 @@ function inferWorkflow(task: TaskRecord): TaskWorkflow {
 }
 
 export function getTaskHistoryCategory(task: TaskRecord): TaskHistoryCategory {
+  const hasExplicitProductName = Boolean(
+    task.category && Object.prototype.hasOwnProperty.call(task.category, 'productName'),
+  )
   const hasExplicitProductTitle = Boolean(
     task.category && Object.prototype.hasOwnProperty.call(task.category, 'productTitle'),
   )
+  const explicitProductName = cleanInferredProductTitle(task.category?.productName ?? '')
   const explicitProductTitle = cleanInferredProductTitle(task.category?.productTitle ?? '')
+  const inferredProduct = inferProductTitleFromPrompt(task.prompt || '')
+  // 显式空串 productName 表示「未识别产品」，不回退 productTitle；
+  // 只有旧任务完全没有 productName 字段时才回退商品标题/prompt 推断。
   return {
-    productTitle: hasExplicitProductTitle ? explicitProductTitle : inferProductTitleFromPrompt(task.prompt || ''),
+    productName: hasExplicitProductName
+      ? explicitProductName
+      : hasExplicitProductTitle
+        ? explicitProductTitle
+        : inferredProduct,
+    productTitle: hasExplicitProductTitle
+      ? explicitProductTitle
+      : hasExplicitProductName
+        ? explicitProductName
+        : inferredProduct,
     workflow: inferWorkflow(task),
     aspect: getTaskAspect(task),
     amazonSlot: normalizeText(task.category?.amazonSlot ?? ''),
@@ -171,15 +188,15 @@ export function getTaskProductFilterOptions(tasks: TaskRecord[]): ProductFilterO
   const productMap = new Map<string, ProductFilterOption>()
 
   for (const task of tasks) {
-    const { productTitle } = getTaskHistoryCategory(task)
-    if (!productTitle) continue
+    const { productName } = getTaskHistoryCategory(task)
+    if (!productName) continue
 
-    const key = normalizeProductTitle(productTitle)
+    const key = normalizeProductTitle(productName)
     const current = productMap.get(key)
     if (!current) {
       productMap.set(key, {
-        value: productTitle,
-        label: productTitle,
+        value: productName,
+        label: productName,
         count: 1,
         latestCreatedAt: task.createdAt,
       })
@@ -189,8 +206,8 @@ export function getTaskProductFilterOptions(tasks: TaskRecord[]): ProductFilterO
     current.count += 1
     if (task.createdAt > current.latestCreatedAt) {
       current.latestCreatedAt = task.createdAt
-      current.value = productTitle
-      current.label = productTitle
+      current.value = productName
+      current.label = productName
     }
   }
 
@@ -202,10 +219,10 @@ export function matchesTaskHistoryFilters(task: TaskRecord, filters: TaskHistory
   if (filters.filterStatus !== 'all' && task.status !== filters.filterStatus) return false
 
   const category = getTaskHistoryCategory(task)
-  if (filters.filterProductTitle === UNCATEGORIZED_PRODUCT_FILTER) {
-    if (category.productTitle) return false
-  } else if (filters.filterProductTitle) {
-    if (normalizeProductTitle(category.productTitle) !== normalizeProductTitle(filters.filterProductTitle)) return false
+  if (filters.filterProductName === UNCATEGORIZED_PRODUCT_FILTER) {
+    if (category.productName) return false
+  } else if (filters.filterProductName) {
+    if (normalizeProductTitle(category.productName) !== normalizeProductTitle(filters.filterProductName)) return false
   }
 
   if (filters.filterWorkflow !== 'all' && category.workflow !== filters.filterWorkflow) return false
@@ -219,6 +236,7 @@ export function matchesTaskHistoryFilters(task: TaskRecord, filters: TaskHistory
     task.imageEditContext?.userInstruction ?? '',
     JSON.stringify(task.params),
     JSON.stringify(task.actualParams ?? {}),
+    category.productName,
     category.productTitle,
     getWorkflowLabel(category.workflow),
     getAspectLabel(category.aspect),
