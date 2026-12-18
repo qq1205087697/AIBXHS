@@ -21,6 +21,8 @@ from database.database import get_db, engine
 from dependencies import get_current_user
 from models.oa import OaRecruitCandidate, OaRecruitPosition
 from routers import oa as _oa
+from services.oa_audit import log_oa_action
+from services.approval_service import create_instance, review_via_approval
 
 router = APIRouter(prefix="/oa", tags=["oa-ext"])
 
@@ -105,23 +107,76 @@ def offboard_apply(body: _OffboardApply, db: Session = Depends(get_db), current_
     return {"success": True, "data": {"notified": "管理员层" if supervisor else "主管层"}}
 
 
+_OFFBOARD_READS_DDL = """
+CREATE TABLE IF NOT EXISTS oa_notice_reads (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  notice_id INT NOT NULL,
+  user_id INT NOT NULL,
+  username VARCHAR(100) NULL,
+  read_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_notice_user (notice_id, user_id),
+  KEY idx_nr_user (tenant_id, user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='离职通知按用户已读记录'
+"""
+
+try:
+    with _off_engine.connect() as _conn:
+        _conn.execute(text(_OFFBOARD_READS_DDL))
+        _conn.commit()
+except Exception as _e:
+    if "1060" not in str(_e):
+        print("创建 oa_notice_reads 表失败: ", _e)
+
+
+def _user_dept_names(db: Session, user) -> str:
+    dept_rows = db.execute(text(
+        "SELECT d.name FROM departments d JOIN user_departments ud ON ud.department_id = d.id AND ud.deleted_at IS NULL "
+        "WHERE ud.user_id = :uid AND d.deleted_at IS NULL"
+    ), {"uid": getattr(user, "id", None)}).fetchall()
+    return " ".join([str(r[0] or "") for r in dept_rows])
+
+
+def _can_view_offboard_notice(db: Session, user, row) -> bool:
+    role_name = _role_name(db, user)
+    admin = _admin_like(user)
+    supervisor = _is_supervisor(user, role_name)
+    if row["kind"] == "apply":
+        return admin or (supervisor and row["target_role"] == "supervisor")
+    if row["kind"] == "departed":
+        if admin:
+            return True
+        dept_names = _user_dept_names(db, user)
+        return ("财务" in dept_names and row["target_dept"] == "财务部") or \
+               ("人事" in dept_names and row["target_dept"] == "人事部")
+    return admin
+
+
+def _mark_notice_read(db: Session, user, notice_id: int) -> None:
+    db.execute(text(
+        "INSERT IGNORE INTO oa_notice_reads (tenant_id, notice_id, user_id, username) "
+        "VALUES (:t, :n, :u, :un)"
+    ), {"t": user.tenant_id, "n": notice_id, "u": getattr(user, "id", None),
+        "un": getattr(user, "username", None)})
+
+
 @router.get("/offboard/notices")
 def offboard_notices(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     role_name = _role_name(db, current_user)
     admin = _admin_like(current_user)
     supervisor = _is_supervisor(current_user, role_name)
-    dept_rows = db.execute(text(
-        "SELECT d.name FROM departments d JOIN user_departments ud ON ud.department_id = d.id AND ud.deleted_at IS NULL "
-        "WHERE ud.user_id = :uid AND d.deleted_at IS NULL"
-    ), {"uid": getattr(current_user, "id", None)}).fetchall()
-    dept_names = " ".join([str(r[0] or "") for r in dept_rows])
+    dept_names = _user_dept_names(db, current_user)
     is_finance = "财务" in dept_names
     is_hr = "人事" in dept_names
     rows = db.execute(text(
-        "SELECT id, kind, username, name, level, message, target_role, target_dept, retained_by, is_read, "
-        "attachment_url, attachment_name, created_at FROM oa_offboard_notices "
-        "WHERE tenant_id = :t AND is_read = 0 ORDER BY id DESC LIMIT 50"
-    ), {"t": current_user.tenant_id}).mappings().all()
+        "SELECT n.id, n.kind, n.username, n.name, n.level, n.message, n.target_role, n.target_dept, "
+        "n.retained_by, n.is_read, n.attachment_url, n.attachment_name, n.created_at "
+        "FROM oa_offboard_notices n "
+        "WHERE n.tenant_id = :t AND n.is_read = 0 "
+        "AND NOT EXISTS (SELECT 1 FROM oa_notice_reads nr "
+        "  WHERE nr.tenant_id = :t AND nr.notice_id = n.id AND nr.user_id = :uid) "
+        "ORDER BY n.id DESC LIMIT 50"
+    ), {"t": current_user.tenant_id, "uid": getattr(current_user, "id", None)}).mappings().all()
     result = []
     for r in rows:
         if r["kind"] == "apply":
@@ -136,19 +191,32 @@ def offboard_notices(db: Session = Depends(get_db), current_user=Depends(get_cur
 @router.post("/offboard/retain/{notice_id}")
 def offboard_retain(notice_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     who = getattr(current_user, "nickname", None) or getattr(current_user, "username", "")
-    res = db.execute(text(
-        "UPDATE oa_offboard_notices SET retained_by = :w, is_read = 1 WHERE id = :i AND tenant_id = :t"
-    ), {"w": who, "i": notice_id, "t": current_user.tenant_id})
-    db.commit()
-    if res.rowcount == 0:
+    row = db.execute(text(
+        "SELECT id, kind, target_role, target_dept FROM oa_offboard_notices WHERE id = :i AND tenant_id = :t"
+    ), {"i": notice_id, "t": current_user.tenant_id}).mappings().first()
+    if not row:
         raise HTTPException(status_code=404, detail="通知不存在")
+    if not _can_view_offboard_notice(db, current_user, row):
+        raise HTTPException(status_code=403, detail="无权处理该离职通知")
+    db.execute(text("UPDATE oa_offboard_notices SET retained_by = :w WHERE id = :i AND tenant_id = :t"),
+               {"w": who, "i": notice_id, "t": current_user.tenant_id})
+    _mark_notice_read(db, current_user, notice_id)
+    log_oa_action(db, current_user, "挽留离职员工", target_type="offboard_notice", target_id=notice_id,
+                  summary=f"标记离职通知 #{notice_id} 已挽留")
+    db.commit()
     return {"success": True, "data": {"retained": True}}
 
 
 @router.post("/offboard/ignore/{notice_id}")
 def offboard_ignore(notice_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    db.execute(text("UPDATE oa_offboard_notices SET is_read = 1 WHERE id = :i AND tenant_id = :t"),
-               {"i": notice_id, "t": current_user.tenant_id})
+    row = db.execute(text(
+        "SELECT id, kind, target_role, target_dept FROM oa_offboard_notices WHERE id = :i AND tenant_id = :t"
+    ), {"i": notice_id, "t": current_user.tenant_id}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    if not _can_view_offboard_notice(db, current_user, row):
+        raise HTTPException(status_code=403, detail="无权处理该离职通知")
+    _mark_notice_read(db, current_user, notice_id)
     db.commit()
     return {"success": True, "data": {"ignored": True}}
 
@@ -173,12 +241,20 @@ def offboard_confirm(body: _OffboardConfirm, db: Session = Depends(get_db), curr
         raise HTTPException(status_code=400, detail="该员工已离职")
     db.execute(text("UPDATE users SET status = 'inactive' WHERE id = :i"), {"i": row[0]})
     display = row[1] or username
+    # 生成默认离职交接清单（幂等，不覆盖已有进度）
+    try:
+        ensure_default_handover(db, current_user.tenant_id, username, display)
+    except Exception:
+        pass
     for dept in ("财务部", "人事部"):
         db.execute(text(
             "INSERT INTO oa_offboard_notices (tenant_id, kind, username, name, message, target_dept) "
             "VALUES (:t, 'departed', :u, :n, :m, :d)"
         ), {"t": current_user.tenant_id, "u": username, "n": display,
             "m": f"{display}（{username}）已经离职，请及时处理相关交接与结算事宜", "d": dept})
+    log_oa_action(db, current_user, "确认员工离职", target_type="user", target_id=row[0],
+                  target_name=f"{display}（{username}）",
+                  summary=f"确认 {display}（{username}）离职，停用账号并通知财务部/人事部")
     db.commit()
     return {"success": True, "data": {"username": username, "notified": ("财务部", "人事部")}}
 
@@ -235,16 +311,44 @@ class _LeaveExtIn(_BaseModel):
 
 @router.post("/leave-ext")
 def save_leave_ext(body: _LeaveExtIn, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    duration = float(body.duration or 0)
+    unit = "天" if body.unit == "天" else "小时"
+    start_at = (body.start_at or "")[:30]
+    end_at = (body.end_at or "")[:30]
+    # 后端按工作时段计算时长（前端未传时兜底）
+    if duration <= 0 and len(start_at) >= 16 and len(end_at) >= 16:
+        duration = _work_hours(start_at[:16], end_at[:16])
+    # 校验请假单归属与余额/冲突
+    lv = db.execute(text(
+        "SELECT id, username, leave_type, start_date, end_date, status FROM oa_leave_requests "
+        "WHERE id = :l AND tenant_id = :t"
+    ), {"l": body.leave_id, "t": current_user.tenant_id}).mappings().first()
+    if not lv:
+        raise HTTPException(404, "请假单不存在")
+    if lv["username"] != current_user.username and not _admin_like(current_user):
+        raise HTTPException(403, "无权修改该请假单时长")
+    if lv["status"] in ("已驳回", "已撤回", "已销假"):
+        raise HTTPException(400, "该请假单已结束，不能修改时长")
+    try:
+        from routers.leave_extra import validate_leave_application
+        hours = duration if unit == "小时" else duration * 8.0
+        validate_leave_application(db, lv["username"], lv["leave_type"],
+                                   lv["start_date"], lv["end_date"], current_user.tenant_id,
+                                   leave_id=body.leave_id, duration_hours=hours)
+    except HTTPException:
+        raise
+    except Exception as _e:
+        print("请假二级校验跳过:", _e)
     db.execute(text(
         "INSERT INTO oa_leave_ext (tenant_id, leave_id, username, duration, unit, start_at, end_at) "
         "VALUES (:t, :l, :u, :d, :unit, :sa, :ea) "
         "ON DUPLICATE KEY UPDATE duration = VALUES(duration), unit = VALUES(unit), "
         "start_at = VALUES(start_at), end_at = VALUES(end_at)"
     ), {"t": current_user.tenant_id, "l": body.leave_id, "u": current_user.username,
-        "d": body.duration, "unit": "天" if body.unit == "天" else "小时",
-        "sa": ((body.start_at or "")[:30] or None), "ea": ((body.end_at or "")[:30] or None)})
+        "d": duration, "unit": unit,
+        "sa": (start_at or None), "ea": (end_at or None)})
     db.commit()
-    return {"success": True}
+    return {"success": True, "data": {"leave_id": body.leave_id, "duration": duration, "unit": unit}}
 
 
 def _work_hours(ps: str, pe: str) -> float:
@@ -417,14 +521,22 @@ except Exception as _e:
 
 @router.get("/social-security")
 def list_social_security(month: str = "", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    rows = db.execute(text(
-        "SELECT * FROM oa_social_security_records WHERE tenant_id = :t AND `year_month` = :m"
-    ), {"t": current_user.tenant_id, "m": month}).mappings().all()
+    """社保公积金缴纳明细：管理员/HR 可查看全员，普通员工仅可查看本人记录"""
+    if _admin_like(current_user):
+        rows = db.execute(text(
+            "SELECT * FROM oa_social_security_records WHERE tenant_id = :t AND `year_month` = :m"
+        ), {"t": current_user.tenant_id, "m": month}).mappings().all()
+    else:
+        rows = db.execute(text(
+            "SELECT * FROM oa_social_security_records WHERE tenant_id = :t AND `year_month` = :m AND username = :u"
+        ), {"t": current_user.tenant_id, "m": month, "u": current_user.username}).mappings().all()
     return {"success": True, "data": [dict(r) for r in rows]}
 
 
 @router.post("/social-security")
 def save_social_security(payload: dict = Body(...), db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可维护社保公积金缴纳明细")
     month = (payload.get("month") or "").strip()
     items = payload.get("items") or []
     if not month:
@@ -477,6 +589,10 @@ def save_social_security(payload: dict = Body(...), db: Session = Depends(get_db
             "INSERT INTO oa_social_price_changes (tenant_id, item, old_amount, new_amount, detail) "
             "VALUES (:t, '当月缴纳金额变动', NULL, NULL, :d)"
         ), {"t": current_user.tenant_id, "d": "；".join(diff_parts)[:1000]})
+    log_oa_action(db, current_user, "保存社保缴纳明细", target_type="social_security", target_name=month,
+                  after_data={"month": month, "saved": saved, "changes": "；".join(diff_parts)[:1000]},
+                  summary=f"保存 {month} 社保公积金缴纳明细 {saved} 条"
+                          + (f"，金额变动：{'；'.join(diff_parts)[:200]}" if diff_parts else ""))
     db.commit()
     return {"success": True, "data": {"saved": saved, "changes": "；".join(diff_parts)}}
 
@@ -550,6 +666,8 @@ def get_social_price(db: Session = Depends(get_db), current_user=Depends(get_cur
 @router.post("/social-price")
 def save_social_price(payload: dict = Body(...), db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """更新价目；金额发生变动时写入变动记录（用于工作台通知与补交计算）。"""
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可维护社保价目")
     items = payload.get("items") or []
     changed = []
     for it in items:
@@ -569,12 +687,19 @@ def save_social_price(payload: dict = Body(...), db: Session = Depends(get_db), 
                 "INSERT INTO oa_social_price_changes (tenant_id, item, old_amount, new_amount) VALUES (:t, :i, :o, :n)"
             ), {"t": current_user.tenant_id, "i": item, "o": float(old), "n": amount})
             changed.append({"item": item, "old_amount": float(old), "new_amount": amount})
+    if changed:
+        log_oa_action(db, current_user, "调整社保价目", target_type="social_price",
+                      after_data={"changed": changed},
+                      summary="调整社保价目：" + "；".join(
+                          f"{c['item']} {c['old_amount']}→{c['new_amount']}元" for c in changed))
     db.commit()
     return {"success": True, "data": {"changed": changed}}
 
 
 @router.post("/social-price/changes/read")
 def read_price_changes(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可处理社保价目变动通知")
     db.execute(text("UPDATE oa_social_price_changes SET is_read = 1 WHERE tenant_id = :t AND is_read = 0"),
                {"t": current_user.tenant_id})
     db.commit()
@@ -656,6 +781,8 @@ def candidate_pool(db: Session = Depends(get_db), current_user=Depends(get_curre
 @router.patch("/candidates/{candidate_id}/result")
 def set_candidate_result(candidate_id: int, payload: dict = Body(...), db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """设置候选人最终结果：待定/淘汰/入职。选「入职」自动生成入职板块记录。"""
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可设置候选人最终结果")
     # 兼容前端两种参数名：final_result / result（历史 bug：不一致导致 400 且弹窗无反应）
     result = ((payload.get("final_result") or payload.get("result")) or "").strip()
     if result not in ("待定", "淘汰", "入职"):
@@ -690,6 +817,9 @@ def set_candidate_result(candidate_id: int, payload: dict = Body(...), db: Sessi
         "ON DUPLICATE KEY UPDATE final_result=VALUES(final_result), onboarding_id=VALUES(onboarding_id), operator=VALUES(operator)"
     ), {"t": current_user.tenant_id, "p": cand.position_id, "c": candidate_id, "r": result,
         "o": onboarding_id, "op": getattr(current_user, "nickname", None) or current_user.username})
+    log_oa_action(db, current_user, "设置候选人结果", target_type="candidate", target_id=candidate_id,
+                  target_name=cand.name, after_data={"final_result": result, "onboarding_id": onboarding_id},
+                  summary=f"设置候选人「{cand.name or candidate_id}」最终结果为：{result}")
     db.commit()
     return {"success": True, "data": {"onboarding_id": onboarding_id}}
 
@@ -697,6 +827,8 @@ def set_candidate_result(candidate_id: int, payload: dict = Body(...), db: Sessi
 @router.post("/background-checks/{check_id}/pass")
 def pass_background_check_ext(check_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """覆盖 pyc 背调通过接口：只标记通过并进入候选池，不再自动生成入职记录。"""
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可通过背景调查")
     from models.oa import OaBackgroundCheck
     row = db.query(OaBackgroundCheck).filter(
         OaBackgroundCheck.id == check_id,
@@ -711,6 +843,8 @@ def pass_background_check_ext(check_id: int, db: Session = Depends(get_db), curr
         "VALUES (:t, :p, :c, '待定', :op) ON DUPLICATE KEY UPDATE operator=VALUES(operator)"
     ), {"t": current_user.tenant_id, "p": row.position_id, "c": row.candidate_id,
         "op": getattr(current_user, "nickname", None) or current_user.username})
+    log_oa_action(db, current_user, "通过背景调查", target_type="background_check", target_id=row.id,
+                  summary=f"通过背景调查（岗位 {row.position_id} 候选人 {row.candidate_id}）")
     db.commit()
     return {"success": True, "data": {"onboarding_created": False}}
 
@@ -718,6 +852,8 @@ def pass_background_check_ext(check_id: int, db: Session = Depends(get_db), curr
 @router.post("/onboardings/{onboarding_id}/register")
 def register_onboarding_user(onboarding_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """入职状态为「已入职」时，为该员工在系统注册账号（初始密码 123456）。"""
+    if not _admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可注册入职账号")
     from models.oa import OaOnboarding
     from models.user import User
     from routers.auth import get_password_hash
@@ -776,6 +912,9 @@ def register_onboarding_user(onboarding_id: int, db: Session = Depends(get_db), 
             "n": ob.name, "d": department})
     except Exception as _e:
         print("生成社保缴纳记录失败: ", _e)
+    log_oa_action(db, current_user, "注册新员工账号", target_type="user", target_id=user.id,
+                  target_name=f"{ob.name}（{username}）",
+                  summary=f"入职登记「{ob.name}」生成系统账号 {username}")
     db.commit()
     return {"success": True, "data": {"username": username, "initial_password": "123456", "created": True}}
 
@@ -945,6 +1084,16 @@ def create_overtime(body: OvertimeCreate, db: Session = Depends(get_db), current
         raise HTTPException(status_code=400, detail="开始/结束时间需精确到分钟（YYYY-MM-DD HH:mm）")
     if float(body.duration) <= 0:
         raise HTTPException(status_code=400, detail="加班时长必须大于0")
+    try:
+        _st = datetime.strptime(body.start_at, "%Y-%m-%d %H:%M")
+        _et = datetime.strptime(body.end_at, "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="开始/结束时间格式应为 YYYY-MM-DD HH:mm")
+    if _et <= _st:
+        raise HTTPException(status_code=400, detail="结束时间必须晚于开始时间")
+    _max_hours = (_et - _st).total_seconds() / 3600.0
+    if float(body.duration) > _max_hours + 0.01:
+        raise HTTPException(status_code=400, detail=f"加班时长不能超过起止时间范围（最多 {_max_hours:.1f} 小时）")
     db.execute(text(
         "INSERT INTO oa_overtimes (tenant_id, username, nickname, start_at, end_at, duration, reason, status) "
         "VALUES (:t, :u, :n, :sa, :ea, :d, :r, '待审批')"
@@ -952,29 +1101,24 @@ def create_overtime(body: OvertimeCreate, db: Session = Depends(get_db), current
         "n": getattr(current_user, "nickname", None),
         "sa": body.start_at[:30], "ea": body.end_at[:30],
         "d": round(float(body.duration), 1), "r": body.reason[:500]})
+    new_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+    create_instance(db, current_user, "overtime", int(new_id),
+                    title=f"加班申请（{body.start_at[:16]}~{body.end_at[:16]}）",
+                    summary=(body.reason or "")[:200])
     db.commit()
     return {"success": True, "message": "加班申请已提交，等待管理层审批"}
 
 
 @router.post("/overtimes/{ot_id}/review")
 def review_overtime(ot_id: int, body: OvertimeReview, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    if not _ot_is_admin(current_user):
-        raise HTTPException(status_code=403, detail="仅管理员可审批加班申请")
     if body.status not in ("已通过", "已驳回"):
         raise HTTPException(status_code=400, detail="无效的审批状态")
     row = db.execute(text(
-        "SELECT id, username, nickname, start_at, end_at, duration, status FROM oa_overtimes "
-        "WHERE id = :i AND tenant_id = :t"
+        "SELECT id FROM oa_overtimes WHERE id = :i AND tenant_id = :t"
     ), {"i": ot_id, "t": current_user.tenant_id}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="加班申请不存在")
-    if row[6] != "待审批":
-        raise HTTPException(status_code=400, detail="该申请已审批")
-    db.execute(text(
-        "UPDATE oa_overtimes SET status = :s, approver = :a, approve_note = :n WHERE id = :i"
-    ), {"s": body.status, "a": getattr(current_user, "nickname", None) or current_user.username,
-        "n": (body.approve_note or "")[:255], "i": ot_id})
-    db.commit()
+    review_via_approval(db, "overtime", ot_id, current_user, body.status, (body.approve_note or "").strip())
     return {"success": True, "message": "已" + body.status + "该加班申请"}
 
 
@@ -1087,6 +1231,9 @@ def create_reimbursement(body: ReimburseCreate, db: Session = Depends(get_db), c
         "n": getattr(current_user, "nickname", None), "ty": _type[:50], "r": reason[:500],
         "dj": json.dumps(details, ensure_ascii=False), "to": total,
         "au": (body.attachment_url or "")[:255], "an": (body.attachment_name or "")[:255]})
+    new_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+    create_instance(db, current_user, "reimburse", int(new_id),
+                    title=f"报销申请（{_type} {total}元）", summary=reason[:200])
     db.commit()
     return {"success": True, "message": "报销申请已提交，等待财务审批"}
 
@@ -1098,21 +1245,13 @@ class ReimburseReview(_BaseModel):
 
 @router.post("/reimbursements/{rb_id}/review")
 def review_reimbursement(rb_id: int, body: ReimburseReview, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    if not _ot_is_admin(current_user):
-        raise HTTPException(status_code=403, detail="仅管理员（财务）可审批报销申请")
     if body.status not in ("已通过", "已驳回"):
         raise HTTPException(status_code=400, detail="无效的审批状态")
-    row = db.execute(text("SELECT id, status FROM oa_reimbursements WHERE id = :i AND tenant_id = :t"),
+    row = db.execute(text("SELECT id FROM oa_reimbursements WHERE id = :i AND tenant_id = :t"),
                      {"i": rb_id, "t": current_user.tenant_id}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="报销申请不存在")
-    if row[1] != "待审批":
-        raise HTTPException(status_code=400, detail="该申请已审批")
-    db.execute(text(
-        "UPDATE oa_reimbursements SET status = :s, approver = :a, approve_note = :n WHERE id = :i"
-    ), {"s": body.status, "a": getattr(current_user, "nickname", None) or current_user.username,
-        "n": (body.approve_note or "")[:255], "i": rb_id})
-    db.commit()
+    review_via_approval(db, "reimburse", rb_id, current_user, body.status, (body.approve_note or "").strip())
     return {"success": True, "message": "已" + body.status + "该报销申请"}
 
 
@@ -1135,6 +1274,11 @@ def update_reimbursement(rb_id: int, body: ReimburseCreate, db: Session = Depend
     ), {"ty": _type[:50], "r": reason[:500], "dj": json.dumps(details, ensure_ascii=False),
         "to": total, "au": (body.attachment_url or "")[:255],
         "an": (body.attachment_name or "")[:255], "i": rb_id})
+    db.execute(text(
+        "UPDATE oa_approval_instances SET title = :title, summary = :sm "
+        "WHERE tenant_id = :tid AND biz_type = 'reimburse' AND biz_id = :i AND status = '审批中'"
+    ), {"title": f"报销申请（{_type} {total}元）", "sm": reason[:200],
+        "tid": current_user.tenant_id, "i": rb_id})
     db.commit()
     return {"success": True, "message": "报销申请已更新"}
 
@@ -1308,6 +1452,8 @@ def create_hiring_request(body: HiringCreate, db: Session = Depends(get_db), cur
     ), {"t": current_user.tenant_id, "u": current_user.username, "n": name, "d": dept or None,
         "hc": v["hc"], "pn": v["pn"], "rq": v["rq"], "ed": v["ed"], "rs": v["rs"]})
     new_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+    create_instance(db, current_user, "hiring", int(new_id),
+                    title=f"岗位招新：{v['pn']} × {v['hc']}人", summary=v['rs'][:200])
     msg = f"{name}（{dept or '未分配部门'}）申请岗位招新：{v['pn']} × {v['hc']} 人"
     for tg in ("admin", "hr"):
         db.execute(text(
@@ -1333,41 +1479,25 @@ def update_hiring_request(req_id: int, body: HiringCreate, db: Session = Depends
         "UPDATE oa_hiring_requests SET headcount = :hc, position_name = :pn, requirement = :rq, "
         "expected_date = :ed, reason = :rs WHERE id = :i"
     ), {"hc": v["hc"], "pn": v["pn"], "rq": v["rq"], "ed": v["ed"], "rs": v["rs"], "i": req_id})
+    db.execute(text(
+        "UPDATE oa_approval_instances SET title = :title, summary = :sm "
+        "WHERE tenant_id = :tid AND biz_type = 'hiring' AND biz_id = :i AND status = '审批中'"
+    ), {"title": f"岗位招新：{v['pn']} × {v['hc']}人", "sm": v["rs"][:200],
+        "tid": current_user.tenant_id, "i": req_id})
     db.commit()
     return {"success": True, "message": "岗位招新申请已更新"}
 
 
 @router.post("/hiring-requests/{req_id}/review")
 def review_hiring_request(req_id: int, body: ReimburseReview, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    if not _ot_is_admin(current_user):
-        raise HTTPException(status_code=403, detail="仅管理员（管理层）可审批岗位招新申请")
     if body.status not in ("已通过", "已驳回"):
         raise HTTPException(status_code=400, detail="无效的审批状态")
     row = db.execute(text(
-        "SELECT id, status, nickname, department, headcount, position_name, requirement "
-        "FROM oa_hiring_requests WHERE id = :i AND tenant_id = :t"
+        "SELECT id FROM oa_hiring_requests WHERE id = :i AND tenant_id = :t"
     ), {"i": req_id, "t": current_user.tenant_id}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="岗位招新申请不存在")
-    if row[1] != "待审批":
-        raise HTTPException(status_code=400, detail="该申请已审批")
-    position_id = None
-    if body.status == "已通过":
-        db.execute(text(
-            "INSERT INTO oa_recruit_positions (tenant_id, position_name, requirement, salary, candidates, "
-            "resume_url, status, creator, department) VALUES (:t, :pn, :rq, :sa, :cd, :ru, '招聘中', :cr, :dp)"
-        ), {"t": current_user.tenant_id, "pn": row[5], "rq": row[6] or "",
-            "sa": "面议", "cd": "[]", "ru": "", "cr": row[2] or "", "dp": row[3]})
-        position_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
-        msg = f"「{row[2] or ''} × {row[4]} 人」招新申请已通过，招聘任务已创建（部门：{row[3] or '未分配'}）"
-        db.execute(text(
-            "INSERT INTO oa_hiring_notices (tenant_id, req_id, username, message, target) VALUES (:t, :i, :u, :m, 'hr')"
-        ), {"t": current_user.tenant_id, "i": req_id, "u": current_user.username, "m": msg[:500]})
-    db.execute(text(
-        "UPDATE oa_hiring_requests SET status = :s, approver = :a, approve_note = :n, position_id = :p WHERE id = :i"
-    ), {"s": body.status, "a": getattr(current_user, "nickname", None) or current_user.username,
-        "n": (body.approve_note or "")[:255], "p": position_id, "i": req_id})
-    db.commit()
+    review_via_approval(db, "hiring", req_id, current_user, body.status, (body.approve_note or "").strip())
     msg = "已" + body.status + "该岗位招新申请"
     if body.status == "已通过":
         msg += "，招聘任务已自动创建"
@@ -1940,3 +2070,242 @@ def import_tea_menu_smart(body: _TeaMenuSmart, db: Session = Depends(get_db), cu
         raise HTTPException(status_code=400, detail="已尝试 " + str(len(short)) + " 条候选 URL，全部失败，明细如下：\n" + "\n".join(attempts[:6]))
     _save_real_menu(brand, best_items)
     return {"success": True, "message": f"{brand} 已导入真实菜单（{len(best_items)} 款），来源 URL：{best_url[:80]}..."}
+
+
+# ==================== 人事全生命周期（试用/转正/调岗/离职记录 + 离职交接清单） ====================
+
+_HR_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS oa_hr_lifecycle_records (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id INT NOT NULL,
+      username VARCHAR(100) NOT NULL,
+      nickname VARCHAR(100) NULL,
+      record_type VARCHAR(20) NOT NULL COMMENT '入职/转正/调岗/晋升/离职',
+      effective_date VARCHAR(10) NULL,
+      from_dept VARCHAR(100) NULL,
+      to_dept VARCHAR(100) NULL,
+      from_position VARCHAR(100) NULL,
+      to_position VARCHAR(100) NULL,
+      reason VARCHAR(500) NULL,
+      operator VARCHAR(100) NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      KEY idx_hr_life_tenant (tenant_id, username)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='员工全生命周期记录'
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oa_handover_items (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id INT NOT NULL,
+      username VARCHAR(100) NOT NULL COMMENT '离职员工账号',
+      nickname VARCHAR(100) NULL,
+      item_name VARCHAR(120) NOT NULL,
+      category VARCHAR(50) NULL,
+      owner VARCHAR(100) NULL COMMENT '交接人',
+      status VARCHAR(20) NOT NULL DEFAULT '待交接' COMMENT '待交接/已交接',
+      note VARCHAR(500) NULL,
+      completed_by VARCHAR(100) NULL,
+      completed_at DATETIME NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uk_handover (tenant_id, username, item_name),
+      KEY idx_handover_tenant (tenant_id, username)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='离职交接清单'
+    """,
+)
+
+try:
+    with engine.connect() as _conn:
+        for _ddl in _HR_DDL:
+            _conn.execute(text(_ddl))
+        _conn.commit()
+except Exception as _e:
+    print("创建人事生命周期/交接表失败: ", _e)
+
+_DEFAULT_HANDOVER_ITEMS = (
+    ("工作交底与在手事项", "工作", ""),
+    ("客户/供应商资料", "资料", ""),
+    ("办公设备与钥匙", "资产", ""),
+    ("系统账号与权限", "权限", "管理员"),
+    ("借支/报销与费用结清", "财务", "财务部"),
+    ("工牌门禁卡", "资产", "行政"),
+)
+
+
+class _LifecycleIn(_BaseModel):
+    username: str
+    record_type: str = "转正"
+    effective_date: str = ""
+    from_dept: str = ""
+    to_dept: str = ""
+    from_position: str = ""
+    to_position: str = ""
+    reason: str = ""
+
+
+@router.get("/hr/lifecycle")
+def list_lifecycle(username: str = "", scope: str = "mine", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    admin = _admin_like(current_user)
+    target = (username or current_user.username).strip()
+    if not admin and target != current_user.username:
+        raise HTTPException(403, "仅可查看本人人事记录")
+    if scope == "all" and admin:
+        rows = db.execute(text(
+            "SELECT * FROM oa_hr_lifecycle_records WHERE tenant_id = :t ORDER BY id DESC LIMIT 300"
+        ), {"t": current_user.tenant_id}).mappings().all()
+    else:
+        rows = db.execute(text(
+            "SELECT * FROM oa_hr_lifecycle_records WHERE tenant_id = :t AND username = :u ORDER BY id DESC LIMIT 200"
+        ), {"t": current_user.tenant_id, "u": target}).mappings().all()
+    return {"success": True, "data": [{
+        "id": r["id"], "username": r["username"], "nickname": r["nickname"] or "",
+        "record_type": r["record_type"], "effective_date": r["effective_date"] or "",
+        "from_dept": r["from_dept"] or "", "to_dept": r["to_dept"] or "",
+        "from_position": r["from_position"] or "", "to_position": r["to_position"] or "",
+        "reason": r["reason"] or "", "operator": r["operator"] or "",
+        "created_at": str(r["created_at"])[:19] if r.get("created_at") else "",
+    } for r in rows]}
+
+
+@router.post("/hr/lifecycle")
+def add_lifecycle(body: _LifecycleIn, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _admin_like(current_user):
+        raise HTTPException(403, "仅管理员/HR 可登记人事异动")
+    rtype = (body.record_type or "").strip()
+    if rtype not in ("入职", "试用", "转正", "调岗", "晋升", "离职"):
+        raise HTTPException(400, "记录类型不合法")
+    target = db.execute(text(
+        "SELECT username, nickname FROM users WHERE tenant_id = :t AND username = :u AND deleted_at IS NULL"
+    ), {"t": current_user.tenant_id, "u": body.username.strip()}).mappings().first()
+    if not target:
+        raise HTTPException(404, "员工不存在")
+    db.execute(text(
+        "INSERT INTO oa_hr_lifecycle_records (tenant_id, username, nickname, record_type, effective_date, "
+        "from_dept, to_dept, from_position, to_position, reason, operator) "
+        "VALUES (:t, :u, :n, :rt, :ed, :fd, :td, :fp, :tp, :rs, :op)"
+    ), {"t": current_user.tenant_id, "u": target["username"], "n": target["nickname"] or target["username"],
+        "rt": rtype, "ed": (body.effective_date or "")[:10] or None,
+        "fd": (body.from_dept or "")[:100] or None, "td": (body.to_dept or "")[:100] or None,
+        "fp": (body.from_position or "")[:100] or None, "tp": (body.to_position or "")[:100] or None,
+        "rs": (body.reason or "")[:500] or None,
+        "op": current_user.nickname or current_user.username})
+    log_oa_action(db, current_user, "登记人事异动", target_type="hr_lifecycle",
+                  target_name=f"{target['nickname'] or target['username']} {rtype}",
+                  after_data={"username": target["username"], "record_type": rtype,
+                              "effective_date": body.effective_date, "to_dept": body.to_dept,
+                              "to_position": body.to_position},
+                  summary=f"登记 {target['nickname'] or target['username']} 的{rtype}记录")
+    db.commit()
+    return {"success": True}
+
+
+class _HandoverItemIn(_BaseModel):
+    item_name: str
+    category: str = "工作"
+    owner: str = ""
+    note: str = ""
+
+
+class _HandoverAddIn(_BaseModel):
+    username: str
+    items: list[_HandoverItemIn] = []
+
+
+@router.get("/hr/handover")
+def list_handover(scope: str = "mine", username: str = "", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    admin = _admin_like(current_user)
+    where = ["tenant_id = :t"]
+    params = {"t": current_user.tenant_id}
+    if scope == "all" and admin:
+        if username:
+            where.append("username = :u")
+            params["u"] = username.strip()
+    else:
+        where.append("username = :u")
+        params["u"] = (username or current_user.username).strip()
+        if params["u"] != current_user.username and not admin:
+            raise HTTPException(403, "仅可查看本人交接清单")
+    rows = db.execute(text(
+        "SELECT * FROM oa_handover_items WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT 300"
+    ), params).mappings().all()
+    return {"success": True, "data": [{
+        "id": r["id"], "username": r["username"], "nickname": r["nickname"] or "",
+        "item_name": r["item_name"], "category": r["category"] or "", "owner": r["owner"] or "",
+        "status": r["status"] or "待交接", "note": r["note"] or "",
+        "completed_by": r["completed_by"] or "",
+        "completed_at": str(r["completed_at"])[:19] if r.get("completed_at") else "",
+        "created_at": str(r["created_at"])[:19] if r.get("created_at") else "",
+    } for r in rows]}
+
+
+@router.post("/hr/handover/items")
+def add_handover_items(body: _HandoverAddIn, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _admin_like(current_user):
+        raise HTTPException(403, "仅管理员/HR 可维护交接清单")
+    target = db.execute(text(
+        "SELECT username, nickname FROM users WHERE tenant_id = :t AND username = :u AND deleted_at IS NULL"
+    ), {"t": current_user.tenant_id, "u": body.username.strip()}).mappings().first()
+    if not target:
+        raise HTTPException(404, "员工不存在")
+    added = 0
+    for it in body.items:
+        name = (it.item_name or "").strip()[:120]
+        if not name:
+            continue
+        db.execute(text(
+            "INSERT INTO oa_handover_items (tenant_id, username, nickname, item_name, category, owner, note) "
+            "VALUES (:t, :u, :n, :it, :cat, :ow, :nt) "
+            "ON DUPLICATE KEY UPDATE category = VALUES(category), owner = VALUES(owner), note = VALUES(note)"
+        ), {"t": current_user.tenant_id, "u": target["username"], "n": target["nickname"] or target["username"],
+            "it": name, "cat": (it.category or "工作")[:50], "ow": (it.owner or "")[:100] or None,
+            "nt": (it.note or "")[:500] or None})
+        added += 1
+    db.commit()
+    return {"success": True, "data": {"added": added}}
+
+
+class _HandoverUpdateIn(_BaseModel):
+    status: str = ""
+    note: str = ""
+
+
+@router.patch("/hr/handover/items/{item_id}")
+def update_handover_item(item_id: int, body: _HandoverUpdateIn, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    row = db.execute(text(
+        "SELECT * FROM oa_handover_items WHERE id = :i AND tenant_id = :t"
+    ), {"i": item_id, "t": current_user.tenant_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "交接项不存在")
+    admin = _admin_like(current_user)
+    if not admin and row["username"] != current_user.username and (row["owner"] or "") != current_user.username:
+        raise HTTPException(403, "无权操作该交接项")
+    status = body.status if body.status in ("待交接", "已交接") else row["status"]
+    note = (body.note or "").strip()[:500] or row["note"]
+    op = current_user.nickname or current_user.username
+    if status == "已交接":
+        db.execute(text(
+            "UPDATE oa_handover_items SET status=:s, note=:n, completed_by=:op, completed_at=NOW() WHERE id=:i AND tenant_id=:t"
+        ), {"s": status, "n": note, "op": op, "i": item_id, "t": current_user.tenant_id})
+    else:
+        db.execute(text(
+            "UPDATE oa_handover_items SET status=:s, note=:n, completed_by=NULL, completed_at=NULL WHERE id=:i AND tenant_id=:t"
+        ), {"s": status, "n": note, "i": item_id, "t": current_user.tenant_id})
+    log_oa_action(db, current_user, "更新离职交接", target_type="handover", target_id=item_id,
+                  target_name=f"{row['nickname'] or row['username']} {row['item_name']}",
+                  before_data={"status": row["status"]},
+                  after_data={"status": status, "note": note, "operator": op},
+                  summary=f"离职交接「{row['item_name']}」更新为 {status}")
+    db.commit()
+    return {"success": True}
+
+
+def ensure_default_handover(db: Session, tenant_id: int, username: str, nickname: str = "") -> None:
+    """为离职员工生成默认交接清单（不覆盖已有项）"""
+    try:
+        for name, cat, owner in _DEFAULT_HANDOVER_ITEMS:
+            db.execute(text(
+                "INSERT IGNORE INTO oa_handover_items (tenant_id, username, nickname, item_name, category, owner) "
+                "VALUES (:t, :u, :n, :it, :cat, :ow)"
+            ), {"t": tenant_id, "u": username, "n": nickname or username,
+                "it": name, "cat": cat, "ow": owner or None})
+    except Exception as _e:
+        print("生成默认交接清单失败: ", _e)

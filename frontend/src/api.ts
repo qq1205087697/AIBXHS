@@ -969,10 +969,16 @@ export const oaApi = {
   deleteLeave: (id: number) => apiClient.delete(`/oa/leaves/${id}`),
   // 耗材领用
   listSupplies: () => apiClient.get("/oa/supplies"),
-  createSupply: (data: { item_name: string; quantity: number; note?: string }) =>
+  createSupply: (data: { item_name: string; quantity: number; note?: string; is_borrow?: boolean; expected_return_date?: string }) =>
     apiClient.post("/oa/supplies", data),
   deleteSupply: (id: number) => apiClient.delete(`/oa/supplies/${id}`),
   reviewSupply: (id: number, data: { status: string; note?: string }) => apiClient.patch(`/oa/supplies/${id}/review`, data),
+  listSupplyBorrowings: (scope: "mine" | "all" = "mine") =>
+    apiClient.get("/oa/supplies/borrowings", { params: { scope } }),
+  createSupplyBorrowing: (data: { item_name: string; quantity: number; borrower_username: string; note?: string; expected_return_date?: string }) =>
+    apiClient.post("/oa/supplies/borrowings", data),
+  returnSupply: (id: number, return_note?: string) =>
+    apiClient.post(`/oa/supplies/${id}/return`, { return_note: return_note || "" }),
   // 行政资料库
   listAdminDocs: () => apiClient.get("/oa/admin/docs"),
   uploadAdminDoc: (file: File | null, data: { category: string; title: string; note?: string; sourceDocId?: number }) => {
@@ -4198,6 +4204,44 @@ export const groupPermissionsApi = {
   // 设置指定群的可见用户（全量覆盖）
   setMembers: (groupId: number, data: { user_ids: number[] }) =>
     apiClient.put(`/group-permissions/${groupId}/members`, data),
+};
+
+export const outingApi = {
+  /** 外出申请列表：管理员可传 all 查看全员，普通员工仅本人 */
+  list: (scope: "mine" | "all" = "mine") => apiClient.get("/oa/outing/requests", { params: { scope } }),
+  create: (data: {
+    outing_type: string;
+    reason: string;
+    start_at?: string;
+    end_at?: string;
+    address?: string;
+    attachments?: string[];
+  }) => apiClient.post("/oa/outing/requests", data),
+  review: (id: number, data: { status: "已通过" | "已驳回"; approve_note?: string }) =>
+    apiClient.patch(`/oa/outing/requests/${id}/review`, data),
+  remove: (id: number) => apiClient.delete(`/oa/outing/requests/${id}`),
+};
+
+export const approvalApi = {
+  getFlows: () => apiClient.get("/oa/approval/flows"),
+  saveFlow: (bizType: string, data: { name?: string; steps: any[] }) =>
+    apiClient.put(`/oa/approval/flows/${bizType}`, data),
+  listInstances: (params: { scope?: string; biz_type?: string; status?: string; keyword?: string }) =>
+    apiClient.get("/oa/approval/instances", { params }),
+  getInstance: (id: number) => apiClient.get(`/oa/approval/instances/${id}`),
+  approve: (id: number, comment = "") => apiClient.post(`/oa/approval/instances/${id}/approve`, { comment }),
+  reject: (id: number, comment: string) => apiClient.post(`/oa/approval/instances/${id}/reject`, { comment }),
+  withdraw: (id: number, comment = "") => apiClient.post(`/oa/approval/instances/${id}/withdraw`, { comment }),
+  transfer: (id: number, to_username: string, comment = "") =>
+    apiClient.post(`/oa/approval/instances/${id}/transfer`, { to_username, comment }),
+  addSign: (id: number, usernames: string[], comment = "") =>
+    apiClient.post(`/oa/approval/instances/${id}/add-sign`, { usernames, comment }),
+  addCc: (id: number, usernames: string[], comment = "") =>
+    apiClient.post(`/oa/approval/instances/${id}/cc`, { usernames, comment }),
+  listCc: (onlyUnread = false) => apiClient.get("/oa/approval/cc", { params: { only_unread: onlyUnread } }),
+  readCc: (ccId: number) => apiClient.post(`/oa/approval/cc/${ccId}/read`),
+  stats: () => apiClient.get("/oa/approval/stats"),
+  dashboard: () => apiClient.get("/oa/approval/dashboard"),
 };
 
 export default apiClient;
