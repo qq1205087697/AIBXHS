@@ -1855,17 +1855,28 @@ async def rescrape_fba_fees(data: Optional[RescrapeFbaData] = None, current_user
     调用卖家精灵接口刷新费用数据（佣金/头程/尾程/重量），
     3次重试均为0.0且费用不完整的记录软删除隐藏，补齐数据的记录恢复显示"""
     import threading
-    from services.scheduler import product_selection_fees_rescrape_job
+    from services.scheduler import product_selection_fees_rescrape_job, reset_fba_rescrape_progress
 
     ids = (data.ids if data else None) or []
+    # 先同步重置进度再启动线程，保证前端轮询不会读到上一次的旧进度
+    reset_fba_rescrape_progress(full=not bool(ids), ids_count=len(ids))
+    job_kwargs = {"ids": ids} if ids else {"full": True}
+    job_kwargs["trigger_user_id"] = current_user.id  # 检测到假数据中止时用于小铃铛告警通知
     threading.Thread(
         target=product_selection_fees_rescrape_job,
-        kwargs={"ids": ids} if ids else {"full": True},
+        kwargs=job_kwargs,
         daemon=True
     ).start()
     msg = f"已对勾选的 {len(ids)} 条选品启动FBA利润重抓，完成后数据自动更新" if ids \
         else "FBA利润全量重抓已在后台启动，完成后数据自动更新"
     return {"success": True, "message": msg}
+
+
+@router.get("/rescrape-fba-fees/progress")
+async def get_rescrape_fba_fees_progress(current_user: User = Depends(get_current_user)):
+    """FBA利润重抓实时进度（前端触发后每2秒轮询展示，内存态快照）"""
+    from services.scheduler import get_fba_rescrape_progress
+    return get_fba_rescrape_progress()
 
 
 class SubmitForApprovalData(BaseModel):

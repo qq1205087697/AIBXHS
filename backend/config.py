@@ -39,8 +39,9 @@ class Settings(BaseSettings):
     # 飞书多维表 - 海外仓库存表（复用 FBA 同步应用的 APP_ID/APP_SECRET，仅需另配表 ID）
     FEISHU_OVERSEAS_BASE_TOKEN: str = ""
     FEISHU_OVERSEAS_TABLE_ID: str = ""
-    # 海外仓库存每日自动同步时刻（小时，默认 8 点；与 FBA 同步共用后台任务与状态机）
-    OVERSEAS_SYNC_HOUR: int = 8
+    # 海外仓库存每日自动同步时刻（小时，默认 21 点 = 晚上 9 点；可在「系统设置-定时任务设置」调整；
+    # 与 FBA 同步共用后台任务与状态机）
+    OVERSEAS_SYNC_HOUR: int = 21
     # 海外仓定时同步写入的租户（单租户部署保持 1；多租户可按需改成对应租户 ID）
     OVERSEAS_SYNC_TENANT_ID: int = 1
     # 定时任务调度器开关：默认 false（开发环境不跑定时任务）。仅正式环境在 .env
@@ -55,6 +56,9 @@ class Settings(BaseSettings):
     # 飞书多维表 - Amazon 图片上传表（图片素材按 SKU 上传，外部 RPA 消费；字段：SKU/紫鸟账号/店铺名/站点/图片/类型）
     FEISHU_IMAGE_BASE_TOKEN: str = ""
     FEISHU_IMAGE_TABLE_ID: str = ""
+    # 飞书多维表 - 普通 A+ 图片上传表（与 Listing 图片表共用 FEISHU_IMAGE_BASE_TOKEN，独立数据表；
+    # 字段：ASIN/紫鸟账号/店铺/站点(单选)/A+图片/状态/单据ID）
+    FEISHU_APLUS_IMAGE_TABLE_ID: str = ""
     # 飞书多维表 - Ozon 视频上传留痕表（与 Amazon 表共用 FEISHU_VIDEO_BASE_TOKEN，独立数据表）
     FEISHU_OZON_VIDEO_TABLE_ID: str = ""
     # 飞书多维表 - 出库RPA调度表（出库单审批通过后写记录触发RPA做发票/下载箱唛）

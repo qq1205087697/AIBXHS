@@ -45,7 +45,7 @@ export default function DetailModal() {
   const [showRawUrlsModal, setShowRawUrlsModal] = useState(false)
   const [showRawResponseModal, setShowRawResponseModal] = useState(false)
   const [streamPreviewLoaded, setStreamPreviewLoaded] = useState(false)
-  const [categoryProductInput, setCategoryProductInput] = useState('')
+  const [categoryProductNameInput, setCategoryProductNameInput] = useState('')
   const [categoryWorkflowInput, setCategoryWorkflowInput] = useState('gallery')
   const modalRef = useRef<HTMLDivElement>(null)
   const rawUrlsModalRef = useRef<HTMLDivElement>(null)
@@ -101,7 +101,7 @@ export default function DetailModal() {
 
   useEffect(() => {
     if (!task || !historyCategory) return
-    setCategoryProductInput(historyCategory.productTitle)
+    setCategoryProductNameInput(historyCategory.productName)
     setCategoryWorkflowInput(task.category?.workflow ?? historyCategory.workflow)
   }, [historyCategory, task])
 
@@ -257,7 +257,7 @@ export default function DetailModal() {
   const streamPartialImageIds = task.streamPartialImageIds ?? []
   const currentHistoryCategory = historyCategory ?? getTaskHistoryCategory(task)
   const categoryChanged =
-    categoryProductInput.trim() !== currentHistoryCategory.productTitle ||
+    categoryProductNameInput.trim() !== currentHistoryCategory.productName ||
     categoryWorkflowInput !== (task.category?.workflow ?? currentHistoryCategory.workflow)
 
   const formatTime = (ts: number | null) => {
@@ -313,7 +313,8 @@ export default function DetailModal() {
     updateTaskInStore(task.id, {
       category: {
         ...task.category,
-        productTitle: categoryProductInput.trim(),
+        // 只编辑产品名称；原有商品标题（productTitle）保留，不再作为筛选主键
+        productName: categoryProductNameInput.trim(),
         workflow: categoryWorkflowInput as NonNullable<TaskRecord['category']>['workflow'],
         marketplaceId: currentHistoryCategory.marketplaceId,
       },
@@ -917,11 +918,11 @@ export default function DetailModal() {
             <div className="mb-4 rounded-lg bg-gray-50 px-3 py-3 text-xs dark:bg-white/[0.03]">
               <div className="grid gap-2 sm:grid-cols-[1fr_9rem]">
                 <label className="min-w-0">
-                  <span className="mb-1 block text-gray-400 dark:text-gray-500">商品</span>
+                  <span className="mb-1 block text-gray-400 dark:text-gray-500">产品名称</span>
                   <input
-                    value={categoryProductInput}
-                    onChange={(event) => setCategoryProductInput(event.target.value)}
-                    placeholder="未识别商品"
+                    value={categoryProductNameInput}
+                    onChange={(event) => setCategoryProductNameInput(event.target.value)}
+                    placeholder="未识别产品"
                     className="ios-field w-full px-2.5 py-2 text-xs text-gray-800 placeholder:text-gray-400 dark:text-gray-100 dark:placeholder:text-gray-500"
                   />
                 </label>

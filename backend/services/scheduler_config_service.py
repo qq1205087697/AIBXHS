@@ -31,9 +31,9 @@ def get_registry() -> List[Dict[str, Any]]:
         from config import get_settings
         s = get_settings()
         startop_hour = getattr(s, "STARTOP_PULL_HOUR", 2) or 2
-        overseas_hour = getattr(s, "OVERSEAS_SYNC_HOUR", 8) or 8
+        overseas_hour = getattr(s, "OVERSEAS_SYNC_HOUR", 21) or 21
     except Exception:
-        startop_hour, overseas_hour = 2, 8
+        startop_hour, overseas_hour = 2, 21
 
     def cron(name, group, hour=0, minute=0, day=None, day_of_week=None, desc="", params=None):
         trigger = {"type": "cron", "hour": hour, "minute": minute}
