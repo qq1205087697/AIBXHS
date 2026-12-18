@@ -323,9 +323,10 @@ async def list_video_tasks_endpoint(
     page_size: int = 10,
     keyword: str = "",
     bind_status: str = "all",
+    video_type: str = "all",
     current_user: User = Depends(get_current_user),
 ):
-    """视频生成任务列表（租户内共享，含状态与成片地址），用于生成历史与进度轮询；bind_status: all/bound/unbound"""
+    """视频生成任务列表（租户内共享，含状态与成片地址），用于生成历史与进度轮询；bind_status: all/bound/unbound；video_type: all/口播带货/产品展示"""
     # 同步查询放到线程池：避免数据库/队列查询阻塞事件循环，拖慢其他接口
     data = await asyncio.to_thread(
         list_video_tasks,
@@ -334,6 +335,7 @@ async def list_video_tasks_endpoint(
         page_size=page_size,
         keyword=keyword,
         bind_status=bind_status,
+        video_type=video_type,
     )
     return {"success": True, "data": data}
 

@@ -1893,6 +1893,8 @@ export const productSelectionApi = {
     apiClient.post("/product-selection/recalc-scores", ids && ids.length > 0 ? { ids } : {}, { timeout: 60000 }),
   rescrapeFbaFees: (ids?: number[]) =>
     apiClient.post("/product-selection/rescrape-fba-fees", ids && ids.length > 0 ? { ids } : {}, { timeout: 30000 }),
+  rescrapeFbaProgress: () =>
+    apiClient.get("/product-selection/rescrape-fba-fees/progress", { timeout: 10000 }),
   switchRate: (useRealtime: boolean) =>
     apiClient.post(
       "/product-selection/switch-rate",
@@ -2856,6 +2858,9 @@ export const mediaRequestApi = {
   /** 各阶段数量 */
   counts: () =>
     apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
+  /** 各流程待处理数（KPI 用：不含已完成、已提交上传等待 RPA/平台执行的单据） */
+  pendingCounts: () =>
+    apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/pending-counts"),
   /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
   listProductSkus: (params: { keyword?: string; platform?: string; page?: number; page_size?: number }) =>
     apiClient.get<{ success: boolean; data: { items: ProductSkuGroup[]; total: number } }>(
@@ -3456,16 +3461,17 @@ export const aiCreationApi = {
       },
     );
   },
-  /** 视频生成任务列表（分页 + 关键词搜索 + 绑定状态筛选，含状态与成片地址） */
+  /** 视频生成任务列表（分页 + 关键词搜索 + 绑定状态筛选 + 视频类型筛选，含状态与成片地址） */
   listVideoTasks: (
     page = 1,
     pageSize = 20,
     keyword = "",
     bindStatus: "all" | "bound" | "unbound" = "all",
+    videoType: "all" | "口播带货" | "产品展示" = "all",
   ) =>
     apiClient.get<{ success: boolean; data: { items: AIVideoTask[]; total: number } }>(
       "/ai-creation/video-tasks",
-      { params: { page, page_size: pageSize, keyword, bind_status: bindStatus } },
+      { params: { page, page_size: pageSize, keyword, bind_status: bindStatus, video_type: videoType } },
     ),
   /** 单个视频任务详情（含列表接口不返回的 H3 提示词长文本） */
   getVideoTask: (taskId: number) =>

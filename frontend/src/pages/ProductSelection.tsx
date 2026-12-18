@@ -1505,20 +1505,79 @@ const ProductSelection: React.FC = () => {
     })
   }
 
-  const handleRecalcScores = async () => {
-    setRecalcing(true)
-    try {
-      const res = await productSelectionApi.rescrapeFbaFees()
-      if (res.data.success) {
-        message.success(res.data.message || 'FBA利润重抓已在后台启动，完成后数据自动更新')
-      } else {
-        message.error('启动FBA利润重抓失败')
-      }
-    } catch (e: any) {
-      message.error(e.response?.data?.detail || '启动FBA利润重抓失败')
-    } finally {
-      setRecalcing(false)
+  // ===== FBA利润重抓：确认弹窗 + 后台进度轮询（/rescrape-fba-fees/progress，每2秒） =====
+  const rescrapePollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const rescrapeIdlePolls = useRef(0)
+  const [rescrapeProgressOpen, setRescrapeProgressOpen] = useState(false)
+  const [rescrapeProgress, setRescrapeProgress] = useState<any>(null)
+
+  const stopRescrapePolling = () => {
+    if (rescrapePollTimer.current) {
+      clearInterval(rescrapePollTimer.current)
+      rescrapePollTimer.current = null
     }
+  }
+
+  useEffect(() => () => stopRescrapePolling(), [])
+
+  const startRescrapeProgressPolling = () => {
+    stopRescrapePolling()
+    rescrapeIdlePolls.current = 0
+    setRescrapeProgress(null)
+    setRescrapeProgressOpen(true)
+    rescrapePollTimer.current = setInterval(async () => {
+      try {
+        const res = await productSelectionApi.rescrapeFbaProgress()
+        const d = res.data
+        setRescrapeProgress(d)
+        if (d.running) return
+        if (d.note) {
+          // 后端标记结束且带说明（任务锁被占用跳过 / 没有需要重抓的记录 / 异常）
+          stopRescrapePolling()
+          setRescrapeProgressOpen(false)
+          message.warning(d.note)
+        } else if (d.total > 0 && d.done >= d.total) {
+          stopRescrapePolling()
+          message.success(`FBA利润重抓完成：更新 ${d.updated} 条（恢复显示 ${d.restored}、隐藏 ${d.hidden}、确认无数据 ${d.nodata}、失败 ${d.failed}），列表已刷新`)
+          fetchData()
+          setTimeout(() => setRescrapeProgressOpen(false), 1500)
+        } else if (++rescrapeIdlePolls.current > 15) {
+          // 30秒仍未启动：任务可能启动失败
+          stopRescrapePolling()
+          setRescrapeProgressOpen(false)
+          message.warning('FBA利润重抓任务未启动，请检查后端日志 backend/logs/backend.log')
+        }
+      } catch {
+        // 进度查询偶发失败不打断轮询
+      }
+    }, 2000)
+  }
+
+  // 启动FBA利润重抓（ids为空=全量），成功后开始轮询进度
+  const launchRescrapeFba = (ids: number[] | undefined) => {
+    setRecalcing(true)
+    productSelectionApi.rescrapeFbaFees(ids)
+      .then(res => {
+        if (res.data.success) {
+          message.success(res.data.message || 'FBA利润重抓已在后台启动')
+          startRescrapeProgressPolling()
+        } else {
+          message.error('启动FBA利润重抓失败')
+        }
+      })
+      .catch((e: any) => message.error(e.response?.data?.detail || '启动FBA利润重抓失败'))
+      .finally(() => setRecalcing(false))
+  }
+
+  // 顶部按钮：全量重算FBA利润（耗时较长，必须确认）
+  const handleRescrapeFbaAll = () => {
+    Modal.confirm({
+      title: '重新计算FBA利润',
+      content: '将对全部选品重新抓取FBA费用与最新售价，并重算头程、进货价上限（后台执行，期间列表数据逐步更新），确定继续吗？',
+      okText: '开始重算',
+      cancelText: '取消',
+      onOk: () => launchRescrapeFba(undefined),
+    })
   }
 
   // 重算评分：调 /recalc-scores，后端后台执行；ids 为空=全量，否则仅重算指定记录
@@ -1572,7 +1631,7 @@ const ProductSelection: React.FC = () => {
     })
   }
 
-  // 批量重算FBA利润：勾选时只重算勾选记录，未勾选时确认后全量重算
+  // 批量重算FBA利润：勾选时确认后只重算勾选记录，未勾选时提示将全量重算
   const handleBatchRescrapeFba = () => {
     if (selectedRowKeys.length === 0) {
       Modal.confirm({
@@ -1580,18 +1639,18 @@ const ProductSelection: React.FC = () => {
         content: '当前未勾选任何记录，将对全部选品重新计算FBA利润（后台执行），确定继续吗？',
         okText: '全部重算',
         cancelText: '取消',
-        onOk: handleRecalcScores,
+        onOk: () => launchRescrapeFba(undefined),
       })
       return
     }
-    setRecalcing(true)
-    productSelectionApi.rescrapeFbaFees(selectedRowKeys as number[])
-      .then(res => {
-        if (res.data.success) message.success(res.data.message || 'FBA利润重抓已在后台启动')
-        else message.error('启动FBA利润重抓失败')
-      })
-      .catch((e: any) => message.error(e.response?.data?.detail || '启动FBA利润重抓失败'))
-      .finally(() => setRecalcing(false))
+    const ids = selectedRowKeys as number[]
+    Modal.confirm({
+      title: '重算FBA利润',
+      content: `将对勾选的 ${ids.length} 条选品重新抓取FBA费用与最新售价，并重算头程、进货价上限（后台执行，完成后数据自动更新），确定继续吗？`,
+      okText: '开始重算',
+      cancelText: '取消',
+      onOk: () => launchRescrapeFba(ids),
+    })
   }
 
   const handleViewDetail = (item: ProductSelectionItem) => {
@@ -2587,7 +2646,7 @@ const ProductSelection: React.FC = () => {
               >
                 ASIN导入
               </Button>
-              <Button onClick={handleRecalcScores} loading={recalcing}>
+              <Button onClick={handleRescrapeFbaAll} loading={recalcing}>
                 重新计算FBA利润
               </Button>
               <Button onClick={handleRecalcAllScores} loading={scoreRecalcing}>
@@ -3535,6 +3594,46 @@ const ProductSelection: React.FC = () => {
               )
             })()}
           </>
+        )}
+      </Modal>
+
+      {/* FBA利润重抓实时进度弹窗：触发后自动弹出，每2秒轮询，完成自动刷新列表 */}
+      <Modal
+        title="FBA利润重抓进度"
+        open={rescrapeProgressOpen}
+        onCancel={() => setRescrapeProgressOpen(false)}
+        width={440}
+        footer={null}
+      >
+        {rescrapeProgress ? (
+          <div>
+            {rescrapeProgress.note && (
+              <Alert type="info" showIcon message={rescrapeProgress.note} style={{ marginBottom: 12 }} />
+            )}
+            <Progress
+              percent={rescrapeProgress.total > 0
+                ? Math.min(100, Math.round((rescrapeProgress.done / rescrapeProgress.total) * 100))
+                : 0}
+              status={rescrapeProgress.running ? 'active' : 'success'}
+            />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {rescrapeProgress.running ? '正在抓取' : '已完成'}：已处理 {rescrapeProgress.done}/{rescrapeProgress.total || '?'} · 更新 {rescrapeProgress.updated} · 恢复显示 {rescrapeProgress.restored} · 隐藏 {rescrapeProgress.hidden} · 失败 {rescrapeProgress.failed}
+            </Typography.Text>
+            <div style={{ marginTop: 6, fontSize: 12 }}>
+              <Typography.Text type="secondary">
+                范围：{rescrapeProgress.ids_count > 0
+                  ? `勾选的 ${rescrapeProgress.ids_count} 条`
+                  : rescrapeProgress.full ? '全部选品' : '费用缺失记录（定时补缺）'}
+              </Typography.Text>
+            </div>
+            <div style={{ marginTop: 8, fontSize: 12 }}>
+              <Typography.Text type="secondary">完成时列表自动刷新；详细日志见后端 backend/logs/backend.log</Typography.Text>
+            </div>
+          </div>
+        ) : (
+          <div style={{ padding: '8px 0' }}>
+            <Typography.Text type="secondary">正在启动后台任务…</Typography.Text>
+          </div>
         )}
       </Modal>
 
