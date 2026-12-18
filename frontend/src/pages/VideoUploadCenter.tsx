@@ -550,12 +550,18 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
 
   const doUpload = (id: number) => {
     const target = items.find((i) => i.id === id)
+    const isImageBiz = !!target?.image_business_type
+    const isAplusBiz = target?.image_business_type === 'aplus_standard'
     const isImage = target?.media_type === 'image'
     Modal.confirm({
       title: '确认上传至所属平台？',
-      content: isImage
-        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。Ozon 图片上传暂未接入。'
-        : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已完成。',
+      content: isImageBiz
+        ? `将按提报时选择的 Amazon SKU 把最终确认图片写入${isAplusBiz
+            ? ' Amazon A+ 图片上传表（ASIN / 紫鸟账号 / 店铺 / 站点 / 状态 / A+图片）'
+            : ' Amazon 图片上传表（SKU / 紫鸟账号 / 店铺 / 站点 / 状态 / 图片）'}，单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。`
+        : isImage
+          ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。Ozon 图片上传暂未接入。'
+          : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已完成。',
       okText: '开始上传',
       cancelText: '取消',
       onOk: () => runUpload(id),
