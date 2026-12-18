@@ -251,8 +251,15 @@ export const inventoryApi = {
     apiClient.put("/restock/inspection-quantity", null, {
       params: { snapshot_id: snapshotId, inspection_quantity: quantity },
     }),
-  getSummaryChildren: (asin: string, account?: string) =>
-    apiClient.get("/restock/summary-children", { params: { asin, account } }),
+  // libParams：产品库收录判定的销量口径（与列表「未收录」视图一致），展开父行时透传
+  getSummaryChildren: (
+    asin: string,
+    account?: string,
+    libParams?: { sales_window?: number; min_sales?: number },
+  ) =>
+    apiClient.get("/restock/summary-children", {
+      params: { asin, account, ...libParams },
+    }),
   autoReplenishment: (data: { force?: boolean; group_ids?: number[] | null; skip_existing?: boolean }) =>
     apiClient.post("/restock/auto-replenishment", data),
   // 自动补货预检（只读）：可见分组/行数/跳过数/预计单数（网络抖动时 60s 内失败可重试）
@@ -624,6 +631,17 @@ export const productsApi = {
     around_product_id?: number;
   }) => apiClient.get("/products/", { params }),
   getById: (id: number) => apiClient.get(`/products/${id}`),
+  /** 产品详情「图片资产」：图片工作台绑定到该产品的生成图（Listing / A+ 分组，独立于领星同步的产品图片） */
+  getBoundImages: (id: number) =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        listing: { id: number; url: string; thumb_url?: string | null; source_slot?: string | null; task_client_id?: string | null; created_at?: string }[];
+        aplus: { id: number; url: string; thumb_url?: string | null; source_slot?: string | null; task_client_id?: string | null; created_at?: string }[];
+        total: number;
+        has_more?: boolean;
+      };
+    }>(`/products/${id}/bound-images`),
   create: (data: {
     product_code?: string;
     name: string;
@@ -2705,6 +2723,8 @@ export interface MediaRequestItem {
     /** 图片张数（Listing，默认 7） */
     image_count?: number;
   } | null;
+  /** 待生成阶段该单据是否有本业务可用的图片资产（Listing 图资产 / A+ 图片资产）——决定「跳过生成」按钮显隐 */
+  has_image_assets?: boolean;
   stage: MediaStage;
   gen_status?: string | null;
   gen_task_id?: number | null;
@@ -2748,6 +2768,49 @@ export interface MediaRequestLog {
   action: string;
   note: string;
   created_at: string;
+}
+
+/** 提报单图片资产（V1.1 P3：生成/编辑/上传全部历史，含版本与父子关系） */
+export interface MediaRequestAssetItem {
+  /** media_request_assets.id（父子版本关系引用它） */
+  id: number;
+  asset_id: number;
+  client_key: string;
+  source_task_id?: number | null;
+  /** 来源工作台任务 client_id（本地上传为空） */
+  task_client_id?: string | null;
+  task_status?: string | null;
+  /** generated=AI生成 / edited=AI编辑 / uploaded=本地上传 */
+  source_type: string;
+  /** 原始槽位：MAIN / PT01… / A+ 模块标识 */
+  source_slot?: string | null;
+  /** 编辑/替换来源的 media_request_assets.id（首版为空） */
+  parent_asset_id?: number | null;
+  /** 版本号：初次归集/首次上传为 1，替换来源时递增 */
+  version_no: number;
+  created_by?: number | null;
+  created_at?: string | null;
+  url?: string | null;
+  thumb_url?: string | null;
+  width?: number | null;
+  height?: number | null;
+  mime?: string | null;
+  /** 资产本体被软删时 false（显示占位，不删归集行） */
+  available: boolean;
+}
+
+/** 提报单最终图片角色选择（V1.1 P4：Listing MAIN/SIZE；A+ BRAND_BANNER） */
+export interface MediaRequestFinalImageItem {
+  id: number;
+  role_code: string;
+  asset_id: number;
+  source_slot?: string | null;
+  /** 是否当前有效选择（替换后旧记录置 false 保留） */
+  is_current: boolean;
+  selected_by?: number | null;
+  selected_at?: string | null;
+  url?: string | null;
+  thumb_url?: string | null;
 }
 
 /** 提报弹窗：跨产品的平台 SKU×店铺条目 */
@@ -2810,8 +2873,9 @@ export const mediaRequestApi = {
         limit?: number;
       };
     }>("/media-requests/aplus-layouts"),
-  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传）。
-   *  传 image_business_type（listing/aplus_standard）走新版图片业务线：按站点拆单、不写视频参数 */
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（视频自动绑定产品后落待上传）。
+   *  传 image_business_type（listing/aplus_standard）走新版图片业务线：按站点拆单、不写视频参数；
+   *  已有素材图片传 media_kind='image' + media_urls（多选本地图片 URL），创建后直接进入待确认选择角色 */
   create: (data: {
     product_id: number;
     demand_types: string[];
@@ -2821,7 +2885,9 @@ export const mediaRequestApi = {
     platform_items: { pp_id: number; store_id: number }[];
     media_url?: string;
     media_kind?: 'video' | 'image';
-    /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
+    /** 已有素材图片：多选本地图片上传后的 URL 列表（配合 image_business_type） */
+    media_urls?: string[];
+    /** 旧版图片素材用途（存量兼容）：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
     media_style?: string;
     /** 新版图片业务线：listing=Amazon Listing 图片 / aplus_standard=Amazon 普通 A+ 图片 */
     image_business_type?: 'listing' | 'aplus_standard';
@@ -2879,11 +2945,49 @@ export const mediaRequestApi = {
       { timeout: 600000 },
     ),
   /** 美工审核成片 → 待确认 / 退回待生成 */
+  /** 待生成已有图片资产 → 跳过生成直接进入「已生成」成片审核（仅 Listing/普通A+） */
+  skipGenerate: (id: number) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/skip-generate`),
   genReview: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
   /** 运营二次审核 → 自动绑定产品进入待上传 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
+  /** 图片工作台自动编排状态回写（新版图片业务线）：start=开始生成 / complete=全部完成（带成片地址） / fail=失败 */
+  workbenchCallback: (id: number, event: 'start' | 'complete' | 'fail', media_urls?: string[], assets?: { task_client_id: string; asset_client_key: string; source_type?: string }[]) =>
+    apiClient.post<{ success: boolean; data: MediaRequestItem }>(
+      `/media-requests/${id}/workbench-callback`,
+      { event, ...(media_urls ? { media_urls } : {}), ...(assets?.length ? { assets } : {}) },
+    ),
+  /** 提报单图片资产列表（生成/编辑/上传全部历史，含版本与父子关系） */
+  assets: (id: number) =>
+    apiClient.get<{ items: MediaRequestAssetItem[]; count: number }>(`/media-requests/${id}/assets`),
+  /** 从单据资产中移除本地上传的图片（仅 uploaded；待生成/已生成阶段） */
+  removeAsset: (id: number, rowId: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}/assets/${rowId}`),
+  /** 本地上传图片进入提报单资产（source_type=uploaded；parentAssetId 指定替换来源时版本递增） */
+  uploadAsset: (id: number, file: File, opts: { sourceSlot?: string; parentAssetId?: number } = {}) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (opts.sourceSlot) formData.append('source_slot', opts.sourceSlot);
+    if (opts.parentAssetId != null) formData.append('parent_asset_id', String(opts.parentAssetId));
+    return apiClient.post<{ success: boolean; data: MediaRequestAssetItem }>(
+      `/media-requests/${id}/assets/upload`,
+      formData,
+      { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120000 },
+    );
+  },
+  /** 最终图片角色选择历史（is_current=1 在前，替换历史保留） */
+  finalImages: (id: number) =>
+    apiClient.get<{ items: MediaRequestFinalImageItem[]; count: number }>(
+      `/media-requests/${id}/final-images`,
+    ),
+  /** 保存最终图片角色选择（Listing MAIN/SIZE；A+ BRAND_BANNER；同角色旧选择保留历史） */
+  saveFinalImage: (id: number, role_code: string, asset_id: number) =>
+    apiClient.post<{ success: boolean; data: MediaRequestFinalImageItem }>(
+      `/media-requests/${id}/final-images`,
+      { role_code, asset_id },
+    ),
   /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
    * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
    * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */

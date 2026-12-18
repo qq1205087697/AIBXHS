@@ -1481,7 +1481,9 @@ def get_inventory_overview(db: Session, tenant_id: int, user_id: int = None, use
     # 总数（= 列表 total 同口径）
     total = joined.count()
 
-    # 产品库未收录计数（与列表同口径：先按当前口径算出未收录 id，再与当前筛选求交）
+    # 产品库未收录计数（与列表「仅未收录」视图同口径：含未收录的共享库存子行。
+    # 计数基准用放开子行可见性的独立子查询——与 search_inventory missing 视图一致，
+    # 不用 joined（那是主列表口径，非孤儿共享子行不可见会漏计）
     missing_product_count = 0
     missing_by_type = {}
     try:
@@ -1492,8 +1494,14 @@ def get_inventory_overview(db: Session, tenant_id: int, user_id: int = None, use
         )
         _missing_ids = _cov["missing_ids"]
         if _missing_ids:
+            _missing_visible = build_visible_snapshots(
+                db, tenant_id, latest, keyword=keyword, holiday_filter=holiday_filter,
+                account=account, country=country, user_stores=user_stores,
+                include_shared_children=True,
+            )
+            _base = _missing_visible if _missing_visible is not None else joined
             _chunks = [_missing_ids[i:i + 500] for i in range(0, len(_missing_ids), 500)]
-            missing_product_count = joined.filter(
+            missing_product_count = _base.filter(
                 or_(*[InventorySnapshot.id.in_(c) for c in _chunks])
             ).count()
         missing_by_type = _cov.get("by_type") or {}
@@ -1679,6 +1687,10 @@ def search_inventory(db: Session, tenant_id: int, keyword: str = None, risk_leve
         db, tenant_id, latest, keyword=keyword, holiday_filter=holiday_filter,
         account=account, country=country, user_stores=user_stores,
         missing_ids=_missing_ids if product_lib_filter == "missing" else None,
+        # 「仅未收录」视图放开共享库存子行可见性（2026-12-15）：子行收录情况也要能被筛选出来。
+        # 安全性：missing_ids 已把可见集合限定为「未收录行」，放开后也只会出现未收录子行，
+        # 不会混入已收录子行（全部视图仍保持「子行仅孤儿可见」的主列表口径）。
+        include_shared_children=product_lib_filter == "missing",
     )
     if valid_snapshot_subquery is None:
         # 用户有部门但没有关联店铺，返回空
@@ -2116,7 +2128,8 @@ def get_latest_snapshot_date(db: Session, tenant_id: int) -> str:
     return latest.isoformat() if latest else None
 
 
-def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account: str = None):
+def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account: str = None,
+                         sales_window: int = 30, min_sales: float = 0):
     """获取汇总行的子行数据
 
     Args:
@@ -2126,6 +2139,8 @@ def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account:
             传入时会按 account 集合过滤子行，避免同一 ASIN 有多个汇总行时子行串扰
             （例：B07WHGXBNB 同时有北美3国汇总行 + 欧洲9国汇总行，展开北美父行只应看到北美3国子行）。
             不传则返回该 ASIN 所有 summary_flag='共享库存' 的子行（向后兼容）。
+        sales_window/min_sales: 产品库收录判定的销量口径（与列表「未收录」视图一致，
+            由前端展开父行时透传；默认 30 天 / 0，即主列表默认口径）。
     """
     latest = db.query(func.max(InventorySnapshot.snapshot_date)).filter(InventorySnapshot.tenant_id == tenant_id).scalar()
     if not latest:
@@ -2198,8 +2213,31 @@ def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account:
     out = []
     _name_img = _page_product_images(
         db, tenant_id, [c.product_name for c in children])
+    # 子行产品库收录情况（2026-12-15）：父行展示产品整体口径（拼接 SKU 任一段命中即已收录），
+    # 子行按自身单店 SKU 独立判定。复用 find_uncovered_snapshots 的 60s 结果缓存
+    # （与列表同键调用时几乎零成本）；失败降级为不填状态，不阻塞子行展开。
+    _lib_classify: dict = {}
+    _lib_scanned: set = set()
+    try:
+        from services.product_lib_coverage_service import find_uncovered_snapshots
+        _cov = find_uncovered_snapshots(
+            db, tenant_id, latest, sales_window=sales_window, min_sales=min_sales)
+        _lib_classify = _cov.get("classify") or {}
+        _lib_scanned = set(_cov.get("scanned_ids") or [])
+    except Exception as _e:  # noqa: BLE001 收录状态失败不阻塞子行展开
+        print(f"[inventory_service] 子行产品库收录状态加载失败（跳过）: {_e}")
+
     for c in children:
         _status, _force = _child_verdict(c)
+        # 三态与主列表同口径：未收录（有 issue/action）/ 已收录（参与判定且命中映射）/
+        # 空（无销量或无标识，未参与判定——前端显示 -）
+        _lib_info = _lib_classify.get(c.id) or {}
+        if _lib_info:
+            _lib_status = _lib_info.get("status", "")
+        elif c.id in _lib_scanned:
+            _lib_status = "已收录"
+        else:
+            _lib_status = ""
         # 2026-12-07 用户拍板：展开父行时子行全部显示（此前仅 KEEP 子行，
         # 负毛利等子行被隐藏）；filter_status 保留随行返回供前端标注。
         out.append({
@@ -2243,6 +2281,10 @@ def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account:
             "return_rate_60d": c.return_rate_60d,
             "force_replenish": _force,
             "filter_status": _status,
+            # 产品库覆盖度三态（status：未收录 / 已收录 / 空；issue+action 仅未收录行有值）
+            "product_lib_status": _lib_status,
+            "product_lib_issue": _lib_info.get("issue", ""),
+            "product_lib_action": _lib_info.get("action", ""),
             # 行级人工锁定（通配 ∪ 本行 account），与主列表同口径
             "tag_locked": 1 if (row_is_locked and row_is_locked(_tags, c.asin, c.account)) else 0,
             # 多值合并与主列表同口径（Q-2 / US-2 AC2；行级：通配 ∪ 本行 account）
