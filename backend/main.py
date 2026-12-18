@@ -65,7 +65,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, supplier_documents, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, staff_extra, module_perms, image_workbench, ai_studio, forbidden_words
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, supplier_documents, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, staff_extra, module_perms, image_workbench, ai_studio, forbidden_words, listing_generation
 from routers import ai_image_provider_config
 from routers import team_building
 from routers import dinner_party
@@ -185,6 +185,7 @@ app.include_router(tasks.router, prefix="/api")
 app.include_router(product_development.router, prefix="/api")
 app.include_router(finance.router, prefix="/api")
 app.include_router(forbidden_words.router, prefix="/api")
+app.include_router(listing_generation.router, prefix="/api")
 
 @app.get("/api/health")
 async def health_check():

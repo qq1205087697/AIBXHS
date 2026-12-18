@@ -24,6 +24,7 @@ from models.ad_product_info import AdProductInfo
 from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
 from models.currency_rate import CurrencyRate
 from models.platform_sync_log import PlatformSyncLog
+from models.listing_generation import ListingGeneration
 
 # 图片工作台（独立于 ai_image_tasks 的持久化表）
 from models.ai_studio import (
@@ -68,6 +69,7 @@ __all__ = [
     "GroupUserPermission",
     "CurrencyRate",
     "PlatformSyncLog",
+    "ListingGeneration",
     "AIStudioProject",
     "AIStudioTask",
     "AIStudioAsset",
