@@ -4,7 +4,7 @@
 - 一级分类固定为「报销」（不存在则自动创建）
 - 二级分类按报销类型映射（如 聚餐费用→聚餐费、团建费用→团建费、社保公积金→社保公积金）
 - 流出类型=支出，状态=待支付，收款人=申请人，登记人=申请人（OA报销申请人）
-- 摘要格式：[OA报销#单据ID] 申请人｜报销类型｜报销事由，按该前缀幂等去重
+- 摘要格式：[OA报销#单据ID] 申请人｜报销类型｜事由：报销事由，按该前缀幂等去重
 - 发生日期取报销单创建日期，金额取报销单费用汇总
 """
 from __future__ import annotations
@@ -104,7 +104,8 @@ def sync_reimbursement_to_finance(db: Session, tenant_id: int, rb_id: int) -> di
     l2_id = _ensure_l2_category(db, tenant_id, l1_id, sub_name)
 
     applicant = (rb["nickname"] or rb["username"] or "未知")[:50]
-    desc = f"{tag} {applicant}｜{rb_type or '报销'}｜{rb['reason'] or ''}"[:200]
+    reason_txt = (rb["reason"] or "").strip()
+    desc = f"{tag} {applicant}｜{rb_type or '报销'}｜事由：{reason_txt}"[:200]
     record_date = rb["created_at"].date() if rb["created_at"] else date.today()
 
     db.execute(text(
