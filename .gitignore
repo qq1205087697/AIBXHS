@@ -46,6 +46,8 @@ backup_*.csv
 docs/
 .trae/documents/
 .trae/specs/
+# Trae 编辑器自动生成的附件/MCP schema 缓存，不入库
+.trae/attachments/
 
 # Python
 *.pyc

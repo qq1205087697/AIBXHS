@@ -3,6 +3,7 @@ import {
   Alert, Button, Card, Checkbox, Descriptions, Dropdown, Empty, Image, Input, InputNumber, Modal, Pagination, Popconfirm, Popover, Radio, Select, Space, Spin,
   Switch, Table, Tabs, Tag, Timeline, Tooltip, message,
 } from 'antd'
+import { useSearchParams } from 'react-router-dom'
 import type { ColumnsType } from 'antd/es/table'
 import type { MenuProps } from 'antd'
 import {
@@ -137,7 +138,12 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
   const canDelete = hasPermission('media_task:delete') || hasPermission('product:edit')
 
   // ===== 列表 =====
-  const [stage, setStage] = useState<MediaStage>('待提交')
+  const [searchParams] = useSearchParams()
+  // 支持 KPI 卡片深链：/video-upload?stage=待生成
+  const [stage, setStage] = useState<MediaStage>(() => {
+    const s = searchParams.get('stage')
+    return s && STAGES.includes(s as MediaStage) ? (s as MediaStage) : '待提交'
+  })
   const [items, setItems] = useState<MediaRequestItem[]>([])
   const [counts, setCounts] = useState<Record<string, number>>({})
   const [total, setTotal] = useState(0)
