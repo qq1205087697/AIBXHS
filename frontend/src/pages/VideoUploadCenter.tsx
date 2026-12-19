@@ -260,6 +260,15 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
     load()
   }, [load])
 
+  // KeepAlive 下页面不会重新挂载：首页 KPI 卡片再次跳转带 ?stage= 时同步切换阶段页签；
+  // 不带参数（如侧边栏返回）则保留当前页签，符合常驻缓存预期。
+  const stageParam = searchParams.get('stage')
+  useEffect(() => {
+    if (!stageParam || !STAGES.includes(stageParam as MediaStage)) return
+    setStage((prev) => (prev === stageParam ? prev : (stageParam as MediaStage)))
+    setPage(1)
+  }, [stageParam])
+
   // 页签缓存（keep-alive）返回刷新：首次进入挂载走上方初始化 effect（默认「待提交」第 1 页）；
   // 从其他页签返回（active false→true）时保留阶段页签/分页/筛选/勾选等全部状态，
   // 仅静默拉取最新列表与计数（load(true)：不置 loading、失败不弹错，新数据回来无缝替换）。
@@ -550,12 +559,18 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
 
   const doUpload = (id: number) => {
     const target = items.find((i) => i.id === id)
+    const isImageBiz = !!target?.image_business_type
+    const isAplusBiz = target?.image_business_type === 'aplus_standard'
     const isImage = target?.media_type === 'image'
     Modal.confirm({
       title: '确认上传至所属平台？',
-      content: isImage
-        ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。Ozon 图片上传暂未接入。'
-        : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已完成。',
+      content: isImageBiz
+        ? `将按提报时选择的 Amazon SKU 把最终确认图片写入${isAplusBiz
+            ? ' Amazon A+ 图片上传表（ASIN / 紫鸟账号 / 店铺 / 站点 / 状态 / A+图片）'
+            : ' Amazon 图片上传表（SKU / 紫鸟账号 / 店铺 / 站点 / 状态 / 图片）'}，单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。`
+        : isImage
+          ? '将按提报时选择的 Amazon SKU 把图片写入图片上传多维表（ASIN / 紫鸟账号 / 店铺 / 站点 / 图片 / 类型），单据变为「上传排队中」，影刀 RPA 完成后自动进入已完成。Ozon 图片上传暂未接入。'
+          : '将按提报时选择的平台 SKU 上传成片：Amazon 写入飞书多维表、Ozon 走 Seller API 直传。提交后单据变为「上传排队中」，RPA/平台完成后自动进入已完成。',
       okText: '开始上传',
       cancelText: '取消',
       onOk: () => runUpload(id),

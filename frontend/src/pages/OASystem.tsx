@@ -261,6 +261,16 @@ function pickUrl(res: any): string {
 }
 
 /** 后端响应统一为 {success, data: [...]}，data 直接是数组（部分为 {items}) */
+/** 通知/待办列表按时间倒序：新通知在上，旧通知在下（无时间字段时按 id 倒序兜底） */
+function sortByNewestFirst(list: any[]): any[] {
+  return [...(list || [])].sort((a, b) => {
+    const ta = String(a?.created_at || a?.created_time || a?.apply_time || "");
+    const tb = String(b?.created_at || b?.created_time || b?.apply_time || "");
+    if (ta !== tb) return tb.localeCompare(ta);
+    return (Number(b?.id) || 0) - (Number(a?.id) || 0);
+  });
+}
+
 function pickList(res: any): any[] {
   const d = res?.data?.data ?? res?.data;
   if (Array.isArray(d)) return d;
@@ -311,8 +321,11 @@ function TeamBuildingModule() {
   const [expenseTarget, setExpenseTarget] = useState<any>(null); // 消费明细
   const [expenseForm] = Form.useForm();
   const [expenseAtts, setExpenseAtts] = useState<{ name: string; url: string }[]>([]);
+  const [expenseSaving, setExpenseSaving] = useState(false);
   const [finishTarget, setFinishTarget] = useState<any>(null);
   const [finishForm] = Form.useForm();
+  const [finishing, setFinishing] = useState(false);
+  const [acting, setActing] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -326,6 +339,8 @@ function TeamBuildingModule() {
   useEffect(() => { load(); }, [load]);
 
   const doSignup = async (a: any) => {
+    if (acting) return;
+    setActing(`signup-${a.id}`);
     try {
       const r: any = await teamBuildingApi.signup(a.id);
       const d = r?.data?.data || {};
@@ -333,11 +348,19 @@ function TeamBuildingModule() {
       load();
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "操作失败");
+    } finally {
+      setActing(null);
     }
   };
 
   const create = async () => {
-    const v = await form.validateFields();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
     setSubmitting(true);
     try {
       const payload = {
@@ -364,6 +387,8 @@ function TeamBuildingModule() {
       setCreateOpen(false);
       form.resetFields();
       load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
     } finally {
       setSubmitting(false);
     }
@@ -391,30 +416,47 @@ function TeamBuildingModule() {
   };
 
   const saveExpense = async () => {
-    const v = await expenseForm.validateFields();
+    if (expenseSaving) return;
+    let v: any;
+    try {
+      v = await expenseForm.validateFields();
+    } catch {
+      return;
+    }
     const items = (v.items || []).filter((x: any) => x?.name).map((x: any) => ({ name: x.name, amount: Number(x.amount) || 0 }));
     if (items.length === 0) {
       message.warning("请至少填写一条消费明细");
       return;
     }
-    await teamBuildingApi.saveExpense(expenseTarget.id, { items, attachments: expenseAtts });
-    message.success(`消费明细已保存（${items.length} 项，附件 ${expenseAtts.length} 个）`);
-    setExpenseTarget(null);
-    load();
+    setExpenseSaving(true);
+    try {
+      await teamBuildingApi.saveExpense(expenseTarget.id, { items, attachments: expenseAtts });
+      message.success(`消费明细已保存（${items.length} 项，附件 ${expenseAtts.length} 个）`);
+      setExpenseTarget(null);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+    } finally {
+      setExpenseSaving(false);
+    }
   };
 
   // 生成账单 → 报销流程
   const genBill = async (a: any) => {
+    if (acting) return;
     if (!a.cost_detail?.length) {
       message.warning("请先编辑消费明细");
       return;
     }
+    setActing(`bill-${a.id}`);
     try {
       const r: any = await teamBuildingApi.createBill(a.id);
       message.success(`账单已生成（¥${r?.data?.data?.total ?? a.cost_total}），报销单已提交进入审批流程`);
       load();
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "生成账单失败");
+    } finally {
+      setActing(null);
     }
   };
 
@@ -425,28 +467,57 @@ function TeamBuildingModule() {
   };
 
   const finish = async () => {
-    const v = await finishForm.validateFields();
-    await teamBuildingApi.setStatus(finishTarget.id, {
-      status: "已结束",
-      actual_cost: v.actual_cost ?? undefined,
-      photo_url: v.photo_url || undefined,
-    });
-    message.success("活动已结束");
-    setFinishTarget(null);
-    finishForm.resetFields();
-    load();
+    if (finishing) return;
+    let v: any;
+    try {
+      v = await finishForm.validateFields();
+    } catch {
+      return;
+    }
+    setFinishing(true);
+    try {
+      await teamBuildingApi.setStatus(finishTarget.id, {
+        status: "已结束",
+        actual_cost: v.actual_cost ?? undefined,
+        photo_url: v.photo_url || undefined,
+      });
+      message.success("活动已结束");
+      setFinishTarget(null);
+      finishForm.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败，请稍后重试");
+    } finally {
+      setFinishing(false);
+    }
   };
 
   const setStatus = async (a: any, status: string) => {
-    await teamBuildingApi.setStatus(a.id, { status });
-    message.success(`已${status === "已取消" ? "取消" : "更新"}活动`);
-    load();
+    if (acting) return;
+    setActing(`status-${a.id}`);
+    try {
+      await teamBuildingApi.setStatus(a.id, { status });
+      message.success(`已${status === "已取消" ? "取消" : "更新"}活动`);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败，请稍后重试");
+    } finally {
+      setActing(null);
+    }
   };
 
   const remove = async (a: any) => {
-    await teamBuildingApi.remove(a.id);
-    message.success("已删除活动");
-    load();
+    if (acting) return;
+    setActing(`del-${a.id}`);
+    try {
+      await teamBuildingApi.remove(a.id);
+      message.success("已删除活动");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "删除失败，请稍后重试");
+    } finally {
+      setActing(null);
+    }
   };
 
   const statusTag = (s: string) => <Tag color={TB_STATUS_COLOR[s] || "blue"}>{s}</Tag>;
@@ -511,7 +582,8 @@ function TeamBuildingModule() {
                     size="small"
                     type={a.my_signed ? "default" : "primary"}
                     danger={a.my_signed}
-                    disabled={a.status !== "报名中" || (!a.my_signed && full)}
+                    loading={acting === `signup-${a.id}`}
+                    disabled={acting !== null && acting !== `signup-${a.id}` || a.status !== "报名中" || (!a.my_signed && full)}
                     onClick={() => doSignup(a)}
                   >
                     {a.my_signed ? "取消报名" : full ? "已满员" : "报名参加"}
@@ -556,12 +628,12 @@ function TeamBuildingModule() {
                   <div style={{ marginTop: 10, borderTop: "1px solid #f0f1f5", paddingTop: 8, display: "flex", flexWrap: "wrap", gap: 2 }}>
                     <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => openEdit(a)}>编辑</Button>
                     <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => openExpense(a)}>消费明细{a.cost_detail?.length ? `（${a.cost_detail.length}）` : ""}</Button>
-                    {a.cost_detail?.length > 0 && <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => genBill(a)}>生成账单</Button>}
-                    {a.status === "报名中" && <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => setStatus(a, "进行中")}>开始</Button>}
-                    {a.status !== "已结束" && <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => setFinishTarget(a)}>结束</Button>}
-                    {a.status !== "已取消" && a.status !== "已结束" && <Button size="small" type="link" danger style={{ padding: "0 6px" }} onClick={() => setStatus(a, "已取消")}>取消</Button>}
+                    {a.cost_detail?.length > 0 && <Button size="small" type="link" style={{ padding: "0 6px" }} loading={acting === `bill-${a.id}`} disabled={acting !== null && acting !== `bill-${a.id}`} onClick={() => genBill(a)}>生成账单</Button>}
+                    {a.status === "报名中" && <Button size="small" type="link" style={{ padding: "0 6px" }} loading={acting === `status-${a.id}`} disabled={acting !== null && acting !== `status-${a.id}`} onClick={() => setStatus(a, "进行中")}>开始</Button>}
+                    {a.status !== "已结束" && <Button size="small" type="link" style={{ padding: "0 6px" }} disabled={acting !== null} onClick={() => setFinishTarget(a)}>结束</Button>}
+                    {a.status !== "已取消" && a.status !== "已结束" && <Button size="small" type="link" danger style={{ padding: "0 6px" }} loading={acting === `status-${a.id}`} disabled={acting !== null && acting !== `status-${a.id}`} onClick={() => setStatus(a, "已取消")}>取消</Button>}
                     <Popconfirm title="删除该活动及报名记录？" onConfirm={() => remove(a)}>
-                      <Button size="small" type="link" danger style={{ padding: "0 6px" }} icon={<Trash2 size={12} />} />
+                      <Button size="small" type="link" danger style={{ padding: "0 6px" }} loading={acting === `del-${a.id}`} disabled={acting !== null && acting !== `del-${a.id}`} icon={<Trash2 size={12} />} />
                     </Popconfirm>
                   </div>
                 )}
@@ -603,7 +675,8 @@ function TeamBuildingModule() {
         title="结束活动"
         open={!!finishTarget}
         onOk={finish}
-        onCancel={() => setFinishTarget(null)}
+        confirmLoading={finishing}
+        onCancel={() => { if (!finishing) setFinishTarget(null); }}
         okText="确认结束"
         cancelText="取消"
       >
@@ -619,7 +692,8 @@ function TeamBuildingModule() {
         title={`消费明细 - ${expenseTarget?.title || ""}`}
         open={!!expenseTarget}
         onOk={saveExpense}
-        onCancel={() => setExpenseTarget(null)}
+        confirmLoading={expenseSaving}
+        onCancel={() => { if (!expenseSaving) setExpenseTarget(null); }}
         okText="保存"
         cancelText="取消"
         width={640}
@@ -706,6 +780,7 @@ function DinnerModule() {
   const [reimbForm] = Form.useForm();
   const [reimbAtts, setReimbAtts] = useState<{ name: string; url: string }[]>([]);
   const [reimbSubmitting, setReimbSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
 
   const load = useCallback(async (s: "mine" | "all" = scope) => {
     setLoading(true);
@@ -741,17 +816,25 @@ function DinnerModule() {
   };
 
   const review = async (a: any, status: "已通过" | "已驳回") => {
-    if (status === "已通过") {
-      await dinnerApi.review(a.id, { status });
-      message.success("已通过该聚餐申请");
-    } else {
-      if (!rejectNote.trim()) { message.warning("请填写驳回原因"); return; }
-      await dinnerApi.review(a.id, { status, note: rejectNote });
-      message.success("已驳回该聚餐申请");
-      setRejectTarget(null);
-      setRejectNote("");
+    if (!a || reviewingId !== null) return;
+    if (status === "已驳回" && !rejectNote.trim()) { message.warning("请填写驳回原因"); return; }
+    setReviewingId(a.id);
+    try {
+      if (status === "已通过") {
+        await dinnerApi.review(a.id, { status });
+        message.success("已通过该聚餐申请");
+      } else {
+        await dinnerApi.review(a.id, { status, note: rejectNote });
+        message.success("已驳回该聚餐申请");
+        setRejectTarget(null);
+        setRejectNote("");
+      }
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败，请稍后重试");
+    } finally {
+      setReviewingId(null);
     }
-    load();
   };
 
   const doReimburse = async () => {
@@ -823,7 +906,7 @@ function DinnerModule() {
               )}
               <div style={{ marginTop: 10, borderTop: "1px solid #f0f1f5", paddingTop: 8, display: "flex", flexWrap: "wrap", gap: 2 }}>
                 {a.username === (user as any)?.username && a.status === "待审批" && (
-                  <Popconfirm title="撤回该聚餐申请？" onConfirm={async () => { await dinnerApi.withdraw(a.id); message.success("已撤回"); load(); }}>
+                  <Popconfirm title="撤回该聚餐申请？" onConfirm={async () => { try { await dinnerApi.withdraw(a.id); message.success("已撤回"); load(); } catch (e: any) { message.error(e?.response?.data?.detail || "撤回失败"); } }}>
                     <Button size="small" type="link" style={{ padding: "0 6px" }}>撤回</Button>
                   </Popconfirm>
                 )}
@@ -834,8 +917,8 @@ function DinnerModule() {
                 )}
                 {canReview && a.status === "待审批" && (
                   <>
-                    <Button size="small" type="link" style={{ padding: "0 6px" }} onClick={() => review(a, "已通过")}>通过</Button>
-                    <Button size="small" type="link" danger style={{ padding: "0 6px" }} onClick={() => { setRejectTarget(a); setRejectNote(""); }}>驳回</Button>
+                    <Button size="small" type="link" style={{ padding: "0 6px" }} loading={reviewingId === a.id} disabled={reviewingId !== null && reviewingId !== a.id} onClick={() => review(a, "已通过")}>通过</Button>
+                    <Button size="small" type="link" danger style={{ padding: "0 6px" }} disabled={reviewingId !== null} onClick={() => { setRejectTarget(a); setRejectNote(""); }}>驳回</Button>
                   </>
                 )}
               </div>
@@ -878,7 +961,8 @@ function DinnerModule() {
         title="驳回聚餐申请"
         open={!!rejectTarget}
         onOk={() => review(rejectTarget, "已驳回")}
-        onCancel={() => setRejectTarget(null)}
+        confirmLoading={reviewingId !== null}
+        onCancel={() => { if (reviewingId === null) setRejectTarget(null); }}
         okText="确认驳回"
         okButtonProps={{ danger: true }}
         cancelText="取消"
@@ -1047,7 +1131,6 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       .slice(0, 8);
   }, [summary]);
 
-  const announcements: any[] = summary?.announcements || [];
   const myLeaves: any[] = summary?.my_leaves || [];
 
   // 社保/公积金缴纳期提醒：社保每月 16-19 号，公积金每月 25 号起
@@ -1115,17 +1198,30 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       safe(teamBuildingApi.list(), (r) => (r?.data?.data || []).filter((x: any) => x.status === "待审批"), []),
       safe(oaApi.listSupplies(), (r) => (r?.data?.data || []).filter((x: any) => (x.status || "待审批") === "待审批"), []),
     ]);
-    setPendingLeaves(leaves);
-    setOtPending(ots);
-    setPendingReimb(reimbs);
-    setPendingHiring(hiring);
-    setPendingOuting(outings);
-    setPendingDinner(dinners);
-    setPendingTb(tbs);
-    setPendingSupplies(supplies);
-    setHiringNotices(notices);
+    setPendingLeaves(sortByNewestFirst(leaves));
+    setOtPending(sortByNewestFirst(ots));
+    setPendingReimb(sortByNewestFirst(reimbs));
+    setPendingHiring(sortByNewestFirst(hiring));
+    setPendingOuting(sortByNewestFirst(outings));
+    setPendingDinner(sortByNewestFirst(dinners));
+    setPendingTb(sortByNewestFirst(tbs));
+    setPendingSupplies(sortByNewestFirst(supplies));
+    setHiringNotices(sortByNewestFirst(notices));
   }, [isAdmin]);
   useEffect(() => { loadPending(); }, [loadPending]);
+
+  // 集中审批中心：点击某个申请窗口激活其内部滚动条，点击窗口外部后滚动条失效
+  const [activeApprovalWin, setActiveApprovalWin] = useState<string | null>(null);
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      const win = target && typeof target.closest === "function" ? target.closest("[data-approval-window]") : null;
+      const key = win ? win.getAttribute("data-approval-window") : null;
+      setActiveApprovalWin((prev) => (prev === key ? prev : key));
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, []);
 
   // 权限设置：工作台模块 + 功能板块（key 与主组件导航一致，由 WIDGET/NAV 目录驱动）
   const [myModules, setMyModules] = useState<string[] | null>(null); // null=未配置默认全部可见
@@ -1142,80 +1238,65 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
   // 管理员设置弹窗：部门×角色 → 可见模块
   const [permModal, setPermModal] = useState(false);
-  const [permDept, setPermDept] = useState<number>(0);
   const [permRole, setPermRole] = useState<number>(0);
-  const [permWidget, setPermWidget] = useState<string[]>(WIDGET_MODULES.map((m) => m.key));
-  const [permNav, setPermNav] = useState<string[]>(NAV_MODULE_CATALOG.map((m) => m.key));
-  const [permDepts, setPermDepts] = useState<any[]>([]);
+  const [permWidget, setPermWidget] = useState<string[]>([]);
+  const [permNav, setPermNav] = useState<string[]>([]);
   const [permRoles, setPermRoles] = useState<any[]>([]);
   const [permSaving, setPermSaving] = useState(false);
-  const [permSummary, setPermSummary] = useState<{ role: string; dept: string; modules: string[] }[]>([]);
+  const [permSummary, setPermSummary] = useState<{ role: string; modules: string[] }[]>([]);
   const [permTab, setPermTab] = useState<string>("widget");
+  const buildPermSummary = (all: any[], roles: any[]) =>
+    all.map((x) => ({
+      role: (x.role_id || 0) === 0 ? "全部角色" : (roles.find((rr) => rr.id === x.role_id)?.name || `角色#${x.role_id}`),
+      modules: (x.modules || []).map((k: string) =>
+        WIDGET_MODULES.find((m) => m.key === k)?.label || NAV_MODULE_CATALOG.find((m) => m.key === k)?.label || k),
+    }));
   const openPermModal = async () => {
     setPermModal(true);
-    if (permDepts.length === 0) {
-      try {
-        const d: any = await departmentsApi.getList();
-        setPermDepts(d?.data?.data || []);
-      } catch { /* ignore */ }
-    }
-    if (permRoles.length === 0) {
-      try {
-        const r: any = await permissionsApi.getRoles();
-        const roles: any[] = r?.data?.data || [];
-        setPermRoles(roles.slice().sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)));
-      } catch { /* ignore */ }
-    }
-    // 打开时即按当前部门×角色勾选出已配置的可见项
-    loadPermCombo(permDept, permRole);
+    loadPermCombo(permRole);
   };
-  // 各角色当前可见板块汇总（含部门维度，取并集展示）
+  // 各角色当前可见板块汇总
   const refreshSummary = async () => {
     try {
       const r: any = await oaApi.getModulePerms();
-      const all: any[] = r?.data?.data?.all || [];
-      const label = (k: string) =>
-        WIDGET_MODULES.find((m) => m.key === k)?.label || NAV_MODULE_CATALOG.find((m) => m.key === k)?.label || k;
-      setPermSummary(all.map((x) => ({
-        role: x.role_id === 0 ? "全部角色" : (permRoles.find((rr) => rr.id === x.role_id)?.name || `角色#${x.role_id}`),
-        dept: x.department_id === 0 ? "全部部门" : (permDepts.find((d) => d.id === x.department_id)?.name || `部门#${x.department_id}`),
-        modules: (x.modules || []).map(label),
-      })));
+      setPermSummary(buildPermSummary(r?.data?.data?.all || [], permRoles));
     } catch { setPermSummary([]); }
   };
-  const loadPermCombo = async (deptId: number, roleId: number) => {
-    const defaults = { w: WIDGET_MODULES.map((m) => m.key), n: NAV_MODULE_CATALOG.map((m) => m.key) };
+  const loadPermCombo = async (roleId: number) => {
+    const wKeys = WIDGET_MODULES.map((m) => m.key);
+    const nKeys = NAV_MODULE_CATALOG.map((m) => m.key);
     try {
-      const r: any = await oaApi.getModulePerms();
-      const all: any[] = r?.data?.data?.all || [];
-      // 该「部门×角色」的有效可见集：兜底行(全部部门/全部角色) + 部门专属 + 角色专属 + 精确行，取并集
-      const hitMods = new Set<string>();
-      for (const x of all) {
-        const dMatch = x.department_id === 0 || x.department_id === deptId;
-        const rMatch = x.role_id === 0 || x.role_id === roleId;
-        if (dMatch && rMatch) (x.modules || []).forEach((k: string) => hitMods.add(k));
+      const [pRes, rRes]: any[] = await Promise.all([
+        oaApi.getModulePerms(),
+        permRoles.length ? Promise.resolve(null) : permissionsApi.getRoles().catch(() => null),
+      ]);
+      let roles = permRoles;
+      if (rRes) {
+        roles = ((rRes?.data?.data || []) as any[]).slice().sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+        setPermRoles(roles);
       }
-      const hasAny = all.some((x) =>
-        (x.department_id === 0 || x.department_id === deptId) && (x.role_id === 0 || x.role_id === roleId));
-      const mods: string[] = hasAny ? Array.from(hitMods) : [...defaults.w, ...defaults.n];
-      setPermWidget(mods.filter((k) => defaults.w.includes(k)));
-      setPermNav(mods.filter((k) => defaults.n.includes(k)));
-      setPermSummary(all.map((x) => ({
-        role: x.role_id === 0 ? "全部角色" : (permRoles.find((rr) => rr.id === x.role_id)?.name || `角色#${x.role_id}`),
-        dept: x.department_id === 0 ? "全部部门" : (permDepts.find((d) => d.id === x.department_id)?.name || `部门#${x.department_id}`),
-        modules: (x.modules || []).map((k: string) =>
-          WIDGET_MODULES.find((m) => m.key === k)?.label || NAV_MODULE_CATALOG.find((m) => m.key === k)?.label || k),
-      })));
+      const all: any[] = pRes?.data?.data?.all || [];
+      // 该角色真实生效的可见集：全部角色兜底 + 角色专属取并集；无配置则为空（OA 不可见）
+      const hit = new Set<string>();
+      for (const x of all) {
+        const rid = x.role_id || 0;
+        if (rid === 0 || rid === roleId) (x.modules || []).forEach((k: string) => hit.add(k));
+      }
+      const mods = Array.from(hit);
+      setPermWidget(mods.filter((k) => wKeys.includes(k)));
+      setPermNav(mods.filter((k) => nKeys.includes(k)));
+      setPermSummary(buildPermSummary(all, roles));
     } catch {
-      setPermWidget(defaults.w);
-      setPermNav(defaults.n);
+      setPermWidget([]);
+      setPermNav([]);
     }
   };
   const savePermCombo = async () => {
     setPermSaving(true);
     try {
-      await oaApi.saveModulePerms([{ department_id: permDept, role_id: permRole, modules: [...permWidget, ...permNav] }]);
+      await oaApi.saveModulePerms([{ department_id: 0, role_id: permRole, modules: [...permWidget, ...permNav] }]);
       message.success("权限已保存");
+      await loadPermCombo(permRole);
       await refreshSummary();
       loadMyModules();
     } finally {
@@ -1279,6 +1360,8 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
 
   // 驳回原因弹窗（报销/聚餐申请）：居中弹窗替代 window.prompt
   const [rbReject, setRbReject] = useState<{ open: boolean; kind: "rb" | "dinner" | "tb" | "supply" | null; id: number; title: string; note: string }>({ open: false, kind: null, id: 0, title: "", note: "" });
+  const [approving, setApproving] = useState(false);
+  const [confirmingSmsId, setConfirmingSmsId] = useState<number | null>(null);
 
   const approveGeneric = async (
     kind: "leave" | "ot" | "rb" | "hr" | "outing" | "dinner" | "tb" | "supply",
@@ -1303,38 +1386,46 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
     status: "已通过" | "已驳回",
     note: string,
   ) => {
-    if (kind === "leave") {
-      // 考勤联动、调休扣减/恢复已由后端审批接口在同一事务内完成，前端不再二次调用
-      await oaApi.reviewLeave(id, { status, approve_note: note });
-    }
-    if (kind === "ot") await oaApi.reviewOvertime(id, { status, approve_note: note });
-    if (kind === "rb") await oaApi.reviewReimbursement(id, { status, approve_note: note });
-    if (kind === "hr") await oaApi.reviewHiringRequest(id, { status, approve_note: note });
-    if (kind === "dinner") await dinnerApi.review(id, { status, note });
-    if (kind === "supply") await oaApi.reviewSupply(id, { status, note });
-    if (kind === "tb") {
-      await teamBuildingApi.review(id, { status, note });
-      // 审批通过后同步发布全员报名任务（含 #TB:id# 标记，详情弹窗可报名）
-      if (status === "已通过") {
-        const a = pendingTb.find((x) => x.id === id);
-        if (a) {
-          const tj = (s: string) => (s && dayjs(s).isValid() ? dayjs(s) : null);
-          await syncTbPublishTask(id, {
-            title: a.title, time: a.start_at && a.end_at ? [tj(a.start_at)!, tj(a.end_at)!] : null,
-            deadline: tj(a.deadline), location: a.location, budget: a.budget || undefined,
-            max_people: a.max_people || undefined, description: a.description,
-          }).catch(() => {});
+    if (approving) return;
+    setApproving(true);
+    try {
+      if (kind === "leave") {
+        // 考勤联动、调休扣减/恢复已由后端审批接口在同一事务内完成，前端不再二次调用
+        await oaApi.reviewLeave(id, { status, approve_note: note });
+      }
+      if (kind === "ot") await oaApi.reviewOvertime(id, { status, approve_note: note });
+      if (kind === "rb") await oaApi.reviewReimbursement(id, { status, approve_note: note });
+      if (kind === "hr") await oaApi.reviewHiringRequest(id, { status, approve_note: note });
+      if (kind === "dinner") await dinnerApi.review(id, { status, note });
+      if (kind === "supply") await oaApi.reviewSupply(id, { status, note });
+      if (kind === "tb") {
+        await teamBuildingApi.review(id, { status, note });
+        // 审批通过后同步发布全员报名任务（含 #TB:id# 标记，详情弹窗可报名）
+        if (status === "已通过") {
+          const a = pendingTb.find((x) => x.id === id);
+          if (a) {
+            const tj = (s: string) => (s && dayjs(s).isValid() ? dayjs(s) : null);
+            await syncTbPublishTask(id, {
+              title: a.title, time: a.start_at && a.end_at ? [tj(a.start_at)!, tj(a.end_at)!] : null,
+              deadline: tj(a.deadline), location: a.location, budget: a.budget || undefined,
+              max_people: a.max_people || undefined, description: a.description,
+            }).catch(() => {});
+          }
         }
       }
+      if (kind === "outing") {
+        await outingApi.review(id, {
+          status,
+          approve_note: status === "已驳回" ? (note || "不批准") : (note || ""),
+        });
+      }
+      message.success(status === "已通过" ? "已通过该申请" : "已驳回该申请");
+      loadPending();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败，请稍后重试");
+    } finally {
+      setApproving(false);
     }
-    if (kind === "outing") {
-      await outingApi.review(id, {
-        status,
-        approve_note: status === "已驳回" ? (note || "不批准") : (note || ""),
-      });
-    }
-    message.success(status === "已通过" ? "已通过该申请" : "已驳回该申请");
-    loadPending();
   };
 
   // 报销明细查看（财务审批前可核对费用明细）
@@ -1343,8 +1434,9 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   // 驳回原因弹窗（居中 + 样式化）
   const confirmReject = async () => {
     const { kind, id, note } = rbReject;
+    if (approving) return;
     if (!note.trim()) { message.warning("请填写驳回原因"); return; }
-    await doApprove(kind as "rb" | "dinner" | "tb", id, "已驳回", note.trim());
+    await doApprove(kind as "rb" | "dinner" | "tb" | "supply", id, "已驳回", note.trim());
     setRbReject({ open: false, kind: null, id: 0, title: "", note: "" });
   };
 
@@ -1353,16 +1445,25 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
   const loadSms = useCallback(async () => {
     try {
       const r: any = await oaApi.listSms({ only_unread: true });
-      setSmsItems((r?.data?.data?.items || r?.data?.items || []).slice(0, 5));
+      // 最新验证码通知在上（最近 → 最远）
+      setSmsItems(sortByNewestFirst(r?.data?.data?.items || r?.data?.items || []));
     } catch {
       setSmsItems([]);
     }
   }, []);
   useEffect(() => { loadSms(); const t = setInterval(loadSms, 30000); return () => clearInterval(t); }, [loadSms]);
   const confirmSmsItem = async (id: number) => {
-    await oaApi.confirmSms(id);
-    message.success("已确认");
-    loadSms();
+    if (confirmingSmsId !== null) return;
+    setConfirmingSmsId(id);
+    try {
+      await oaApi.confirmSms(id);
+      message.success("已确认");
+      loadSms();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "确认失败");
+    } finally {
+      setConfirmingSmsId(null);
+    }
   };
 
   return (
@@ -1489,18 +1590,25 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               { key: "approve-hiring" as const, kind: "hr" as const, title: "岗位招新申请", list: pendingHiring, nav: "sub:ap-hiring" },
               { key: "approve-outing" as const, kind: "outing" as const, title: "外出申请", list: pendingOuting, nav: "sub:ap-outing" },
               { key: "approve-supply" as const, kind: "supply" as const, title: "设备领用申请", list: pendingSupplies, nav: "cat:公司耗材申请" },
-              { key: "approve-dinner" as const, kind: "dinner" as const, title: "团建申请（聚餐+团建）", list: [
+              { key: "approve-dinner" as const, kind: "dinner" as const, title: "团建申请（聚餐+团建）", list: sortByNewestFirst([
                 ...pendingDinner.map((x: any) => ({ ...x, _kind: "dinner" as const })),
                 ...pendingTb.map((x: any) => ({ ...x, _kind: "tb" as const })),
-              ], nav: "cat:外出团建" },
+              ]), nav: "cat:外出团建" },
             ].filter((g) => showMod(g.key))).map((g) => (
-              <div key={g.key} style={{ border: "1px solid #f0f0f0", borderRadius: 8, padding: "8px 12px" }}>
+              <div
+                key={g.key}
+                data-approval-window={g.key}
+                data-active={activeApprovalWin === g.key ? "1" : "0"}
+                style={{ border: "1px solid #f0f0f0", borderRadius: 8, padding: "8px 12px" }}
+              >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                   <Text strong>{g.title}（{g.list.length}）</Text>
                   <a onClick={() => onNavigate(g.nav)}>去处理</a>
                 </div>
                 {g.list.length === 0 && <Text type="secondary" style={{ fontSize: 12 }}>暂无待审批</Text>}
-                {g.list.slice(0, 3).map((it: any) => {
+                {g.list.length > 0 && (
+                <div className="oa-approval-scroll">
+                {g.list.map((it: any) => {
                   const on = g.key === "approve-outing" ? parseOutingNote(it.note) : null;
                   const st = g.key === "approve-outing" ? outingStatusOf(it) : null;
                   return (
@@ -1544,6 +1652,8 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                   </div>
                   );
                 })}
+                </div>
+                )}
               </div>
             ))}
           </div>
@@ -1599,14 +1709,14 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           ),
           <Button key="ok" type="primary" onClick={() => setRbDetail(null)}>知道了</Button>,
         ].filter(Boolean)}
-        width={620}
+        width={rbDetail?.detail_table?.kind === "social_security" ? 1120 : 620}
       >
         {rbDetail && (
           <div style={{ display: "grid", gap: 10 }}>
             <div style={{ fontSize: 13 }}>
               <Text type="secondary">事由：</Text>{rbDetail.reason || "—"}
             </div>
-            <ReimbDetails details={rbDetail.details} />
+            <ReimbDetails details={rbDetail.details} detailTable={rbDetail.detail_table} />
             {rbDetail.attachment_name && (
               <div style={{ fontSize: 13 }}>
                 <Text type="secondary">附件：</Text>
@@ -1760,13 +1870,28 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
       )}
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16 }}>
-        {showMod("publish-task") && <OaPublishTask compact />}
+        {showMod("publish-task") && (
+          <div
+            data-approval-window="win-task"
+            data-active={activeApprovalWin === "win-task" ? "1" : "0"}
+            style={{ minWidth: 0 }}
+          >
+            <OaPublishTask compact />
+          </div>
+        )}
         {showMod("holiday") && (
+        <div
+          data-approval-window="win-notify"
+          data-active={activeApprovalWin === "win-notify" ? "1" : "0"}
+          style={{ minWidth: 0 }}
+        >
         <Card
           size="small"
           title="通知中心"
+          style={{ height: "100%" }}
         >
-          {holidayPreview.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来休假安排" />}
+          <div className="oa-approval-scroll">
+          {holidayPreview.length === 0 && smsItems.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无未来休假安排" />}
           {holidayPreview.length > 0 && (() => {
             const p = holidayPreview[0];
             return (
@@ -1794,7 +1919,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                 </Space>
                 <Button size="small" onClick={() => onNavigate("sub:notif-sms")}>查看全部</Button>
               </div>
-              <div className="oa-dash-scroll" style={{ display: "grid", gap: 6 }}>
+              <div style={{ display: "grid", gap: 6 }}>
                 {smsItems.map((it) => {
                   const ph = String(it.phone || "");
                   const maskedPhone = ph.length >= 7 ? `${ph.slice(0, 3)}****${ph.slice(-4)}` : ph;
@@ -1827,38 +1952,26 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
               </div>
             </div>
           )}
-        </Card>
-        )}
-
-        <Card
-          size="small"
-          title="放假通知 / 公告"
-          extra={<a onClick={() => onNavigate("__announcement__")}>查看全部</a>}
-        >
-          {announcements.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无公告" />}
-          <div className="oa-dash-scroll">
-          {announcements.slice(0, 5).map((it: any) => (
-            <div key={it.id} style={{ padding: "8px 0", borderBottom: "1px solid #f0f0f0" }}>
-              <Space wrap>
-                <Tag color={it.level === "重要" ? "red" : it.level === "紧急" ? "volcano" : "blue"}>{it.level || "通知"}</Tag>
-                <Text strong>{it.title}</Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>{it.created_at ? dayjs(it.created_at).format("MM-DD") : ""}</Text>
-              </Space>
-              {it.content && <div style={{ fontSize: 13, color: "#595959", marginTop: 4, whiteSpace: "pre-wrap" }}>{it.content}</div>}
-            </div>
-          ))}
           </div>
         </Card>
+        </div>
+        )}
 
         {showMod("my-leaves") && (
+        <div
+          data-approval-window="win-myleaves"
+          data-active={activeApprovalWin === "win-myleaves" ? "1" : "0"}
+          style={{ minWidth: 0 }}
+        >
         <Card
           size="small"
           title="我的审批单"
+          style={{ height: "100%" }}
           extra={<a onClick={() => onNavigate("__leave__")}>去请假</a>}
         >
+          <div className="oa-approval-scroll">
           {myLeaves.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无请假记录" />}
-          <div className="oa-dash-scroll">
-          {myLeaves.slice(0, 5).map((it: any) => (
+          {sortByNewestFirst(myLeaves).map((it: any) => (
             <div key={it.id} style={{ padding: "8px 0", borderBottom: "1px solid #f0f0f0" }}>
               <Space wrap>
                 <Text strong>{it.leave_type || it.type}</Text>
@@ -1870,6 +1983,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
           ))}
           </div>
         </Card>
+        </div>
         )}
       </div>
 
@@ -1880,36 +1994,29 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
         </div>
       )}
       <Modal
-        title="权限设置（部门 × 角色）"
+        title="权限设置（按角色）"
         open={permModal}
         onCancel={() => setPermModal(false)}
         width={720}
         footer={
           <Space>
             <Button onClick={() => setPermModal(false)}>关闭</Button>
-            <Button type="primary" loading={permSaving} onClick={savePermCombo}>保存当前部门×角色权限</Button>
+            <Button type="primary" loading={permSaving} onClick={savePermCombo}>保存当前角色权限</Button>
           </Space>
         }
       >
         <div style={{ display: "grid", gap: 12 }}>
           <Space wrap>
-            <span>部门：</span>
-            <Select
-              style={{ width: 180 }}
-              value={permDept}
-              onChange={(v) => { setPermDept(v); loadPermCombo(v, permRole); }}
-              options={[{ value: 0, label: "全部部门" }, ...permDepts.map((d) => ({ value: d.id, label: d.name }))]}
-            />
             <span>角色：</span>
             <Select
-              style={{ width: 180 }}
+              style={{ width: 200 }}
               value={permRole}
-              onChange={(v) => { setPermRole(v); loadPermCombo(permDept, v); }}
+              onChange={(v) => { setPermRole(v); loadPermCombo(v); }}
               options={[{ value: 0, label: "全部角色" }, ...permRoles.map((r) => ({ value: r.id, label: r.name }))]}
             />
           </Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            角色按层级排列；保存后，命中「该部门 + 该角色」的用户仅可查看勾选的工作台模块与功能板块，<b>未勾选的板块在导航中隐藏且无法进入</b>；「全部部门/全部角色」为全局兜底配置，与个人配置取并集。两组分别勾选、一次保存；清空勾选保存 = 恢复默认（全部可见）。
+            角色按层级排列；保存后，该角色仅可查看勾选的工作台模块与功能板块，<b>未勾选的板块在导航中隐藏且无法进入</b>；未配置任何权限的角色在 OA 中不可见任何内容（勾选全部为空）；「全部角色」为全局兜底配置，与角色专属配置取并集。管理员/HR 默认拥有全部权限。两组分别勾选、一次保存。
           </Text>
           <div>
             <Tabs
@@ -1946,15 +2053,14 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                   children: (
                     <div style={{ paddingTop: 6 }}>
                       {permSummary.length === 0 && (
-                        <Text type="secondary" style={{ fontSize: 12 }}>暂无自定义配置（所有人均默认全部可见）</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>暂无 OA 角色权限配置（未配置的角色在 OA 中不可见任何内容）</Text>
                       )}
                       {permSummary.map((s, i) => (
                         <div key={i} style={{ padding: "6px 0", borderBottom: "1px dashed #f0f0f0", fontSize: 12 }}>
                           <Space size={6} wrap>
                             <Tag color="geekblue">{s.role}</Tag>
-                            <Tag>{s.dept}</Tag>
                             <Text type="secondary">可见 {s.modules.length} 项：</Text>
-                            <Text style={{ fontSize: 12 }}>{s.modules.join("、") || "（空 = 恢复默认全部可见）"}</Text>
+                            <Text style={{ fontSize: 12 }}>{s.modules.join("、") || "（空 = 该角色在 OA 中不可见任何内容）"}</Text>
                           </Space>
                         </div>
                       ))}
@@ -2076,6 +2182,9 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
   // 结构化候选人：一人一行
   const [candidates, setCandidates] = useState<{ name: string; resume_url: string | null; id?: number }[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
+  const [uploadingIdx, setUploadingIdx] = useState<number | null>(null);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [submitting, setSubmitting] = useState<"save" | "publish" | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -2122,57 +2231,102 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
   };
 
   const uploadResume = async (file: File, idx: number) => {
+    if (uploadingIdx !== null) {
+      message.warning("当前有简历正在上传，请稍候");
+      return;
+    }
+    if (!/\.(pdf|doc|docx)$/i.test(file.name)) {
+      message.error("仅支持上传 PDF / Word（.pdf/.doc/.docx）简历文件");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      message.error("简历大小不能超过 20MB");
+      return;
+    }
+    setUploadingIdx(idx);
+    setUploadProgress(0);
     try {
-      const res = await oaApi.uploadResume(file);
+      const res = await oaApi.uploadResume(file, (p) => setUploadProgress(p));
       const url = pickUrl(res);
       if (!url) {
-        message.error("上传失败");
+        message.error("上传失败：服务端未返回文件地址，请稍后重试");
         return;
       }
       setCandidates((prev) => prev.map((c, i) => (i === idx ? { ...c, resume_url: url } : c)));
       message.success("简历上传成功");
-    } catch {
-      message.error("简历上传失败");
+    } catch (e: any) {
+      const status = e?.response?.status;
+      const detail = e?.response?.data?.detail;
+      if (e?.code === "ECONNABORTED" || e?.message?.includes("timeout")) {
+        message.error("简历上传超时，请检查网络或稍后重试");
+      } else if (detail) {
+        message.error(`简历上传失败：${detail}`);
+      } else if (!status) {
+        message.error("简历上传失败：网络异常，请检查网络后重试");
+      } else {
+        message.error("简历上传失败，请稍后重试");
+      }
+    } finally {
+      setUploadingIdx(null);
+      setUploadProgress(0);
     }
   };
 
   const submit = async (publish: boolean) => {
-    const v = await form.validateFields();
-    // 薪资范围组合为 "3k-4k·12个月"
-    const salary = v.salary_min && v.salary_max
-      ? `${v.salary_min}-${v.salary_max}·${v.salary_months || "12个月"}`
-      : (v.salary_min || v.salary_max ? `${v.salary_min || v.salary_max}-${v.salary_max || v.salary_min}·${v.salary_months || "12个月"}` : undefined);
-    // Boss 风格字段合成岗位需求文本
-    const extras: string[] = [];
-    if (v.exp) extras.push(`经验：${v.exp}`);
-    if (v.edu) extras.push(`学历：${v.edu}`);
-    if (v.job_type) extras.push(`职位类型：${v.job_type}`);
-    if (v.work_place) extras.push(`工作地点：${v.work_place}`);
-    if (v.grad_year) extras.push(`毕业时间：${v.grad_year}`);
-    if (keywords.length) extras.push(`职位关键词：${keywords.join("、")}`);
-    if (v.deadline) extras.push(`招聘截止：${(v.deadline as dayjs.Dayjs).format("YYYY-MM-DD")}`);
-    const requirement = [v.job_desc, extras.length ? extras.join("　") : ""].filter(Boolean).join("\n\n") || undefined;
-    const payload = {
-      position_name: v.position_name,
-      requirement,
-      salary,
-      department: v.department || null,
-      ...(publish ? { status: "招聘中" } : {}),
-      candidates: candidates.filter((c) => c.name.trim()),
-    };
-    if (editing) {
-      await oaApi.updatePosition(editing.id, { ...payload, id: editing.id });
-      // 候选人整体替换（同名候选人后端保留 id 防面试断链）
-      if (payload.candidates.length) {
-        await oaApi.replaceCandidates(editing.id, payload.candidates).catch(() => undefined);
-      }
-      message.success(publish ? "岗位已发布" : "岗位已保存");
-    } else {
-      await oaApi.createPosition(payload);
-      message.success(publish ? "岗位已发布" : "岗位已保存");
+    if (submitting) return;
+    if (uploadingIdx !== null) {
+      message.warning("简历正在上传中，请等待上传完成后再保存");
+      return;
     }
-    setModalOpen(false);
-    load();
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
+    const mode = publish ? "publish" : "save";
+    setSubmitting(mode);
+    try {
+      // 薪资范围组合为 "3k-4k·12个月"
+      const salary = v.salary_min && v.salary_max
+        ? `${v.salary_min}-${v.salary_max}·${v.salary_months || "12个月"}`
+        : (v.salary_min || v.salary_max ? `${v.salary_min || v.salary_max}-${v.salary_max || v.salary_min}·${v.salary_months || "12个月"}` : undefined);
+      // Boss 风格字段合成岗位需求文本
+      const extras: string[] = [];
+      if (v.exp) extras.push(`经验：${v.exp}`);
+      if (v.edu) extras.push(`学历：${v.edu}`);
+      if (v.job_type) extras.push(`职位类型：${v.job_type}`);
+      if (v.work_place) extras.push(`工作地点：${v.work_place}`);
+      if (v.grad_year) extras.push(`毕业时间：${v.grad_year}`);
+      if (keywords.length) extras.push(`职位关键词：${keywords.join("、")}`);
+      if (v.deadline) extras.push(`招聘截止：${(v.deadline as dayjs.Dayjs).format("YYYY-MM-DD")}`);
+      const requirement = [v.job_desc, extras.length ? extras.join("　") : ""].filter(Boolean).join("\n\n") || undefined;
+      const payload = {
+        position_name: v.position_name,
+        requirement,
+        salary,
+        department: v.department || null,
+        ...(publish ? { status: "招聘中" } : {}),
+        candidates: candidates.filter((c) => c.name.trim()),
+      };
+      if (editing) {
+        await oaApi.updatePosition(editing.id, { ...payload, id: editing.id });
+        // 候选人整体替换（同名候选人后端保留 id 防面试断链）
+        if (payload.candidates.length) {
+          await oaApi.replaceCandidates(editing.id, payload.candidates).catch(() => undefined);
+        }
+        message.success(publish ? "岗位已发布" : "岗位已保存");
+      } else {
+        await oaApi.createPosition(payload);
+        message.success(publish ? "岗位已发布" : "岗位已保存");
+      }
+      setModalOpen(false);
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+    } finally {
+      setSubmitting(null);
+    }
   };
 
   const [confirmStart, setConfirmStart] = useState<any>(null);
@@ -2262,12 +2416,14 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
       <Modal
         title={<span>发布职位 <Tag color="orange">{platform === "boss" ? "Boss直聘" : platform}</Tag></span>}
         open={modalOpen}
-        onCancel={() => setModalOpen(false)}
+        onCancel={() => { if (!submitting) setModalOpen(false); }}
+        maskClosable={!submitting}
+        closable={!submitting}
         width={720}
         footer={[
-          <Button key="cancel" onClick={() => setModalOpen(false)}>取消</Button>,
-          <Button key="save" onClick={() => submit(false)}>保存</Button>,
-          <Button key="pub" type="primary" onClick={() => submit(true)}>发布</Button>,
+          <Button key="cancel" disabled={!!submitting} onClick={() => setModalOpen(false)}>取消</Button>,
+          <Button key="save" loading={submitting === "save"} disabled={submitting === "publish"} onClick={() => submit(false)}>保存</Button>,
+          <Button key="pub" type="primary" loading={submitting === "publish"} disabled={submitting === "save"} onClick={() => submit(true)}>发布</Button>,
         ]}
       >
         <Form form={form} layout="vertical">
@@ -2395,21 +2551,31 @@ function PositionModule({ onJumpInterview }: { onJumpInterview?: () => void }) {
             <Button
               size="small"
               icon={<Download size={14} />}
+              loading={uploadingIdx === i}
+              disabled={uploadingIdx !== null && uploadingIdx !== i}
               onClick={() => document.getElementById(`resume-file-${i}`)?.click()}
             >
-              {c.resume_url ? "重新上传简历" : "上传简历"}
+              {uploadingIdx === i
+                ? `上传中${uploadProgress > 0 ? ` ${uploadProgress}%` : "..."}`
+                : (c.resume_url ? "重新上传简历" : "上传简历")}
             </Button>
             <input
               id={`resume-file-${i}`}
               type="file"
               style={{ display: "none" }}
               accept=".pdf,.doc,.docx"
+              disabled={uploadingIdx !== null}
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) uploadResume(f, i);
                 e.target.value = "";
               }}
             />
+            {uploadingIdx === i && (
+              <Text type="secondary" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
+                正在上传，请勿关闭弹窗...
+              </Text>
+            )}
             {c.resume_url && <a onClick={() => window.open(c.resume_url!, "_blank")}>查看</a>}
             <Button size="small" danger onClick={() => setCandidates((p) => p.filter((_, j) => j !== i))}>移除</Button>
           </div>
@@ -3274,6 +3440,7 @@ function AnnouncementModule() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
 
   const load = useCallback(async () => {
@@ -3289,12 +3456,25 @@ function AnnouncementModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
-    const v = await form.validateFields();
-    await oaApi.createAnnouncement(v);
-    message.success("公告已发布");
-    setModalOpen(false);
-    form.resetFields();
-    load();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await oaApi.createAnnouncement(v);
+      message.success("公告已发布");
+      setModalOpen(false);
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "发布失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -3315,7 +3495,7 @@ function AnnouncementModule() {
                   {it.publisher || it.created_by || ""} {it.created_at ? dayjs(it.created_at).format("YYYY-MM-DD HH:mm") : ""}
                 </Text>
               </Space>
-              <Popconfirm title="确认删除该公告？" onConfirm={async () => { await oaApi.deleteAnnouncement(it.id); message.success("已删除"); load(); }}>
+              <Popconfirm title="确认删除该公告？" onConfirm={async () => { try { await oaApi.deleteAnnouncement(it.id); message.success("已删除"); load(); } catch (e: any) { message.error(e?.response?.data?.detail || "删除失败"); } }}>
                 <Button size="small" danger icon={<Trash2 size={14} />} />
               </Popconfirm>
             </div>
@@ -3323,7 +3503,7 @@ function AnnouncementModule() {
           </Card>
         ))}
       </div>
-      <Modal title="发布公告" open={modalOpen} onOk={submit} onCancel={() => setModalOpen(false)} okText="发布" cancelText="取消">
+      <Modal title="发布公告" open={modalOpen} onOk={submit} confirmLoading={submitting} onCancel={() => { if (!submitting) setModalOpen(false); }} okText="发布" cancelText="取消">
         <Form form={form} layout="vertical" initialValues={{ level: "普通" }}>
           <Form.Item name="title" label="标题" rules={[{ required: true, message: "请输入标题" }]}>
             <Input />
@@ -3357,6 +3537,9 @@ function SupplyModule() {
   const [rejectNote, setRejectNote] = useState("");
   const [returnRow, setReturnRow] = useState<any>(null);
   const [returnNote, setReturnNote] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [returnSaving, setReturnSaving] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const isBorrow = Form.useWatch("is_borrow", form);
 
   const load = useCallback(async () => {
@@ -3372,20 +3555,29 @@ function SupplyModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async (v: any) => {
-    await oaApi.createSupply({
-      item_name: v.item_name,
-      quantity: v.quantity,
-      note: v.note || "",
-      is_borrow: !!v.is_borrow,
-      expected_return_date: v.expected_return_date ? dayjs(v.expected_return_date).format("YYYY-MM-DD") : undefined,
-    });
-    message.success(v.is_borrow ? "借用申请已提交，等待管理员审批" : "领用申请已提交，等待管理员审批");
-    form.resetFields();
-    load();
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      await oaApi.createSupply({
+        item_name: v.item_name,
+        quantity: v.quantity,
+        note: v.note || "",
+        is_borrow: !!v.is_borrow,
+        expected_return_date: v.expected_return_date ? dayjs(v.expected_return_date).format("YYYY-MM-DD") : undefined,
+      });
+      message.success(v.is_borrow ? "借用申请已提交，等待管理员审批" : "领用申请已提交，等待管理员审批");
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const doReturn = async () => {
-    if (!returnRow) return;
+    if (!returnRow || returnSaving) return;
+    setReturnSaving(true);
     try {
       await oaApi.returnSupply(returnRow.id, returnNote.trim());
       message.success("归还已登记");
@@ -3394,10 +3586,14 @@ function SupplyModule() {
       load();
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "登记失败");
+    } finally {
+      setReturnSaving(false);
     }
   };
 
   const review = async (record: any, status: "已通过" | "已驳回", note = "") => {
+    if (reviewingId !== null) return;
+    setReviewingId(record.id);
     try {
       await oaApi.reviewSupply(record.id, { status, note });
       message.success(status === "已通过" ? "已通过，已通知申请人" : "已驳回，已通知申请人");
@@ -3405,6 +3601,8 @@ function SupplyModule() {
       load();
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "操作失败");
+    } finally {
+      setReviewingId(null);
     }
   };
 
@@ -3458,7 +3656,7 @@ function SupplyModule() {
           <Form.Item name="note" label="用途说明" rules={[{ required: true, message: "请简要说明用途，便于审批" }]}>
             <Input.TextArea rows={2} placeholder="如：新入职同事办公使用 / 会议室投影替换" />
           </Form.Item>
-          <Button type="primary" htmlType="submit" icon={<Plus size={14} />}>提交申请</Button>
+          <Button type="primary" htmlType="submit" loading={submitting} icon={<Plus size={14} />}>提交申请</Button>
         </Form>
       </Card>
 
@@ -3530,8 +3728,8 @@ function SupplyModule() {
                   <Space size={4}>
                     {isAdmin && st === "待审批" && (
                       <>
-                        <Button size="small" type="primary" onClick={() => review(record, "已通过")}>通过</Button>
-                        <Button size="small" danger onClick={() => { setRejectRow(record); setRejectNote(""); }}>驳回</Button>
+                        <Button size="small" type="primary" loading={reviewingId === record.id} disabled={reviewingId !== null && reviewingId !== record.id} onClick={() => review(record, "已通过")}>通过</Button>
+                        <Button size="small" danger disabled={reviewingId !== null} onClick={() => { setRejectRow(record); setRejectNote(""); }}>驳回</Button>
                       </>
                     )}
                     {record.is_borrow && st === "已通过" && (record.borrow_status || "借出中") === "借出中"
@@ -3555,7 +3753,8 @@ function SupplyModule() {
       <Modal
         title={`驳回「${rejectRow?.item_name || ""}」申请`}
         open={!!rejectRow}
-        onCancel={() => setRejectRow(null)}
+        onCancel={() => { if (reviewingId === null) setRejectRow(null); }}
+        confirmLoading={reviewingId !== null}
         onOk={async () => {
           if (!rejectNote.trim()) { message.error("请填写驳回原因"); return; }
           await review(rejectRow, "已驳回", rejectNote.trim());
@@ -3572,8 +3771,9 @@ function SupplyModule() {
       <Modal
         title={`归还登记「${returnRow?.item_name || ""} ×${returnRow?.quantity || 1}」`}
         open={!!returnRow}
-        onCancel={() => setReturnRow(null)}
+        onCancel={() => { if (!returnSaving) setReturnRow(null); }}
         onOk={doReturn}
+        confirmLoading={returnSaving}
         okText="确认归还"
         cancelText="取消"
       >
@@ -4695,6 +4895,7 @@ function SmsModule() {
 
   const [savingFwd, setSavingFwd] = useState(false);
   const saveFwd = async (v: any) => {
+    if (savingFwd) return;
     setSavingFwd(true);
     try {
       if (editingFwd) {
@@ -4994,6 +5195,8 @@ function LeaveModule() {
   const [scope, setScope] = useState<"mine" | "all">(isAdmin ? "all" : "mine");
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const [form] = Form.useForm();
   const [dates, setDates] = useState<[Dayjs | null, Dayjs | null] | null>(null);
 
@@ -5010,17 +5213,30 @@ function LeaveModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
-    const v = await form.validateFields();
-    await oaApi.createLeave({
-      leave_type: v.leave_type,
-      start_date: v.range[0].format("YYYY-MM-DD"),
-      end_date: v.range[1].format("YYYY-MM-DD"),
-      reason: v.reason,
-    });
-    message.success("请假申请已提交");
-    setModalOpen(false);
-    form.resetFields();
-    load();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await oaApi.createLeave({
+        leave_type: v.leave_type,
+        start_date: v.range[0].format("YYYY-MM-DD"),
+        end_date: v.range[1].format("YYYY-MM-DD"),
+        reason: v.reason,
+      });
+      message.success("请假申请已提交");
+      setModalOpen(false);
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -5060,11 +5276,23 @@ function LeaveModule() {
                 <Space>
                   {isAdmin && record.status === "待审批" && (
                     <>
-                      <Button size="small" type="primary" onClick={async () => { await oaApi.reviewLeave(record.id, { status: "已通过" }); message.success("已通过"); load(); }}>通过</Button>
-                      <Button size="small" danger onClick={async () => { await oaApi.reviewLeave(record.id, { status: "已驳回" }); message.success("已驳回"); load(); }}>驳回</Button>
+                      <Button size="small" type="primary" loading={reviewingId === record.id} disabled={reviewingId !== null && reviewingId !== record.id} onClick={async () => {
+                        if (reviewingId !== null) return;
+                        setReviewingId(record.id);
+                        try { await oaApi.reviewLeave(record.id, { status: "已通过" }); message.success("已通过"); load(); }
+                        catch (e: any) { message.error(e?.response?.data?.detail || "审批失败"); }
+                        finally { setReviewingId(null); }
+                      }}>通过</Button>
+                      <Button size="small" danger disabled={reviewingId !== null} onClick={async () => {
+                        if (reviewingId !== null) return;
+                        setReviewingId(record.id);
+                        try { await oaApi.reviewLeave(record.id, { status: "已驳回" }); message.success("已驳回"); load(); }
+                        catch (e: any) { message.error(e?.response?.data?.detail || "审批失败"); }
+                        finally { setReviewingId(null); }
+                      }}>驳回</Button>
                     </>
                   )}
-                  <Popconfirm title="确认删除？" onConfirm={async () => { await oaApi.deleteLeave(record.id); message.success("已删除"); load(); }}>
+                  <Popconfirm title="确认删除？" onConfirm={async () => { try { await oaApi.deleteLeave(record.id); message.success("已删除"); load(); } catch (e: any) { message.error(e?.response?.data?.detail || "删除失败"); } }}>
                     <Button size="small" danger icon={<Trash2 size={13} />} />
                   </Popconfirm>
                 </Space>
@@ -5073,7 +5301,7 @@ function LeaveModule() {
           ]}
         />
       )}
-      <Modal title="发起请假" open={modalOpen} onOk={submit} onCancel={() => setModalOpen(false)} okText="提交" cancelText="取消">
+      <Modal title="发起请假" open={modalOpen} onOk={submit} confirmLoading={submitting} onCancel={() => { if (!submitting) setModalOpen(false); }} okText="提交" cancelText="取消">
         <Form form={form} layout="vertical">
           <Form.Item name="leave_type" label="请假类型" rules={[{ required: true, message: "请选择类型" }]}>
             <Select options={["事假", "病假", "年假", "调休", "婚假", "产假", "其他"].map((v) => ({ value: v, label: v }))} />
@@ -5128,7 +5356,7 @@ function SocialSecurityModule() {
     setSsPage(1);
     try {
       const key = m.format("YYYY-MM");
-      const [usersRes, recRes] = await Promise.all([
+      const [usersRes, recRes]: any[] = await Promise.all([
         isAdmin ? departmentsApi.getAllUsers() : Promise.resolve(null),
         socialSecurityApi.list(key),
       ]);
@@ -5182,7 +5410,30 @@ function SocialSecurityModule() {
           hasRecord: !!rec,
         };
       });
-      setStaff(rows);
+      // 历史导入明细中可能包含非系统在职账号人员（离职/其他主体），保留展示以保证汇总与上传数据一致
+      const knownUsernames = new Set(users.map((u: any) => u.username));
+      const knownNames = new Set(users.flatMap((u: any) => [u.username, u.nickname].filter(Boolean)));
+      const extraRows = recList
+        .filter((r: any) => r.username && !knownUsernames.has(r.username) && !(r.name && knownNames.has(r.name)))
+        .map((r: any) => ({
+          username: r.username,
+          name: r.name || r.username,
+          department: r.department || "",
+          company: r.company || "",
+          social_tier: r.social_tier || "",
+          social_amount: r.social_amount != null ? Number(r.social_amount) : null,
+          social_unit_amount: r.social_unit_amount != null ? Number(r.social_unit_amount) : null,
+          social_person_amount: r.social_person_amount != null ? Number(r.social_person_amount) : null,
+          social_status: r.social_status || "未缴纳",
+          fund_amount: r.fund_amount != null ? Number(r.fund_amount) : null,
+          fund_unit_amount: r.fund_unit_amount != null ? Number(r.fund_unit_amount) : null,
+          fund_person_amount: r.fund_person_amount != null ? Number(r.fund_person_amount) : null,
+          fund_status: r.fund_status || "未缴纳",
+          note: r.note || "",
+          hasRecord: true,
+          recordOnly: true,
+        }));
+      setStaff([...rows, ...extraRows]);
     } catch {
       setStaff([]);
     } finally {
@@ -5252,8 +5503,12 @@ function SocialSecurityModule() {
         fund_status: r.fund_status,
         note: r.note || null,
       }));
-      await socialSecurityApi.save({ month: month.format("YYYY-MM"), items });
-      message.success(`已保存 ${month.format("YYYY年MM月")} 缴纳明细（${items.length} 人）；如金额有变动将在工作台生成明细通知`);
+      await socialSecurityApi.save({ month: month.format("YYYY-MM"), items, submit_approval: all });
+      message.success(
+        all
+          ? `已保存 ${month.format("YYYY年MM月")} 缴纳明细（${items.length} 人），并生成社保公积金报销单提交报销审批`
+          : `已保存 ${month.format("YYYY年MM月")} 缴纳明细（${items.length} 人）；如金额有变动将在工作台生成明细通知`,
+      );
       load(month);
       loadPrices();
     } finally {
@@ -5587,7 +5842,7 @@ function StaffModule() {
 
   // 确认离职：通知财务与人事部门并停用账号
   const confirmOffboard = async () => {
-    if (!offTarget) return;
+    if (!offTarget || offConfirming) return;
     setOffConfirming(true);
     try {
       await oaApi.offboardConfirm({ username: offTarget.username });
@@ -5618,7 +5873,13 @@ function StaffModule() {
 
   // 保存档案修改
   const saveProfile = async () => {
-    const v = await profForm.validateFields();
+    if (savingProfile) return;
+    let v: any;
+    try {
+      v = await profForm.validateFields();
+    } catch {
+      return;
+    }
     setSavingProfile(true);
     try {
       await oaApi.staffProfileUpdate({
@@ -6100,6 +6361,8 @@ function OvertimeModule() {
   const [form] = Form.useForm();
   const [mine, setMine] = useState<any[]>([]);
   const [all, setAll] = useState<any[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const { user } = useAuth();
   const isAdmin = isAdminRole(user?.role);
 
@@ -6112,19 +6375,40 @@ function OvertimeModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
-    const v = await form.validateFields();
-    await oaApi.createOvertime({ ...v });
-    message.success("加班申请已提交");
-    form.resetFields();
-    load();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await oaApi.createOvertime({ ...v });
+      message.success("加班申请已提交");
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const review = async (id: number, status: "已通过" | "已驳回") => {
+    if (reviewingId !== null) return;
     let note = "";
     if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
-    await oaApi.reviewOvertime(id, { status, approve_note: note });
-    message.success(status === "已通过" ? "已通过" : "已驳回");
-    load();
+    setReviewingId(id);
+    try {
+      await oaApi.reviewOvertime(id, { status, approve_note: note });
+      message.success(status === "已通过" ? "已通过" : "已驳回");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败");
+    } finally {
+      setReviewingId(null);
+    }
   };
 
   return (
@@ -6143,7 +6427,7 @@ function OvertimeModule() {
           <Form.Item name="reason" label="加班事由" rules={[{ required: true, message: "请填写事由" }]}>
             <TextArea rows={3} placeholder="请填写加班原因" />
           </Form.Item>
-          <Button type="primary" onClick={submit}>提交申请</Button>
+          <Button type="primary" loading={submitting} onClick={submit}>提交申请</Button>
         </Form>
       </Card>
       <Card size="small" title="我的加班记录">
@@ -6180,8 +6464,8 @@ function OvertimeModule() {
                 title: "操作", width: 130,
                 render: (_: any, it: any) => it.status === "待审批" ? (
                   <Space size={4}>
-                    <Button size="small" type="primary" onClick={() => review(it.id, "已通过")}>通过</Button>
-                    <Button size="small" danger onClick={() => review(it.id, "已驳回")}>驳回</Button>
+                    <Button size="small" type="primary" loading={reviewingId === it.id} disabled={reviewingId !== null && reviewingId !== it.id} onClick={() => review(it.id, "已通过")}>通过</Button>
+                    <Button size="small" danger disabled={reviewingId !== null} onClick={() => review(it.id, "已驳回")}>驳回</Button>
                   </Space>
                 ) : <Text type="secondary" style={{ fontSize: 12 }}>{it.approve_note || "—"}</Text>,
               },
@@ -6213,14 +6497,73 @@ function downloadReimbCsv(r: any) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `报销明细_${r.username || "未知"}_${r.id || dayjs().format("YYYYMMDD-HHmmss")}.csv`;
+  a.download = `${r.created_at ? dayjs(r.created_at).format("YYYYMMDD") : dayjs().format("YYYYMMDD")}_${r.type || "报销"}_${r.nickname || r.username || "未知"}.csv`;
   a.click();
   URL.revokeObjectURL(url);
   message.success("明细已下载（CSV，可直接用 Excel 打开）");
 }
 
-/** 报销费用明细展开展示（含下午茶推送的账目明细） */
-function ReimbDetails({ details }: { details?: any }) {
+/** 报销费用明细展开展示（含下午茶推送的账目明细；社保公积金报销按缴纳情况页面同款表格展示） */
+function ReimbDetails({ details, detailTable }: { details?: any; detailTable?: any }) {
+  if (detailTable?.kind === "social_security" && Array.isArray(detailTable.rows) && detailTable.rows.length > 0) {
+    return (
+      <div style={{ marginTop: 4 }}>
+        {detailTable.month && (
+          <div style={{ fontSize: 12, color: "#8c8c8c", marginBottom: 6 }}>
+            缴纳月份：{detailTable.month}（共 {detailTable.rows.length} 人）
+          </div>
+        )}
+        <Table
+          rowKey="username"
+          size="small"
+          dataSource={detailTable.rows}
+          pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (t) => `共 ${t} 人` }}
+          scroll={{ x: 1050 }}
+          columns={[
+            { title: "姓名", dataIndex: "name", width: 90, fixed: "left", render: (v) => <Text strong>{v}</Text> },
+            { title: "部门", dataIndex: "department", width: 110, ellipsis: true, render: (v) => v || "未分配" },
+            { title: "缴纳单位", dataIndex: "company", width: 120, ellipsis: true, render: (v) => v || "—" },
+            { title: "社保档位（深圳）", dataIndex: "social_tier", width: 120, render: (v) => v || "—" },
+            {
+              title: "社保（单位 / 个人 / 合计）",
+              children: [
+                { title: "单位", dataIndex: "social_unit_amount", width: 95, render: (v: any) => Number(v || 0).toFixed(2) },
+                { title: "个人", dataIndex: "social_person_amount", width: 95, render: (v: any) => Number(v || 0).toFixed(2) },
+                {
+                  title: "合计（自动）",
+                  key: "social_sum",
+                  width: 100,
+                  render: (_: any, r: any) => {
+                    const sum = (Number(r.social_unit_amount) || 0) + (Number(r.social_person_amount) || 0);
+                    return sum > 0 ? <Text strong>{sum.toFixed(2)}</Text> : <Text type="secondary">—</Text>;
+                  },
+                },
+              ],
+            },
+            { title: "社保状态", dataIndex: "social_status", width: 90, render: (v: any) => payStatusTag(v) },
+            {
+              title: "公积金（单位 / 个人 / 合计）",
+              children: [
+                { title: "单位", dataIndex: "fund_unit_amount", width: 95, render: (v: any) => Number(v || 0).toFixed(2) },
+                { title: "个人", dataIndex: "fund_person_amount", width: 95, render: (v: any) => Number(v || 0).toFixed(2) },
+                {
+                  title: "合计（自动）",
+                  key: "fund_sum",
+                  width: 100,
+                  render: (_: any, r: any) => {
+                    const sum = (Number(r.fund_unit_amount) || 0) + (Number(r.fund_person_amount) || 0);
+                    return sum > 0 ? <Text strong>{sum.toFixed(2)}</Text> : <Text type="secondary">—</Text>;
+                  },
+                },
+              ],
+            },
+            { title: "公积金状态", dataIndex: "fund_status", width: 90, render: (v: any) => payStatusTag(v) },
+            { title: "备注", dataIndex: "note", width: 120, ellipsis: true, render: (v: any) => v || "—" },
+          ]}
+        />
+      </div>
+    );
+  }
   if (!Array.isArray(details) || details.length === 0) return null;
   return (
     <div style={{ fontSize: 12, lineHeight: 1.9 }}>
@@ -6241,6 +6584,9 @@ function ReimbursementModule() {
   const [all, setAll] = useState<any[]>([]);
   const [editItem, setEditItem] = useState<any>(null);
   const [viewItem, setViewItem] = useState<any>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
   const { user } = useAuth();
   const isAdmin = isAdminRole(user?.role);
 
@@ -6253,22 +6599,43 @@ function ReimbursementModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
-    const v = await form.validateFields();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
     const details = (v.details || []).filter((d: any) => d && d.content)
       .map((d: any) => ({ ...d, date: d.date ? dayjs(d.date).format("YYYY-MM-DD") : "" }));
     const total = details.reduce((s: number, d: any) => s + Number(d.amount || 0), 0);
-    await oaApi.createReimbursement({ ...v, details, total });
-    message.success("报销申请已提交");
-    form.resetFields();
-    load();
+    setSubmitting(true);
+    try {
+      await oaApi.createReimbursement({ ...v, details, total });
+      message.success("报销申请已提交");
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const review = async (id: number, status: "已通过" | "已驳回") => {
+    if (reviewingId !== null) return;
     let note = "";
     if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
-    await oaApi.reviewReimbursement(id, { status, approve_note: note });
-    message.success(status === "已通过" ? "已通过" : "已驳回");
-    load();
+    setReviewingId(id);
+    try {
+      await oaApi.reviewReimbursement(id, { status, approve_note: note });
+      message.success(status === "已通过" ? "已通过" : "已驳回");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败");
+    } finally {
+      setReviewingId(null);
+    }
   };
 
   return (
@@ -6304,7 +6671,7 @@ function ReimbursementModule() {
           <Form.Item name="reason" label="报销事由" rules={[{ required: true, message: "请填写事由" }]}>
             <TextArea rows={3} placeholder="请填写报销原因" />
           </Form.Item>
-          <Button type="primary" onClick={submit}>提交报销申请</Button>
+          <Button type="primary" loading={submitting} onClick={submit}>提交报销申请</Button>
         </Form>
       </Card>
       <Card size="small" title="我的报销记录">
@@ -6314,7 +6681,7 @@ function ReimbursementModule() {
           dataSource={mine}
           pagination={{ pageSize: 8 }}
           expandable={{
-            expandedRowRender: (r: any) => <ReimbDetails details={r.details} />,
+            expandedRowRender: (r: any) => <ReimbDetails details={r.details} detailTable={r.detail_table} />,
             rowExpandable: (r: any) => Array.isArray(r.details) && r.details.length > 0,
           }}
           columns={[
@@ -6346,7 +6713,7 @@ function ReimbursementModule() {
             dataSource={all}
             pagination={{ pageSize: 8 }}
             expandable={{
-              expandedRowRender: (r: any) => <ReimbDetails details={r.details} />,
+              expandedRowRender: (r: any) => <ReimbDetails details={r.details} detailTable={r.detail_table} />,
               rowExpandable: (r: any) => Array.isArray(r.details) && r.details.length > 0,
             }}
             columns={[
@@ -6365,8 +6732,8 @@ function ReimbursementModule() {
                     )}
                     {it.status === "待审批" && (
                       <>
-                        <Button size="small" type="primary" onClick={() => review(it.id, "已通过")}>通过</Button>
-                        <Button size="small" danger onClick={() => review(it.id, "已驳回")}>驳回</Button>
+                        <Button size="small" type="primary" loading={reviewingId === it.id} disabled={reviewingId !== null && reviewingId !== it.id} onClick={() => review(it.id, "已通过")}>通过</Button>
+                        <Button size="small" danger disabled={reviewingId !== null} onClick={() => review(it.id, "已驳回")}>驳回</Button>
                       </>
                     )}
                   </Space>
@@ -6379,14 +6746,23 @@ function ReimbursementModule() {
       <Modal
         title="编辑报销申请"
         open={!!editItem}
-        onCancel={() => setEditItem(null)}
+        confirmLoading={editSaving}
+        onCancel={() => { if (!editSaving) setEditItem(null); }}
         onOk={async () => {
-          await oaApi.updateReimbursement(editItem.id, {
-            type: editItem.type, reason: editItem.reason, total: editItem.total, details: editItem.details,
-          });
-          message.success("已更新");
-          setEditItem(null);
-          load();
+          if (editSaving) return;
+          setEditSaving(true);
+          try {
+            await oaApi.updateReimbursement(editItem.id, {
+              type: editItem.type, reason: editItem.reason, total: editItem.total, details: editItem.details,
+            });
+            message.success("已更新");
+            setEditItem(null);
+            load();
+          } catch (e: any) {
+            message.error(e?.response?.data?.detail || "保存失败");
+          } finally {
+            setEditSaving(false);
+          }
         }}
       >
         {editItem && (
@@ -6411,11 +6787,12 @@ function ReimbursementModule() {
           ),
           <Button key="ok" type="primary" onClick={() => setViewItem(null)}>知道了</Button>,
         ].filter(Boolean)}
+        width={viewItem?.detail_table?.kind === "social_security" ? 1120 : 620}
       >
         {viewItem && (
           <div style={{ lineHeight: 2 }}>
             <div><Text type="secondary">事由：</Text>{viewItem.reason || "—"}</div>
-            <ReimbDetails details={viewItem.details} />
+            <ReimbDetails details={viewItem.details} detailTable={viewItem.detail_table} />
             {viewItem.attachment_name && (
               <div style={{ marginTop: 8 }}>
                 <Text type="secondary">附件：</Text>
@@ -6435,6 +6812,8 @@ function HiringRequestModule() {
   const [form] = Form.useForm();
   const [mine, setMine] = useState<any[]>([]);
   const [all, setAll] = useState<any[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const { user } = useAuth();
   const isAdmin = isAdminRole(user?.role);
 
@@ -6447,19 +6826,40 @@ function HiringRequestModule() {
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
-    const v = await form.validateFields();
-    await oaApi.createHiringRequest({ ...v });
-    message.success("招新申请已提交，已通知管理层");
-    form.resetFields();
-    load();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await oaApi.createHiringRequest({ ...v });
+      message.success("招新申请已提交，已通知管理层");
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const review = async (id: number, status: "已通过" | "已驳回") => {
+    if (reviewingId !== null) return;
     let note = "";
     if (status === "已驳回") note = window.prompt("请输入驳回原因（可选）") || "";
-    await oaApi.reviewHiringRequest(id, { status, approve_note: note });
-    message.success(status === "已通过" ? "已通过，招聘任务已自动创建" : "已驳回");
-    load();
+    setReviewingId(id);
+    try {
+      await oaApi.reviewHiringRequest(id, { status, approve_note: note });
+      message.success(status === "已通过" ? "已通过，招聘任务已自动创建" : "已驳回");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败");
+    } finally {
+      setReviewingId(null);
+    }
   };
 
   return (
@@ -6484,7 +6884,7 @@ function HiringRequestModule() {
           <Form.Item name="reason" label="申请原因">
             <TextArea rows={2} placeholder="为什么要新增/补充该岗位" />
           </Form.Item>
-          <Button type="primary" onClick={submit}>提交申请</Button>
+          <Button type="primary" loading={submitting} onClick={submit}>提交申请</Button>
         </Form>
       </Card>
       <Card size="small" title="我的招新申请">
@@ -6521,8 +6921,8 @@ function HiringRequestModule() {
                 title: "操作", width: 130,
                 render: (_: any, it: any) => it.status === "待审批" ? (
                   <Space size={4}>
-                    <Button size="small" type="primary" onClick={() => review(it.id, "已通过")}>通过</Button>
-                    <Button size="small" danger onClick={() => review(it.id, "已驳回")}>驳回</Button>
+                    <Button size="small" type="primary" loading={reviewingId === it.id} disabled={reviewingId !== null && reviewingId !== it.id} onClick={() => review(it.id, "已通过")}>通过</Button>
+                    <Button size="small" danger disabled={reviewingId !== null} onClick={() => review(it.id, "已驳回")}>驳回</Button>
                   </Space>
                 ) : <Text type="secondary" style={{ fontSize: 12 }}>{it.approve_note || "—"}</Text>,
               },
@@ -6536,7 +6936,7 @@ function HiringRequestModule() {
 
 // ==================== 下午茶点单 ====================
 
-const TEA_BRANDS = ["喜茶", "霸王茶姬", "瑞幸咖啡", "沪上阿姨", "古茗", "茶百道", "奈雪的茶", "CoCo都可", "蜜雪冰城"];
+const TEA_BRANDS = ["喜茶", "霸王茶姬", "瑞幸咖啡", "古茗", "奈雪的茶", "蜜雪冰城"];
 
 const TEA_FALLBACK: Record<string, { name: string; price: number; description?: string }[]> = {
   "喜茶": [
@@ -6557,32 +6957,16 @@ const TEA_FALLBACK: Record<string, { name: string; price: number; description?: 
     { name: "冰吸生椰拿铁", price: 13, description: "夏日限定" },
     { name: "美式", price: 10, description: "经典美式咖啡" },
   ],
-  "沪上阿姨": [
-    { name: "血糯米奶茶", price: 14, description: "招牌奶茶" },
-    { name: "五谷茶乳", price: 15, description: "五谷杂粮茶乳" },
-    { name: "茶仙露", price: 13, description: "鲜果茶" },
-    { name: "厚芋泥波波", price: 16, description: "芋泥系列" },
-  ],
   "古茗": [
     { name: "超A芝士葡萄", price: 16, description: "芝士果茶" },
     { name: "轻乳茶", price: 12, description: "清香轻乳茶" },
     { name: "珍珠奶茶", price: 12, description: "经典奶茶" },
     { name: "百香双响炮", price: 13, description: "水果茶" },
   ],
-  "茶百道": [
-    { name: "豆乳玉麒麟", price: 14, description: "豆乳奶茶" },
-    { name: "杨枝甘露", price: 17, description: "经典杨枝甘露" },
-    { name: "乌漆嘛黑", price: 14, description: "桑葚茶饮" },
-  ],
   "奈雪的茶": [
     { name: "霸气玉油柑", price: 19, description: "油柑鲜果茶" },
     { name: "霸气芝士草莓", price: 22, description: "芝士鲜果茶" },
     { name: "茉莉初雪", price: 15, description: "轻乳茶" },
-  ],
-  "CoCo都可": [
-    { name: "三兄弟", price: 13, description: "珍珠布丁鲜奶" },
-    { name: "鲜芋青稞牛奶", price: 14, description: "芋泥系列" },
-    { name: "百香双响炮", price: 12, description: "水果茶" },
   ],
   "蜜雪冰城": [
     { name: "冰鲜柠檬水", price: 4, description: "经典柠檬水" },
@@ -6652,7 +7036,7 @@ function parseItemsFromJsonSmart(raw: string): { items?: { name: string; price: 
     if (typeof name === "string" && name.trim()) foundName++;
     let rawPrice = obj.money ?? obj.productPrice ?? obj.price ?? obj.discountPrice ?? obj.salePrice ?? obj.sellPrice ?? obj.originalPrice
       ?? obj.membershipPrice ?? obj.activityPrice ?? obj.showPriceLow ?? obj.minPrice;
-    // 一点点结构：价格在 goods_sku 数组（当前对象或其父级）
+    // 部分品牌结构：价格在 goods_sku 数组（当前对象或其父级）
     const skuArr = Array.isArray(obj.goods_sku) ? obj.goods_sku : (name != null && Array.isArray(parent?.goods_sku) ? parent.goods_sku : null);
     if (rawPrice == null && skuArr && skuArr.length > 0) {
       const prices = skuArr.map((s: any) => normalizePrice(s?.price ?? s?.special_price)).filter(Boolean) as number[];
@@ -6696,6 +7080,7 @@ function TeaModule() {
   const [menus, setMenus] = useState<{ menus: Record<string, any[]>; sources: Record<string, string> }>({ menus: {}, sources: {} });
   const [selectedBrand, setSelectedBrand] = useState<string>("");
   const [cart, setCart] = useState<any[]>([]);
+  const [orderSubmitting, setOrderSubmitting] = useState(false);
   const [orders, setOrders] = useState<any[]>([]);
   const [viewMode, setViewMode] = useState<"order" | "mine" | "all">("order");
   const [showMine, setShowMine] = useState(false);
@@ -6829,7 +7214,8 @@ ${raw.slice(0, 30000)}`;
   const cartTotal = cart.reduce((s, c) => s + c.qty * c.unit_price, 0);
 
   const submitOrder = async () => {
-    if (cart.length === 0) return;
+    if (cart.length === 0 || orderSubmitting) return;
+    setOrderSubmitting(true);
     try {
       await oaApi.submitTeaOrder({ brand: selectedBrand, note: orderNote || undefined, items: buildCartPayload() });
       message.success("点单提交成功，请等待统一下单");
@@ -6839,6 +7225,8 @@ ${raw.slice(0, 30000)}`;
       setViewMode("mine");
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
+    } finally {
+      setOrderSubmitting(false);
     }
   };
 
@@ -6977,7 +7365,7 @@ ${raw.slice(0, 30000)}`;
         const r: any = await oaApi.importTeaMenuSmart({ brand: importBrand.trim(), url_list: urls.join("\n") });
         message.success(r?.data?.message || `AI 识别导入成功：${importBrand}`);
       } else if (importUrl.trim()) {
-        // URL 导入：先用 CORS 阅读代理取页面文本；若响应本身是 JSON 接口（如一点点/奈雪单品或列表接口）则走智能 JSON 解析，
+        // URL 导入：先用 CORS 阅读代理取页面文本；若响应本身是 JSON 接口（如奈雪单品或列表接口）则走智能 JSON 解析，
         // 否则按网页文本解析商品清单（绕过服务端 WAF 拦截）
         let ok = false;
         try {
@@ -7266,7 +7654,7 @@ ${raw.slice(0, 30000)}`;
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 15, fontWeight: 600 }}>
                     <span>合计</span><span style={{ color: "#fa541c" }}>¥{cartTotal}</span>
                   </div>
-                  <Button type="primary" block style={{ marginTop: 10 }} disabled={!selectedBrand} onClick={submitOrder}>
+                  <Button type="primary" block style={{ marginTop: 10 }} loading={orderSubmitting} disabled={!selectedBrand || orderSubmitting} onClick={submitOrder}>
                     提交点单
                   </Button>
                 </div>
@@ -7470,6 +7858,7 @@ function OutingModule() {
   const [records, setRecords] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const [fileList, setFileList] = useState<any[]>([]);
   const [recFilter, setRecFilter] = useState("全部");
   const [scopeFilter, setScopeFilter] = useState("我的");
@@ -7516,6 +7905,8 @@ function OutingModule() {
       form.resetFields();
       setFileList([]);
       load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "提交失败，请稍后重试");
     } finally {
       setSubmitting(false);
     }
@@ -7523,15 +7914,23 @@ function OutingModule() {
 
   // 审批：走统一审批引擎（支持多级流程、会签/或签、转交、加签等）
   const review = async (it: any, status: "已通过" | "已驳回") => {
+    if (reviewingId !== null) return;
     let note = "";
     if (status === "已驳回") note = window.prompt("请输入驳回原因") || "";
     if (status === "已驳回" && !note.trim()) {
       message.warning("驳回必须填写审批意见");
       return;
     }
-    await outingApi.review(it.id, { status, approve_note: status === "已驳回" ? note.trim() : "" });
-    message.success(status === "已通过" ? "已通过该外出申请" : "已驳回该外出申请");
-    load();
+    setReviewingId(it.id);
+    try {
+      await outingApi.review(it.id, { status, approve_note: status === "已驳回" ? note.trim() : "" });
+      message.success(status === "已通过" ? "已通过该外出申请" : "已驳回该外出申请");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败");
+    } finally {
+      setReviewingId(null);
+    }
   };
 
   return (
@@ -7659,20 +8058,20 @@ function OutingModule() {
               )}
               {it.username === user?.username && st === "待审批" && (
                 <div style={{ marginTop: 6 }}>
-                  <Button size="small" onClick={async () => { await outingApi.remove(it.id); message.success("已撤回申请"); load(); }}>撤回</Button>
+                  <Button size="small" onClick={async () => { try { await outingApi.remove(it.id); message.success("已撤回申请"); load(); } catch (e: any) { message.error(e?.response?.data?.detail || "撤回失败"); } }}>撤回</Button>
                 </div>
               )}
               {isAdmin && st === "待审批" && (
                 <div style={{ marginTop: 6 }}>
                   <Space size={4}>
-                    <Button size="small" type="primary" onClick={() => review(it, "已通过")}>通过</Button>
-                    <Button size="small" danger onClick={() => review(it, "已驳回")}>驳回</Button>
+                    <Button size="small" type="primary" loading={reviewingId === it.id} disabled={reviewingId !== null && reviewingId !== it.id} onClick={() => review(it, "已通过")}>通过</Button>
+                    <Button size="small" danger disabled={reviewingId !== null} onClick={() => review(it, "已驳回")}>驳回</Button>
                   </Space>
                 </div>
               )}
             </div>
             {(isAdmin || it.assignee === (user?.nickname || user?.username)) && (
-              <Popconfirm title="确认删除该申请？" onConfirm={async () => { await adminRobotApi.deleteItem(it.id); message.success("已删除"); load(); }}>
+              <Popconfirm title="确认删除该申请？" onConfirm={async () => { try { await adminRobotApi.deleteItem(it.id); message.success("已删除"); load(); } catch (e: any) { message.error(e?.response?.data?.detail || "删除失败"); } }}>
                 <Button size="small" danger icon={<Trash2 size={13} />} />
               </Popconfirm>
             )}
@@ -7688,6 +8087,7 @@ function GenericChecklistModule({ category }: { category: string }) {
   const [groups, setGroups] = useState<{ group: string; items: any[] }[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
 
   const load = useCallback(async () => {
@@ -7706,18 +8106,31 @@ function GenericChecklistModule({ category }: { category: string }) {
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
-    const v = await form.validateFields();
-    await adminRobotApi.createItem({
-      category,
-      item_group: v.item_group || "",
-      title: v.title,
-      note: v.note,
-      assignee: v.assignee,
-    });
-    message.success("事项已添加");
-    setModalOpen(false);
-    form.resetFields();
-    load();
+    if (submitting) return;
+    let v: any;
+    try {
+      v = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await adminRobotApi.createItem({
+        category,
+        item_group: v.item_group || "",
+        title: v.title,
+        note: v.note,
+        assignee: v.assignee,
+      });
+      message.success("事项已添加");
+      setModalOpen(false);
+      form.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "添加失败");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -7737,14 +8150,14 @@ function GenericChecklistModule({ category }: { category: string }) {
                 {it.status && statusTag(it.status)}
                 {it.note && <Text type="secondary" style={{ fontSize: 12 }}>{it.note}</Text>}
               </Space>
-              <Popconfirm title="确认删除该事项？" onConfirm={async () => { await adminRobotApi.deleteItem(it.id); message.success("已删除"); load(); }}>
+              <Popconfirm title="确认删除该事项？" onConfirm={async () => { try { await adminRobotApi.deleteItem(it.id); message.success("已删除"); load(); } catch (e: any) { message.error(e?.response?.data?.detail || "删除失败"); } }}>
                 <Button size="small" danger icon={<Trash2 size={13} />} />
               </Popconfirm>
             </div>
           ))}
         </Card>
       ))}
-      <Modal title="添加事项" open={modalOpen} onOk={submit} onCancel={() => setModalOpen(false)} okText="添加" cancelText="取消">
+      <Modal title="添加事项" open={modalOpen} onOk={submit} confirmLoading={submitting} onCancel={() => { if (!submitting) setModalOpen(false); }} okText="添加" cancelText="取消">
         <Form form={form} layout="vertical">
           <Form.Item name="title" label="事项" rules={[{ required: true, message: "请输入事项" }]}><Input /></Form.Item>
           <Form.Item name="item_group" label="分组（可选）"><Input /></Form.Item>
@@ -7892,6 +8305,7 @@ function LeaveRequestModule() {
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const [form] = Form.useForm();
   const { user } = useAuth();
   const isAdmin = isAdminRole(user?.role);
@@ -8119,15 +8533,23 @@ function LeaveRequestModule() {
     return `${Math.max(0.5, Math.round((total / 60) * 2) / 2)}小时`;
   };
   const review = async (id: number, status: "已通过" | "已驳回") => {
+    if (reviewingId !== null) return;
     let note: string | undefined;
     if (status === "已驳回") {
       note = window.prompt("请输入驳回原因（可选）") || undefined;
     }
-    // 考勤联动、调休扣减/恢复已由后端审批接口在同一事务内完成
-    await oaApi.reviewLeave(id, { status, approve_note: note });
-    oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
-    message.success(status === "已通过" ? "已通过该请假申请" : "已驳回该请假申请");
-    load();
+    setReviewingId(id);
+    try {
+      // 考勤联动、调休扣减/恢复已由后端审批接口在同一事务内完成
+      await oaApi.reviewLeave(id, { status, approve_note: note });
+      oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
+      message.success(status === "已通过" ? "已通过该请假申请" : "已驳回该请假申请");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "审批失败");
+    } finally {
+      setReviewingId(null);
+    }
   };
 
   const leaveStatusTag = (s: string) => {
@@ -8223,8 +8645,8 @@ function LeaveRequestModule() {
                   render: (_: any, r: any) =>
                     r.status === "待审批" ? (
                       <Space size={4}>
-                        <Button size="small" type="primary" onClick={() => review(r.id, "已通过")}>通过</Button>
-                        <Button size="small" danger onClick={() => review(r.id, "已驳回")}>驳回</Button>
+                        <Button size="small" type="primary" loading={reviewingId === r.id} disabled={reviewingId !== null && reviewingId !== r.id} onClick={() => review(r.id, "已通过")}>通过</Button>
+                        <Button size="small" danger disabled={reviewingId !== null} onClick={() => review(r.id, "已驳回")}>驳回</Button>
                       </Space>
                     ) : (
                       <Button size="small" danger icon={<Trash2 size={13} />} onClick={async () => { await oaApi.deleteLeave(r.id); message.success("已删除"); load(); }} />
@@ -8474,6 +8896,9 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
   const [mine, setMine] = useState<any>(null);
   // 打分弹窗
   const [scoreModal, setScoreModal] = useState<{ open: boolean; userId?: number; userName?: string }>({ open: false });
+  const [reportSubmitting, setReportSubmitting] = useState<string | null>(null);
+  const [scoreSaving, setScoreSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [scoreForm] = Form.useForm();
   // 汇报（飞书汇报风格）
   const [reportEditor, setReportEditor] = useState<{
@@ -8514,23 +8939,39 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
     setReportEditor({ open: true, userId, userName, rtype: typeName, title: "", sections: tpl.sections, allowAtt: tpl.allow, attachments: [], status: "已提交", rich: tpl.rich });
   };
   const submitReport = async (status: string) => {
+    if (reportSubmitting) return;
     if (!reportEditor.title.trim()) { message.warning("请填写汇报标题"); return; }
-    await perfApi.saveReport({
-      month, rtype: reportEditor.rtype, title: reportEditor.title,
-      content: reportEditor.sections.map((s) => `【${s.name}】${s.text}`).join("\n"),
-      sections: reportEditor.sections, status,
-      attachments: reportEditor.attachments,
-      ...(reportEditor.userId ? { user_id: reportEditor.userId } : {}),
-      ...(reportEditor.rid ? {} : {}),
-    });
-    message.success(status === "已提交" ? "汇报已提交" : "草稿已保存");
-    setReportEditor({ ...reportEditor, open: false });
-    load();
+    setReportSubmitting(status);
+    try {
+      await perfApi.saveReport({
+        month, rtype: reportEditor.rtype, title: reportEditor.title,
+        content: reportEditor.sections.map((s) => `【${s.name}】${s.text}`).join("\n"),
+        sections: reportEditor.sections, status,
+        attachments: reportEditor.attachments,
+        ...(reportEditor.userId ? { user_id: reportEditor.userId } : {}),
+        ...(reportEditor.rid ? {} : {}),
+      });
+      message.success(status === "已提交" ? "汇报已提交" : "草稿已保存");
+      setReportEditor({ ...reportEditor, open: false });
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+    } finally {
+      setReportSubmitting(null);
+    }
   };
   const delReport = async (id: number) => {
-    await perfApi.deleteReport(id);
-    message.success("已删除");
-    load();
+    if (deletingId !== null) return;
+    setDeletingId(`report-${id}`);
+    try {
+      await perfApi.deleteReport(id);
+      message.success("已删除");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "删除失败");
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const reportDetailBody = (r: any) => (
@@ -9366,19 +9807,40 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
   );
 
   const saveScore = async () => {
-    const v = await scoreForm.validateFields();
+    if (scoreSaving) return;
+    let v: any;
+    try {
+      v = await scoreForm.validateFields();
+    } catch {
+      return;
+    }
     const items = (v.items || []).filter((x: any) => x && (x.name || x.value)).map((x: any) => ({ name: x.name, value: x.value }));
-    await perfApi.addScore({ user_id: scoreModal.userId!, month, category: panel === "report" ? "考勤绩效" : category, score: v.score, items, remark: v.remark });
-    message.success("已保存");
-    setScoreModal({ open: false });
-    scoreForm.resetFields();
-    load();
+    setScoreSaving(true);
+    try {
+      await perfApi.addScore({ user_id: scoreModal.userId!, month, category: panel === "report" ? "考勤绩效" : category, score: v.score, items, remark: v.remark });
+      message.success("已保存");
+      setScoreModal({ open: false });
+      scoreForm.resetFields();
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+    } finally {
+      setScoreSaving(false);
+    }
   };
 
   const delScore = async (id: number) => {
-    await perfApi.deleteScore(id);
-    message.success("已删除");
-    load();
+    if (deletingId !== null) return;
+    setDeletingId(`score-${id}`);
+    try {
+      await perfApi.deleteScore(id);
+      message.success("已删除");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "删除失败");
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   // 导出当月该类绩效明细 Excel（考勤绩效附带考勤记录表）
@@ -9610,8 +10072,8 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
         width={640}
         footer={[
           <Button key="cancel" onClick={() => setReportEditor({ ...reportEditor, open: false })}>取消</Button>,
-          <Button key="draft" onClick={() => submitReport("草稿")}>存草稿</Button>,
-          <Button key="submit" type="primary" onClick={() => submitReport("已提交")}>提交</Button>,
+          <Button key="draft" loading={reportSubmitting === "草稿"} disabled={!!reportSubmitting && reportSubmitting !== "草稿"} onClick={() => submitReport("草稿")}>存草稿</Button>,
+          <Button key="submit" type="primary" loading={reportSubmitting === "已提交"} disabled={!!reportSubmitting && reportSubmitting !== "已提交"} onClick={() => submitReport("已提交")}>提交</Button>,
         ]}
       >
         <Space style={{ marginBottom: 12 }} wrap>
@@ -9863,6 +10325,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
         title={`记${category} — ${scoreModal.userName || ""}（${month}）`}
         open={scoreModal.open}
         onOk={saveScore}
+        confirmLoading={scoreSaving}
         onCancel={() => setScoreModal({ open: false })}
         destroyOnClose
         width={520}

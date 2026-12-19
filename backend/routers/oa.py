@@ -4,6 +4,7 @@
 所有数据按租户隔离；公告发布、请假审批、验证码记录删除仅管理员可操作。
 """
 import logging
+import os
 import re
 import secrets
 from urllib.parse import parse_qs
@@ -2052,11 +2053,22 @@ def _serialize_position(p, interviews, candidates):
     # 已生成面试记录的候选人视为「已转移到面试栏」，岗位卡候选人列表不再展示
     moved_ids = {i.candidate_id for i in (interviews or []) if i.candidate_id}
     card_candidates = [c for c in (candidates or []) if c.id not in moved_ids]
+    department = ""
+    try:
+        from sqlalchemy.orm import object_session
+        sess = object_session(p)
+        if sess is not None:
+            val = sess.execute(text(
+                "SELECT department FROM oa_recruit_positions WHERE id = :i"), {"i": p.id}).scalar()
+            department = val or ""
+    except Exception:
+        department = ""
     return {
         "id": p.id,
         "position_name": p.position_name,
         "requirement": p.requirement,
         "salary": p.salary,
+        "department": department,
         "status": p.status,
         "creator": str(p.creator or ""),
         "created_at": str(p.created_at) if p.created_at else None,
@@ -2109,6 +2121,7 @@ class PositionPayload(BaseModel):
     position_name: str
     requirement: Optional[str] = None
     salary: Optional[str] = None
+    department: Optional[str] = None
     candidates: list[CandidateItem] = []
     status: Optional[str] = None
 
@@ -2143,15 +2156,49 @@ def create_position(payload: PositionPayload, db: Session = Depends(get_db), cur
         raise HTTPException(status_code=403, detail="仅管理员/HR 可发布或修改招聘岗位")
     if not (payload.position_name or "").strip():
         raise HTTPException(status_code=400, detail="岗位名称不能为空")
+    pos_name = payload.position_name.strip()
+    creator_name = current_user.nickname or current_user.username
+    # 防重复提交：5 秒内同一创建人提交的同名岗位直接返回已有记录
+    try:
+        from datetime import timedelta
+        dup = db.query(OaRecruitPosition).filter(
+            OaRecruitPosition.tenant_id == current_user.tenant_id,
+            OaRecruitPosition.position_name == pos_name,
+            OaRecruitPosition.creator == creator_name,
+            OaRecruitPosition.created_at >= datetime.now() - timedelta(seconds=5),
+        ).order_by(OaRecruitPosition.id.desc()).first()
+        if dup:
+            if payload.candidates:
+                _replace_candidates(db, dup.id, current_user.tenant_id, payload.candidates)
+                db.commit()
+            return {"success": True, "data": {"id": dup.id, "deduplicated": True}}
+    except HTTPException:
+        raise
+    except Exception as _e:
+        logger.warning("招聘岗位重复提交检测跳过: %s", _e)
     row = OaRecruitPosition(
         tenant_id=current_user.tenant_id,
-        position_name=payload.position_name.strip(),
+        position_name=pos_name,
         requirement=payload.requirement,
         salary=payload.salary,
-        creator=current_user.nickname or current_user.username,
+        creator=creator_name,
     )
     db.add(row)
     db.flush()
+    if payload.department is not None:
+        try:
+            db.execute(text(
+                "UPDATE oa_recruit_positions SET department = :d WHERE id = :i AND tenant_id = :t"
+            ), {"d": (payload.department or "").strip() or None, "i": row.id, "t": current_user.tenant_id})
+        except Exception as _e:
+            logger.warning("写入岗位部门失败: %s", _e)
+    if payload.status:
+        try:
+            db.execute(text(
+                "UPDATE oa_recruit_positions SET status = :s WHERE id = :i AND tenant_id = :t"
+            ), {"s": payload.status, "i": row.id, "t": current_user.tenant_id})
+        except Exception:
+            pass
     _replace_candidates(db, row.id, current_user.tenant_id, payload.candidates)
     log_oa_action(db, current_user, "发布招聘岗位", target_type="recruit_position", target_id=row.id,
                   target_name=row.position_name, summary=f"发布招聘岗位「{row.position_name}」")
@@ -2183,6 +2230,7 @@ class PositionUpdatePayload(BaseModel):
     position_name: Optional[str] = None
     requirement: Optional[str] = None
     salary: Optional[str] = None
+    department: Optional[str] = None
     status: Optional[str] = None
 
 
@@ -2200,6 +2248,13 @@ def update_position(position_id: int, payload: PositionUpdatePayload, db: Sessio
         val = getattr(payload, field, None)
         if val is not None:
             setattr(row, field, val)
+    if payload.department is not None:
+        try:
+            db.execute(text(
+                "UPDATE oa_recruit_positions SET department = :d WHERE id = :i AND tenant_id = :t"
+            ), {"d": (payload.department or "").strip() or None, "i": position_id, "t": current_user.tenant_id})
+        except Exception as _e:
+            logger.warning("更新岗位部门失败: %s", _e)
     db.commit()
     return {"success": True}
 
@@ -2397,19 +2452,36 @@ def delete_interview(interview_id: int, db: Session = Depends(get_db), current_u
 
 @router.post("/recruit/resume")
 async def upload_resume(file: UploadFile, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """上传附件（简历/外出拍照等）到 TOS，返回访问 URL"""
+    """上传简历附件到 TOS，返回访问 URL（上传放到线程池，避免阻塞事件循环）"""
+    from starlette.concurrency import run_in_threadpool
+    file_name = (file.filename or "简历.pdf").strip() or "简历.pdf"
     content = await file.read()
+    try:
+        await file.close()
+    except Exception:
+        pass
     if not content:
         raise HTTPException(status_code=400, detail="文件为空")
     if len(content) > 20 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="附件大小不能超过 20MB")
+    content_type = (file.content_type or "").strip()
+    if not content_type or content_type == "application/octet-stream":
+        ext = os.path.splitext(file_name)[1].lower()
+        content_type = {
+            ".pdf": "application/pdf",
+            ".doc": "application/msword",
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        }.get(ext, "application/octet-stream")
     from services.tos_service import upload_file
     try:
-        url = upload_file(content, file.filename or "简历.pdf",
-                          content_type=file.content_type or "", subdir="resumes")
+        url = await run_in_threadpool(
+            upload_file, content, file_name, content_type=content_type, subdir="resumes"
+        )
     except Exception as e:
+        logger.exception("简历上传失败 user=%s file=%s", current_user.username, file_name)
         raise HTTPException(status_code=500, detail=f"简历上传失败: {e}")
-    return {"success": True, "data": {"url": url}}
+    return {"success": True, "data": {"url": url, "resume_url": url}}
 
 
 @router.get("/background-checks")

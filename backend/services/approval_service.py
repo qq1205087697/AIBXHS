@@ -32,6 +32,7 @@ BIZ_TYPES = {
     "supply": "设备领用申请",
     "hiring": "岗位招新申请",
     "outing": "外出申请",
+    "social_security": "社保公积金缴纳确认",
 }
 
 BIZ_LINKS = {
@@ -41,6 +42,7 @@ BIZ_LINKS = {
     "supply": "cat:公司耗材申请",
     "hiring": "sub:hiring",
     "outing": "sub:ap-outing",
+    "social_security": "sub:social",
 }
 
 DEFAULT_STEPS = [{
@@ -239,9 +241,9 @@ def _notify_users(db: Session, tenant_id: int, usernames, title: str, content: s
                 nested = db.begin_nested()
                 try:
                     db.execute(text(
-                        "INSERT INTO notifications (user_id, type, title, content, link, created_at) "
-                        "VALUES (:uid, :ntype, :title, :content, :link, NOW())"
-                    ), {"uid": uid, "ntype": ntype, "title": title, "content": content[:500], "link": link})
+                        "INSERT INTO notifications (tenant_id, user_id, type, title, content, link, created_at) "
+                        "VALUES (:t, :uid, :ntype, :title, :content, :link, NOW())"
+                    ), {"t": tenant_id, "uid": uid, "ntype": ntype, "title": title, "content": content[:500], "link": link})
                     nested.commit()
                 except Exception:
                     nested.rollback()
@@ -479,6 +481,24 @@ def cancel_open_instance(db: Session, tenant_id: int, biz_type: str, biz_id: int
         "WHERE instance_id = :i AND status = '待审批'"
     ), {"i": inst["id"]})
     _add_event(db, tenant_id, inst["id"], inst["current_step"], actor, "撤回", comment or "申请已取消")
+
+
+def notify_instance_approvers(db: Session, instance_id: int) -> None:
+    """给审批实例当前节点的审批人发送站内待办通知（不 commit，由调用方提交）"""
+    inst = db.execute(text(
+        "SELECT * FROM oa_approval_instances WHERE id = :i"), {"i": instance_id}).mappings().first()
+    if not inst or inst["status"] != "审批中":
+        return
+    step = _get_step(db, instance_id, inst.get("current_step") or 0)
+    if not step:
+        return
+    approvers = _loads(step.get("approvers_json")) or []
+    usernames = [a.get("username") for a in approvers if isinstance(a, dict) and a.get("username")]
+    if not usernames:
+        return
+    _notify_users(db, inst["tenant_id"], usernames, "新的审批待办",
+                  f"「{inst['title']}」待您审批，请及时处理。",
+                  link=BIZ_LINKS.get(inst["biz_type"], ""), ntype="approval")
 
 
 def _load_instance_locked(db: Session, tenant_id: int, instance_id: int) -> dict:
@@ -836,6 +856,18 @@ def _business_row_info(db: Session, tenant_id: int, biz_type: str, biz_id: int) 
                 "title": f"外出申请（{r['outing_type'] or ''} {r['reason'] or ''}）"[:80],
                 "summary": (r["reason"] or "")[:200], "username": r["username"],
                 "nickname": r["nickname"], "user_id": _uid(db, tenant_id, r["username"])}
+    if biz_type == "social_security":
+        r = db.execute(text(
+            "SELECT id, `year_month`, status, total_count, ss_count, fund_count, ss_total, fund_total, "
+            "total_amount, applicant_username, applicant_nickname FROM oa_social_security_confirmations "
+            "WHERE id=:i AND tenant_id=:t"), {"i": biz_id, "t": tenant_id}).mappings().first()
+        if not r:
+            return {}
+        return {"status": r["status"] or "待审批",
+                "title": f"{r['year_month']} 社保公积金缴纳确认单（共 {r['total_count']} 人，合计 {float(r['total_amount'] or 0):.2f} 元）",
+                "summary": f"社保 {r['ss_count']} 人 {float(r['ss_total'] or 0):.2f} 元；公积金 {r['fund_count']} 人 {float(r['fund_total'] or 0):.2f} 元",
+                "username": r["applicant_username"], "nickname": r["applicant_nickname"],
+                "user_id": _uid(db, tenant_id, r["applicant_username"]) if r["applicant_username"] else None}
     return {}
 
 
@@ -916,6 +948,15 @@ def _apply_business_result(db: Session, inst: dict, final_status: str, actor, co
         db.execute(text(
             "UPDATE oa_reimbursements SET status=:s, approver=:a, approve_note=:n WHERE id=:i AND tenant_id=:t"
         ), {"s": final_status, "a": actor_name, "n": note[:255], "i": biz_id, "t": tenant_id})
+        if final_status == "已通过":
+            # 报销审批通过后自动写入主页系统财务机器人（幂等，失败不阻断审批）
+            try:
+                from services.finance_sync import sync_reimbursement_to_finance
+                sync_res = sync_reimbursement_to_finance(db, tenant_id, biz_id)
+                if not sync_res.get("success"):
+                    logger.info("报销 #%s 写入财务机器人跳过：%s", biz_id, sync_res)
+            except Exception as e:
+                logger.warning("报销 #%s 写入财务机器人失败：%s", biz_id, e)
         if final_status != "已撤回":
             _notify_users(db, tenant_id, [row["username"]], "报销审批结果",
                           f"您的{row['type'] or '费用'}报销申请（{row['total']}元）{final_status}"
@@ -924,6 +965,32 @@ def _apply_business_result(db: Session, inst: dict, final_status: str, actor, co
                       target_name=f"{row['nickname'] or row['username']} {row['type'] or ''} {row['total']}元",
                       before_data=before, after_data={"status": final_status, "approver": actor_name, "approve_note": note},
                       summary=f"审批 {row['nickname'] or row['username']} 的{row['type'] or '费用'}报销申请（{row['total']}元）：{final_status}")
+        return
+
+    if biz_type == "social_security":
+        row = db.execute(text(
+            "SELECT id, `year_month`, status, total_count, ss_count, fund_count, ss_total, fund_total, total_amount, "
+            "applicant_username, applicant_nickname, approver, approve_note FROM oa_social_security_confirmations "
+            "WHERE id=:i AND tenant_id=:t"), {"i": biz_id, "t": tenant_id}).mappings().first()
+        if not row:
+            return
+        before = {"status": row["status"], "approver": row["approver"], "approve_note": row["approve_note"]}
+        eff = final_status if final_status in ("已通过", "已驳回") else "已撤回"
+        db.execute(text(
+            "UPDATE oa_social_security_confirmations SET status=:s, approver=:a, approve_note=:n, updated_at=NOW() "
+            "WHERE id=:i AND tenant_id=:t"
+        ), {"s": eff, "a": actor_name, "n": note[:255], "i": biz_id, "t": tenant_id})
+        if eff in ("已通过", "已驳回"):
+            _notify_users(db, tenant_id, [row["applicant_username"]], "社保公积金缴纳确认结果",
+                          f"{row['year_month']} 社保公积金缴纳确认单{eff}（共 {row['total_count']} 人，"
+                          f"合计 {float(row['total_amount'] or 0):.2f} 元）"
+                          + (f"，审批意见：{note}" if note else ""), link="sub:social", ntype="social_security")
+        log_oa_action(db, actor_obj, "审批社保缴纳确认单", target_type="social_security_confirmation",
+                      target_id=biz_id, target_name=f"{row['year_month']} 缴纳确认单",
+                      before_data=before,
+                      after_data={"status": eff, "approver": actor_name, "approve_note": note},
+                      summary=f"审批 {row['year_month']} 社保公积金缴纳确认单（共 {row['total_count']} 人，"
+                              f"合计 {float(row['total_amount'] or 0):.2f} 元）：{eff}")
         return
 
     if biz_type == "supply":
