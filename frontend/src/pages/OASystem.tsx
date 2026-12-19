@@ -2097,7 +2097,7 @@ function DashboardModule({ onNavigate }: { onNavigate: (key: string) => void }) 
                       />
                       <DatePicker
                         value={editing.send_day}
-                        placeholder="发送日（默认前一天）"
+                        placeholder="发送日（默认前一天/仅周日休息默认周五）"
                         onChange={(v) => setHolidayEditing((prev) => prev ? { ...prev, send_day: v } : prev)}
                       />
                     </Space>
@@ -11220,8 +11220,8 @@ function HolidayNotifyModule() {
           <Form.Item name="template_id" label="使用模板">
             <Select allowClear placeholder="不选则按默认格式发送" options={templates.map((t) => ({ value: t.id, label: t.name }))} />
           </Form.Item>
-          <Form.Item name="send_day" label="发送日期（默认开始日期前一天，18:00 发送）">
-            <DatePicker style={{ width: "100%" }} placeholder="默认：开始日期前一天" />
+          <Form.Item name="send_day" label="发送日期（默认开始日期前一天；仅周日休息默认周五，18:00 发送）">
+            <DatePicker style={{ width: "100%" }} placeholder="默认：开始日期前一天（仅周日休息为周五）" />
           </Form.Item>
           <Form.Item name="enabled" label="自动发送（周五 18:00 / 确认后发送日 18:00）" valuePropName="checked"><Checkbox /></Form.Item>
         </Form>

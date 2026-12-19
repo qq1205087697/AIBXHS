@@ -50,7 +50,7 @@ class NodeIn(BaseModel):
     template_id: Optional[int] = None
     overrides: Optional[dict] = None
     enabled: bool = True
-    send_day: Optional[str] = None    # 实际发送日期（空则默认开始日期前一天）
+    send_day: Optional[str] = None    # 实际发送日期（空则默认开始日期前一天；仅周日休息默认周五）
     send_time: Optional[str] = None   # 发送时间点 HH:MM（默认 18:00）
 
 
@@ -889,6 +889,8 @@ def _auto_generate_weekend_nodes_locked(db: Session, tenant_id: int, name: str, 
         if (r.source == "auto" and _as_date(r.end_date) and _as_date(r.end_date) >= today
                 and (r.last_sent_cycle or "") != r.start_date):
             db.delete(r)
+    # 先执行删除再插入，避免同一周期“先 INSERT 后 DELETE”触发唯一约束冲突导致生成失败
+    db.flush()
     occupied = []
     for r in rows:
         if (r.source == "auto" and _as_date(r.end_date) and _as_date(r.end_date) >= today
@@ -1068,11 +1070,19 @@ def confirm_node(node_id: int, db: Session = Depends(get_db), current_user: User
 
 
 def _effective_send_day(n: NotifyNode) -> str:
-    """实际发送日：手动指定 send_day，否则开始日期前一天"""
+    """实际发送日：
+    - 手动指定 send_day 时优先使用；
+    - 否则默认为开始日期前一天；
+    - 「仅周日休息」的单休周末（开始=结束且为周日）提前到周五（周日前两天）发送。"""
     if n.send_day:
         return n.send_day
     sd = _as_date(n.start_date)
-    return (sd - timedelta(days=1)).isoformat() if sd else n.start_date
+    if not sd:
+        return n.start_date
+    ed = _as_date(n.end_date)
+    if sd == ed and sd.weekday() == 6:  # 仅周日休息的周末 → 周五 18:00 通知
+        return (sd - timedelta(days=2)).isoformat()
+    return (sd - timedelta(days=1)).isoformat()
 
 
 def _build_preview_rows(db: Session, tenant_id: int, limit: int = 4) -> list:
@@ -1228,7 +1238,8 @@ def notify_holiday_friday_send_job():
 
 
 def notify_holiday_confirmed_send_job():
-    """每天 18:00：修改后已确认的节点，到达发送日（默认开始日期前一天）18:00 自动发送"""
+    """每天 18:00：修改后已确认的节点，到达发送日（默认开始日期前一天；仅周日休息默认周五）18:00 自动发送。
+    若发送日当天因服务未启动等原因错过，在假期结束前会补发一次。"""
     from database.database import SessionLocal
     db = SessionLocal()
     try:
@@ -1238,7 +1249,11 @@ def notify_holiday_confirmed_send_job():
             NotifyNode.need_confirm == True,  # noqa: E712
             NotifyNode.confirmed == True,  # noqa: E712
         ).all()
-        nodes = [n for n in rows if _effective_send_day(n) == today]
+        nodes = [
+            n for n in rows
+            if (n.last_sent_cycle or "") != n.start_date
+            and _effective_send_day(n) <= today <= n.end_date
+        ]
         _try_send_nodes(db, nodes, trigger="auto")
     except Exception as e:
         logger.error(f"休假通知确认后发送任务失败: {e}")
