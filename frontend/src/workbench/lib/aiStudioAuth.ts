@@ -236,3 +236,8 @@ export function installProxyAuthFetch() {
     return original(input as RequestInfo, { ...(init ?? {}), headers })
   }
 }
+
+// 媒体任务中心页内后台生成等入口不会挂载工作台 App，但同样经由本模块发起
+// 服务端代理请求；在模块加载时就安装统一注入，避免第一条代理请求缺少
+// X-ERP-Token 被后端判定为未登录。
+if (typeof window !== 'undefined') installProxyAuthFetch()

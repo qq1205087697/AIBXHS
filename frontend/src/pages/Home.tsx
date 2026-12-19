@@ -632,7 +632,7 @@ const Home: React.FC = () => {
   const renderDevelopmentStats = () => {
     const items = [
       { label: '采购填写', count: devCounts.purchase, color: '#fa541c', tab: 'purchase' },
-      { label: '六面图上传', count: devCounts.six_face, color: '#1890ff', tab: 'six_face' },
+      { label: '仓库图片上传', count: devCounts.six_face, color: '#1890ff', tab: 'six_face' },
       { label: '美工传图', count: devCounts.designer, color: '#eb2f96', tab: 'designer' },
       { label: '图片审核', count: devCounts.review, color: '#52c41a', tab: 'review' },
     ]

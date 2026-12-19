@@ -2569,6 +2569,11 @@ async def _submit_image_business_upload(
     amazon_entries = [e for e in entries if (e.get("platform") or "").lower() == "amazon"]
     if not amazon_entries:
         raise HTTPException(status_code=400, detail="图片上传暂仅支持 Amazon 平台 SKU（Ozon 图片上传未接入）")
+    # ASIN 门禁（与视频通道一致）：A+ 图片表按 ASIN 供 RPA 上传，未绑 ASIN 的 SKU 直接拦截
+    no_asin = [e["sku"] or f"#{e['pp_id']}" for e in amazon_entries if not e.get("has_asin")]
+    if no_asin:
+        raise HTTPException(status_code=400,
+                            detail=f"以下 Amazon SKU 未绑定 ASIN，无法上传：{'、'.join(no_asin)}")
     final_images = _collect_final_images_for_upload(db, current_user.tenant_id, request_id, ibt)
     if not final_images:
         raise HTTPException(status_code=400,

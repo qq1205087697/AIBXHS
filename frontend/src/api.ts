@@ -1352,6 +1352,7 @@ export const outboundOrdersApi = {
     logistics_company?: string;
     shipping_channel?: string;
     weight_kg?: number;
+    box_count?: number;
     goods_location?: string;
     goods_images?: string[];
     items: {
@@ -1373,6 +1374,7 @@ export const outboundOrdersApi = {
       logistics_company?: string;
       shipping_channel?: string;
       weight_kg?: number;
+      box_count?: number;
       goods_location?: string;
       goods_images?: string[];
     },
@@ -2260,6 +2262,8 @@ export interface DevelopmentProject
   site_owners?: string | null;
   warehouse_note?: string | null;
   six_face_images?: string[];
+  size_images?: string[];
+  flat_images?: string[];
   designer_images?: string[];
   designer_complete_date?: string | null;
   image_review?: string | null;
@@ -2283,6 +2287,7 @@ export interface DevMyRoles {
   can_design: boolean;
   can_review: boolean;
   can_replenish: boolean;
+  can_sync?: boolean;
 }
 
 export interface ProjectDocElement {
@@ -2353,7 +2358,7 @@ export const developmentBotApi = {
   getMyRoles: () => apiClient.get("/product-development/my-roles"),
   updatePurchase: (record_id: string, data: { purchase_price: number; purchased?: string; purchase_note?: string }) =>
     apiClient.put(`/product-development/projects/${record_id}/purchase`, data),
-  updateWarehouse: (record_id: string, data: { six_face_images?: string[]; warehouse_note?: string }) =>
+  updateWarehouse: (record_id: string, data: { six_face_images?: string[]; size_images?: string[]; flat_images?: string[]; warehouse_note?: string }) =>
     apiClient.put(`/product-development/projects/${record_id}/warehouse`, data),
   uploadDesignerImage: (record_id: string, images: string[]) =>
     apiClient.put(`/product-development/projects/${record_id}/designer-image`, { images }),
@@ -2362,14 +2367,28 @@ export const developmentBotApi = {
   createReplenishment: (data: {
     store_group_id?: number;
     notes?: string;
-    items: { record_id: string; quantity: number; notes?: string }[];
+    items: { record_id: string; quantity?: number; notes?: string }[];
   }) => apiClient.post("/product-development/projects/replenishment", data),
   // 按店铺分组采购数量生成进销存采购单
   createPurchaseOrder: (record_id: string) =>
     apiClient.post(`/product-development/projects/${record_id}/purchase-order`),
   // 回传飞书多维表（存在则修改，不存在则新增并回传记录ID）
   pushToFeishu: (record_id: string) =>
-    apiClient.post(`/product-development/projects/${record_id}/push-to-feishu`),
+    apiClient.post(`/product-development/projects/${record_id}/push-to-feishu`, undefined, { timeout: 300000 }),
+  // 飞书多维表双向同步：分步接口（便于前端展示进度，离开页面可中断）
+  // 整表拉取/申报附件转存耗时较长，单独放宽超时（默认 180s 不够）
+  feishuSyncPull: () =>
+    apiClient.post("/product-development/projects/feishu-sync/pull", undefined, { timeout: 600000 }),
+  // 后台拉取任务（避免 nginx 60s 超时）：启动 + 轮询状态
+  feishuSyncPullStart: () =>
+    apiClient.post("/product-development/projects/feishu-sync/pull/async", undefined, { timeout: 60000 }),
+  feishuSyncPullStatus: (job_id: string) =>
+    apiClient.get(`/product-development/projects/feishu-sync/pull/jobs/${job_id}`, { timeout: 30000 }),
+  feishuSyncPush: (record_ids: string[]) =>
+    apiClient.post("/product-development/projects/feishu-sync/push", { record_ids }, { timeout: 600000 }),
+  // 一键版（脚本用）：拉取 + 全部回传
+  syncFeishu: () =>
+    apiClient.post("/product-development/projects/feishu-sync", undefined, { timeout: 600000 }),
   // 美工图片批量迁移到 TOS（管理员，分批执行）
   migrateDesignerImages: (batch = 100) =>
     apiClient.post(`/product-development/designer-images/migrate-to-tos?batch=${batch}`),
@@ -3062,9 +3081,9 @@ export const mediaCheckApi = {
   /** 检测批次进度 */
   run: (id: number) =>
     apiClient.get<{ success: boolean; data: MediaCheckRun & { started_at?: string } }>(`/media-check/runs/${id}`),
-  /** 手动检测：all / selected / single（all 时可带店铺/状态筛选） */
+  /** 手动检测：all / selected / single / undetected（all 时可带店铺/状态筛选） */
   scan: (data: {
-    mode: "all" | "selected" | "single";
+    mode: "all" | "selected" | "single" | "undetected";
     targets?: { asin: string; site: string }[];
     stores?: number[];
     sites?: string[];

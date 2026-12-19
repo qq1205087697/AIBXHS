@@ -167,6 +167,28 @@ def _mark_failed_run(db: Session, run_id: int, error: str) -> None:
         print(f"[媒体检测] 标记批次失败出错: {e}", flush=True)
 
 
+def scan_lock_key(tenant_id: int) -> str:
+    """媒体检测全局互斥锁 key（同一租户同时只允许一个扫描批次，含定时/手动/补测）。"""
+    return f"media_gap_scan:{tenant_id}"
+
+
+def acquire_scan_lock(db: Session, tenant_id: int, timeout_minutes: int = 150) -> bool:
+    """抢占检测锁；拿不到说明已有检测批次在执行。超时 150 分钟兜底进程异常退出。"""
+    from services.scheduler import acquire_distributed_lock
+
+    return acquire_distributed_lock(db, scan_lock_key(tenant_id),
+                                    timeout_minutes=timeout_minutes)
+
+
+def release_scan_lock(db: Session, tenant_id: int) -> None:
+    try:
+        from services.scheduler import release_distributed_lock
+
+        release_distributed_lock(db, scan_lock_key(tenant_id))
+    except Exception as e:
+        print(f"[媒体检测] 释放检测锁失败: {e}", flush=True)
+
+
 def get_or_create_patch_run(db: Session, tenant_id: int) -> int:
     """增量补测（单条/勾选行）专用批次：每租户复用同一条 run，结论完成后覆盖原数据。"""
     row = db.execute(text("""
@@ -717,7 +739,7 @@ def _kill_process_tree(pid: int) -> None:
 
 def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any]]],
                workers: int = 6, auto_create: bool = True, wait: bool = False,
-               patch: bool = False) -> Dict[str, Any]:
+               patch: bool = False, lock_key: Optional[str] = None) -> Dict[str, Any]:
     """启动扫描：写目标文件 → 子进程 → 补测合并 / 可选自动建单 + 通知。"""
     os.makedirs(CACHE_DIR, exist_ok=True)
     targets_path = ""
@@ -754,6 +776,13 @@ def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any
             print(f"[媒体检测] 批次 {run_id} 后台任务异常: {type(e).__name__}: {e}", flush=True)
             _mark_failed_run(db, run_id, f"后台任务异常: {type(e).__name__}: {str(e)[:300]}")
         finally:
+            if lock_key:
+                try:
+                    from services.scheduler import release_distributed_lock
+
+                    release_distributed_lock(db, lock_key)
+                except Exception as e:
+                    print(f"[媒体检测] 释放检测锁失败: {e}", flush=True)
             db.close()
 
     if wait:
