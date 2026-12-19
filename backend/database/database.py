@@ -353,6 +353,8 @@ def init_db():
                  "ALTER TABLE outbound_orders ADD COLUMN shipping_channel VARCHAR(100) NULL COMMENT '发货渠道'"),
                 ("outbound_orders", "weight_kg",
                  "ALTER TABLE outbound_orders ADD COLUMN weight_kg DECIMAL(12,3) NULL COMMENT '重量（公斤）'"),
+                ("outbound_orders", "box_count",
+                 "ALTER TABLE outbound_orders ADD COLUMN box_count INT NULL COMMENT '箱数'"),
                 ("outbound_orders", "goods_location",
                  "ALTER TABLE outbound_orders ADD COLUMN goods_location VARCHAR(200) NULL COMMENT '备货位置（仓库哪个位置）'"),
                 ("outbound_orders", "goods_images",
