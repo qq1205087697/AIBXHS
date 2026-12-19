@@ -3,6 +3,7 @@ import { DEFAULT_PARAMS } from '../types'
 import type { TaskRecord } from '../types'
 import { useStore, ensureImageThumbnailCached, subscribeImageThumbnail, updateTaskInStore, retryTask } from '../store'
 import { getImageMeta, peekImageSource } from '../lib/db'
+import { useInView } from '../lib/useInView'
 import { formatImageRatio } from '../lib/size'
 import { getParamDisplay, ActualValueBadge } from '../lib/paramDisplay'
 import { DEFAULT_IMAGES_MODEL, DEFAULT_FAL_MODEL, DEFAULT_VOLCENGINE_MODEL } from '../lib/apiProfiles'
@@ -16,11 +17,15 @@ interface Props {
   task: TaskRecord
   onReuse: () => void
   onEditOutputs: () => void
+  /** 绑定产品 / 查看已绑定产品（点击卡片下方「绑定产品」按钮） */
+  onBind?: () => void
   /** 无权限时传 undefined：删除按钮不渲染（权限由服务端 can_delete 决定） */
   onDelete?: () => void
   onClick: (e: React.MouseEvent | React.TouchEvent) => void
   isSelected?: boolean
   disableSwipe?: boolean
+  /** 首批卡片：跳过视口判断直接加载缩略图（首屏 8 张由 TaskGrid 传入） */
+  priority?: boolean
 }
 
 const TASK_SIZE_PATTERN = /^\s*(\d+)\s*[xX×]\s*(\d+)\s*$/
@@ -83,10 +88,12 @@ export default function TaskCard({
   task,
   onReuse,
   onEditOutputs,
+  onBind,
   onDelete,
   onClick,
   isSelected,
   disableSwipe,
+  priority,
 }: Props) {
   const [thumbSrc, setThumbSrc] = useState<string>('')
   /** CDN 缩略图加载失败过的图片 id：已换过原图就不再重复换，避免 onError 循环 */
@@ -272,14 +279,20 @@ export default function TaskCard({
   }, [task.customRecoverable, task.falRecoverable, task.status])
 
   // 加载缩略图
+  //
+  // 懒加载：首屏只让前 8 张（priority）直接取图，其余等卡片进入 #wb-scroll 视口
+  // 再取。15 张卡片同时拉 720px 缩略图会在主线程上解码，实测把首屏渲染拖到 5s+。
+  const inView = useInView(cardRef)
   useEffect(() => {
+    const imageId = task.outputImages?.[0]
+    if (imageId && !priority && !inView) return
+
     setCoverRatio('')
     setCoverSize('')
     setCoverAspectRatio(null)
     setThumbSrc('')
 
     let cancelled = false
-    const imageId = task.outputImages?.[0]
     let unsubscribe: (() => void) | undefined
 
     const applyThumbnail = (thumbnail: { dataUrl: string; width?: number; height?: number }) => {
@@ -330,7 +343,7 @@ export default function TaskCard({
       cancelled = true
       unsubscribe?.()
     }
-  }, [task.outputImages])
+  }, [task.outputImages, priority, inView])
 
   const duration = (() => {
     let seconds: number
@@ -550,11 +563,13 @@ export default function TaskCard({
                 data-image-id={task.outputImages[0]}
                 data-output-image-ids={task.outputImages.join(',')}
                 className={`saveable-image ${previewImageClass}`}
-                loading="lazy"
+                loading={priority ? 'eager' : 'lazy'}
                 alt=""
                 onError={() => {
-                  // 三级回退：CDN 缩略图（需桶开通图片处理）→ CDN 原图 → 服务端 /media 回源。
-                  // 未开通图片处理时 thumb_url 会 400，这一层保证不裂图也不退回 base64 展示。
+                  // 三级回退：CDN 缩略图 → CDN 原图 → 服务端 /media 回源。
+                  // 未开通 TOS 图片处理时 thumb_url 会 400，这一层保证不裂图。
+                  // 注意「thumbSrc !== cdn.url」这个判断：若换上去的地址与当前相同，
+                  // React 不会重新渲染 <img>，onError 只触发一次，回退链会卡死。
                   const imageId = task.outputImages?.[0]
                   if (!imageId) return
                   const cdn = peekImageSource(imageId)
@@ -760,6 +775,42 @@ export default function TaskCard({
                     strokeLinejoin="round"
                     strokeWidth={2}
                     d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
+                  />
+                </svg>
+              </TaskActionButton>
+              <TaskActionButton
+                tooltip={
+                  task.boundProduct
+                    ? `已绑定产品：${task.boundProduct.name}（点击换绑/解绑）`
+                    : task.status === 'done' && task.outputImages?.length
+                      ? '绑定产品'
+                      : '生成完成后可绑定产品'
+                }
+                onClick={onBind}
+                disabled={!onBind || task.status !== 'done' || !task.outputImages?.length}
+                className={`p-1.5 rounded-md transition disabled:opacity-30 ${
+                  task.boundProduct
+                    ? 'text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-500/10'
+                    : 'text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                }`}
+              >
+                <svg
+                  className="w-4 h-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"
+                  />
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"
                   />
                 </svg>
               </TaskActionButton>

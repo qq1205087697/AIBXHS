@@ -10,6 +10,8 @@ export interface AmazonImagePreset {
 
 export interface AmazonPromptDraft {
   kind: AmazonImageKind
+  /** 产品名称（必填，任务筛选/归套主键） */
+  productName: string
   productTitle: string
   category: string
   brand: string
@@ -94,6 +96,7 @@ export const AMAZON_IMAGE_PRESETS: AmazonImagePreset[] = [
 
 export const DEFAULT_AMAZON_PROMPT_DRAFT: AmazonPromptDraft = {
   kind: 'main',
+  productName: '',
   productTitle: '',
   category: '',
   brand: '',
@@ -128,6 +131,7 @@ export function buildAmazonPrompt(draft: AmazonPromptDraft) {
   const forbidden = normalizeLines(draft.forbidden)
 
   const productFacts = [
+    formatOptionalLine('Product name', draft.productName),
     formatOptionalLine('Product title', draft.productTitle),
     formatOptionalLine('Category', draft.category),
     formatOptionalLine('Brand or model', draft.brand),
@@ -144,7 +148,7 @@ export function buildAmazonPrompt(draft: AmazonPromptDraft) {
     'Create a professional Amazon product listing image.',
     '',
     'Product facts:',
-    productFacts.length ? productFacts.join('\n') : '- Product title: [fill in exact product name]',
+    productFacts.length ? productFacts.join('\n') : '- Product name: [fill in exact product name]',
     ...(sellingPoints.length ? ['', 'Key selling points to communicate visually:', ...sellingPoints.map((item) => `- ${item}`)] : []),
     '',
     `Image type: ${preset.label} (${preset.goal}).`,
@@ -152,7 +156,7 @@ export function buildAmazonPrompt(draft: AmazonPromptDraft) {
     ...customScene,
     '',
     'Amazon compliance guard:',
-    '- Accurately represent only the product being sold, matching the product title.',
+    '- Accurately represent only the product being sold, matching the product name and product title.',
     '- Keep colors, quantity, scale, and included accessories truthful.',
     '- No nudity or sexually suggestive content.',
     '- No customer reviews, five-star ratings, free shipping claims, seller-specific claims, pricing, coupons, or discount text.',
@@ -170,9 +174,14 @@ export function getAmazonComplianceChecks(draft: AmazonPromptDraft, size: string
   const isMain = draft.kind === 'main'
   return [
     {
-      label: '商品名称',
-      status: draft.productTitle.trim() ? 'ready' : 'missing',
-      detail: draft.productTitle.trim() ? '已填写' : '需要填写准确商品名',
+      label: '产品名称',
+      status: draft.productName.trim() ? 'ready' : 'missing',
+      detail: draft.productName.trim() ? '已填写' : '需要填写产品名称',
+    },
+    {
+      label: '商品标题',
+      status: draft.productTitle.trim() ? 'ready' : 'warning',
+      detail: draft.productTitle.trim() ? '已填写' : '可选：未填写时由 AI 从 Listing 解析',
     },
     {
       label: '图片规格',

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { initStore } from './store'
+import { ensureIdentityMatchesStore, initStoreBackground, initStoreCritical } from './store'
 import { useStore } from './store'
+import { mark } from './lib/perf'
 import { isStudioAdmin, loadStudioUser, useStudioAdmin } from './lib/studioUser'
 import { loadServerConfig } from './lib/serverConfig'
 import {
@@ -13,6 +14,7 @@ import { buildSettingsFromUrlParams, clearUrlSettingParams, hasUrlSettingParams 
 import { useDockerApiUrlMigrationNotice } from './hooks/useDockerApiUrlMigrationNotice'
 import Header from './components/Header'
 import AmazonPlanner from './components/AmazonPlanner'
+import ReuseTaskLoader from './components/ReuseTaskLoader'
 import ImageEditorPage from './components/ImageEditorPage'
 import SyntheticPerformerTaggerPage from './components/SyntheticPerformerTaggerPage'
 import SearchBar from './components/SearchBar'
@@ -27,7 +29,7 @@ import Toast from './components/Toast'
 import MaskEditorModal from './components/MaskEditorModal'
 import ImageContextMenu from './components/ImageContextMenu'
 import { useGlobalClickSuppression } from './lib/clickSuppression'
-import { initToken } from './lib/aiStudioAuth'
+import { initToken, onAccountChange, startAccountWatcher } from './lib/aiStudioAuth'
 import { maybeImportLegacyData } from './lib/legacyImport'
 import { SettingsIcon } from './components/icons'
 import { Button } from './components/Button'
@@ -41,6 +43,32 @@ export type AppView = 'home' | 'editor' | 'tagger'
 const isEmbedMode =
   new URLSearchParams(window.location.search).get('embed') === '1' ||
   Boolean((window as unknown as { __WB_EMBED__?: boolean }).__WB_EMBED__)
+
+// ERP 媒体任务中心图片业务线（V1.1 P2）：媒体任务中心「生成」按钮跳转过来时携带
+// ?media_request_id=..，先捕获到 sessionStorage；策划组件（AmazonPlanner）后续用它
+// 拉取单据上下文（文案/站点/张数/分辨率/风格）并自动策划——关联落库由后端
+// upsert_tasks 从 TaskRecord.category.mediaRequestId 读取核验。独立使用工作台时
+// 无该参数，行为不变。
+// 复用配置（V1.1 P5）：媒体中心资产卡片跳转 ?reuse_task=<task_client_id>&media_request_id=..，
+// 由 ReuseTaskLoader 载入原任务 prompt/参数/参考图后等用户手动生成（不自动编排）；
+// wb_media_request_id 保留，手动提交经 submitTask 的 sticky 注入归集到该单据。
+try {
+  const bootParams = new URLSearchParams(window.location.search)
+  const mreqParam = bootParams.get('media_request_id')
+  const reuseTaskParam = bootParams.get('reuse_task')
+  if (mreqParam && /^\d+$/.test(mreqParam)) {
+    window.sessionStorage.setItem('wb_media_request_id', mreqParam)
+  } else if (!mreqParam) {
+    window.sessionStorage.removeItem('wb_media_request_id')
+  }
+  if (reuseTaskParam) {
+    window.sessionStorage.setItem('wb_reuse_task_id', reuseTaskParam)
+  } else {
+    window.sessionStorage.removeItem('wb_reuse_task_id')
+  }
+} catch {
+  /* sessionStorage 不可用（隐私模式等）时忽略 */
+}
 
 /** 首屏骨架最短停留时间：太短会「闪一下」，太长会拖慢感知 */
 const MIN_BOOT_MS = 320
@@ -57,10 +85,15 @@ export default function App() {
   const setShowSettings = useStore((s) => s.setShowSettings)
   const isAdmin = useStudioAdmin()
   const [view, setView] = useState<AppView>(getAppViewFromHash)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const [bootError, setBootError] = useState<{ kind: 'auth' | 'service'; message: string } | null>(null)
+  // 手动重试入口：由下面的初始化 effect 注入，错误页的「重试」按钮调用它
+  const bootRunnerRef = useRef<(() => void) | null>(null)
   // 首屏：initToken/initStore 期间用骨架占住版式，避免「空白 → 内容突然铺满」
   const [booting, setBooting] = useState(true)
   const [bootLeaving, setBootLeaving] = useState(false)
+  // 换账号后 +1：让内容区整棵子树重挂（策划分页、编辑器草稿等组件级状态随之清空），
+  // 同时触发下面的初始化 effect 用新身份重新取数。
+  const [bootKey, setBootKey] = useState(0)
   const bootTimersRef = useRef<number[]>([])
   const bootStartRef = useRef(Date.now())
   const bootFinishedRef = useRef(false)
@@ -78,16 +111,33 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // 账号/租户切换：就地清空上一个账号的缓存与 store，再换 key 重挂内容并重新取数。
+    // 不再整页重载 —— 重载会把整个 ERP 文档打回白屏重新下载 chunk，用户看到的就是
+    // 「点一下菜单整页刷」。就地切换的覆盖范围见 store.ts 的 applyIdentitySwitch。
+    const stopWatch = startAccountWatcher()
+    const offAccountChange = onAccountChange(() => {
+      if (ensureIdentityMatchesStore()) setBootKey((key) => key + 1)
+    })
+    return () => {
+      stopWatch()
+      offAccountChange()
+    }
+  }, [])
+
+  useEffect(() => {
     // 撤骨架：幂等（initStore 完成时调一次，finally 兜底再调一次）。
     // 最短停留 320ms，避免缓存命中时骨架只闪一下。
     const finishBoot = () => {
       if (bootFinishedRef.current) return
       bootFinishedRef.current = true
       const wait = Math.max(0, MIN_BOOT_MS - (Date.now() - bootStartRef.current))
-      bootTimersRef.current.push(window.setTimeout(() => {
-        setBootLeaving(true)
-        bootTimersRef.current.push(window.setTimeout(() => setBooting(false), 220))
-      }, wait))
+        bootTimersRef.current.push(window.setTimeout(() => {
+          setBootLeaving(true)
+          bootTimersRef.current.push(window.setTimeout(() => {
+            setBooting(false)
+            mark('skeleton_hide')
+          }, 220))
+        }, wait))
     }
 
     const searchParams = new URLSearchParams(window.location.search)
@@ -105,45 +155,92 @@ export default function App() {
 
     // 数据层已改为服务端持久化：先拿到 ERP 登录态（iframe 内由父页面下发），
     // 再初始化 store；否则所有请求都会 401。拿不到就渲染提示，不再走本地库。
-    initToken()
-      .then(async () => {
-        await initStore()
-        // 任务与资产已就绪 → 立刻撤骨架。后面的用户/配置请求不阻塞首屏观感，
-        // 否则任一配置接口慢都会让骨架一直转。
+    //
+    // 重试策略（2026-12-10）：后端重启期间 /api/ai-studio/* 会返回 5xx 或连不上，
+    // 以前这种失败被 `.catch` 统一当成「未获取到登录态」，且不重试 —— 用户只能按
+    // F5 重新挂载组件才恢复。现在按错误性质分流：
+    //   · 401 / 拿不到 ERP 登录态 → 真鉴权问题，重试无意义，直接提示
+    //   · 其它（5xx / 网络 / 代理 ECONNREFUSED）→ 服务暂不可用，退避重试
+    // 重试期间骨架不撤，后端就绪后自动恢复，用户无感。
+    let cancelled = false
+    let retryTimer: number | null = null
+    let attempt = 0
+    const MAX_RETRY = 7
+
+    const runBoot = async () => {
+      try {
+        await initToken()
+        // 拿到登录态后立刻校验：内存里这份 store（模块单例，ERP 路由切换不会重建）
+        // 和本地缓存是否属于当前账号。换了账号就地切换（清缓存 + 重置 store），
+        // 不整页重载，随后照常按新身份初始化。
+        ensureIdentityMatchesStore()
+        // 阶段 A：只等 tasks。返回即渲染卡片，骨架可以撤。
+        // 以前这里等的是 initStore()（含 assets/ids、孤儿清理、草稿整图恢复），
+        // 那些都不是首屏必需 —— 实测把骨架拖到 3.9s。
+        await initStoreCritical()
+        if (cancelled) return
         finishBoot()
-        // 用户与权限先拿到，避免管理员在首屏几百毫秒内点设置被误拦
-        // 代理请求要带 ERP 身份（Authorization 已被占位 Key 占用）
-        installProxyAuthFetch()
-        await loadStudioUser()
-        // 托管 Key 状态也要先拿到：画像选择在读它，晚到会导致首屏用错通道
-        await loadServerConfig()
-        // 普通用户拿到的是"代理视图"（只够构造请求：provider / apiMode / model / 代理地址），
-        // 管理员额外拉整份配置。两者都不含 Key，Key 只在服务端。
-        await loadStudioEntry()
-        if (isStudioAdmin()) {
-          const doc = await loadServerSettings().catch(() => null)
-          const state = useStore.getState()
-          // 启动时服务端是唯一真源：直接用服务端那份覆盖本地配置。
-          // 这时用户还没开始编辑，不存在"冲掉未保存修改"的问题。
-          if (doc?.has_server_settings && doc.settings) {
-            state.setSettings(mergeServerSettingsInto(state.settings, doc.settings))
+        requestAnimationFrame(() => mark('first_frame_render'))
+        attempt = 0
+
+        // 阶段 B：全部转后台。不 await、失败不触发错误页 —— 用户已经能看到页面，
+        // 配置/草稿晚到只需局部更新，不该把整页打回错误态。
+        void (async () => {
+          try {
+            installProxyAuthFetch()
+            await initStoreBackground()
+            // 用户与权限先拿到，避免管理员在首屏几百毫秒内点设置被误拦
+            await loadStudioUser()
+            // 托管 Key 状态也要先拿到：画像选择在读它，晚到会导致首屏用错通道
+            await loadServerConfig()
+            // 普通用户拿到的是"代理视图"（只够构造请求：provider / apiMode / model / 代理地址），
+            // 管理员额外拉整份配置。两者都不含 Key，Key 只在服务端。
+            await loadStudioEntry()
+            if (isStudioAdmin()) {
+              const doc = await loadServerSettings().catch(() => null)
+              const state = useStore.getState()
+              // 启动时服务端是唯一真源：直接用服务端那份覆盖本地配置。
+              // 这时用户还没开始编辑，不存在"冲掉未保存修改"的问题。
+              if (doc?.has_server_settings && doc.settings) {
+                state.setSettings(mergeServerSettingsInto(state.settings, doc.settings))
+              }
+            }
+            // 服务端状态比首屏渲染晚到：刷一次 settings 引用，
+            // 让各组件里 useMemo([settings]) 的画像选择重新计算。
+            const initialState = useStore.getState()
+            initialState.setSettings({ ...initialState.settings })
+            useStore.getState().setAppMode('gallery')
+            void maybeImportLegacyData()
+          } catch (err) {
+            // 后台失败只降级，不阻塞页面；控制台留痕便于排查
+            console.warn('[workbench] 后台初始化未完成：', err)
           }
+        })()
+      } catch (err: unknown) {
+        if (cancelled) return
+        const message = err instanceof Error ? err.message : String(err)
+        // 只有真正的鉴权失败才归为 auth；5xx / 网络错误都属于"服务暂时不可用"
+        const isAuthFailure = /401|未获取到 ERP 登录态|Unauthorized/i.test(message)
+        if (!isAuthFailure && attempt < MAX_RETRY) {
+          const delay = Math.min(1000 * 2 ** attempt, 8000) // 1s → 2s → 4s → 8s → 8s
+          attempt += 1
+          retryTimer = window.setTimeout(() => { void runBoot() }, delay)
+          return
         }
-        // 服务端状态比首屏渲染晚到：刷一次 settings 引用，
-        // 让各组件里 useMemo([settings]) 的画像选择重新计算。
-        const initialState = useStore.getState()
-        initialState.setSettings({ ...initialState.settings })
-        useStore.getState().setAppMode('gallery')
-        void maybeImportLegacyData()
-      })
-      .catch((err: unknown) => {
-        setAuthError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        // 兜底：登录态拿不到或 initStore 抛错时也要撤骨架，绝不能永久盖住页面
+        setBootError({ kind: isAuthFailure ? 'auth' : 'service', message })
+        // 兜底：彻底失败时也要撤骨架，绝不能永久盖住页面
         finishBoot()
-      })
-  }, [setSettings])
+      }
+    }
+
+    bootRunnerRef.current = () => { void runBoot() }
+    void runBoot()
+
+    return () => {
+      cancelled = true
+      if (retryTimer) window.clearTimeout(retryTimer)
+    }
+  }, [setSettings, bootKey])
 
   useEffect(() => () => {
     bootTimersRef.current.forEach((timer) => window.clearTimeout(timer))
@@ -189,15 +286,40 @@ export default function App() {
     window.history.pushState(null, '', nextUrl)
   }
 
-  if (authError) {
+  const handleBootRetry = () => {
+    bootTimersRef.current.forEach((timer) => window.clearTimeout(timer))
+    bootTimersRef.current = []
+    setBootError(null)
+    setBootLeaving(false)
+    setBooting(true)
+    bootFinishedRef.current = false
+    bootStartRef.current = Date.now()
+    bootRunnerRef.current?.()
+  }
+
+  if (bootError) {
+    const isAuth = bootError.kind === 'auth'
     return (
       <div className="flex min-h-[var(--wb-vh,100vh)] items-center justify-center bg-gray-50 p-6 dark:bg-gray-950">
         <div className="max-w-md rounded-2xl border border-black/[0.06] bg-white p-6 text-center shadow-sm dark:border-white/[0.08] dark:bg-gray-900">
-          <div className="mb-2 text-base font-semibold text-gray-900 dark:text-gray-100">未获取到登录态</div>
+          <div className="mb-2 text-base font-semibold text-gray-900 dark:text-gray-100">
+            {isAuth ? '未获取到登录态' : '服务暂时不可用'}
+          </div>
           <p className="mb-4 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-            图片工作台的数据存在服务器上，需要用 ERP 账号身份访问。请从 ERP 左侧菜单的「图片工作台」进入。
+            {isAuth
+              ? '图片工作台的数据存在服务器上，需要用 ERP 账号身份访问。请从 ERP 左侧菜单的「图片工作台」进入。'
+              : '后端可能正在重启或网络异常。稍等片刻后点下方「重试」即可，不需要刷新页面。'}
           </p>
-          <p className="break-all text-xs text-gray-400">{authError}</p>
+          <p className="break-all text-xs text-gray-400">{bootError.message}</p>
+          {!isAuth && (
+            <button
+              type="button"
+              onClick={handleBootRetry}
+              className="mt-4 rounded-xl bg-[hsl(var(--primary))] px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+            >
+              重试
+            </button>
+          )}
         </div>
       </div>
     )
@@ -276,13 +398,14 @@ export default function App() {
         data-drag-select-surface
         className={view === 'home' ? 'home-main-with-dock pb-48 lg:pb-10' : 'pb-10'}
       >
-        <div className={`safe-area-x mx-auto lg:!px-6 ${view === 'editor' ? 'max-w-[96rem]' : 'max-w-7xl'}`}>
+        <div key={bootKey} className={`safe-area-x mx-auto lg:!px-6 ${view === 'editor' ? 'max-w-[96rem]' : 'max-w-7xl'}`}>
           {view === 'editor' ? (
             <ImageEditorPage />
           ) : view === 'tagger' ? (
             <SyntheticPerformerTaggerPage />
           ) : (
             <>
+              <ReuseTaskLoader />
               <AmazonPlanner />
               <SearchBar />
               <TaskGrid />

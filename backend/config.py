@@ -39,10 +39,15 @@ class Settings(BaseSettings):
     # 飞书多维表 - 海外仓库存表（复用 FBA 同步应用的 APP_ID/APP_SECRET，仅需另配表 ID）
     FEISHU_OVERSEAS_BASE_TOKEN: str = ""
     FEISHU_OVERSEAS_TABLE_ID: str = ""
-    # 海外仓库存每日自动同步时刻（小时，默认 8 点；与 FBA 同步共用后台任务与状态机）
-    OVERSEAS_SYNC_HOUR: int = 8
+    # 海外仓库存每日自动同步时刻（小时，默认 21 点 = 晚上 9 点；可在「系统设置-定时任务设置」调整；
+    # 与 FBA 同步共用后台任务与状态机）
+    OVERSEAS_SYNC_HOUR: int = 21
     # 海外仓定时同步写入的租户（单租户部署保持 1；多租户可按需改成对应租户 ID）
     OVERSEAS_SYNC_TENANT_ID: int = 1
+    # 定时任务调度器开关：默认 false（开发环境不跑定时任务）。仅正式环境在 .env
+    # 设 ENABLE_SCHEDULER=true。多套环境连同一个正式库时，各自的调度器会同时触发
+    # 定时任务（如每周媒体检测），造成重复批次/并发爬虫
+    ENABLE_SCHEDULER: bool = False
     # 飞书多维表 - AI视频首绑SKU上传表（产品首条视频绑定后可选直传SKU）
     FEISHU_VIDEO_BASE_TOKEN: str = ""
     FEISHU_VIDEO_TABLE_ID: str = ""
@@ -51,8 +56,17 @@ class Settings(BaseSettings):
     # 飞书多维表 - Amazon 图片上传表（图片素材按 SKU 上传，外部 RPA 消费；字段：SKU/紫鸟账号/店铺名/站点/图片/类型）
     FEISHU_IMAGE_BASE_TOKEN: str = ""
     FEISHU_IMAGE_TABLE_ID: str = ""
+    # 飞书多维表 - 普通 A+ 图片上传表（与 Listing 图片表共用 FEISHU_IMAGE_BASE_TOKEN，独立数据表；
+    # 字段：ASIN/紫鸟账号/店铺/站点(单选)/A+图片/状态/单据ID）
+    FEISHU_APLUS_IMAGE_TABLE_ID: str = ""
     # 飞书多维表 - Ozon 视频上传留痕表（与 Amazon 表共用 FEISHU_VIDEO_BASE_TOKEN，独立数据表）
     FEISHU_OZON_VIDEO_TABLE_ID: str = ""
+    # 飞书多维表 - 出库RPA调度表（出库单审批通过后写记录触发RPA做发票/下载箱唛）
+    # 字段约定：任务类型(发票/箱唛)/出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/商品明细/触发时间
+    FEISHU_OUTBOUND_RPA_BASE_TOKEN: str = ""
+    FEISHU_OUTBOUND_RPA_TABLE_ID: str = ""
+    # RPA 回调令牌：RPA 上传发票/箱唛附件时请求头 X-Callback-Token 需与此一致
+    RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）
     ZINIAO_ACCOUNT_MAP: str = ""
     # 飞书 webhook - 邮件机器人自动化
@@ -80,7 +94,7 @@ class Settings(BaseSettings):
     # media-amazon.com，换 CDN 或新增图源时在此追加，无需改代码
     PROXY_IMAGE_HOST_SUFFIXES: str = ""
 
-    # 图片工作台（独立子应用 amazon-image-studio，静态托管在 static/image-workbench/）
+    # 图片工作台（已并入 ERP 前端，以下配置仍被它的图片/API 代理使用）
     # 图片下载代理白名单追加项（逗号分隔，后缀匹配）。默认已含 volces.com /
     # volcengine.com / aliyun.com / aliyuncs.com
     IMAGE_WORKBENCH_IMAGE_PROXY_HOSTS: str = ""

@@ -305,6 +305,49 @@ def _get_task_ratio(task_id: int) -> str:
         db.close()
 
 
+_NAME_ILLEGAL_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+
+
+def _clean_file_part(value: str, limit: int = 60) -> str:
+    """清理文件名片段：非法字符与空白统一为下划线，避免 TOS key / 下载名异常"""
+    s = _NAME_ILLEGAL_RE.sub("_", (value or "").strip())
+    s = re.sub(r"_+", "_", re.sub(r"\s+", "_", s)).strip("._-")
+    return s[:limit]
+
+
+def video_file_stem(product_name: str = "", title: str = "",
+                    video_type: str = "", market: str = "") -> str:
+    """AI 视频业务命名主干：产品名称_视频类型_站点（空段跳过）"""
+    parts = [
+        _clean_file_part(product_name or title or "AI视频"),
+        _clean_file_part(video_type),
+        _clean_file_part(market, 20),
+    ]
+    return "_".join(p for p in parts if p) or "AI视频"
+
+
+def _task_video_name(task_id: int) -> str:
+    """收片写入 TOS 的对象名：产品名称_视频类型_站点_任务ID
+
+    带任务 ID 保证同产品/类型/站点多次生成不互相覆盖。
+    """
+    from database.database import SessionLocal
+    from models.ai_video_task import AIVideoTask
+
+    db = SessionLocal()
+    try:
+        r = db.query(
+            AIVideoTask.product_name, AIVideoTask.title,
+            AIVideoTask.video_type, AIVideoTask.market,
+        ).filter(AIVideoTask.id == task_id).first()
+    finally:
+        db.close()
+    if not r:
+        return f"AI视频_{task_id}"
+    stem = video_file_stem(r[0] or "", r[1] or "", r[2] or "", r[3] or "")
+    return f"{stem}_{task_id}"
+
+
 def _update_task(task_id: int, only_active: bool = False, **fields) -> bool:
     """独立会话更新任务记录（后台线程中使用），返回是否真正写入
 
@@ -472,6 +515,7 @@ def _heal_completed_result(task_id: int, prompt_id: str) -> None:
 
         new_url = tos_service.upload_file(
             normalized, f"heal-{task_id}.mp4", content_type="video/mp4", subdir="ai-video",
+            custom_name=f"{_task_video_name(task_id)}_heal_{int(time.time())}",
         )
         if _overwrite_if_same_prompt(task_id, prompt_id, new_url):
             logger.warning(f"[H3视频] 任务 {task_id} 早退自愈完成：成片已替换为校正后版本 {new_url}")
@@ -619,6 +663,7 @@ def _run_task(task_id: int, h3_prompt_id: str) -> None:
                 )
                 video_url = tos_service.upload_file(
                     content, filename, content_type="video/mp4", subdir="ai-video",
+                    custom_name=_task_video_name(task_id),
                 )
                 written = _update_task(
                     task_id, only_active=True, status="已完成", video_url=video_url,
@@ -1021,12 +1066,14 @@ def _compute_queue_ahead(db) -> Dict[int, int]:
 
 
 def list_video_tasks(
-    tenant_id: int, page: int = 1, page_size: int = 10, keyword: str = "", bind_status: str = "all"
+    tenant_id: int, page: int = 1, page_size: int = 10, keyword: str = "", bind_status: str = "all",
+    video_type: str = "all",
 ) -> Dict[str, Any]:
     """租户的视频生成任务列表（按时间倒序，不做账号隔离）。含失败任务及其失败原因。
 
     keyword 模糊匹配产品编码 / 产品品名 / 任务标题。
     bind_status: all=全部 / bound=已绑定 / unbound=未绑定（按审核通过的绑定申请判定成片地址）。
+    video_type: all=全部 / 口播带货 / 产品展示（历史 NULL 视为口播带货）。
     返回 {"items": [...], "total": 总条数}，供前端分页，items 内含 bound 绑定状态。
     """
     from database.database import SessionLocal
@@ -1052,6 +1099,19 @@ def list_video_tasks(
                     AIVideoTask.title.ilike(like),
                 )
             )
+        vt = (video_type or "").strip()
+        if vt and vt != "all":
+            if vt == "口播带货":
+                # 历史数据 video_type 为 NULL 时按口播带货展示
+                query = query.filter(
+                    or_(
+                        AIVideoTask.video_type == "口播带货",
+                        AIVideoTask.video_type.is_(None),
+                        AIVideoTask.video_type == "",
+                    )
+                )
+            else:
+                query = query.filter(AIVideoTask.video_type == vt)
         # 绑定状态筛选：预计算"已绑定 URL 集合"，避免逐行相关子查询 + 全表 LIKE（切换标签慢的根因）
         # 绑定判定口径：审核通过的绑定申请，或产品视频列表已包含该地址（旧直绑数据无申请记录）。
         # products 里有视频的只有几百行，单列拉取远快于在 SQL 里对每行任务做相关子查询。

@@ -132,6 +132,7 @@ def init_db():
         from models import group_message
         from models import memo
         from models import task
+        from models import forbidden_word
 
         # 导入所有模型类
         from models.tenant import Tenant
@@ -159,6 +160,8 @@ def init_db():
         from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
         from models.memo import Memo
         from models.task import Task, TaskAssignee, TaskReply
+        from models.ai_studio import AIStudioProject, AIStudioTask, AIStudioAsset, AIStudioTaskAsset, AIStudioServerConfig
+        from models.product_bound_image import ProductBoundImage
         from models.ad_daily import (
             AdCampaignDaily, AdKeywordDaily, AdSearchTermDaily,
             AdProductDaily, AdOptimizationSuggestion, AdExecutionLog
@@ -168,13 +171,14 @@ def init_db():
         from models.ai_image_layout import AIImageLayout
         from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
+        from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
         from models.admin_robot_item import AdminRobotItem
         from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
         from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
         from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
-        from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
+        from models.supplier_document import SupplierDocument
 
         # 创建所有表
         Base.metadata.create_all(bind=engine)
@@ -194,8 +198,20 @@ def init_db():
         with engine.connect() as conn:
             # OA面试记录表新增候选人关联字段（2026-10-24 面试按人员生成）
             _ensure_columns(conn, [
+                # 财务流水表：一级/二级分类关联列（迁移到 finance_categories 分类表）
+                ("finance_records", "category_id",
+                 "ALTER TABLE finance_records ADD COLUMN category_id INT NULL COMMENT '一级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "sub_category_id",
+                 "ALTER TABLE finance_records ADD COLUMN sub_category_id INT NULL COMMENT '二级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "status",
+                 "ALTER TABLE finance_records ADD COLUMN status VARCHAR(10) NULL COMMENT '状态：支出-待支付/已支付/部分支付/待审批；收入-待收款/已收款/部分收款'"),
                 ("oa_interviews", "candidate_id",
                  "ALTER TABLE oa_interviews ADD COLUMN candidate_id INT NULL COMMENT '关联候选人ID（oa_recruit_candidates.id）'"),
+                # 差评表：ASIN 当前总评分与评论数（RPA 抓取差评时一并写入）
+                ("reviews", "asin_rating",
+                 "ALTER TABLE reviews ADD COLUMN asin_rating FLOAT NULL COMMENT 'ASIN当前总评分（RPA抓取写入）'"),
+                ("reviews", "asin_review_num",
+                 "ALTER TABLE reviews ADD COLUMN asin_review_num INT NULL COMMENT 'ASIN评论数（RPA抓取写入）'"),
             ])
             # OA入职表新增入职资料字段（2026-10-26）
             onboarding_columns = [
@@ -219,11 +235,21 @@ def init_db():
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
             _ensure_columns(conn, [
+                # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
+                ("products", "base_table_remark",
+                 "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
+                # 入库管理：明细级附件（拍照/附件，JSON数组 [{url,name}]）
+                ("inbound_order_items", "attachments",
+                 "ALTER TABLE inbound_order_items ADD COLUMN attachments JSON NULL COMMENT '入库明细附件（拍照等，JSON数组）'"),
                 # OA请假表附件列（事假通知部门主管截图、主管代请凭证）
                 ("oa_leave_requests", "attachments",
                  "ALTER TABLE oa_leave_requests ADD COLUMN attachments JSON NULL COMMENT '附件（事假通知部门主管截图等）'"),
                 ("product_sales", "deleted_at",
                  "ALTER TABLE product_sales ADD COLUMN deleted_at DATETIME NULL"),
+                # 页面优化机器人：待评分状态（0=正常 1=已提交待评分队列）
+                ("product_page_info", "pending_rating",
+                 "ALTER TABLE product_page_info ADD COLUMN pending_rating INT NULL DEFAULT 0 "
+                 "COMMENT '待评分状态 0=正常 1=待评分'"),
                 # 差评分析表新增部门板块分类字段
                 ("review_analyses", "department",
                  "ALTER TABLE review_analyses ADD COLUMN department VARCHAR(20) NULL "
@@ -297,19 +323,79 @@ def init_db():
                  "ALTER TABLE inbound_order_items ADD COLUMN purchase_order_item_id INT NULL COMMENT '关联采购明细ID'"),
                 ("shipment_order_items", "sku",
                  "ALTER TABLE shipment_order_items ADD COLUMN sku VARCHAR(100) NULL COMMENT 'SKU'"),
+                # 图片工作台分页改造（2026-12-10）：筛选列 + 策划摘要列。
+                # 迁移脚本 scripts/migrate_ai_studio_paging.py 负责回填与索引，
+                # 这里只做启动兜底，避免忘记跑脚本时 ORM 因缺列直接 1054。
+                ("ai_studio_tasks", "is_favorite",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN is_favorite TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否收藏（payload.isFavorite 物化）'"),
+                ("ai_studio_tasks", "aspect",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN aspect VARCHAR(16) NULL "
+                 "COMMENT '画幅：square/landscape/portrait（params.size 派生）'"),
+                ("ai_studio_tasks", "product_title",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN product_title VARCHAR(255) NULL "
+                 "COMMENT '商品标题（category.productTitle 物化列）'"),
+                ("ai_studio_tasks", "product_name",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN product_name VARCHAR(255) NULL "
+                 "COMMENT '产品名称（category.productName 物化列，旧数据回退 product_title）'"),
+                ("ai_studio_projects", "summary_json",
+                 "ALTER TABLE ai_studio_projects ADD COLUMN summary_json TEXT NULL "
+                 "COMMENT '列表摘要 JSON（不含 prompt/base64）'"),
+                # 新版图片生产审批系统（媒体任务中心图片业务线，2026-12-11）：
+                # Image Studio 任务与 ERP 图片提报单的关联列（独立使用工作台时为空）。
+                ("ai_studio_tasks", "media_request_id",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN media_request_id INT NULL "
+                 "COMMENT '关联媒体提报单ID media_requests.id（独立使用工作台时为空）'"),
+                # 出库单扩展字段（2026-12-09）：物流/重量（审批必填）+ 备货照片/位置 + RPA发票/箱唛附件
+                ("outbound_orders", "logistics_company",
+                 "ALTER TABLE outbound_orders ADD COLUMN logistics_company VARCHAR(100) NULL COMMENT '物流公司'"),
+                ("outbound_orders", "shipping_channel",
+                 "ALTER TABLE outbound_orders ADD COLUMN shipping_channel VARCHAR(100) NULL COMMENT '发货渠道'"),
+                ("outbound_orders", "weight_kg",
+                 "ALTER TABLE outbound_orders ADD COLUMN weight_kg DECIMAL(12,3) NULL COMMENT '重量（公斤）'"),
+                ("outbound_orders", "goods_location",
+                 "ALTER TABLE outbound_orders ADD COLUMN goods_location VARCHAR(200) NULL COMMENT '备货位置（仓库哪个位置）'"),
+                ("outbound_orders", "goods_images",
+                 "ALTER TABLE outbound_orders ADD COLUMN goods_images TEXT NULL COMMENT '备货照片URL列表（JSON数组）'"),
+                ("outbound_orders", "invoice_urls",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_urls TEXT NULL COMMENT '发票附件URL列表（JSON数组，可多张）'"),
+                ("outbound_orders", "invoice_names",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_names TEXT NULL COMMENT '发票文件名列表（JSON数组）'"),
+                ("outbound_orders", "invoice_status",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_status VARCHAR(20) NULL COMMENT '发票RPA状态：待RPA/已完成/触发失败'"),
+                ("outbound_orders", "invoice_uploaded_at",
+                 "ALTER TABLE outbound_orders ADD COLUMN invoice_uploaded_at DATETIME NULL COMMENT '发票上传时间'"),
+                ("outbound_orders", "box_label_urls",
+                 "ALTER TABLE outbound_orders ADD COLUMN box_label_urls TEXT NULL COMMENT '箱唛附件URL列表（JSON数组）'"),
+                ("outbound_orders", "box_label_status",
+                 "ALTER TABLE outbound_orders ADD COLUMN box_label_status VARCHAR(20) NULL COMMENT '箱唛RPA状态：待RPA/已完成/触发失败'"),
+                ("outbound_orders", "rpa_triggered_at",
+                 "ALTER TABLE outbound_orders ADD COLUMN rpa_triggered_at DATETIME NULL COMMENT 'RPA任务写入飞书时间'"),
             ])
             conn.commit()
-            # 列属性修正（幂等 MODIFY）：早期建表遗留的 NOT NULL 约束与现模型不符
-            # aplus_designs.final_prompt：designing 阶段的预创建行允许为空（完成态回填）
-            for _modify_sql in (
-                "ALTER TABLE aplus_designs MODIFY COLUMN final_prompt TEXT NULL "
-                "COMMENT 'GPT 最终英文提示词（原文直传 Qwen；designing 阶段为空）'",
-            ):
+
+        # 发票附件单URL → JSON数组迁移（2026-12-10）：invoice_url/invoice_name 数据并入 invoice_urls/invoice_names 后删除旧列
+        with engine.connect() as conn:
+            old_cols = [r[0] for r in conn.execute(text(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbound_orders' "
+                "AND COLUMN_NAME IN ('invoice_url','invoice_name')"
+            )).fetchall()]
+            if old_cols:
                 try:
-                    conn.execute(text(_modify_sql))
-                except Exception:
-                    pass  # 已是可空时 MODIFY 亦无害；不支持 MODIFY 的库静默跳过
-            conn.commit()
+                    # 有旧数据且新列为空的行：迁移为单元素数组
+                    conn.execute(text("""
+                        UPDATE outbound_orders
+                        SET invoice_urls = JSON_ARRAY(invoice_url), invoice_names = JSON_ARRAY(invoice_name)
+                        WHERE invoice_url IS NOT NULL AND invoice_url != '' AND invoice_urls IS NULL
+                    """))
+                    for col in old_cols:
+                        conn.execute(text(f"ALTER TABLE outbound_orders DROP COLUMN {col}"))
+                    conn.commit()
+                    print("出库单发票字段已迁移为多附件数组并删除旧列")
+                except Exception as mig_err:
+                    conn.rollback()
+                    print(f"发票字段迁移警告（不影响启动）: {mig_err}")
 
         print("数据库表结构创建成功")
 
@@ -650,6 +736,57 @@ def init_db():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体缺失检测结果'
             """))
             conn.commit()
+            # 新版图片生产审批系统（V1.1 P0）：提报单图片资产归集 + 最终图片选择历史。
+            # ai_studio_task_assets 管 Image Studio 内部任务↔资产关系；
+            # 这两张表管 ERP 业务侧：提报单↔资产（归集）、提报单↔最终角色（确认）。
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_request_assets (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    request_id INT NOT NULL COMMENT '媒体提报单ID media_requests.id',
+                    asset_id INT NOT NULL COMMENT '图片资产ID ai_studio_assets.id',
+                    asset_client_key VARCHAR(64) NULL COMMENT '资产前端ID ai_studio_assets.client_key',
+                    source_task_id INT NULL COMMENT '来源AI Studio任务ID ai_studio_tasks.id（本地上传为空）',
+                    source_type VARCHAR(20) NOT NULL DEFAULT 'generated' COMMENT '来源：generated/edited/uploaded',
+                    source_slot VARCHAR(64) NULL COMMENT '原始槽位：MAIN/PT01…/A+模块标识',
+                    parent_asset_id INT NULL COMMENT '编辑来源资产ID media_request_assets.id',
+                    version_no INT NOT NULL DEFAULT 1 COMMENT '版本号（同槽位编辑/替换递增）',
+                    created_by INT NULL COMMENT '创建用户ID',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uk_media_req_asset (tenant_id, request_id, asset_id, source_type),
+                    INDEX idx_mra_request (request_id, source_slot),
+                    INDEX idx_mra_tenant (tenant_id, created_at),
+                    INDEX idx_mra_asset (asset_id),
+                    INDEX idx_mra_parent (parent_asset_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体提报单图片资产归集'
+            """))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS media_request_final_images (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    request_id INT NOT NULL COMMENT '媒体提报单ID media_requests.id',
+                    role_code VARCHAR(64) NOT NULL COMMENT '最终角色：MAIN/SIZE/BRAND_BANNER等',
+                    asset_id INT NOT NULL COMMENT '被选中的资产ID ai_studio_assets.id',
+                    source_slot VARCHAR(64) NULL COMMENT '原始生成槽位或A+模块标识',
+                    is_current TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否当前有效选择（替换后旧记录置0保留）',
+                    selected_by INT NULL COMMENT '选择人用户ID',
+                    selected_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '选择时间',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mrfi_request_role (request_id, role_code, is_current),
+                    INDEX idx_mrfi_tenant (tenant_id),
+                    INDEX idx_mrfi_asset (asset_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体提报单最终图片选择历史'
+            """))
+            # ai_studio_tasks ↔ 提报单 的查询索引（幂等：重复执行报重复键则忽略）
+            try:
+                conn.execute(text(
+                    "ALTER TABLE ai_studio_tasks "
+                    "ADD INDEX idx_ai_studio_task_mreq (tenant_id, media_request_id)"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 索引已存在则忽略
+            conn.commit()
             # 已存在的 media_requests 表补 plan / 高清 / 绑定门禁字段
             _media_extra_columns = [
                 ("plan", "ALTER TABLE media_requests ADD COLUMN plan TEXT NULL COMMENT 'AI生成的视频方案（JSON）' AFTER prompt"),
@@ -664,6 +801,13 @@ def init_db():
                 ("bind_status", "ALTER TABLE media_requests ADD COLUMN bind_status VARCHAR(20) NULL COMMENT '绑定状态：审核中/已通过/已拒绝' AFTER hd_time"),
                 ("media_type", "ALTER TABLE media_requests ADD COLUMN media_type VARCHAR(10) NULL COMMENT '成片类型：video=视频/image=图片（已有素材提报时标记）' AFTER binding_request_id"),
                 ("media_style", "ALTER TABLE media_requests ADD COLUMN media_style VARCHAR(20) NULL COMMENT '图片类型：主图/附图/A+（已有素材图片提报时标记）' AFTER media_type"),
+                # 新版图片生产审批系统（V1.1 P0）：Listing / 普通 A+ 图片业务线字段。
+                # image_business_type 非空的走 Image Studio 新链路；为空的维持旧流程不变。
+                # confirm 分支据此跳过 _auto_bind_and_advance（不自动写入 products.images）。
+                ("image_business_type", "ALTER TABLE media_requests ADD COLUMN image_business_type VARCHAR(20) NULL COMMENT '图片业务线：listing/aplus_standard（空=旧流程）' AFTER media_style"),
+                ("image_workflow_version", "ALTER TABLE media_requests ADD COLUMN image_workflow_version VARCHAR(20) NULL COMMENT '新版图片流程版本标识（如 v1）' AFTER image_business_type"),
+                ("image_final_confirmed_at", "ALTER TABLE media_requests ADD COLUMN image_final_confirmed_at DATETIME NULL COMMENT '最终图片确认时间' AFTER image_workflow_version"),
+                ("image_final_confirmed_by", "ALTER TABLE media_requests ADD COLUMN image_final_confirmed_by INT NULL COMMENT '最终确认人用户ID' AFTER image_final_confirmed_at"),
                 ("binding_request_id", "ALTER TABLE media_requests ADD COLUMN binding_request_id INT NULL COMMENT '绑定申请ID' AFTER bind_status"),
             ]
             for _col, _sql in _media_extra_columns:
@@ -820,6 +964,14 @@ def init_db():
                 conn.commit()
         except Exception:
             pass  # 已是 ON UPDATE 或执行失败不影响启动
+
+        # 财务流水表 category 文本列放宽（分类改名后名称可能超 20 字符）
+        try:
+            with engine.connect() as conn:
+                _ensure_column_type(conn, "finance_records", "category", "varchar(50)",
+                                    "ALTER TABLE finance_records MODIFY COLUMN category VARCHAR(50) NOT NULL COMMENT '一级分类名称（冗余文本，兼容旧数据）'")
+        except Exception as e:
+            print(f"finance_records.category 列宽调整失败: {e}")
 
     except Exception as e:
         print(f"数据库初始化失败: {e}")

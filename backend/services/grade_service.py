@@ -428,13 +428,15 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
 
 def get_current_grade_period(db: Session, tenant_id: int):
     """等级池当前期与生成时间。无数据返回 (None, None)。"""
+    # 必须确定性取**最新期**：此前缺 ORDER BY，MySQL 可能返回旧期（2026-10），
+    # 导致库存机器人「按等级筛选」用的期与列表展示（MAX(period)）不一致 → 筛 A 混出 C/B 行。
     row = db.query(
         ProductSalesGrade.period,
         func.max(ProductSalesGrade.computed_at),
     ).filter(
         ProductSalesGrade.tenant_id == tenant_id,
         ProductSalesGrade.deleted_at.is_(None),
-    ).first()
+    ).group_by(ProductSalesGrade.period).order_by(ProductSalesGrade.period.desc()).first()
     if not row or not row[0]:
         return None, None
     return row[0], row[1]
@@ -1042,10 +1044,8 @@ def attach_grades(db: Session, tenant_id: int, items: list) -> None:
     asins = list({it.get("asin") for it in items if it.get("asin")})
     if not asins:
         return
-    cur_period = db.query(func.max(ProductSalesGrade.period)).filter(
-        ProductSalesGrade.tenant_id == tenant_id,
-        ProductSalesGrade.deleted_at.is_(None),
-    ).scalar()
+    # 与「按等级筛选」同源：统一走 get_current_grade_period（最新期），杜绝两处期口径漂移
+    cur_period, _ = get_current_grade_period(db, tenant_id)
     if not cur_period:
         return
     rows = db.query(

@@ -156,6 +156,9 @@ async def list_results(
 
     items = []
     for r in rows:
+        # 详情页不存在（下架/删品/误录 ASIN）不展示、不参与筛选
+        if r.status == "not_found":
+            continue
         ok = r.status == "ok"
         # 非 ok 状态 = 检测了但没拿到有效结论：按原因细分展示（blocked/error/not_found）
         fail_state = {

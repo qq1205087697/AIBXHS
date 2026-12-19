@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
-import { DEFAULT_DROPDOWN_MAX_HEIGHT, getDropdownMaxHeight } from '../lib/dropdown'
+import { DEFAULT_DROPDOWN_MAX_HEIGHT } from '../lib/dropdown'
 import { ChevronDownIcon, EditIcon, PlusIcon, TrashIcon, DragHandleIcon } from './icons'
 
 interface Option {
@@ -22,10 +22,16 @@ interface SelectProps {
   options: Option[]
   disabled?: boolean
   className?: string
+  /** 下拉顶部显示搜索输入框，按选项名称/值实时过滤 */
+  searchable?: boolean
+  searchPlaceholder?: string
+  /** 搜索时始终保留第一项（用于「全部产品」等清除筛选的固定入口） */
+  searchKeepFirst?: boolean
 }
 
-export default function Select({ value, onChange, onReorder, options, disabled, className }: SelectProps) {
+export default function Select({ value, onChange, onReorder, options, disabled, className, searchable, searchPlaceholder, searchKeepFirst }: SelectProps) {
   const [isOpen, setIsOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
   const [menuMaxHeight, setMenuMaxHeight] = useState(DEFAULT_DROPDOWN_MAX_HEIGHT)
   const [placement, setPlacement] = useState<'bottom' | 'top'>('bottom')
   const [draggedValue, setDraggedValue] = useState<string | number | null>(null)
@@ -46,6 +52,12 @@ export default function Select({ value, onChange, onReorder, options, disabled, 
   const triggerRef = useRef<HTMLDivElement>(null)
 
   const selectedOption = options.find((o) => o.value === value)
+  const normalizedQuery = searchable ? searchQuery.trim().toLowerCase() : ''
+  const filteredOptions = normalizedQuery
+    ? options.filter((option, index) =>
+        (searchKeepFirst && index === 0)
+        || `${option.label} ${String(option.value)}`.toLowerCase().includes(normalizedQuery))
+    : options
 
   useEffect(() => {
     return () => {
@@ -135,6 +147,7 @@ export default function Select({ value, onChange, onReorder, options, disabled, 
     e.preventDefault()
     e.stopPropagation()
     // 动画和位置的计算在 useEffect 中进行，这里可以先假设一个默认值或保留当前状态
+    if (!isOpen) setSearchQuery('')
     setIsOpen(!isOpen)
   }
 
@@ -157,6 +170,10 @@ export default function Select({ value, onChange, onReorder, options, disabled, 
         onClick={handleToggle}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') handleToggle(event)
+          if (event.key === 'Escape' && isOpen) {
+            event.stopPropagation()
+            setIsOpen(false)
+          }
         }}
         role="button"
         aria-haspopup="listbox"
@@ -172,13 +189,38 @@ export default function Select({ value, onChange, onReorder, options, disabled, 
 
       {isOpen && (
         <div
-          role="listbox"
-          className={`ios-menu absolute z-50 w-full overflow-hidden overflow-y-auto py-1 custom-scrollbar ${
+          className={`ios-menu absolute z-50 w-full overflow-hidden py-1 ${
             placement === 'top' ? 'bottom-full mb-1.5 animate-dropdown-up' : 'top-full mt-1.5 animate-dropdown-down'
           }`}
           style={{ maxHeight: menuMaxHeight }}
         >
-          {options.map((option) => (
+          {searchable && (
+            <div className="border-b border-[hsl(var(--separator))] px-2 pb-2 pt-1">
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation()
+                    setIsOpen(false)
+                  }
+                }}
+                placeholder={searchPlaceholder || '输入关键字搜索'}
+                autoFocus
+                className="ios-field h-8 w-full px-2.5 text-xs text-gray-800 dark:text-gray-100"
+              />
+            </div>
+          )}
+          <div
+            role="listbox"
+            className="overflow-y-auto custom-scrollbar"
+            style={{ maxHeight: searchable ? Math.max(80, menuMaxHeight - 52) : menuMaxHeight }}
+          >
+            {searchable && normalizedQuery && filteredOptions.length === 0 && (
+              <div className="px-3 py-2 text-xs text-gray-400 dark:text-gray-500">没有匹配项</div>
+            )}
+            {filteredOptions.map((option) => (
             <div
               key={option.value}
               data-option-value={String(option.value)}
@@ -407,6 +449,7 @@ export default function Select({ value, onChange, onReorder, options, disabled, 
               )}
             </div>
           ))}
+          </div>
         </div>
       )}
 

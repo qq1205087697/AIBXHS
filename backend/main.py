@@ -65,8 +65,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import os
 
-from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, image_workbench, ai_studio
+from routers import inventory, reviews, dashboard, chat, auth, restock, departments, notifications, stores, products, tenants, store_groups, inbound, outbound, purchase, inventory_batch, operation_logs, permissions, warehouses, stock_transfer, local_inventory, business_settings, store_mapping, emails, inventory_count, product_bindings, ads, ad_rules, ad_suggestions, ad_execution_logs, replenishment, shipments, data_warnings, product_sales, threshold_settings, product_page_info, suppliers, supplier_documents, upload, product_selection, product_selection_favorites, product_aging, product_buybox, product_shipment_notice, group_messages, group_permissions, memos, base_table, ai_creation, product_development, video_bindings, ai_image, tags, tasks, currency_rate, finance, media_requests, grade, media_check, scheduler_settings, admin_robot, oa, oa_ext, notify_bot, performance, leave_extra, staff_extra, module_perms, image_workbench, ai_studio, forbidden_words
 from routers import ai_image_provider_config
+from routers import oa_approval, oa_outing
+from routers import team_building
+from routers import dinner_party
 from routers import ai_studio_settings
 from config import get_settings
 
@@ -125,9 +128,26 @@ app.include_router(permissions.router)
 app.include_router(admin_robot.router, prefix="/api")
 app.include_router(oa.router, prefix="/api")
 app.include_router(oa_ext.router, prefix="/api")
+app.include_router(oa_approval.router)
+app.include_router(oa_outing.router)
+# OA 短信转发器表结构幂等迁移（导入全部模型后再执行一次，确保建表成功）
+from routers.oa import ensure_sms_schema as _ensure_sms_schema  # noqa: E402
+_ensure_sms_schema()
+from routers.oa import ensure_meeting_schema as _ensure_meeting_schema  # noqa: E402
+_ensure_meeting_schema()
+from routers.oa import ensure_guest_schema as _ensure_guest_schema  # noqa: E402
+_ensure_guest_schema()
+from routers.oa import ensure_supply_schema as _ensure_supply_schema  # noqa: E402
+_ensure_supply_schema()
+from routers.oa import ensure_admin_docs_schema as _ensure_admin_docs_schema  # noqa: E402
+_ensure_admin_docs_schema()  # 幂等：oa_admin_docs + oa_admin_doc_categories
 app.include_router(notify_bot.router, prefix="/api")
 app.include_router(performance.router, prefix="/api")
 app.include_router(leave_extra.router, prefix="/api")
+app.include_router(staff_extra.router, prefix="/api")
+app.include_router(module_perms.router, prefix="/api")
+app.include_router(team_building.router, prefix="/api")
+app.include_router(dinner_party.router, prefix="/api")
 app.include_router(stock_transfer.router)
 app.include_router(warehouses.router)
 app.include_router(product_page_info.router)
@@ -138,6 +158,7 @@ app.include_router(product_bindings.router)
 app.include_router(replenishment.router)
 app.include_router(shipments.router)
 app.include_router(suppliers.router)
+app.include_router(supplier_documents.router)
 app.include_router(upload.router)
 app.include_router(ai_creation.router)
 app.include_router(video_bindings.router)
@@ -170,6 +191,7 @@ app.include_router(memos.router, prefix="/api")
 app.include_router(tasks.router, prefix="/api")
 app.include_router(product_development.router, prefix="/api")
 app.include_router(finance.router, prefix="/api")
+app.include_router(forbidden_words.router, prefix="/api")
 
 @app.get("/api/health")
 async def health_check():
@@ -269,9 +291,13 @@ async def startup_event():
         logger.info("使用现有数据库表结构")
     
     try:
-        from services.scheduler import init_scheduler
-        init_scheduler()
-        logger.info("定时任务调度器已启动")
+        from config import get_settings
+        if not get_settings().ENABLE_SCHEDULER:
+            logger.info("ENABLE_SCHEDULER=false，本实例跳过定时任务调度器（默认关闭，正式环境需在 .env 设 true）")
+        else:
+            from services.scheduler import init_scheduler
+            init_scheduler()
+            logger.info("定时任务调度器已启动")
     except Exception as e:
         logger.error(f"定时任务调度器启动失败: {e}")
 
@@ -351,16 +377,13 @@ async def serve_static_middleware(request: Request, call_next):
     path = request.url.path
 
     # 图片工作台已并入 ERP 前端（原生页面，路由 /image-workbench 由 ERP 的 SPA 渲染），
-    # 这里**不能**再返回旧子应用的 index.html，否则会劫持 ERP 路由、把整页顶掉。
-    # 子应用产物（backend/static/image-workbench/）仅作为回滚保留，不再对外提供入口。
+    # 这里**不能**再返回任何子应用入口，否则会劫持 ERP 路由、把整页顶掉。
+    # 旧子应用产物 backend/static/image-workbench/ 已随本次改动删除。
     # 注意：nginx 侧也不能再有 location ^~ /image-workbench/ 的反代，否则同样会绕过 SPA。
 
     # /openapi.json 必须放行：它是 Swagger/ReDoc 的数据源。若交给下方静态
     # 处理逻辑，文件不存在会命中 SPA fallback 返回 index.html（HTML），
     # Swagger UI 解析失败并报 “does not specify a valid version field”。
-    # 图片工作台：/image-workbench 已改为 ERP 内的真实路由（iframe 内嵌子应用），
-    # 不能重定向，否则会把 ERP 页面顶掉。真正的子应用入口是 /image-workbench/index.html，
-    # 该文件存在，会被下面的静态分支直接直出。
     if path.startswith(("/api/", "/image-proxy/", "/api-proxy/", "/docs", "/redoc", "/openapi.json")):
         return await call_next(request)
     
@@ -414,8 +437,8 @@ async def serve_static_middleware(request: Request, call_next):
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next):
     path = request.url.path
-    # 健康检查、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
-    if path in ("/api/health", "/api/notifications/unread-count") or path.endswith("/status") and (
+    # 健康检查、前端版本轮询、铃铛未读数轮询与同步任务进度轮询不记录，避免日志刷屏
+    if path in ("/api/health", "/api/system/frontend-version", "/api/notifications/unread-count") or path.endswith("/status") and (
         path.startswith("/api/products/sync-platform-info/")
         or path.startswith("/api/products/sync-product-images")
     ):

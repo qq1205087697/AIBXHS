@@ -12,10 +12,12 @@
 """
 import json
 import logging
+from datetime import datetime
 from io import BytesIO
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config import get_settings
@@ -28,6 +30,7 @@ from models.ai_studio import (
     AIStudioTask,
     AIStudioTaskAsset,
 )
+from models.product_bound_image import ProductBoundImage
 from services import tos_service
 
 logger = logging.getLogger(__name__)
@@ -157,6 +160,17 @@ def _task_to_dict(row: AIStudioTask, meta: Optional[Dict[str, Any]] = None) -> D
     payload.setdefault("id", row.client_id)
     payload.setdefault("status", row.status or "done")
     payload.setdefault("createdAt", int(row.created_at.timestamp() * 1000) if row.created_at else 0)
+    # 产品名称物化列兜底：旧任务 payload.category 没有 productName（或运维直接
+    # 改了 product_name 列）时，用列值投影回 payload，保证前端分组/展示/复用与
+    # 服务端筛选同口径；payload 已有显式 productName 时仍以 payload 为准。
+    # 列值为 NULL 表示未回填的历史行，跳过以保留前端对 productTitle/prompt 的回退。
+    if row.product_name is not None:
+        category = payload.get("category")
+        if isinstance(category, dict):
+            if "productName" not in category:
+                category["productName"] = row.product_name
+        elif category is None:
+            payload["category"] = {"productName": row.product_name}
     payload["_project_id"] = row.project_id
     payload["_product_code"] = row.product_code
     info = meta or {}
@@ -279,6 +293,45 @@ def list_asset_ids(db: Session, user, limit: int = 50000) -> List[str]:
     rows = _scope(db, AIStudioAsset, user).with_entities(
         AIStudioAsset.client_key).order_by(AIStudioAsset.id.asc()).limit(limit).all()
     return [r[0] for r in rows]
+
+
+def list_referenced_asset_ids(db: Session, user, limit: int = 200000) -> List[str]:
+    """本人**全部有效任务**引用到的图片 client_key 并集（孤儿清理专用）。
+
+    为什么需要它：前端启动时会把「本地 IndexedDB 有、但没有任何任务引用」的图片删掉。
+    分页之后 tasks 只加载前 N 条，若仍用「已加载任务」判断引用集合，其余任务的图片
+    会被误判为孤儿删除。因此必须由服务端给出完整引用集合。
+
+    口径固定为**本人**（own_only），即使管理员也不放大：清理的是本机 IndexedDB，
+    别人任务的图片不会落到本地。只读 input_ids / output_ids 两列，不解析 payload。
+    """
+    tid = getattr(user, "tenant_id", 0) or 0
+    uid = getattr(user, "id", 0)
+    rows = (
+        db.query(AIStudioTask.input_ids, AIStudioTask.output_ids)
+        .filter(
+            AIStudioTask.deleted_at.is_(None),
+            AIStudioTask.tenant_id == tid,
+            AIStudioTask.user_id == uid,
+        )
+        .order_by(AIStudioTask.id.asc())
+        .limit(limit)
+        .all()
+    )
+    out: set = set()
+    for raw_in, raw_out in rows:
+        for raw in (raw_in, raw_out):
+            if not raw:
+                continue
+            try:
+                vals = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(vals, list):
+                for v in vals:
+                    if isinstance(v, str) and v:
+                        out.add(v)
+    return sorted(out)
 
 
 def delete_asset(db: Session, user, client_key: str) -> int:
@@ -413,7 +466,7 @@ def upsert_tasks(db: Session, user, items: List[Dict[str, Any]]) -> List[str]:
         cid = str(it.get("id") or "").strip()
         if not cid or len(cid) > 64:
             continue
-        payload = _dump_payload(it)
+        payload = _dump_payload(it, drop_keys=("boundProduct", "autoBindType"))
         params = it.get("params") or {}
         category = it.get("category") or {}
         out_ids = it.get("outputImages") or []
@@ -436,26 +489,499 @@ def upsert_tasks(db: Session, user, items: List[Dict[str, Any]]) -> List[str]:
         row.status = (str(it.get("status") or "")[:16]) or None
         row.prompt = (str(it.get("prompt") or "")[:20000]) or None
         row.product_code = (str(it.get("_product_code") or it.get("productCode") or "")[:64]) or None
+        # 产品名称物化：筛选候选、过滤与需求归套都读这一列，payload 仍是唯一真源。
+        # 新任务写 category.productName（显式空串表示「未识别产品」，不再回退标题）；
+        # 旧端 payload 没有 productName 字段时回退 category.productTitle。
+        # 历史任务由 scripts/migrate_task_product_name.py 回填，这里增量维护。
+        if "productName" in category:
+            product_name_raw = category.get("productName") or ""
+        else:
+            product_name_raw = category.get("productTitle") or ""
+        row.product_name = str(product_name_raw).strip()[:255]
+        # 商品标题继续保留（可选策划输入），不再作为筛选主键。
+        row.product_title = (str(category.get("productTitle") or "").strip()[:255]) or None
         row.input_ids = json.dumps(in_ids, ensure_ascii=False)[:60000] if in_ids else None
         row.output_ids = json.dumps(out_ids, ensure_ascii=False)[:60000] if out_ids else None
         row.payload = payload
         if isinstance(finished_ms, (int, float)) and finished_ms > 0:
-            from datetime import datetime
             row.finished_at = datetime.fromtimestamp(finished_ms / 1000)
         pid = it.get("_project_id")
         if isinstance(pid, int) and pid > 0:
             row.project_id = pid
+        # ERP 媒体任务中心图片业务线（V1.1 P2）：任务所属提报单关联。
+        # 前端在 category.mediaRequestId（或顶层 mediaRequestId）携带；核验同租户且
+        # 是图片业务线单据（image_business_type 非空或 demand_type 为 Listing/普通A+）后才写入，
+        # 防止任意传 ID 关联他人/无关单据；独立使用工作台时不携带该字段，保持为空。
+        mreq_raw = category.get("mediaRequestId") or it.get("mediaRequestId")
+        if mreq_raw is not None:
+            try:
+                mreq_id = int(mreq_raw)
+            except (TypeError, ValueError):
+                mreq_id = 0
+            if mreq_id > 0:
+                mreq = db.execute(text(
+                    "SELECT id, image_business_type, demand_type FROM media_requests "
+                    "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+                ), {"id": mreq_id, "tid": tid}).fetchone()
+                biz_demands = ("Listing 图片", "普通 A+ 图片")
+                if mreq is not None and (
+                    str(mreq[1] or "").strip() or str(mreq[2] or "") in biz_demands
+                ):
+                    row.media_request_id = mreq_id
+                else:
+                    logger.warning(
+                        "[图片工作台] 拒绝关联媒体提报单 task=%s mreq=%s（不存在/租户不符/非图片业务线）",
+                        cid[:12], mreq_id,
+                    )
         # 新建任务时 row.id 要 flush 后才拿得到，关联表需要它
         db.flush()
         try:
             _sync_task_assets(db, row, it)
         except Exception as e:  # noqa: BLE001 关联失败不能连累任务保存
             logger.warning("[图片工作台] 任务关联写入失败 task=%s: %s", cid[:12], e)
+        # V1.1 §6.6 完整语义：任务完成（done）且有产出、且已关联图片业务线提报单时，
+        # 服务端自动把输出资产归集到 media_request_assets——不再只依赖编排回调一次性
+        # 归集，用户在工作台手动生成 / 复用配置生成的新图同样回流。失败只记日志。
+        try:
+            if row.media_request_id and (row.status or "") == "done" and out_ids:
+                _collect_task_outputs_to_request(db, row)
+        except Exception as e:  # noqa: BLE001 归集失败不连累任务保存
+            logger.warning("[图片工作台] 任务产出自动归集失败 task=%s mreq=%s: %s",
+                           cid[:12], row.media_request_id, e)
         saved.append(cid)
 
     if saved:
         db.commit()
     return saved
+
+
+def _collect_task_outputs_to_request(db: Session, task_row: AIStudioTask) -> int:
+    """把完成任务的输出资产自动归集到关联提报单（V1.1 §6.6 / 用户确认方案）。
+
+    - source_type：amazon-listing / amazon-aplus 任务 → generated；其它（编辑链路）→ edited；
+    - 编辑任务按 payload.imageEditContext.sourceImageId 找本单父资产，
+      parent_asset_id 与 version_no 递增成版本链；生成任务 version_no=1；
+    - 幂等：唯一键 (tenant, request, asset, source_type) 命中即跳过；
+    - 仅图片业务线单据（image_business_type 非空）归集。
+    """
+    tid = task_row.tenant_id
+    rid = task_row.media_request_id
+    if not rid:
+        return 0
+    mreq = db.execute(text(
+        "SELECT id FROM media_requests "
+        "WHERE id = :rid AND tenant_id = :tid AND deleted_at IS NULL "
+        "AND image_business_type IS NOT NULL AND image_business_type != ''"
+    ), {"rid": rid, "tid": tid}).fetchone()
+    if mreq is None:
+        return 0
+
+    try:
+        payload = json.loads(task_row.payload or "{}")
+    except Exception:  # noqa: BLE001
+        payload = {}
+    category = payload.get("category") or {}
+    slot = (str(category.get("amazonSlot") or "").strip()) or None
+    workflow = (task_row.workflow or "")
+    source_type = "edited" if workflow not in ("amazon-listing", "amazon-aplus") else "generated"
+
+    out_keys = []
+    try:
+        out_keys = [str(k) for k in json.loads(task_row.output_ids or "[]") if k]
+    except Exception:  # noqa: BLE001
+        out_keys = []
+    if not out_keys:
+        return 0
+
+    # 编辑来源：父资产行（同单内）→ 版本递增
+    parent_row_id: Optional[int] = None
+    version_no = 1
+    if source_type == "edited":
+        src_key = str(((payload.get("imageEditContext") or {}).get("sourceImageId") or "")).strip()
+        if src_key:
+            src_asset = db.query(AIStudioAsset).filter(
+                AIStudioAsset.tenant_id == tid,
+                AIStudioAsset.client_key == src_key,
+                AIStudioAsset.deleted_at.is_(None),
+            ).first()
+            if src_asset is not None:
+                parent = db.execute(text(
+                    "SELECT id, version_no FROM media_request_assets "
+                    "WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid "
+                    "ORDER BY id DESC LIMIT 1"
+                ), {"tid": tid, "rid": rid, "aid": src_asset.id}).fetchone()
+                if parent is not None:
+                    parent_row_id = parent[0]
+                    version_no = int(parent[1] or 1) + 1
+
+    assets = db.query(AIStudioAsset).filter(
+        AIStudioAsset.tenant_id == tid,
+        AIStudioAsset.client_key.in_(out_keys),
+        AIStudioAsset.deleted_at.is_(None),
+    ).all()
+    by_key = {a.client_key: a for a in assets}
+    added = 0
+    for key in out_keys:
+        asset = by_key.get(key)
+        if asset is None:
+            continue
+        dup = db.execute(text(
+            "SELECT id FROM media_request_assets "
+            "WHERE tenant_id = :tid AND request_id = :rid AND asset_id = :aid AND source_type = :stype"
+        ), {"tid": tid, "rid": rid, "aid": asset.id, "stype": source_type}).fetchone()
+        if dup is not None:
+            continue
+        db.execute(text(
+            "INSERT INTO media_request_assets "
+            "(tenant_id, request_id, asset_id, asset_client_key, source_task_id, "
+            " source_type, source_slot, parent_asset_id, version_no, created_by) "
+            "VALUES (:tid, :rid, :aid, :akey, :stid, :stype, :slot, :parent, :vno, :uid)"
+        ), {
+            "tid": tid, "rid": rid, "aid": asset.id, "akey": key,
+            "stid": task_row.id, "stype": source_type, "slot": slot,
+            "parent": parent_row_id, "vno": version_no, "uid": task_row.user_id,
+        })
+        added += 1
+    return added
+
+
+def get_task_detail(db: Session, user, task_client_id: str) -> Dict[str, Any]:
+    """单任务详情（payload 原文 + 输入/输出资产元信息）。
+
+    「复用配置」跳转用：前端拉原任务 prompt/params/参考图 URL 填入首页输入。
+    权限与任务列表一致：本人或同租户管理员；跨租户 404。
+    """
+    task = _scope(db, AIStudioTask, user, own_only=False).filter(
+        AIStudioTask.client_id == task_client_id).first()
+    if task is None:
+        raise AIStudioError("任务不存在或无权访问", status_code=404)
+
+    data = _task_to_dict(task)
+    keys: List[str] = []
+    for raw in (task.input_ids, task.output_ids):
+        try:
+            keys.extend([str(k) for k in json.loads(raw or "[]") if k])
+        except Exception:  # noqa: BLE001
+            pass
+    meta = _asset_meta_map(db, task.user_id, keys)
+    in_keys = [str(k) for k in json.loads(task.input_ids or "[]") if k]
+    out_keys = [str(k) for k in json.loads(task.output_ids or "[]") if k]
+    data["input_assets"] = [meta.get(k) for k in in_keys if meta.get(k)]
+    data["output_assets"] = [meta.get(k) for k in out_keys if meta.get(k)]
+    data["media_request_id"] = task.media_request_id
+    _attach_bound_products(db, [task], [data])
+    return data
+
+
+# ============ 工作台生成图绑定产品 ============
+
+BOUND_IMAGE_TYPES = ("listing", "aplus")
+
+
+def _infer_task_bound_type(payload: Dict[str, Any], workflow_hint: str = "") -> str:
+    """按任务记录自动区分绑定类型：A+ 任务/槽位/提示词 → aplus，其余 → listing。
+
+    依据（优先取任务自身记录）：
+    - category.workflow / 顶层 workflow / ai_studio_tasks.workflow 列为 amazon-aplus
+    - category.amazonSlot 以 A+ 开头（A+BANNER / A+L02 …）或带 aPlusType
+    - 旧任务无显式分类时，按 A+ 策划提示词特征回退判断
+    """
+    category = payload.get("category") or {}
+    workflow = str(category.get("workflow") or payload.get("workflow") or workflow_hint or "").strip().lower()
+    slot = str(category.get("amazonSlot") or "").strip().upper()
+    if workflow == "amazon-aplus" or slot.startswith("A+") or str(category.get("aPlusType") or "").strip():
+        return "aplus"
+    if workflow == "amazon-listing":
+        return "listing"
+    prompt = str(payload.get("prompt") or "").lower()
+    if "amazon a+" in prompt or "a+ module requirements" in prompt or "seller central recommended upload size" in prompt:
+        return "aplus"
+    return "listing"
+
+
+def bind_task_to_product(
+    db: Session, user, task_client_id: str, product_id: int, image_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """把工作台已完成任务的全部生成输出图绑定到指定产品（Listing/A+ 分类展示）。
+
+    同一任务重复绑定/换绑 = 软删旧绑定后写入新绑定；任务归属校验同任务详情
+    （本人或同租户管理员）。返回绑定结果及最新 boundProduct。
+    绑定类型（listing / aplus）始终按任务记录自动区分；image_type 参数仅为兼容旧调用保留，
+    不再覆盖自动识别结果（传入非法值仍会返回 400）。
+    """
+    cid = (task_client_id or "").strip()
+    if not cid:
+        raise AIStudioError("缺少任务ID")
+    task = _scope(db, AIStudioTask, user, own_only=False).filter(
+        AIStudioTask.client_id == cid).first()
+    if task is None:
+        raise AIStudioError("任务不存在或无权访问", status_code=404)
+    tid = int(task.tenant_id or 0)
+    prod = db.execute(text(
+        "SELECT id, product_code, name FROM products "
+        "WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL"
+    ), {"pid": int(product_id), "tid": tid}).fetchone()
+    if prod is None:
+        raise AIStudioError("产品不存在或已删除", status_code=404)
+    if (task.status or "") != "done":
+        raise AIStudioError("仅已生成完成的任务图片可以绑定产品")
+    payload = _load_payload(task.payload)
+    req_type = (image_type or "").strip().lower()
+    if req_type and req_type not in BOUND_IMAGE_TYPES:
+        raise AIStudioError("图片类型只支持 listing / aplus")
+    # 自动区分：忽略客户端传入的 image_type（仅保留合法性校验兼容旧调用）
+    resolved_type = _infer_task_bound_type(payload, str(getattr(task, "workflow", "") or ""))
+
+    try:
+        out_keys = [str(k) for k in json.loads(task.output_ids or "[]") if k]
+    except Exception:  # noqa: BLE001
+        out_keys = []
+    if not out_keys:
+        raise AIStudioError("该任务没有可绑定的生成图片")
+    meta = _asset_meta_map(db, task.user_id, out_keys)
+    bindable: List[Tuple[str, str, Optional[str]]] = []
+    for key in out_keys:
+        info = meta.get(key) or {}
+        url = str(info.get("url") or "").strip()
+        if url:
+            thumb = info.get("thumb_url")
+            bindable.append((key, url, str(thumb) if thumb else None))
+    if not bindable:
+        raise AIStudioError("未找到可绑定的生成图片地址")
+
+    category = payload.get("category") or {}
+    slot = str(category.get("amazonSlot") or "").strip()[:32] or None
+    now = datetime.now()
+    db.query(ProductBoundImage).filter(
+        ProductBoundImage.tenant_id == tid,
+        ProductBoundImage.task_client_id == cid,
+        ProductBoundImage.deleted_at.is_(None),
+    ).update({ProductBoundImage.deleted_at: now}, synchronize_session=False)
+    for key, url, thumb in bindable:
+        db.add(ProductBoundImage(
+            tenant_id=tid,
+            product_id=int(prod[0]),
+            image_type=resolved_type,
+            url=url[:1000],
+            thumb_url=thumb[:1000] if thumb else None,
+            client_key=key[:64],
+            task_client_id=cid,
+            source_slot=slot,
+            bound_by=getattr(user, "id", 0) or None,
+            bound_at=now,
+        ))
+    db.commit()
+    bound_product = {
+        "id": int(prod[0]),
+        "productCode": prod[1] or "",
+        "name": prod[2] or "",
+        "imageType": resolved_type,
+        "imageCount": len(bindable),
+    }
+    return {
+        "task_id": cid,
+        "product": {"id": int(prod[0]), "product_code": prod[1] or "", "name": prod[2] or ""},
+        "image_type": resolved_type,
+        "image_count": len(bindable),
+        "boundProduct": bound_product,
+    }
+
+
+def bind_tasks_to_product(
+    db: Session, user, task_client_ids: List[str], product_id: int,
+    bound_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """批量绑定：多选任务绑定到同一产品。
+
+    - 每条任务按自身记录自动区分 Listing/A+（不接收外部类型覆盖）。
+    - 已绑定任务处理方式 bound_mode：
+      * "skip"（默认）：保留原绑定不动，计为 skipped_bound；
+      * "rebind"：已绑定任务也换绑到所选产品，计为 rebound（附带 from_product）。
+    - 单条失败（未生成完成 / 无输出图 / 不存在）不影响其他任务，结果逐条返回。
+    """
+    ids: List[str] = []
+    seen = set()
+    for raw in task_client_ids or []:
+        cid = str(raw or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    if not ids:
+        raise AIStudioError("请选择要绑定的任务")
+    if len(ids) > 200:
+        raise AIStudioError("单次最多绑定 200 条任务")
+    mode = (bound_mode or "skip").strip().lower()
+    if mode not in ("skip", "rebind"):
+        raise AIStudioError("已绑定任务处理方式只支持 skip / rebind")
+
+    first_task = _scope(db, AIStudioTask, user, own_only=False).filter(
+        AIStudioTask.client_id == ids[0]).first()
+    if first_task is None:
+        raise AIStudioError("任务不存在或无权访问", status_code=404)
+    tid = int(first_task.tenant_id or 0)
+    prod = db.execute(text(
+        "SELECT id, product_code, name FROM products "
+        "WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL"
+    ), {"pid": int(product_id), "tid": tid}).fetchone()
+    if prod is None:
+        raise AIStudioError("产品不存在或已删除", status_code=404)
+
+    # 只对当前用户可见的任务做跳过/换绑判断；同租户不可见任务不得返回其绑定信息
+    visible_ids = {
+        str(r[0])
+        for r in _scope(db, AIStudioTask, user, own_only=False)
+        .filter(AIStudioTask.client_id.in_(ids))
+        .with_entities(AIStudioTask.client_id)
+        .all()
+        if r[0]
+    }
+    # 预取当前有效绑定（仅可见任务；含已绑定任务原产品信息，用于跳过判断与换绑提示）
+    existing_map: Dict[str, List[ProductBoundImage]] = {}
+    bindings = db.query(ProductBoundImage).filter(
+        ProductBoundImage.tenant_id == tid,
+        ProductBoundImage.task_client_id.in_(list(visible_ids)),
+        ProductBoundImage.deleted_at.is_(None),
+    ).order_by(ProductBoundImage.id.desc()).all() if visible_ids else []
+    for b in bindings:
+        existing_map.setdefault(b.task_client_id or "", []).append(b)
+    old_pids = {int(bs[0].product_id) for bs in existing_map.values() if bs}
+    old_products: Dict[int, Dict[str, Any]] = {}
+    if old_pids:
+        ph = ",".join(str(pid) for pid in old_pids)
+        for r in db.execute(text(
+            f"SELECT id, product_code, name FROM products WHERE tenant_id = :tid AND id IN ({ph})"
+        ), {"tid": tid}).fetchall():
+            old_products[int(r[0])] = {"id": int(r[0]), "product_code": r[1] or "", "name": r[2] or ""}
+
+    def _existing_info(bs: List[ProductBoundImage]) -> Dict[str, Any]:
+        first = bs[0]
+        base = old_products.get(int(first.product_id)) or {
+            "id": int(first.product_id), "product_code": "", "name": f"产品#{first.product_id}",
+        }
+        return {**base, "image_type": first.image_type, "image_count": len(bs)}
+
+    items: List[Dict[str, Any]] = []
+    success = 0
+    failed = 0
+    skipped = 0
+    for cid in ids:
+        if cid not in visible_ids:
+            failed += 1
+            items.append({
+                "task_id": cid,
+                "ok": False,
+                "status": "failed",
+                "error": "任务不存在或无权访问",
+            })
+            continue
+        existing = existing_map.get(cid) or []
+        if existing and mode == "skip":
+            skipped += 1
+            items.append({
+                "task_id": cid,
+                "ok": False,
+                "status": "skipped_bound",
+                "bound_product": _existing_info(existing),
+            })
+            continue
+        try:
+            res = bind_task_to_product(db, user, cid, product_id, None)
+            success += 1
+            item: Dict[str, Any] = {
+                "task_id": cid,
+                "ok": True,
+                "status": "rebound" if existing else "bound",
+                "image_type": res["image_type"],
+                "image_count": res["image_count"],
+            }
+            if existing:
+                item["from_product"] = _existing_info(existing)
+            items.append(item)
+        except AIStudioError as e:
+            failed += 1
+            items.append({"task_id": cid, "ok": False, "status": "failed", "error": str(e)})
+        except Exception as e:  # noqa: BLE001 单条失败不影响其余任务
+            db.rollback()
+            failed += 1
+            items.append({"task_id": cid, "ok": False, "status": "failed", "error": f"绑定失败：{str(e)[:120]}"})
+
+    return {
+        "product": {"id": int(prod[0]), "product_code": prod[1] or "", "name": prod[2] or ""},
+        "mode": mode,
+        "total": len(ids),
+        "success": success,
+        "skipped": skipped,
+        "failed": failed,
+        "items": items,
+    }
+
+
+def unbind_task_from_product(db: Session, user, task_client_id: str) -> Dict[str, Any]:
+    """解除任务图片与产品的绑定（软删绑定记录）。"""
+    cid = (task_client_id or "").strip()
+    if not cid:
+        raise AIStudioError("缺少任务ID")
+    task = _scope(db, AIStudioTask, user, own_only=False).filter(
+        AIStudioTask.client_id == cid).first()
+    if task is None:
+        raise AIStudioError("任务不存在或无权访问", status_code=404)
+    count = db.query(ProductBoundImage).filter(
+        ProductBoundImage.tenant_id == int(task.tenant_id or 0),
+        ProductBoundImage.task_client_id == cid,
+        ProductBoundImage.deleted_at.is_(None),
+    ).update({ProductBoundImage.deleted_at: datetime.now()}, synchronize_session=False)
+    db.commit()
+    return {"task_id": cid, "unbound": int(count or 0)}
+
+
+def unbind_tasks_from_product(db: Session, user, task_client_ids: List[str]) -> Dict[str, Any]:
+    """批量解除多选任务的产品绑定（每个任务解除其全部已绑定图片）。
+
+    逐条处理并返回结果：不存在的任务记失败，不影响其余任务。
+    """
+    ids: List[str] = []
+    seen = set()
+    for raw in task_client_ids or []:
+        cid = str(raw or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    if not ids:
+        raise AIStudioError("请选择要解除绑定的任务")
+    if len(ids) > 200:
+        raise AIStudioError("单次最多解除 200 条任务")
+    # 与批量绑定一致：首个任务不存在/不可见时直接 404；其余任务逐条返回结果
+    first_task = _scope(db, AIStudioTask, user, own_only=False).filter(
+        AIStudioTask.client_id == ids[0]).first()
+    if first_task is None:
+        raise AIStudioError("任务不存在或无权访问", status_code=404)
+
+    items: List[Dict[str, Any]] = []
+    success = 0
+    failed = 0
+    unbound = 0
+    for cid in ids:
+        try:
+            res = unbind_task_from_product(db, user, cid)
+            success += 1
+            n = int(res.get("unbound") or 0)
+            unbound += n
+            items.append({"task_id": cid, "ok": True, "unbound": n})
+        except AIStudioError as e:
+            failed += 1
+            items.append({"task_id": cid, "ok": False, "error": str(e)})
+        except Exception as e:  # noqa: BLE001 单条失败不影响其余任务
+            db.rollback()
+            failed += 1
+            items.append({"task_id": cid, "ok": False, "error": f"解除绑定失败：{str(e)[:120]}"})
+
+    return {
+        "total": len(ids),
+        "success": success,
+        "failed": failed,
+        "unbound": unbound,
+        "items": items,
+    }
 
 
 def _owner_names(db: Session, user_ids: Iterable[int]) -> Dict[int, str]:
@@ -470,15 +996,128 @@ def _owner_names(db: Session, user_ids: Iterable[int]) -> Dict[int, str]:
     return {r[0]: r[1] for r in rows}
 
 
-def list_tasks(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0,
-               workflow: Optional[str] = None, project_id: Optional[int] = None) -> List[Dict[str, Any]]:
-    q = _scope(db, AIStudioTask, user, own_only=False)
+def _parse_day(value: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
+    """'YYYY-MM-DD' → datetime；非法值忽略（不因筛选参数写错而 500）。"""
+    if not value:
+        return None
+    try:
+        d = datetime.strptime(value[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    return d.replace(hour=23, minute=59, second=59, microsecond=999999) if end_of_day else d
+
+
+def _bound_task_client_ids(db: Session, tenant_id: int) -> List[str]:
+    """当前租户下存在有效绑定记录（未软删）的任务 client_id 列表。
+
+    不直接做 product_bound_images.task_client_id = ai_studio_tasks.client_id 的 SQL 关联：
+    新表与旧任务表的字符集排序规则可能不同（MySQL 1267 Illegal mix of collations）。
+    先取出绑定任务集合，再在任务表上做 IN 参数比较，口径仍为「存在有效绑定记录」。
+    旧库/测试库若尚未创建该表，按无绑定处理，避免任务列表与 facets 整体 500。
+    """
+    try:
+        rows = db.execute(text(
+            "SELECT DISTINCT task_client_id FROM product_bound_images "
+            "WHERE tenant_id = :tid AND deleted_at IS NULL AND task_client_id IS NOT NULL"
+        ), {"tid": int(tenant_id or 0)}).fetchall()
+    except SQLAlchemyError:
+        db.rollback()
+        return []
+    return [str(r[0]) for r in rows if r[0]]
+
+
+def _task_query(
+    db: Session,
+    user,
+    *,
+    scope: str = "mine",
+    workflow: Optional[str] = None,
+    project_id: Optional[int] = None,
+    status: Optional[str] = None,
+    product_code: Optional[str] = None,
+    product_name: Optional[str] = None,
+    product_title: Optional[str] = None,
+    favorite: Optional[bool] = None,
+    aspect: Optional[str] = None,
+    keyword: Optional[str] = None,
+    created_from: Optional[str] = None,
+    created_to: Optional[str] = None,
+    bound: Optional[bool] = None,
+):
+    """任务查询的唯一构造点：列表与计数共用，保证 total 与 items 永远同口径。
+
+    筛选全部下推到 SQL（status/workflow/product_code 有独立列与索引；
+    favorite/aspect/product_name/product_title 是迁移出来的物化列；keyword 走 prompt LIKE）。
+    产品筛选按 product_name 优先、product_title 回退（兼容旧任务数据）。
+    排序固定 created_at DESC, id DESC —— 同一秒内多条也能稳定分页。
+    """
+    q = _scope(db, AIStudioTask, user, own_only=scope != "tenant")
     if workflow:
         q = q.filter(AIStudioTask.workflow == workflow)
     if project_id:
         q = q.filter(AIStudioTask.project_id == project_id)
-    rows = q.order_by(AIStudioTask.id.desc()).offset(max(0, offset)).limit(
-        min(max(1, limit), PAGE_MAX)).all()
+    if status:
+        q = q.filter(AIStudioTask.status == status)
+    if product_code:
+        q = q.filter(AIStudioTask.product_code == product_code)
+    # 产品筛选：新参数 product_name 优先；旧参数 product_title 保留兼容。
+    # 记录维度上 product_name 为 NULL（旧任务从未写过该列）时回退 product_title；
+    # 新任务显式写入空串表示「未识别产品」，不参与回退。
+    name_filter = product_name if product_name is not None else product_title
+    if name_filter:
+        effective_name = func.coalesce(AIStudioTask.product_name, AIStudioTask.product_title)
+        if name_filter == UNCATEGORIZED_PRODUCT:
+            # 前端「未识别产品」：产品名称与回退标题都为空的记录（与 facets 口径一致）
+            q = q.filter(or_(effective_name.is_(None), func.trim(effective_name) == ""))
+        else:
+            # 与 facets 的 TRIM 分组口径一致，避免名称带首尾空格时下拉选中后查不到
+            q = q.filter(func.trim(effective_name) == name_filter.strip())
+    if favorite is not None:
+        q = q.filter(AIStudioTask.is_favorite.is_(bool(favorite)))
+    if bound is not None:
+        # 是否已绑定产品：以存在有效绑定记录（未软删）为准，列表/计数/facets 同口径
+        bound_ids = _bound_task_client_ids(db, int(getattr(user, "tenant_id", 0) or 0))
+        bound_cond = AIStudioTask.client_id.in_(bound_ids)
+        q = q.filter(bound_cond if bound else ~bound_cond)
+    if aspect:
+        q = q.filter(AIStudioTask.aspect == aspect)
+    if keyword:
+        kw = f"%{keyword.strip()[:100]}%"
+        q = q.filter(AIStudioTask.prompt.like(kw))
+    day_from = _parse_day(created_from)
+    day_to = _parse_day(created_to, end_of_day=True)
+    if day_from:
+        q = q.filter(AIStudioTask.created_at >= day_from)
+    if day_to:
+        q = q.filter(AIStudioTask.created_at <= day_to)
+    return q
+
+
+def list_tasks(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0,
+               workflow: Optional[str] = None, project_id: Optional[int] = None,
+               scope: str = "mine", status: Optional[str] = None,
+               product_code: Optional[str] = None, product_name: Optional[str] = None,
+               product_title: Optional[str] = None,
+               favorite: Optional[bool] = None,
+               aspect: Optional[str] = None, keyword: Optional[str] = None,
+               created_from: Optional[str] = None,
+               created_to: Optional[str] = None,
+               bound: Optional[bool] = None) -> List[Dict[str, Any]]:
+    """任务列表（传统 offset 分页）。
+
+    scope="mine"（默认）：只看本人，管理员也一样；scope="tenant"：管理员看整租户，
+    普通用户仍被 _scope 强制收窄（后端拦截，不依赖前端）。
+    """
+    q = _task_query(
+        db, user, scope=scope, workflow=workflow, project_id=project_id,
+        status=status, product_code=product_code, product_name=product_name,
+        product_title=product_title,
+        favorite=favorite,
+        aspect=aspect, keyword=keyword, created_from=created_from, created_to=created_to,
+        bound=bound,
+    )
+    rows = q.order_by(AIStudioTask.created_at.desc(), AIStudioTask.id.desc()).offset(
+        max(0, offset)).limit(min(max(1, limit), PAGE_MAX)).all()
 
     my_id = getattr(user, "id", 0)
     others = [r.user_id for r in rows if r.user_id != my_id]
@@ -489,11 +1128,134 @@ def list_tasks(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0,
             out.append(_task_to_dict(r))
         else:
             out.append(_task_to_dict(r, {"is_other": True, "owner": names.get(r.user_id) or f"用户{r.user_id}"}))
+    _attach_bound_products(db, rows, out)
     return out
 
 
-def count_tasks(db: Session, user) -> int:
-    return _scope(db, AIStudioTask, user, own_only=False).count()
+def count_tasks(db: Session, user, *, scope: str = "mine",
+                workflow: Optional[str] = None, project_id: Optional[int] = None,
+                status: Optional[str] = None, product_code: Optional[str] = None,
+                product_name: Optional[str] = None,
+                product_title: Optional[str] = None,
+                favorite: Optional[bool] = None, aspect: Optional[str] = None,
+                keyword: Optional[str] = None, created_from: Optional[str] = None,
+                created_to: Optional[str] = None,
+                bound: Optional[bool] = None) -> int:
+    """与 list_tasks 完全同口径（同一 _task_query），否则总页数会算错。"""
+    q = _task_query(
+        db, user, scope=scope, workflow=workflow, project_id=project_id,
+        status=status, product_code=product_code, product_name=product_name,
+        product_title=product_title,
+        favorite=favorite,
+        aspect=aspect, keyword=keyword, created_from=created_from, created_to=created_to,
+        bound=bound,
+    )
+    return q.count()
+
+
+def _attach_bound_products(db: Session, rows, payloads: List[Dict[str, Any]]) -> None:
+    """给任务列表/详情补上 boundProduct（从 product_bound_images 实时读取，覆盖 payload 中旧字段）。"""
+    if not payloads:
+        return
+    if not rows:
+        for p in payloads:
+            p["boundProduct"] = None
+            p["autoBindType"] = _infer_task_bound_type(p)
+        return
+    tid = int(getattr(rows[0], "tenant_id", 0) or 0)
+    cids = [r.client_id for r in rows]
+    try:
+        bindings = db.query(ProductBoundImage).filter(
+            ProductBoundImage.tenant_id == tid,
+            ProductBoundImage.task_client_id.in_(cids),
+            ProductBoundImage.deleted_at.is_(None),
+        ).order_by(ProductBoundImage.id.desc()).all()
+    except SQLAlchemyError:
+        # 旧库/测试库尚未创建 product_bound_images 表：绑定信息按空处理，不影响列表与详情
+        db.rollback()
+        bindings = []
+    by_task: Dict[str, List[ProductBoundImage]] = {}
+    for b in bindings:
+        by_task.setdefault(b.task_client_id or "", []).append(b)
+    pids = {b.product_id for bs in by_task.values() for b in bs}
+    products: Dict[int, Dict[str, str]] = {}
+    if pids:
+        ph = ",".join(str(int(pid)) for pid in pids)
+        prow = db.execute(text(
+            f"SELECT id, product_code, name FROM products WHERE tenant_id = :tid AND id IN ({ph})"
+        ), {"tid": tid}).fetchall()
+        products = {int(r[0]): {"product_code": r[1] or "", "name": r[2] or ""} for r in prow}
+    for row, payload in zip(rows, payloads):
+        # 自动区分 Listing/A+：按任务自身记录（workflow/槽位/提示词）推断，前端绑定弹窗直接展示
+        payload["autoBindType"] = _infer_task_bound_type(
+            payload, str(getattr(row, "workflow", "") or ""))
+        bs = by_task.get(row.client_id) or []
+        if not bs:
+            payload["boundProduct"] = None
+            continue
+        first = bs[0]
+        prod = products.get(first.product_id) or {"product_code": "", "name": f"产品#{first.product_id}"}
+        payload["boundProduct"] = {
+            "id": int(first.product_id),
+            "productCode": prod["product_code"],
+            "name": prod["name"],
+            "imageType": first.image_type,
+            "imageCount": len(bs),
+        }
+
+
+def task_facets(db: Session, user, *, scope: str = "mine") -> Dict[str, Any]:
+    """筛选候选值（服务端算，不能拿当前页推导）。
+
+    口径：同 scope 的**全部**记录，**不带**已选条件（否则选了一个状态后
+    其他状态就从候选里消失，用户无法切回）。与等级池 _pool_facets 同一思路。
+    """
+    base = _scope(db, AIStudioTask, user, own_only=scope != "tenant")
+
+    def _group(col):
+        rows = base.with_entities(col, func.count(AIStudioTask.id)).group_by(col).all()
+        return [{"value": v, "count": c} for v, c in rows if v not in (None, "")]
+
+    fav_rows = base.with_entities(
+        AIStudioTask.is_favorite, func.count(AIStudioTask.id)
+    ).group_by(AIStudioTask.is_favorite).all()
+    favorite = {("true" if v else "false"): c for v, c in fav_rows}
+
+    owners: List[Dict[str, Any]] = []
+    if scope == "tenant":
+        owner_rows = base.with_entities(
+            AIStudioTask.user_id, func.count(AIStudioTask.id)
+        ).group_by(AIStudioTask.user_id).all()
+        names = _owner_names(db, [r[0] for r in owner_rows])
+        owners = [{"id": uid, "name": names.get(uid) or f"用户{uid}", "count": c}
+                  for uid, c in owner_rows]
+
+    # 产品筛选按**产品名称**维度：product_code 列历史上从未写入（全 NULL），
+    # 用它做候选只会剩一个「全部产品」。新任务读 product_name，旧任务（列为 NULL）
+    # 回退 product_title；显式空串表示「未识别产品」，不参与回退。
+    # TRIM 分组：避免尾随空格把同一产品拆成两个候选。
+    effective_name = func.coalesce(AIStudioTask.product_name, AIStudioTask.product_title)
+    product_groups = _group(func.trim(effective_name))
+    bound_ids = _bound_task_client_ids(db, int(getattr(user, "tenant_id", 0) or 0))
+    bound_cond = AIStudioTask.client_id.in_(bound_ids)
+    bound_total = base.count()
+    bound_count = base.filter(bound_cond).count()
+    return {
+        "status": _group(AIStudioTask.status),
+        "workflow": _group(AIStudioTask.workflow),
+        "aspect": _group(AIStudioTask.aspect),
+        "product_names": product_groups,
+        # 兼容旧前端字段名（口径与 product_names 一致）
+        "product_titles": product_groups,
+        "uncategorized_count": base.filter(or_(
+            effective_name.is_(None),
+            func.trim(effective_name) == "",
+        )).count(),
+        "favorite": favorite,
+        "bound": {"true": int(bound_count), "false": int(max(0, bound_total - bound_count))},
+        "owners": owners,
+        "total": base.count(),
+    }
 
 
 def _asset_meta_map(db: Session, task_owner_id: int, keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -658,10 +1420,19 @@ def upsert_projects(db: Session, user, items: List[Dict[str, Any]]) -> List[str]
         elif row.user_id != uid and not is_admin(db, user):
             continue
         draft = it.get("draft") or {}
-        title = (draft.get("productTitle") or it.get("title") or "")[:255]
+        # 策划历史卡片标题展示产品名称；旧会话没有 productName 时回退商品标题。
+        title = (
+            draft.get("productName") or draft.get("productTitle") or it.get("title") or ""
+        )[:255]
         row.title = title or None
         row.product_code = (str(it.get("_product_code") or "")[:64]) or None
         row.payload = _dump_payload(it)
+        # 摘要必须与 payload 同步落库：列表接口只读摘要，
+        # 漏写会让新保存的策划在历史列表里只剩一个标题（卡片其余信息全空）。
+        try:
+            row.summary_json = json.dumps(_build_project_summary(it), ensure_ascii=False)
+        except (TypeError, ValueError):
+            row.summary_json = None
         saved.append(cid)
 
     if saved:
@@ -669,20 +1440,107 @@ def upsert_projects(db: Session, user, items: List[Dict[str, Any]]) -> List[str]
     return saved
 
 
+SUMMARY_PREVIEW_CHARS = 140
+
+# 「未识别商品」哨兵值：前端选它表示「没有商品标题的记录」。
+# 与前端 taskHistory.ts 的 UNCATEGORIZED_PRODUCT_FILTER 保持一致。
+UNCATEGORIZED_PRODUCT = "__uncategorized_product__"
+
+
+def _build_project_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """从完整策划 payload 生成列表摘要（写入 summary_json）。
+
+    列表只读这个摘要，不反序列化 9.5KB 的完整 payload。字段刻意与前端卡片
+    一一对应：标题 / 站点 / A+ 或 Listing 模式 / A+ 类型 / 计划张数 / Listing 预览。
+
+    注意：不再产出 completed_count / slot_statuses / first_thumb_url —— 它们依赖
+    任务与策划的关联（project_id），而历史数据该列全为 NULL，产出恒为 0/空，
+    展示出来只会误导。等关联方案落地后再加。
+    """
+    draft = payload.get("draft") or {}
+    if not isinstance(draft, dict):
+        draft = {}
+    plans = payload.get("imagePlans") or []
+    preview_src = payload.get("listingText") or draft.get("sellingPoints") or ""
+    preview = str(preview_src).replace("\n", " ").strip()[:SUMMARY_PREVIEW_CHARS]
+    return {
+        "title": str(
+            draft.get("productName") or draft.get("productTitle") or payload.get("title") or ""
+        )[:255],
+        "marketplaceId": payload.get("marketplaceId") or None,
+        "mode": payload.get("mode") or None,
+        "aPlusType": payload.get("aPlusType") or None,
+        "plannedCount": len(plans) if isinstance(plans, list) else 0,
+        "listingPreview": preview,
+    }
+
+
+def _project_summary(row: AIStudioProject) -> Dict[str, Any]:
+    """列表摘要：优先读 summary_json；缺失时（老数据/漏写）回退解析 payload 现算。
+
+    回退分支保证「新保存的策划」不会出现只剩标题的空卡片 —— 摘要写入是
+    upsert 的附带动作，任何历史遗漏都不该表现为界面缺失。
+    """
+    data: Dict[str, Any] = {}
+    if row.summary_json:
+        try:
+            parsed = json.loads(row.summary_json)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (TypeError, ValueError):
+            data = {}
+    if not data:
+        try:
+            payload = json.loads(row.payload or "{}")
+            if isinstance(payload, dict):
+                data = _build_project_summary(payload)
+        except (TypeError, ValueError):
+            data = {}
+    data["id"] = row.client_id
+    data["title"] = row.title or data.get("title") or ""
+    data["productCode"] = row.product_code
+    data["updatedAt"] = int(row.updated_at.timestamp() * 1000) if row.updated_at else 0
+    return data
+
+
 def list_projects(db: Session, user, *, limit: int = PAGE_MAX, offset: int = 0) -> List[Dict[str, Any]]:
+    """策划会话列表（分页 + 摘要）：按角色自动决定范围，不需要前端切换。
+
+    - 管理员：本租户全部成员的策划（团队资产，便于复用）
+    - 普通用户：只看自己的
+    跨租户始终硬隔离。列表只返回摘要，完整内容走 get_project（点击时才拉）。
+    """
     rows = _scope(db, AIStudioProject, user, own_only=False).order_by(
-        AIStudioProject.updated_at.desc()).offset(max(0, offset)).limit(
-        min(max(1, limit), PAGE_MAX)).all()
+        AIStudioProject.updated_at.desc(), AIStudioProject.id.desc()).offset(
+        max(0, offset)).limit(min(max(1, limit), PAGE_MAX)).all()
     my_id = getattr(user, "id", 0)
     others = [r.user_id for r in rows if r.user_id != my_id]
     names = _owner_names(db, others) if others else {}
     out = []
     for r in rows:
-        item = _project_to_dict(r)
+        item = _project_summary(r)
         if r.user_id != my_id:
             item["_owner"] = names.get(r.user_id) or f"用户{r.user_id}"
         out.append(item)
     return out
+
+
+def count_projects(db: Session, user) -> int:
+    """与 list_projects 同口径（管理员全租户、普通本人）。"""
+    return _scope(db, AIStudioProject, user, own_only=False).count()
+
+
+def get_project(db: Session, user, client_id: str) -> Optional[Dict[str, Any]]:
+    """策划详情（完整 payload）。同租户可读，跨租户不可见。"""
+    row = _scope(db, AIStudioProject, user, own_only=False).filter(
+        AIStudioProject.client_id == client_id).first()
+    if row is None:
+        return None
+    item = _project_to_dict(row)
+    if row.user_id != getattr(user, "id", 0):
+        names = _owner_names(db, [row.user_id])
+        item["_owner"] = names.get(row.user_id) or f"用户{row.user_id}"
+    return item
 
 
 def delete_project(db: Session, user, client_id: str) -> int:
@@ -735,13 +1593,14 @@ def _is_our_cdn(host: str) -> bool:
 
 
 def search_products(db: Session, user, *, keyword: str = "", limit: int = 24,
-                    offset: int = 0) -> Dict[str, Any]:
-    """按关键字搜产品，只返回有图的（没有 images 的产品在选图场景没有意义）。"""
+                    offset: int = 0, include_no_image: bool = False) -> Dict[str, Any]:
+    """按关键字搜产品；默认只返回有图产品（参考图选图场景），绑定产品时可包含无图产品。"""
     from sqlalchemy import text
     tid = getattr(user, "tenant_id", 0) or 0
     kw = (keyword or "").strip()
-    where = ["deleted_at IS NULL", "tenant_id = :tid",
-             "images IS NOT NULL", "JSON_LENGTH(images) > 0"]
+    where = ["deleted_at IS NULL", "tenant_id = :tid"]
+    if not include_no_image:
+        where += ["images IS NOT NULL", "JSON_LENGTH(images) > 0"]
     params: Dict[str, Any] = {"tid": tid, "limit": min(max(1, limit), 60),
                               "offset": max(0, offset)}
     if kw:
@@ -751,24 +1610,25 @@ def search_products(db: Session, user, *, keyword: str = "", limit: int = 24,
 
     total = db.execute(text(f"SELECT COUNT(*) FROM products WHERE {where_sql}"), params).scalar()
     rows = db.execute(text(
-        f"SELECT product_code, name, category, brand, main_image, images "
+        f"SELECT id, product_code, name, category, brand, main_image, images "
         f"FROM products WHERE {where_sql} ORDER BY updated_at DESC LIMIT :limit OFFSET :offset"
     ), params).fetchall()
 
     items = []
     for r in rows:
-        raw = r[5]
+        raw = r[6]
         try:
             images = json.loads(raw) if isinstance(raw, (str, bytes)) else (raw or [])
         except Exception:  # noqa: BLE001 单条脏 JSON 不影响整页
             images = []
         images = [str(u) for u in images if u][:20]
         items.append({
-            "product_code": r[0],
-            "name": r[1],
-            "category": r[2],
-            "brand": r[3],
-            "main_image": r[4],
+            "id": int(r[0]),
+            "product_code": r[1],
+            "name": r[2],
+            "category": r[3],
+            "brand": r[4],
+            "main_image": r[5],
             "image_count": len(images),
             "images": images,
         })

@@ -1,18 +1,39 @@
-import { useMemo, useRef, useState, useEffect } from 'react'
-import { useStore, reuseConfig, editOutputs, removeTask } from '../store'
-import { matchesTaskHistoryFilters } from '../lib/taskHistory'
+import { useRef, useState, useEffect, useMemo } from 'react'
+import { useStore, reuseConfig, editOutputs, removeTask, loadTasks, loadFacets } from '../store'
 import TaskCard from './TaskCard'
+import BindProductModal from './BindProductModal'
+import Pagination from './Pagination'
 import { useStudioCanDelete } from '../lib/studioUser'
+import { getImageMetas } from '../lib/db'
+import type { TaskRecord } from '../types'
+import { getTaskHistoryCategory, normalizeProductTitle } from '../lib/taskHistory'
+import { getTaskBoundState, MIXED_BOUND_SELECTION_MESSAGE } from '../lib/taskBound'
+
+interface TaskProductGroup {
+  key: string
+  productName: string
+  tasks: TaskRecord[]
+}
 
 export default function TaskGrid() {
+  // tasks 只持有**当前页**（服务端已按条件筛选并按 created_at DESC, id DESC 排序），
+  // 前端不再做任何过滤，否则会和分页打架（筛掉当前页 = 看起来丢数据）。
   const tasks = useStore((s) => s.tasks)
-  const searchQuery = useStore((s) => s.searchQuery)
-  const filterStatus = useStore((s) => s.filterStatus)
-  const filterFavorite = useStore((s) => s.filterFavorite)
-  const filterProductTitle = useStore((s) => s.filterProductTitle)
-  const filterWorkflow = useStore((s) => s.filterWorkflow)
-  const filterAspect = useStore((s) => s.filterAspect)
+  const hasNewTasks = useStore((s) => s.hasNewTasks)
+  const pageLoading = useStore((s) => s.taskPage.loading)
+  const total = useStore((s) => s.taskPage.total)
   const setDetailTaskId = useStore((s) => s.setDetailTaskId)
+
+  // 首批元数据预取：一次 /assets?ids=a,b,c 取回前 8 张卡的 CDN 地址。
+  // 逐卡调 getImageMeta 时，卡片分帧挂载（实测间隔 ~100ms）永远攒不满 24ms 合批窗口，
+  // 首屏因此退化成 5 个单 ID 请求。这里在列表层一次性取完，TaskCard 直接命中缓存。
+  useEffect(() => {
+    const ids = tasks
+      .slice(0, 8)
+      .map((t) => t.outputImages?.[0])
+      .filter((id): id is string => Boolean(id))
+    if (ids.length) void getImageMetas(ids).catch(() => {})
+  }, [tasks])
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const canDelete = useStudioCanDelete()
   const selectedTaskIds = useStore((s) => s.selectedTaskIds)
@@ -21,6 +42,7 @@ export default function TaskGrid() {
   const rootRef = useRef<HTMLDivElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
   const [selectionBox, setSelectionBox] = useState<{ startPageX: number; startPageY: number; currentPageX: number; currentPageY: number } | null>(null)
+  const [bindTask, setBindTask] = useState<TaskRecord | null>(null)
   const dragStart = useRef<{ pageX: number; pageY: number } | null>(null)
   const lastClientPoint = useRef<{ x: number; y: number } | null>(null)
   const hasDragged = useRef(false)
@@ -34,20 +56,30 @@ export default function TaskGrid() {
   const initialSelection = useRef<string[]>([])
   const isMac = /Mac|iPod|iPhone|iPad/.test(navigator.platform)
 
-  const filteredTasks = useMemo(() => {
-    const sorted = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
-    
-    return sorted.filter((task) => matchesTaskHistoryFilters(task, {
-      searchQuery,
-      filterStatus,
-      filterFavorite,
-      filterProductTitle,
-      filterWorkflow,
-      filterAspect,
-    }))
-  }, [tasks, searchQuery, filterStatus, filterFavorite, filterProductTitle, filterWorkflow, filterAspect])
+  const filteredTasks = tasks
 
-  const handleDelete = (task: typeof tasks[0]) => {
+  // 按产品名称把当前页任务归套展示：同一产品的 Listing/A+ 多张卡片合成一组，
+  // 空产品名称统一归入「未识别产品」。仅在当前页分组（筛选与分页仍在服务端）。
+  const productGroups = useMemo<TaskProductGroup[]>(() => {
+    const groups: TaskProductGroup[] = []
+    const groupMap = new Map<string, TaskProductGroup>()
+    for (const task of filteredTasks) {
+      const productName = getTaskHistoryCategory(task).productName.trim()
+      const key = productName ? normalizeProductTitle(productName) : '__uncategorized__'
+      let group = groupMap.get(key)
+      if (!group) {
+        group = { key, productName, tasks: [] }
+        groupMap.set(key, group)
+        groups.push(group)
+      }
+      group.tasks.push(task)
+    }
+    return groups
+  }, [filteredTasks])
+
+  const priorityTaskIds = useMemo(() => new Set(filteredTasks.slice(0, 8).map((task) => task.id)), [filteredTasks])
+
+  const handleDelete = (task: TaskRecord) => {
     setConfirmDialog({
       title: '删除记录',
       message: '确定要删除这条记录吗？关联的图片资源也会被清理（如果没有其他任务引用）。',
@@ -118,7 +150,28 @@ export default function TaskGrid() {
       }
     })
 
-    setSelectedTaskIds(Array.from(newSelected))
+    const nextIds = Array.from(newSelected)
+    // 框选只能选中同一绑定状态（已绑定 / 未绑定）；命中混合状态时只保留首个状态并提示
+    const stateById = new Map(useStore.getState().tasks.map((t) => [t.id, getTaskBoundState(t)]))
+    const refState = nextIds
+      .map((id) => stateById.get(id))
+      .find((st): st is 'bound' | 'unbound' => st === 'bound' || st === 'unbound') ?? null
+    if (refState) {
+      const filteredIds = nextIds.filter((id) => {
+        const st = stateById.get(id)
+        return !st || st === refState
+      })
+      if (filteredIds.length < nextIds.length) {
+        const now = Date.now()
+        if (now - lastToastTimeRef.current > 3000) {
+          lastToastTimeRef.current = now
+          useStore.getState().showToast(MIXED_BOUND_SELECTION_MESSAGE, 'info')
+        }
+        setSelectedTaskIds(filteredIds)
+        return
+      }
+    }
+    setSelectedTaskIds(nextIds)
   }
 
   useEffect(() => {
@@ -257,9 +310,24 @@ export default function TaskGrid() {
   }, [clearSelection, isMac])
 
   if (!filteredTasks.length) {
+    // 有总记录但当前页为空（例如删到最后一页空了）：提示回上一页，而不是"去生图"
+    if (total > 0) {
+      return (
+        <div className="flex flex-col items-center gap-3 py-20 text-gray-400 dark:text-gray-500">
+          <p className="text-sm">当前页没有记录</p>
+          <button
+            type="button"
+            onClick={() => void loadTasks(1)}
+            className="ios-button bg-[hsl(var(--muted))] px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-200"
+          >
+            回到第 1 页
+          </button>
+        </div>
+      )
+    }
     return (
       <div className="text-center py-20 text-gray-400 dark:text-gray-500">
-        {searchQuery || filterFavorite || filterStatus !== 'all' || filterProductTitle || filterWorkflow !== 'all' || filterAspect !== 'all' ? (
+        {false ? (
           <p className="text-sm">没有找到匹配的记录</p>
         ) : (
           <>
@@ -293,33 +361,83 @@ export default function TaskGrid() {
           嵌入 ERP 后视口比内容区宽 ~250px，按 sm:/xl: 算会多出一列，
           卡片被压窄、文案被截断（实测 443px → 293px）。容器断点以
           「内容区宽度」为判断依据，与独立版同宽时列数完全一致。 */}
-      <div ref={gridRef} className="wb-task-grid grid gap-4 pb-10 animate-fade-in">
-        {filteredTasks.map((task) => (
-          <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
-            <TaskCard
-              task={task}
-              onClick={(e) => {
-                if (Date.now() < suppressClickUntil.current) {
-                  e.preventDefault()
-                  return
-                }
-                suppressClickUntil.current = 0
-                const isCtrl = isMac ? e.metaKey : e.ctrlKey
-                if (isCtrl) {
-                  useStore.getState().toggleTaskSelection(task.id)
-                  return
-                }
+      {hasNewTasks && (
+        <button
+          type="button"
+          onClick={() => void loadTasks(1)}
+          className="ios-button mb-3 inline-flex items-center gap-1.5 bg-blue-50 px-3 py-2 text-sm font-medium text-blue-600 hover:bg-blue-100 dark:bg-blue-400/10 dark:text-blue-300"
+        >
+          <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+          有新的生成记录，点击刷新
+        </button>
+      )}
+      <div
+        ref={gridRef}
+        className={`space-y-6 pb-10 animate-fade-in transition-opacity ${pageLoading ? 'pointer-events-none opacity-50' : ''}`}
+      >
+        {productGroups.map((group) => (
+          <section
+            key={group.key}
+            data-product-group={group.key}
+            className="rounded-2xl border border-black/[0.05] bg-white/40 p-3 dark:border-white/[0.06] dark:bg-white/[0.02]"
+          >
+            <div className="mb-3 flex items-center gap-2 px-0.5">
+              <h3
+                className="truncate text-sm font-semibold text-gray-800 dark:text-gray-100"
+                title={group.productName || '未识别产品'}
+              >
+                {group.productName || '未识别产品'}
+              </h3>
+              <span className="shrink-0 rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                {group.tasks.length} 张
+              </span>
+            </div>
+            <div className="wb-task-grid grid gap-4">
+              {group.tasks.map((task) => (
+                <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
+                  <TaskCard
+                    task={task}
+                    priority={priorityTaskIds.has(task.id)}
+                    onClick={(e) => {
+                      if (Date.now() < suppressClickUntil.current) {
+                        e.preventDefault()
+                        return
+                      }
+                      suppressClickUntil.current = 0
+                      const isCtrl = isMac ? e.metaKey : e.ctrlKey
+                      if (isCtrl) {
+                        useStore.getState().toggleTaskSelection(task.id)
+                        return
+                      }
 
-                setDetailTaskId(task.id)
-              }}
-              onReuse={() => reuseConfig(task)}
-              onEditOutputs={() => editOutputs(task)}
-              onDelete={canDelete ? () => handleDelete(task) : undefined}
-              isSelected={selectedTaskIds.includes(task.id)}
-            />
-          </div>
+                      setDetailTaskId(task.id)
+                    }}
+                    onReuse={() => reuseConfig(task)}
+                    onEditOutputs={() => editOutputs(task)}
+                    onBind={() => setBindTask(task)}
+                    onDelete={canDelete ? () => handleDelete(task) : undefined}
+                    isSelected={selectedTaskIds.includes(task.id)}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
         ))}
       </div>
+      <Pagination />
+      <BindProductModal
+        task={bindTask}
+        onClose={() => setBindTask(null)}
+        onBound={(msg) => {
+          setBindTask(null)
+          useStore.getState().showToast(msg, 'success')
+          const currentPage = useStore.getState().taskPage.page || 1
+          void loadTasks(currentPage).catch(() => {})
+          void loadFacets().catch(() => {})
+        }}
+      />
       {selectionBox && (
         <div
           className="fixed bg-blue-500/20 border border-blue-500/50 pointer-events-none z-[30]"

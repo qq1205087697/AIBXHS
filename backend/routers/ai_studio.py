@@ -17,6 +17,7 @@ from typing import List, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -33,10 +34,11 @@ logger = logging.getLogger(__name__)
 # 业务接口统一要求 image_workbench:use（2026-12-09 从 AI生图 拆出的独立权限码）。
 # 代理端点不能挂这个依赖：它的 Authorization 已被上游占位 Key 占用，
 # 身份走 X-ERP-Token，因此单独用 proxy_router 挂载并在函数内手动校验。
+USE_PERM = PermissionChecker("image_workbench:use")
 router = APIRouter(
     prefix="/api/ai-studio",
     tags=["图片工作台"],
-    dependencies=[Depends(PermissionChecker("image_workbench:use"))],
+    dependencies=[Depends(USE_PERM)],
 )
 proxy_router = APIRouter(prefix="/api/ai-studio", tags=["图片工作台"])
 
@@ -64,7 +66,7 @@ def _err(e: S.AIStudioError) -> HTTPException:
 # ============ 配置 ============
 
 @router.get("/config")
-async def get_config(
+def get_config(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -126,7 +128,7 @@ async def upload_asset(
 
 
 @router.get("/assets")
-async def list_assets(
+def list_assets(
     ids: Optional[str] = Query(None, description="逗号分隔的 client_key 列表"),
     limit: int = Query(100, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -139,7 +141,7 @@ async def list_assets(
 
 
 @router.get("/assets/ids")
-async def list_asset_ids(
+def list_asset_ids(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -148,20 +150,38 @@ async def list_asset_ids(
     return {"ids": ids, "count": len(ids)}
 
 
-@router.get("/products")
-async def search_products(
-    keyword: str = Query("", description="产品编码或名称模糊搜索"),
-    limit: int = Query(24, ge=1, le=60),
-    offset: int = Query(0, ge=0),
+@router.get("/assets/referenced-ids")
+def list_referenced_ids(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """产品库选图：只返回带图的产品（工作台参考图来源）。"""
-    return S.search_products(db, current_user, keyword=keyword, limit=limit, offset=offset)
+    """本人全部有效任务引用到的图片 id 并集（孤儿清理的判断依据）。
+
+    分页后前端只加载前 N 条任务，不能再拿「已加载任务」推断引用集合，
+    否则未加载任务引用的图片会被误删。这里一次性给出完整集合。
+    """
+    ids = S.list_referenced_asset_ids(db, current_user)
+    return {"ids": ids, "count": len(ids)}
+
+
+@router.get("/products")
+def search_products(
+    keyword: str = Query("", description="产品编码或名称模糊搜索"),
+    limit: int = Query(24, ge=1, le=60),
+    offset: int = Query(0, ge=0),
+    include_no_image: bool = Query(False, description="绑定产品场景：包含无图产品"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """产品库搜索：默认只返回带图的产品（工作台参考图来源）；绑定产品可含无图产品。"""
+    return S.search_products(
+        db, current_user, keyword=keyword, limit=limit, offset=offset,
+        include_no_image=include_no_image,
+    )
 
 
 @router.get("/products/{product_code}/listings")
-async def product_listings(
+def product_listings(
     product_code: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -203,6 +223,37 @@ async def delete_asset(
     return {"deleted": S.delete_asset(db, current_user, client_key)}
 
 
+# ---- 缩略图：本地缩放 + 进程内缓存 ----
+# 背景：TOS 图片处理未开通（TOS_IMAGE_PROCESS_ENABLED=False）时，前端请求
+# `/media/<id>?w=720` 会被忽略，直接返回原图（单张数 MB）。任务卡片一屏 8 张
+# 就是几十 MB，实测首屏图片 15s 才加载完。
+# 这里在服务端按 w 缩放并缓存：首次仍要拉原图，之后同一张图直接命中内存。
+_THUMB_CACHE: dict[str, tuple[bytes, str]] = {}
+_THUMB_CACHE_MAX = 400
+
+
+def _shrink_image(content: bytes, w: int) -> bytes:
+    """按宽度等比缩小；已经是小图则原样返回。失败时回退原图（不阻断展示）。"""
+    try:
+        import io
+
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(content))
+        if img.width <= w:
+            return content
+        ratio = w / float(img.width)
+        img = img.resize((w, max(1, int(img.height * ratio))), Image.LANCZOS)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=82, optimize=True)
+        return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[图片工作台] 缩略图生成失败，回退原图: %s", exc)
+        return content
+
+
 @router.get("/media/{client_key}")
 async def get_media(
     client_key: str,
@@ -218,6 +269,15 @@ async def get_media(
     row = S.get_asset(db, current_user, client_key)
     if row is None:
         raise HTTPException(status_code=404, detail="图片不存在或无权访问")
+
+    # 缩略图缓存命中：同一张图在有效期内不再回源 TOS
+    cache_key = f"{client_key}:{w}" if w else ""
+    if cache_key and cache_key in _THUMB_CACHE:
+        cached_body, cached_type = _THUMB_CACHE[cache_key]
+        return Response(
+            content=cached_body, media_type=cached_type,
+            headers={"Cache-Control": "private, max-age=86400", "X-AI-Studio-Media": "thumb-cache"},
+        )
 
     candidates = []
     # 桶未开通图片处理时，x-tos-process 会返回 400；开关关闭就直接取原图，避免每次多打一次失败请求
@@ -250,6 +310,13 @@ async def get_media(
         raise HTTPException(status_code=413, detail="图片过大")
     if not ctype.startswith("image/"):
         ctype = row.mime or "application/octet-stream"
+
+    # 缩略图：TOS 图片处理关闭时由服务端缩放（CPU 密集，放线程池，别阻塞事件循环）
+    if w and content:
+        content = await run_in_threadpool(_shrink_image, content, w)
+        ctype = "image/jpeg"
+        if cache_key and len(_THUMB_CACHE) < _THUMB_CACHE_MAX:
+            _THUMB_CACHE[cache_key] = (content, ctype)
     return Response(
         content=content, media_type=ctype,
         headers={"Cache-Control": "private, max-age=86400", "X-AI-Studio-Media": "1"},
@@ -259,17 +326,53 @@ async def get_media(
 # ============ 任务 ============
 
 @router.get("/tasks")
-async def list_tasks(
-    limit: int = Query(200, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+def list_tasks(
+    limit: int = Query(20, ge=1, le=200, description="每页条数"),
+    offset: int = Query(0, ge=0, description="偏移量 = (页码-1) * limit"),
     workflow: Optional[str] = Query(None),
     project_id: Optional[int] = Query(None),
+    status: Optional[str] = Query(None, description="running/done/error"),
+    product_code: Optional[str] = Query(None),
+    product_name: Optional[str] = Query(None, description="产品名称（精确匹配，来自 facets.product_names，旧数据回退 product_title）"),
+    product_title: Optional[str] = Query(None, description="兼容旧参数：商品标题（服务端按 product_name -> product_title 回退匹配）"),
+    favorite: Optional[bool] = Query(None),
+    aspect: Optional[str] = Query(None, description="square/landscape/portrait"),
+    keyword: Optional[str] = Query(None, description="提示词模糊搜索"),
+    created_from: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD"),
+    created_to: Optional[str] = Query(None, description="结束日期 YYYY-MM-DD"),
+    scope: str = Query("mine", pattern="^(mine|tenant)$",
+                       description="mine=只看本人（默认，管理员同样适用）；tenant=管理员看整租户"),
+    bound: Optional[bool] = Query(None, description="是否已绑定产品：true=已绑定 / false=未绑定"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    items = S.list_tasks(db, current_user, limit=limit, offset=offset,
-                         workflow=workflow, project_id=project_id)
-    return {"items": items, "count": len(items), "total": S.count_tasks(db, current_user)}
+    """任务分页列表（传统 offset 分页，稳定排序 created_at DESC, id DESC）。"""
+    kw = dict(
+        scope=scope, workflow=workflow, project_id=project_id, status=status,
+        product_code=product_code, product_name=product_name, product_title=product_title,
+        favorite=favorite, aspect=aspect,
+        keyword=keyword, created_from=created_from, created_to=created_to,
+        bound=bound,
+    )
+    items = S.list_tasks(db, current_user, limit=limit, offset=offset, **kw)
+    return {
+        "items": items,
+        "count": len(items),
+        "total": S.count_tasks(db, current_user, **kw),
+        "limit": limit,
+        "offset": offset,
+        "scope": scope,
+    }
+
+
+@router.get("/tasks/facets")
+def task_facets(
+    scope: str = Query("mine", pattern="^(mine|tenant)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """筛选候选值：同 scope 全量统计，不随已选条件变化（不能拿当前页推导）。"""
+    return S.task_facets(db, current_user, scope=scope)
 
 
 @router.post("/tasks")
@@ -291,6 +394,106 @@ async def clear_tasks(
     db: Session = Depends(get_db),
 ):
     return {"deleted": S.clear_tasks(db, current_user)}
+
+
+@router.get("/tasks/{task_client_id}")
+async def get_task(
+    task_client_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """单任务详情（payload 原文 + 输入/输出资产元信息）。
+
+    媒体任务中心「复用配置」用：拉原任务 prompt/params/参考图 URL 填入首页输入。
+    权限与任务列表一致：本人或同租户管理员；跨租户 404。
+    """
+    try:
+        return {"data": S.get_task_detail(db, current_user, task_client_id)}
+    except S.AIStudioError as e:
+        raise _err(e)
+
+
+class BindProductBody(BaseModel):
+    product_id: int
+    image_type: Optional[str] = None  # 兼容旧调用保留；实际始终按任务记录自动区分 Listing/A+
+
+
+class BatchBindProductBody(BaseModel):
+    task_client_ids: List[str]
+    product_id: int
+    # 已绑定任务处理方式：skip=跳过保留原绑定（默认）/ rebind=换绑到所选产品
+    bound_mode: Optional[str] = None
+
+
+@router.post("/tasks/batch-bind-product")
+def batch_bind_task_product(
+    body: BatchBindProductBody,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """多选任务批量绑定同一产品：每条任务按自身记录自动区分 Listing/A+；已绑定任务按 bound_mode 处理。
+
+    首条任务不存在/不可见返回 404；其余任务逐条返回结果（不可见任务记 failed，不泄露其绑定信息）。
+    """
+    try:
+        data = S.bind_tasks_to_product(
+            db, current_user, body.task_client_ids, body.product_id, body.bound_mode,
+        )
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
+
+
+class BatchUnbindBody(BaseModel):
+    task_client_ids: List[str]
+
+
+@router.post("/tasks/batch-unbind-product")
+def batch_unbind_task_product(
+    body: BatchUnbindBody,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """多选任务批量解除产品绑定（已绑定任务选中时使用）。
+
+    首条任务不存在/不可见返回 404；其余任务逐条返回结果（不存在任务记 failed）。
+    """
+    try:
+        data = S.unbind_tasks_from_product(db, current_user, body.task_client_ids)
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
+
+
+@router.post("/tasks/{task_client_id}/bind-product")
+def bind_task_product(
+    task_client_id: str,
+    body: BindProductBody,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """把已生成任务的图片绑定到指定产品（产品详情「图片资产」展示）。"""
+    try:
+        data = S.bind_task_to_product(
+            db, current_user, task_client_id, body.product_id, body.image_type,
+        )
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
+
+
+@router.delete("/tasks/{task_client_id}/bind-product")
+def unbind_task_product(
+    task_client_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """解除任务图片与产品的绑定。"""
+    try:
+        data = S.unbind_task_from_product(db, current_user, task_client_id)
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
 
 
 @router.delete("/tasks/{client_id}", dependencies=[Depends(PermissionChecker("image_workbench:delete"))])
@@ -335,14 +538,34 @@ async def list_asset_tasks(
 # ============ 策划会话 ============
 
 @router.get("/projects")
-async def list_projects(
-    limit: int = Query(200, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+def list_projects(
+    limit: int = Query(10, ge=1, le=200, description="每页条数"),
+    offset: int = Query(0, ge=0, description="偏移量 = (页码-1) * limit"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """策划历史（分页 + 摘要卡片）：同租户按角色自动决定范围，不需要切换。"""
     items = S.list_projects(db, current_user, limit=limit, offset=offset)
-    return {"items": items, "count": len(items)}
+    return {
+        "items": items,
+        "count": len(items),
+        "total": S.count_projects(db, current_user),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/projects/{client_id}")
+def get_project(
+    client_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """策划详情（完整内容）：点击卡片后才请求。同租户可读，跨租户 404。"""
+    item = S.get_project(db, current_user, client_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="策划不存在或无权访问")
+    return item
 
 
 @router.post("/projects")
@@ -378,7 +601,7 @@ async def delete_project(
 # ============ 统计 ============
 
 @router.get("/stats")
-async def get_stats(
+def get_stats(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -401,7 +624,7 @@ class ServerConfigBody(BaseModel):
 
 
 @router.get("/server-config")
-async def get_server_config(
+def get_server_config(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

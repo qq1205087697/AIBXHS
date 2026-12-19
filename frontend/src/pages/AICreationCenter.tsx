@@ -15,7 +15,6 @@ import {
   Col,
   Input,
   Slider,
-  Segmented,
   Tooltip,
   Pagination,
   Image,
@@ -42,6 +41,7 @@ import {
   LinkOutlined,
   PauseCircleOutlined,
   RocketOutlined,
+  DownloadOutlined,
 } from '@ant-design/icons'
 import type { UploadFile } from 'antd/es/upload'
 import { useTheme } from '../contexts/ThemeContext'
@@ -138,6 +138,7 @@ let cachedHistory: {
   pageSize: number
   keyword: string
   bind: string
+  type: string
 } | null = null
 
 const openImgCacheDb = (): Promise<IDBDatabase | null> =>
@@ -512,6 +513,7 @@ const AICreationCenter: React.FC = () => {
   const [productOptions, setProductOptions] = useState<ProductOptionItem[]>([])
   const [productTotal, setProductTotal] = useState(0)
   const [productPage, setProductPage] = useState(1)
+  const [productPageSize, setProductPageSize] = useState(PRODUCT_PAGE_SIZE)
   const [productLoading, setProductLoading] = useState(false)
   const [selectedImageUrls, setSelectedImageUrls] = useState<string[]>([])
   // 从产品库选图时记录来源产品（编码/品名随任务落库）
@@ -654,7 +656,11 @@ const AICreationCenter: React.FC = () => {
   const [historyKeyword, setHistoryKeyword] = useState('')
   // 绑定状态页签：all=全部 / unbound=未绑定 / bound=已绑定
   const [historyBindFilter, setHistoryBindFilter] = useState<'all' | 'unbound' | 'bound'>('all')
+  // 视频类型筛选：all=全部 / 口播带货 / 产品展示
+  const [historyTypeFilter, setHistoryTypeFilter] = useState<'all' | '口播带货' | '产品展示'>('all')
   const [cancellingId, setCancellingId] = useState<number | null>(null)
+  // 成片下载中（后端代理 TOS 流式返回，文件名：产品名称_视频类型_站点.mp4）
+  const [downloadingId, setDownloadingId] = useState<number | null>(null)
   // 插队弹窗：排队任务选择「取消当前执行中任务」或「等待当前执行中任务完成后执行」
   const [prioritizeTask, setPrioritizeTask] = useState<AIVideoTask | null>(null)
   const [prioritizeMode, setPrioritizeMode] = useState<'interrupt' | 'wait'>('interrupt')
@@ -668,15 +674,16 @@ const AICreationCenter: React.FC = () => {
     size = historyPageSize,
     kw = historyKeyword,
     bind = historyBindFilter,
+    type = historyTypeFilter,
   ) => {
     setTasksLoading(true)
     try {
-      const resp = await aiCreationApi.listVideoTasks(page, size, kw, bind)
+      const resp = await aiCreationApi.listVideoTasks(page, size, kw, bind, type)
       const items = resp.data.data.items || []
       const total = resp.data.data.total || 0
       setHistory(items)
       setHistoryTotal(total)
-      cachedHistory = { items, total, page, pageSize: size, keyword: kw, bind }
+      cachedHistory = { items, total, page, pageSize: size, keyword: kw, bind, type }
     } catch {
       // 拉取失败时保留原有列表，避免界面闪烁
     } finally {
@@ -730,7 +737,8 @@ const AICreationCenter: React.FC = () => {
       cachedHistory.page === 1 &&
       cachedHistory.pageSize === historyPageSize &&
       !cachedHistory.keyword &&
-      cachedHistory.bind === 'all'
+      cachedHistory.bind === 'all' &&
+      cachedHistory.type === 'all'
     ) {
       setHistory(cachedHistory.items)
       setHistoryTotal(cachedHistory.total)
@@ -828,7 +836,13 @@ const AICreationCenter: React.FC = () => {
   // 绑定状态页签切换：回到第 1 页重新加载
   const handleHistoryBindFilterChange = (v: 'all' | 'unbound' | 'bound') => {
     setHistoryBindFilter(v)
-    loadTasks(1, historyPageSize, historyKeyword, v)
+    loadTasks(1, historyPageSize, historyKeyword, v, historyTypeFilter)
+  }
+
+  // 视频类型筛选切换：回到第 1 页重新加载
+  const handleHistoryTypeFilterChange = (v: 'all' | '口播带货' | '产品展示') => {
+    setHistoryTypeFilter(v)
+    loadTasks(1, historyPageSize, historyKeyword, historyBindFilter, v)
   }
 
   // 历史列表初次加载已由上面的挂载 effect（含缓存恢复）统一处理，这里不再重复请求
@@ -839,7 +853,7 @@ const AICreationCenter: React.FC = () => {
     const timer = window.setInterval(() => loadTasks(historyPage), 15000)
     return () => window.clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [history, historyPage, historyPageSize, historyKeyword, historyBindFilter])
+  }, [history, historyPage, historyPageSize, historyKeyword, historyBindFilter, historyTypeFilter])
 
   // 下载 URL 图片为 Blob：先浏览器直连，被 CORS 拦截或网络失败时改走后端代理
   const fetchImageBlob = async (url: string): Promise<Blob | null> => {
@@ -972,6 +986,16 @@ const AICreationCenter: React.FC = () => {
     // 编辑回填后重新生成：沿用原任务的标题与产品信息，避免丢失后落到默认值
     const restored = activeHistoryId ? history.find((h) => h.id === activeHistoryId) : null
     const title = result?.product_name_cn || result?.product_name_en || restored?.title || '视频生成任务'
+    // 产品归属（蓝字）只跟当前参考图的真实来源走：
+    // 清空/换成纯本地传图后，不再沿用旧产品或编辑回填历史的 product_code
+    const fileUrls = fileList.map((f) => f.url || f.thumbUrl).filter((u): u is string => !!u)
+    const urlSet = new Set(fileUrls)
+    const activeProducts = selectedProducts.filter((p) => (p.images || []).some((u) => urlSet.has(u)))
+    const historyImages = restored?.images || []
+    const fromHistoryOnly = !activeProducts.length && historyImages.length > 0
+      && fileUrls.length > 0 && fileUrls.every((u) => historyImages.includes(u))
+    const productCode = activeProducts[0]?.product_code || (fromHistoryOnly ? restored?.product_code : '') || ''
+    const productName = activeProducts[0]?.name || (fromHistoryOnly ? restored?.product_name : '') || ''
     // 先置 loading 再取图：URL 图下载可能耗时数秒，避免按钮无反馈
     setLoading(true)
     const files = await collectFiles()
@@ -991,8 +1015,8 @@ const AICreationCenter: React.FC = () => {
         voiceover_language: voiceoverLanguage,
         video_type: videoType,
         title,
-        product_code: selectedProducts[0]?.product_code || restored?.product_code || '',
-        product_name: selectedProducts[0]?.name || restored?.product_name || '',
+        product_code: productCode,
+        product_name: productName,
       })
       const task = resp.data.data
       // 新任务在最前：跳回第 1 页刷新
@@ -1150,6 +1174,35 @@ const AICreationCenter: React.FC = () => {
       message.error(e?.response?.data?.detail || '重试失败，请稍后再试')
     } finally {
       setRetryingId(null)
+    }
+  }
+
+  // 下载成片：与高清处理页一致走后端代理（跨域 <a download> 不生效）
+  const handleDownloadVideo = async (item: AIVideoTask) => {
+    if (downloadingId != null) return
+    setDownloadingId(item.id)
+    message.loading({ content: '正在下载视频，请稍候...', key: `dl-${item.id}`, duration: 0 })
+    try {
+      const res = await aiCreationApi.downloadVideoTask(item.id)
+      const url = window.URL.createObjectURL(new Blob([res.data], { type: 'video/mp4' }))
+      const link = document.createElement('a')
+      link.href = url
+      const stem = [
+        item.product_name || item.title || `AI视频-${item.id}`,
+        item.video_type || '视频',
+        item.market || '',
+      ].filter(Boolean).join('_')
+      link.download = `${stem}.mp4`
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      window.URL.revokeObjectURL(url)
+      message.success('下载成功')
+    } catch {
+      message.error('下载失败，请稍后重试')
+    } finally {
+      message.destroy(`dl-${item.id}`)
+      setDownloadingId(null)
     }
   }
 
@@ -1338,13 +1391,13 @@ const AICreationCenter: React.FC = () => {
   }
 
   // 从产品管理选择图片（只列成品，配件/耗材不作为视频参考图）
-  const fetchProductOptions = async (page: number, keyword: string) => {
+  const fetchProductOptions = async (page: number, keyword: string, size?: number) => {
     setProductLoading(true)
     try {
       const res = await productsApi.getList({
         search: keyword || undefined,
         page,
-        page_size: PRODUCT_PAGE_SIZE,
+        page_size: size ?? productPageSize,
         product_type: 'finished',
       })
       if (res.data?.success && res.data?.data) {
@@ -1530,8 +1583,16 @@ const AICreationCenter: React.FC = () => {
               size="small"
               current={productPage}
               total={productTotal}
-              pageSize={PRODUCT_PAGE_SIZE}
-              onChange={(p) => fetchProductOptions(p, productKeyword)}
+              pageSize={productPageSize}
+              onChange={(p, size) => {
+                if (size !== productPageSize) {
+                  // 切换每页条数：回到第1页重新拉取
+                  setProductPageSize(size)
+                  fetchProductOptions(1, productKeyword, size)
+                } else {
+                  fetchProductOptions(p, productKeyword, size)
+                }
+              }}
             />
           </div>
         </>
@@ -1829,7 +1890,29 @@ const AICreationCenter: React.FC = () => {
         </Space>
       }
       extra={
-        history.length > 0 || historyKeyword ? (
+        <Space size={8}>
+          <Select
+            size="small"
+            style={{ width: 92 }}
+            value={historyBindFilter}
+            onChange={(v) => handleHistoryBindFilterChange(v as 'all' | 'unbound' | 'bound')}
+            options={[
+              { label: '全部', value: 'all' },
+              { label: '未绑定', value: 'unbound' },
+              { label: '已绑定', value: 'bound' },
+            ]}
+          />
+          <Select
+            size="small"
+            style={{ width: 104 }}
+            value={historyTypeFilter}
+            onChange={(v) => handleHistoryTypeFilterChange(v as 'all' | '口播带货' | '产品展示')}
+            options={[
+              { label: '全部类型', value: 'all' },
+              { label: '口播带货', value: '口播带货' },
+              { label: '产品展示', value: '产品展示' },
+            ]}
+          />
           <Input
             size="small"
             allowClear
@@ -1839,24 +1922,11 @@ const AICreationCenter: React.FC = () => {
             value={historyKeyword}
             onChange={(e) => handleHistoryKeywordChange(e.target.value)}
           />
-        ) : null
+        </Space>
       }
       style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}
       styles={{ body: { flex: 1, minHeight: 0, padding: 16, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
     >
-      {/* 绑定状态页签：全部 / 未绑定 / 已绑定 */}
-      <div style={{ marginBottom: 10, flexShrink: 0 }}>
-        <Segmented
-          size="small"
-          value={historyBindFilter}
-          onChange={(v) => handleHistoryBindFilterChange(v as 'all' | 'unbound' | 'bound')}
-          options={[
-            { label: '全部', value: 'all' },
-            { label: '未绑定', value: 'unbound' },
-            { label: '已绑定', value: 'bound' },
-          ]}
-        />
-      </div>
       {history.length === 0 ? (
         tasksLoading ? (
           <div style={{ textAlign: 'center', padding: '24px 0' }}>
@@ -1986,6 +2056,13 @@ const AICreationCenter: React.FC = () => {
                         : []),
                       ...(item.status === '已完成' && item.video_url
                         ? [
+                            {
+                              key: 'download',
+                              label: downloadingId === item.id ? '下载中…' : '下载视频',
+                              icon: <DownloadOutlined />,
+                              disabled: downloadingId != null,
+                              onClick: () => handleDownloadVideo(item),
+                            },
                             {
                               key: 'bind',
                               label: '绑定至产品',
@@ -2503,7 +2580,7 @@ const AICreationCenter: React.FC = () => {
 // 「详情 / 绑定至产品 / 变高清」点击后能正常弹出
 const renderHistoryModals = () => (
   <>
-      {/* 绑定至产品：选择产品后提交绑定申请，审核通过才写入产品详情（无视频小窗） */}
+      {/* 绑定至产品：选择产品后直接绑定写入产品详情（绑定审核页已取消，无视频小窗） */}
       <BindProductModal
         open={bindModalOpen}
         videoUrl={bindTask?.video_url || ''}
@@ -2679,6 +2756,7 @@ const renderHistoryModals = () => (
                 <video
                   src={previewTask.video_url}
                   controls
+                  controlsList="nodownload"
                   autoPlay
                   playsInline
                   style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -2696,6 +2774,21 @@ const renderHistoryModals = () => (
                 background: '#fff',
               }}
             >
+              {/* 下载成片：走新命名（产品名称_视频类型_站点.mp4），避免用浏览器原生下载拿到 TOS 旧编码名 */}
+              {previewTask.video_url && (
+                <Button
+                  type="primary"
+                  icon={<DownloadOutlined />}
+                  block
+                  loading={downloadingId === previewTask.id}
+                  disabled={downloadingId != null && downloadingId !== previewTask.id}
+                  onClick={() => handleDownloadVideo(previewTask)}
+                  style={{ marginBottom: 16 }}
+                >
+                  下载视频
+                </Button>
+              )}
+
               {/* 品名：支持行内编辑，保存后同步历史列表与任务标题 */}
               <div style={{ marginBottom: 16 }}>
                 <Text strong style={{ fontSize: 13, display: 'block' }}>产品品名：</Text>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Layout,
   Menu,
@@ -48,6 +48,9 @@ import {
     TableOutlined,
     ContactsOutlined,
     VideoCameraOutlined,
+    AlertOutlined,
+    WalletOutlined,
+    BookOutlined,
     FileImageOutlined,
     RocketOutlined,
     ProfileOutlined,
@@ -56,10 +59,9 @@ import {
     DownOutlined,
     RightOutlined,
     SettingOutlined,
-    WalletOutlined,
     ReconciliationOutlined,
 } from "@ant-design/icons";
-import { permissionsApi } from "../api";
+import { oaApi, permissionsApi } from "../api";
 import { useResponsive } from "../hooks/useResponsive";
 
 const { Sider, Content } = Layout;
@@ -108,6 +110,60 @@ const LEGACY_PERMISSION_CODES = new Set([
   'platform_product:edit',
   'platform_product:delete',
 ]);
+
+// ===== OA 系统功能权限目录（与 OASystem.tsx 的 WIDGET_MODULES / NAV_MODULE_CATALOG 保持一致） =====
+const OA_WIDGET_MODULES: { key: string; label: string }[] = [
+  { key: "stats", label: "数据统计卡" },
+  { key: "todo", label: "待处理事务（汇报提醒）" },
+  { key: "sms-verify", label: "验证码提醒" },
+  { key: "approve-leave", label: "审批中心·请假" },
+  { key: "approve-overtime", label: "审批中心·加班" },
+  { key: "approve-reimb", label: "审批中心·报销" },
+  { key: "approve-hiring", label: "审批中心·招新" },
+  { key: "approve-outing", label: "审批中心·外出" },
+  { key: "approve-dinner", label: "审批中心·团建/聚餐" },
+  { key: "approve-supply", label: "审批中心·设备领用" },
+  { key: "price", label: "社保价目变动提醒" },
+  { key: "ss", label: "社保/公积金缴纳期提醒" },
+  { key: "hiring-notice", label: "招新通知" },
+  { key: "offboard", label: "离职通知卡" },
+  { key: "holiday-push", label: "休假推送提醒" },
+  { key: "holiday", label: "休假通知（未来四周）" },
+  { key: "my-leaves", label: "我的请假单" },
+  { key: "publish-task", label: "任务中心" },
+];
+
+const OA_NAV_MODULES: { key: string; label: string; group: string }[] = [
+  { key: "sub:meeting", label: "会议室预约", group: "行政管理" },
+  { key: "sub:recruit", label: "招聘", group: "人事管理" },
+  { key: "sub:onboard", label: "入职", group: "人事管理" },
+  { key: "sub:social", label: "社保公积金缴纳情况", group: "人事管理" },
+  { key: "sub:staff", label: "花名册", group: "人事管理" },
+  { key: "sub:profile", label: "个人中心", group: "人事管理" },
+  { key: "cat:外出团建", label: "外出团建", group: "行政管理" },
+  { key: "cat:公司聚餐", label: "公司聚餐", group: "行政管理" },
+  { key: "cat:下午茶", label: "下午茶", group: "行政管理" },
+  { key: "cat:客人接待", label: "客人接待", group: "行政管理" },
+  { key: "cat:公司耗材申请", label: "设备领用申请", group: "行政管理" },
+  { key: "cat:行政资料库", label: "行政资料库", group: "行政管理" },
+  { key: "sub:perf-att", label: "考勤绩效", group: "绩效板块" },
+  { key: "sub:perf-biz", label: "业绩绩效", group: "绩效板块" },
+  { key: "sub:perf-report", label: "汇报", group: "绩效板块" },
+  { key: "sub:ap-offboard", label: "离职申请", group: "审批板块" },
+  { key: "sub:ap-leave", label: "请假", group: "审批板块" },
+  { key: "sub:ap-overtime", label: "加班申请", group: "审批板块" },
+  { key: "sub:ap-outing", label: "外出", group: "审批板块" },
+  { key: "sub:ap-expense", label: "报销", group: "审批板块" },
+  { key: "sub:ap-hiring", label: "主管申请岗位招聘", group: "审批板块" },
+  { key: "sub:notif-sms", label: "验证码", group: "通知中心" },
+  { key: "sub:notif-call", label: "来电通知", group: "通知中心" },
+  { key: "sub:notif-holiday", label: "放假通知", group: "通知中心" },
+  { key: "sub:notif-custom", label: "自定义", group: "通知中心" },
+  { key: "sub:notif-task", label: "任务中心", group: "通知中心" },
+  { key: "sub:notif-ziniao", label: "紫鸟IP监控", group: "通知中心" },
+  { key: "sec:规章制度", label: "规章制度", group: "规章制度" },
+  { key: "sec:企业文化建设", label: "企业文化建设", group: "企业文化建设" },
+];
 
 const PermissionManagement: React.FC = () => {
   const resp = useResponsive();
@@ -171,6 +227,89 @@ const PermissionManagement: React.FC = () => {
       alive = false;
     };
   }, [selectedRole]);
+
+  // ===== OA 系统功能权限设置（只按角色限制；与 OA 工作台「权限设置」同源） =====
+  const [oaRoles, setOaRoles] = useState<Role[]>([]);
+  const [oaAll, setOaAll] = useState<any[]>([]);
+  const [oaWidget, setOaWidget] = useState<string[]>([]);
+  const [oaNav, setOaNav] = useState<string[]>([]);
+  const [oaTab, setOaTab] = useState("widget");
+  const [oaSaving, setOaSaving] = useState(false);
+
+  const oaWidgetKeys = OA_WIDGET_MODULES.map((m) => m.key);
+  const oaNavKeys = OA_NAV_MODULES.map((m) => m.key);
+  // 管理员/HR 角色默认拥有全部 OA 权限（后端对 admin/administrator/hr 直接放行，不受配置限制）
+  const oaAdminLike = ["admin", "administrator", "hr"].includes(String(selectedRole?.code || "").toLowerCase());
+
+  // 按「当前角色」计算真实生效的可见集：全部角色兜底 + 角色专属取并集；无任何配置则为空（OA 不可见）
+  const applyOaByRole = (all: any[], roleId: number, adminLike: boolean) => {
+    if (adminLike) {
+      setOaWidget(oaWidgetKeys);
+      setOaNav(oaNavKeys);
+      return;
+    }
+    const hit = new Set<string>();
+    for (const x of all) {
+      const rid = x.role_id || 0;
+      if (rid === 0 || rid === roleId) (x.modules || []).forEach((k: string) => hit.add(k));
+    }
+    const mods = Array.from(hit);
+    setOaWidget(mods.filter((k) => oaWidgetKeys.includes(k)));
+    setOaNav(mods.filter((k) => oaNavKeys.includes(k)));
+  };
+
+  // 加载 OA 权限配置（用请求序号防止快速切换角色时旧请求覆盖新结果）
+  const oaReqSeq = useRef(0);
+  const loadOaConfig = async (roleId: number, adminLike: boolean) => {
+    const seq = ++oaReqSeq.current;
+    try {
+      const [rRes, pRes]: any[] = await Promise.all([
+        permissionsApi.getRoles().catch(() => null),
+        oaApi.getModulePerms().catch(() => null),
+      ]);
+      if (seq !== oaReqSeq.current) return;
+      setOaRoles(
+        ((rRes?.data?.data || []) as Role[])
+          .slice()
+          .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
+      );
+      const all: any[] = pRes?.data?.data?.all || [];
+      setOaAll(all);
+      applyOaByRole(all, roleId, adminLike);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // 进入「功能权限 → OA系统」分类或切换左侧角色时：按当前角色真实权限重算勾选状态
+  useEffect(() => {
+    if (activeTab !== "permissions" || activeModule !== "__oa__" || !selectedRole) return;
+    loadOaConfig(selectedRole.id, oaAdminLike);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, activeModule, selectedRole?.id]);
+
+  const saveOaCombo = async () => {
+    if (!selectedRole || oaAdminLike) return;
+    setOaSaving(true);
+    try {
+      await oaApi.saveModulePerms([
+        { department_id: 0, role_id: selectedRole.id, modules: [...oaWidget, ...oaNav] },
+      ]);
+      message.success(`已保存「${selectedRole.name}」的 OA 系统权限`);
+      await loadOaConfig(selectedRole.id, false);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败");
+    } finally {
+      setOaSaving(false);
+    }
+  };
+
+  const oaSummary = oaAll.map((x) => ({
+    role: (x.role_id || 0) === 0 ? "全部角色" : (oaRoles.find((rr) => rr.id === x.role_id)?.name || `角色#${x.role_id}`),
+    modules: (x.modules || []).map((k: string) =>
+      OA_WIDGET_MODULES.find((m) => m.key === k)?.label || OA_NAV_MODULES.find((m) => m.key === k)?.label || k,
+    ),
+  }));
 
   // 获取角色列表
   const fetchRoles = async () => {
@@ -460,6 +599,8 @@ const PermissionManagement: React.FC = () => {
         '媒体任务中心': { icon: <ProfileOutlined />, color: '#1677ff' },
         '媒体检测中心': { icon: <FileSearchOutlined />, color: '#52c41a' },
         '开发机器人': { icon: <RobotOutlined />, color: '#1677ff' },
+        '数据驾驶舱': { icon: <AlertOutlined />, color: '#fa541c' },
+        '知识库': { icon: <BookOutlined />, color: '#13c2c2' },
         '财务机器人': { icon: <WalletOutlined />, color: '#fa8c16' },
         '盘点管理': { icon: <ReconciliationOutlined />, color: '#13c2c2' },
     };
@@ -528,7 +669,11 @@ const PermissionManagement: React.FC = () => {
     return groups;
   })();
   // 当前生效类目：未选过或所选类目已无权限时，回落到第一个类目
-  const effectiveModule = activeModule && allModuleNames.includes(activeModule) ? activeModule : allModuleNames[0];
+  const oaActive = activeModule === "__oa__";
+  const oaGroupCollapsed = collapsedGroups.includes("__oa__");
+  const effectiveModule = oaActive
+    ? ""
+    : (activeModule && allModuleNames.includes(activeModule) ? activeModule : allModuleNames[0]);
 
   // 计算权限总数
   const totalPermissionsCount = Object.values(permissions).reduce(
@@ -593,6 +738,12 @@ const PermissionManagement: React.FC = () => {
     ),
   }));
 
+  const noRolePlaceholder = (
+    <div style={{ height: 360, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <Empty description="请先在左侧选择角色" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+    </div>
+  );
+
   return (
     <Layout style={{ height: "100%", background: "#fff" }}>
       {/* 左侧角色列表 */}
@@ -655,8 +806,7 @@ const PermissionManagement: React.FC = () => {
             </div>
           </div>
         )}
-        {selectedRole ? (
-          <div style={{ height: '100%' }}>
+        <div style={{ height: '100%' }}>
             <Tabs
               activeKey={activeTab}
               onChange={setActiveTab}
@@ -670,7 +820,7 @@ const PermissionManagement: React.FC = () => {
                       角色用户
                     </span>
                   ),
-                  children: (
+                  children: selectedRole ? (
                     <div style={{ padding: '24px', height: 'calc(100% - 64px)', display: 'flex', flexDirection: 'column' }}>
                       <div style={{ marginBottom: '16px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                         <Button
@@ -768,7 +918,7 @@ const PermissionManagement: React.FC = () => {
                         />
                       </div>
                     </div>
-                  ),
+                  ) : noRolePlaceholder,
                 },
                 {
                   key: "permissions",
@@ -778,7 +928,7 @@ const PermissionManagement: React.FC = () => {
                       功能权限
                     </span>
                   ),
-                  children: (
+                  children: selectedRole ? (
                     <div style={{ padding: '24px', height: 'calc(100vh - 200px)', overflowY: 'auto' }}>
                       <div style={{ marginBottom: 20, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -881,10 +1031,141 @@ const PermissionManagement: React.FC = () => {
                               </div>
                             );
                           })}
+                          {/* OA系统：功能权限下的二级分组（与业务分组一致的折叠/缩进交互） */}
+                          <div>
+                            <div
+                              onClick={() =>
+                                setCollapsedGroups((prev) =>
+                                  prev.includes("__oa__")
+                                    ? prev.filter((k) => k !== "__oa__")
+                                    : [...prev, "__oa__"],
+                                )
+                              }
+                              style={{
+                                padding: '9px 12px',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                background: '#f5f5f5',
+                                fontWeight: 600,
+                                color: 'rgba(0,0,0,0.78)',
+                                userSelect: 'none',
+                              }}
+                            >
+                              <span style={{ color: '#1677ff', display: 'flex' }}><SettingOutlined /></span>
+                              <span style={{ flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>OA系统</span>
+                              <span style={{ fontSize: 12, color: '#999', fontWeight: 400 }}>
+                                {oaWidget.length + oaNav.length}/{OA_WIDGET_MODULES.length + OA_NAV_MODULES.length}
+                              </span>
+                              {oaGroupCollapsed
+                                ? <RightOutlined style={{ fontSize: 10, color: '#999' }} />
+                                : <DownOutlined style={{ fontSize: 10, color: '#999' }} />}
+                            </div>
+                            {!oaGroupCollapsed && ([
+                              { key: "widget", label: "工作台模块", icon: <AppstoreOutlined />, count: `${oaWidget.length}/${OA_WIDGET_MODULES.length}` },
+                              { key: "nav", label: "功能板块", icon: <ProfileOutlined />, count: `${oaNav.length}/${OA_NAV_MODULES.length}` },
+                              { key: "summary", label: "角色权限汇总", icon: <TeamOutlined />, count: `${oaSummary.length}` },
+                            ] as { key: string; label: string; icon: React.ReactNode; count: string }[]).map((sub) => {
+                              const active = oaActive && oaTab === sub.key;
+                              return (
+                                <div
+                                  key={sub.key}
+                                  onClick={() => {
+                                    setActiveModule("__oa__");
+                                    setOaTab(sub.key);
+                                  }}
+                                  style={{
+                                    padding: '9px 12px 9px 28px',
+                                    cursor: 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 8,
+                                    background: active ? '#e6f4ff' : 'transparent',
+                                    borderLeft: active ? '3px solid #1677ff' : '3px solid transparent',
+                                    color: active ? '#1677ff' : 'rgba(0,0,0,0.78)',
+                                    fontWeight: active ? 600 : 400,
+                                    transition: 'background 0.2s',
+                                  }}
+                                  onMouseEnter={(e) => { if (!active) (e.currentTarget as HTMLElement).style.background = '#f0f0f0'; }}
+                                  onMouseLeave={(e) => { if (!active) (e.currentTarget as HTMLElement).style.background = 'transparent'; }}
+                                >
+                                  <span style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
+                                    <span style={{ color: active ? '#1677ff' : '#8c8c8c', display: 'flex' }}>{sub.icon}</span>
+                                    <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{sub.label}</span>
+                                  </span>
+                                  <span style={{ fontSize: 12, color: active ? '#1677ff' : '#999', flexShrink: 0 }}>
+                                    {sub.count}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                        {/* 当前类目权限表格 */}
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          {effectiveModule && (() => {
+                        {/* 当前类目权限表格 / OA 权限配置 */}
+                        <div style={{ flex: 1, minWidth: 0, overflowY: 'auto' }}>
+                          {oaActive ? (
+                            <div style={{ padding: '16px 20px' }}>
+                              <div style={{ marginBottom: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                                <Space wrap>
+                                  <span style={{ fontSize: 14, fontWeight: 600 }}>OA系统 · {oaTab === "widget" ? "工作台模块" : oaTab === "nav" ? "功能板块" : "角色权限汇总"}</span>
+                                  <span style={{ fontSize: 12, color: '#8c8c8c' }}>当前角色：</span>
+                                  <Tag color="blue">{selectedRole.name}（{selectedRole.code}）</Tag>
+                                  {oaAdminLike && <Tag color="green">管理员 / HR 默认拥有全部 OA 权限</Tag>}
+                                </Space>
+                                <Button
+                                  type="primary"
+                                  icon={<SaveOutlined />}
+                                  loading={oaSaving}
+                                  disabled={oaAdminLike}
+                                  onClick={saveOaCombo}
+                                >
+                                  保存 OA 权限
+                                </Button>
+                              </div>
+                              {!oaAdminLike && (
+                                <div style={{ marginBottom: 14, fontSize: 12, color: '#8c8c8c' }}>
+                                  OA 系统权限只按角色限制：仅可查看勾选的工作台模块与功能板块，<b>未勾选的板块在导航中隐藏且无法进入</b>；
+                                  未配置任何权限的角色在 OA 中看不到任何内容（勾选全部为空）；已按「{selectedRole.name}」的真实权限回显勾选（共 {oaWidget.length + oaNav.length} 项）。
+                                </div>
+                              )}
+                              {oaTab === "widget" && (
+                                <Checkbox.Group
+                                  value={oaWidget}
+                                  disabled={oaAdminLike}
+                                  onChange={(v) => setOaWidget(v as string[])}
+                                  style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, paddingTop: 6 }}
+                                  options={OA_WIDGET_MODULES.map((m) => ({ label: m.label, value: m.key }))}
+                                />
+                              )}
+                              {oaTab === "nav" && (
+                                <Checkbox.Group
+                                  value={oaNav}
+                                  disabled={oaAdminLike}
+                                  onChange={(v) => setOaNav(v as string[])}
+                                  style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 16px', paddingTop: 6 }}
+                                  options={OA_NAV_MODULES.map((m) => ({ label: `${m.group} · ${m.label}`, value: m.key }))}
+                                />
+                              )}
+                              {oaTab === "summary" && (
+                                <div style={{ paddingTop: 6 }}>
+                                  {oaSummary.length === 0 && (
+                                    <Text type="secondary" style={{ fontSize: 12 }}>暂无 OA 角色权限配置（未配置的角色在 OA 中不可见任何内容）</Text>
+                                  )}
+                                  {oaSummary.map((s, i) => (
+                                    <div key={i} style={{ padding: '6px 0', borderBottom: '1px dashed #f0f0f0', fontSize: 12 }}>
+                                      <Space size={6} wrap>
+                                        <Tag color="geekblue">{s.role}</Tag>
+                                        <Text type="secondary">可见 {s.modules.length} 项：</Text>
+                                        <Text style={{ fontSize: 12 }}>{s.modules.join("、") || "（空 = 该角色在 OA 中不可见任何内容）"}</Text>
+                                      </Space>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ) : effectiveModule && (() => {
                             const config = moduleConfig[effectiveModule] || { icon: <AppstoreOutlined />, color: '#1677ff' };
                             const modulePerms = permissions[effectiveModule] || [];
                             const allSelected = isModuleAllSelected(effectiveModule);
@@ -935,23 +1216,11 @@ const PermissionManagement: React.FC = () => {
                         </div>
                       </div>
                     </div>
-                  ),
+                  ) : noRolePlaceholder,
                 },
               ]}
             />
           </div>
-        ) : (
-          <div className="h-full flex items-center justify-center">
-            <Empty
-              description="请选择或创建一个角色"
-              image={Empty.PRESENTED_IMAGE_SIMPLE}
-            >
-              <Button type="primary" onClick={handleCreateRole}>
-                新增角色
-              </Button>
-            </Empty>
-          </div>
-        )}
       </Content>
 
       {/* 角色编辑弹窗 */}

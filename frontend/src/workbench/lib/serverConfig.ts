@@ -88,9 +88,11 @@ export function isServerProviderConfigured(provider: ServerProvider): boolean {
  * 必须是**绝对地址**：请求层用 `new URL()` 规范化 baseUrl，
  * 传相对路径会被拼成 `https://api/...` 从而打不出去（实测踩过）。
  */
-export function getServerProxyBase(slot: ServerSlot): string {
+export function getServerProxyBase(slot: ServerSlot, providerOverride?: string): string {
   const origin = typeof window === 'undefined' ? '' : window.location.origin
-  const provider = (getServerSlotState(slot)?.provider || SERVER_SLOT_DEFAULT_PROVIDER[slot]) as ServerProvider
+  // 优先用入口视图里的实际 provider：仅靠旧托管表/默认值会在冷启动（尚未
+  // loadServerConfig）时把 openai/volcengine 等通道错发到默认的 relay 路径。
+  const provider = (providerOverride || getServerSlotState(slot)?.provider || SERVER_SLOT_DEFAULT_PROVIDER[slot]) as ServerProvider
   const suffix = PROVIDER_PATH_SUFFIX[provider] ?? '/v1'
   return `${origin}/api/ai-studio/proxy/${slot}${suffix}`
 }
@@ -127,6 +129,14 @@ export function isServerConfigLoaded(): boolean {
   return loaded
 }
 
+/** 换账号时清空托管状态：`configured` 是按租户/账号下发的，沿用会把上一个账号的
+ *  代理地址与「已配置」判断带到新账号。 */
+export function resetServerConfig(): void {
+  states = []
+  loading = null
+  loaded = false
+}
+
 /**
  * 把 profile 改成走服务端代理。
  *
@@ -158,7 +168,7 @@ export function applyServerProfile<T extends ApiProfile | null>(profile: T, slot
     // 请求体形态与解析方式也必须与服务端一致，否则会出现"能出图但解析不到"的情况
     codexCli: entry?.codexCli ?? profile.codexCli,
     responseFormatB64Json: entry?.responseFormatB64Json ?? profile.responseFormatB64Json,
-    baseUrl: getServerProxyBase(slot),
+    baseUrl: getServerProxyBase(slot, entry?.provider),
     apiKey: SERVER_KEY_PLACEHOLDER,
     // 本地 dev 代理那套配置是给直连用的，走服务端代理时关掉，
     // 否则 buildApiUrl 会把地址换成 /api-proxy 前缀，绕过服务端注入。

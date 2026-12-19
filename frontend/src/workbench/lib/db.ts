@@ -17,7 +17,7 @@
  *    所以「一键导入本机历史」不需要做 id 映射。
  */
 import type { AmazonPlannerSession, StoredImage, StoredImageThumbnail, TaskRecord } from '../types'
-import { authorizedFetch } from './aiStudioAuth'
+import { authorizedFetch, decodeTokenOwner, getToken } from './aiStudioAuth'
 
 const API = '/api/ai-studio'
 const PAGE_SIZE = 200
@@ -198,7 +198,9 @@ async function fetchMeta(keys: string[]): Promise<AssetMeta[]> {
 // ---- 单张元数据请求的合批队列 ----
 // 列表页里每张卡都会各自调 getImageMeta，直接发请求就是「一卡一请求」
 // （实测 15 张卡 17 个请求，首屏串到 6s 才铺完图）。
-// 这里把同一轮事件循环内的单张请求攒 24ms，合并成一次 /assets?ids=a,b,c。
+// 这里把短时间内的单张请求攒 150ms，合并成一次 /assets?ids=a,b,c。
+// 24ms 时实测合批从未生效：卡片是分帧挂载的，相邻两张的 getImageMeta 间隔约 100ms，
+// 每次都各自成批（首屏 5 个单 ID 请求）。150ms 能把同一屏的卡片收进一批。
 const metaQueue = new Map<string, Array<(meta: AssetMeta | undefined) => void>>()
 let metaQueueTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -223,7 +225,7 @@ function fetchMetaBatched(id: string): Promise<AssetMeta | undefined> {
     const waiters = metaQueue.get(id) ?? []
     waiters.push(resolve)
     metaQueue.set(id, waiters)
-    if (!metaQueueTimer) metaQueueTimer = setTimeout(flushMetaQueue, 24)
+    if (!metaQueueTimer) metaQueueTimer = setTimeout(flushMetaQueue, 150)
   })
 }
 
@@ -270,6 +272,29 @@ export async function getImage(id: string): Promise<StoredImage | undefined> {
   }
   if (!meta) return undefined
   const dataUrl = await fetchAsDataUrl(`/media/${encodeURIComponent(id)}`)
+  const image = metaToStoredImage(meta, dataUrl)
+  cachePut(imageCache, id, image, IMAGE_CACHE_MAX)
+  return image
+}
+
+/**
+ * 强制取最新图片字节（导入参考图等必须用当前内容的场景专用）。
+ *
+ * getImage 会命中两级旧数据：内存 imageCache（本次会话以前导入过同 key 的图）
+ * 和浏览器 HTTP 缓存（/media 响应带 max-age=86400）。而自有 CDN 引用型资产的
+ * client_key 是 sha256(url)——TOS/CDN 同 URL 覆盖更新参考图时 key 不变，
+ * 直接 getImage 会拿到覆盖前的旧图，生图就用错了参考图。
+ * 这里跳过内存命中、fetch 用 cache:'reload' 强制回源，成功后覆盖内存缓存。
+ */
+export async function getImageFresh(id: string): Promise<StoredImage | undefined> {
+  const rows = await fetchMeta([id])
+  const meta = rows.find((r) => r.client_key === id)
+  if (!meta) return undefined
+  const resp = await authorizedFetch(`${API}/media/${encodeURIComponent(id)}`, { cache: 'reload' })
+  await ensureOk(resp, '读取图片')
+  const mime = resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png'
+  const buf = await resp.arrayBuffer()
+  const dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`
   const image = metaToStoredImage(meta, dataUrl)
   cachePut(imageCache, id, image, IMAGE_CACHE_MAX)
   return image
@@ -419,12 +444,170 @@ function stripServerFields(task: Record<string, unknown>): TaskRecord {
   return task as unknown as TaskRecord
 }
 
-export async function getAllTasks(): Promise<TaskRecord[]> {
+/** 任务可见范围：mine=只看本人（默认，管理员同样适用）；tenant=管理员看整租户 */
+export type TaskScope = 'mine' | 'tenant'
+
+/** 服务端筛选条件（全部下推到 SQL，不在前端过滤当前页） */
+export interface TaskQuery {
+  page: number
+  pageSize: number
+  scope: TaskScope
+  status?: string
+  workflow?: string
+  /** 产品名称（精确匹配；来自 facets.product_names，旧数据回退 product_title） */
+  productName?: string
+  /** 兼容旧调用：按商品标题筛选（服务端做 product_name -> product_title 回退匹配） */
+  productTitle?: string
+  favorite?: boolean
+  aspect?: string
+  keyword?: string
+  createdFrom?: string
+  createdTo?: string
+  /** 是否已绑定产品：true=已绑定 / false=未绑定 */
+  bound?: boolean
+}
+
+export interface TaskPage {
+  items: TaskRecord[]
+  total: number
+}
+
+function buildTaskSearch(q: TaskQuery): string {
+  const p = new URLSearchParams()
+  p.set('limit', String(q.pageSize))
+  p.set('offset', String(Math.max(0, (q.page - 1) * q.pageSize)))
+  p.set('scope', q.scope)
+  if (q.status && q.status !== 'all') p.set('status', q.status)
+  if (q.workflow && q.workflow !== 'all') p.set('workflow', q.workflow)
+  if (q.productName) p.set('product_name', q.productName)
+  if (q.productTitle) p.set('product_title', q.productTitle)
+  if (q.favorite !== undefined) p.set('favorite', q.favorite ? 'true' : 'false')
+  if (q.aspect && q.aspect !== 'all') p.set('aspect', q.aspect)
+  if (q.keyword) p.set('keyword', q.keyword)
+  if (q.createdFrom) p.set('created_from', q.createdFrom)
+  if (q.createdTo) p.set('created_to', q.createdTo)
+  if (q.bound !== undefined) p.set('bound', q.bound ? 'true' : 'false')
+  return p.toString()
+}
+
+/** 取一页任务（传统 offset 分页；total 用于算总页数） */
+export async function fetchTasksPage(q: TaskQuery): Promise<TaskPage> {
+  const resp = await getJson<{ items: Record<string, unknown>[]; total?: number }>(
+    `/tasks?${buildTaskSearch(q)}`,
+  )
+  return {
+    items: (resp.items || []).map(stripServerFields),
+    total: typeof resp.total === 'number' ? resp.total : 0,
+  }
+}
+
+/** 筛选候选值（服务端全量统计，不随当前页变化） */
+export interface TaskFacets {
+  status: { value: string; count: number }[]
+  workflow: { value: string; count: number }[]
+  aspect: { value: string; count: number }[]
+  /** 产品名称候选（旧数据回退 product_title） */
+  product_names?: { value: string; count: number }[]
+  /** 兼容旧服务端：商品标题候选 */
+  product_titles?: { value: string; count: number }[]
+  /** 没有产品名称/商品标题的记录数（前端「未识别产品」选项） */
+  uncategorized_count: number
+  favorite: Record<string, number>
+  bound?: Record<string, number>
+  owners: { id: number; name: string; count: number }[]
+  total: number
+}
+
+export async function fetchTaskFacets(scope: TaskScope = 'mine'): Promise<TaskFacets> {
+  return getJson<TaskFacets>(`/tasks/facets?scope=${scope}`)
+}
+
+// 首屏预取：工作台 App chunk 有 800KB+，解析+首渲染 2s 以上。
+// 在 mount 时先发第一页请求，chunk 到位后直接复用。
+let firstPageInFlight: Promise<TaskPage> | null = null
+let firstPageCache: TaskPage | null = null
+let firstPageKey: string | null = null
+
+/**
+ * 当前登录身份键 `tenant:user`，从 localStorage 里的 JWT payload 读。
+ *
+ * 为什么不用 AuthContext：工作台首屏在 React 树之外预取（见 ImageWorkbenchApp），
+ * 此时拿不到 hook，只能读已经落盘的 token。只解析 tid/uid 两个数字字段，
+ * 不做完整 JSON.parse（payload.sub 可能是中文，atob 后是 latin1 会破坏解析）。
+ */
+export function currentIdentity(): string {
+  // 优先解析本机 ERP 登录态；iframe / 独立打开时 token 可能只在工作台内存里，
+  // 此时回落到工作台自己的 token，避免本地缓存被写进 "anon" 桶里被所有人共用。
+  let token = ''
+  try {
+    token = localStorage.getItem('token') || ''
+  } catch {
+    token = ''
+  }
+  if (!token) {
+    try {
+      token = getToken() || ''
+    } catch {
+      token = ''
+    }
+  }
+  if (!token) return 'anon'
+  return decodeTokenOwner(token)
+}
+
+/** 清空全部内存缓存（账号变化时调用） */
+export function invalidateAllCaches(): void {
+  invalidateTasksCache()
+  imageCache.clear()
+  metaCache.clear()
+  thumbCache.clear()
+}
+
+/** 主动失效（退出登录、切换账号/可见范围时调用） */
+export function invalidateTasksCache(): void {
+  firstPageCache = null
+  firstPageKey = null
+  firstPageInFlight = null
+}
+
+/** 身份变化时清空图片/元数据缓存，避免新账号命中旧账号的图 */
+function dropCachesIfIdentityChanged(prevKey: string | null): void {
+  if (prevKey === null) return
+  if (prevKey.split('|')[0] !== currentIdentity()) {
+    imageCache.clear()
+    metaCache.clear()
+    thumbCache.clear()
+  }
+}
+
+export function prefetchFirstPage(scope: TaskScope = 'mine', pageSize = 20): Promise<TaskPage> {
+  const key = `${currentIdentity()}|${scope}|${pageSize}`
+  dropCachesIfIdentityChanged(firstPageKey)
+  if (firstPageCache && firstPageKey === key) return Promise.resolve(firstPageCache)
+  if (firstPageInFlight && firstPageKey === key) return firstPageInFlight
+  firstPageKey = key
+  firstPageInFlight = fetchTasksPage({ page: 1, pageSize, scope })
+    .then((page) => {
+      if (firstPageKey === key) firstPageCache = page
+      return page
+    })
+    .catch((err) => {
+      if (firstPageKey === key) firstPageInFlight = null
+      throw err
+    })
+  return firstPageInFlight
+}
+
+/**
+ * 全量任务（仅导出/迁移等离线场景使用）。
+ * 列表渲染**不得**用它 —— 分页后前端只持有当前页。
+ */
+export async function getAllTasks(scope: TaskScope = 'mine'): Promise<TaskRecord[]> {
   const all: TaskRecord[] = []
   let offset = 0
   for (;;) {
     const resp = await getJson<{ items: Record<string, unknown>[]; total?: number }>(
-      `/tasks?limit=${PAGE_SIZE}&offset=${offset}`,
+      `/tasks?limit=${PAGE_SIZE}&offset=${offset}&scope=${scope}`,
     )
     const items = resp.items || []
     all.push(...items.map(stripServerFields))
@@ -435,6 +618,12 @@ export async function getAllTasks(): Promise<TaskRecord[]> {
     if (offset > 20000) break
   }
   return all
+}
+
+/** 本人全部有效任务引用到的图片 id（孤儿清理专用，不随分页变化） */
+export async function getReferencedImageIds(): Promise<string[]> {
+  const resp = await getJson<{ ids: string[] }>('/assets/referenced-ids')
+  return resp.ids || []
 }
 
 export async function putTask(task: TaskRecord): Promise<void> {
@@ -453,6 +642,53 @@ export async function clearTasks(): Promise<void> {
 
 // ===== 策划会话 =====
 
+/** 策划列表摘要（服务端只返回摘要，不含 listingText / 图片计划正文） */
+/**
+ * 策划列表摘要。字段与卡片展示一一对应，**不含** listingText / imagePlans 正文。
+ *
+ * 注意：刻意没有 completed_count / slot_statuses / first_thumb_url ——
+ * 它们依赖任务与策划的关联（project_id），历史数据该列全 NULL，产出恒为 0/空，
+ * 展示出来只会误导用户。等关联方案落地后再补。
+ */
+export interface PlannerSessionSummary {
+  id: string
+  title: string
+  updatedAt: number
+  /** 站点，字段名与完整对象一致，卡片可复用 getSessionMarketplaceId */
+  marketplaceId?: string | null
+  mode?: string | null
+  aPlusType?: string | null
+  /** Listing 模式的计划张数（= imagePlans.length） */
+  plannedCount?: number
+  /** Listing 文本预览（已截断，不含完整正文） */
+  listingPreview?: string
+  productCode?: string | null
+  _owner?: string
+}
+
+export interface PlannerPage {
+  items: PlannerSessionSummary[]
+  total: number
+}
+
+/** 取一页策划会话摘要（默认每页 10，点击卡片才拉详情） */
+export async function fetchPlannerSessionsPage(page: number, pageSize = 10): Promise<PlannerPage> {
+  const offset = Math.max(0, (page - 1) * pageSize)
+  const resp = await getJson<{ items: PlannerSessionSummary[]; total?: number }>(
+    `/projects?limit=${pageSize}&offset=${offset}`,
+  )
+  return { items: resp.items || [], total: typeof resp.total === 'number' ? resp.total : 0 }
+}
+
+/** 策划详情（完整内容，含 listingText / 图片计划），点击后才请求 */
+export async function getAmazonPlannerSession(clientId: string): Promise<AmazonPlannerSession> {
+  const resp = await getJson<Record<string, unknown>>(
+    `/projects/${encodeURIComponent(clientId)}`,
+  )
+  return stripServerFields(resp) as unknown as AmazonPlannerSession
+}
+
+/** 全量策划会话（仅迁移/离线场景；列表渲染不得使用） */
 export async function getAllAmazonPlannerSessions(): Promise<AmazonPlannerSession[]> {
   const all: AmazonPlannerSession[] = []
   let offset = 0
@@ -486,6 +722,7 @@ export async function clearAmazonPlannerSessions(): Promise<void> {
 // ===== 产品库联动（参考图来源） =====
 
 export type StudioProduct = {
+  id?: number
   product_code: string
   name: string
   category?: string | null
@@ -499,10 +736,113 @@ export async function searchProducts(
   keyword = '',
   limit = 24,
   offset = 0,
+  includeNoImage = false,
 ): Promise<{ items: StudioProduct[]; total: number }> {
-  const query = `?keyword=${encodeURIComponent(keyword)}&limit=${limit}&offset=${offset}`
+  const query = `?keyword=${encodeURIComponent(keyword)}&limit=${limit}&offset=${offset}${includeNoImage ? '&include_no_image=true' : ''}`
   const resp = await getJson<{ items: StudioProduct[]; total: number }>(`/products${query}`)
   return { items: resp.items || [], total: resp.total || 0 }
+}
+
+/** 把工作台已完成任务的全部生成图绑定到产品（imageType 缺省按任务来源推断） */
+export async function bindTaskToProduct(
+  taskClientId: string,
+  productId: number,
+  imageType?: 'listing' | 'aplus',
+): Promise<{
+  task_id: string
+  product: { id: number; product_code: string; name: string }
+  image_type: 'listing' | 'aplus'
+  image_count: number
+  boundProduct: {
+    id: number
+    productCode: string
+    name: string
+    imageType: 'listing' | 'aplus'
+    imageCount: number
+  }
+}> {
+  const resp = await authorizedFetch(`${API}/tasks/${encodeURIComponent(taskClientId)}/bind-product`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ product_id: productId, image_type: imageType }),
+  })
+  await ensureOk(resp, '绑定产品')
+  const data = (await resp.json()) as { data?: any }
+  return data.data
+}
+
+export type BoundProductBrief = {
+  id: number
+  product_code: string
+  name: string
+  image_type: 'listing' | 'aplus'
+  image_count: number
+}
+
+/** 批量绑定：多选任务绑定到同一产品，每条任务按自身记录自动区分 Listing/A+。
+ *  boundMode：skip=跳过已绑定任务（保留原绑定，默认）/ rebind=已绑定任务也换绑到所选产品 */
+export async function bindTasksToProduct(
+  taskClientIds: string[],
+  productId: number,
+  boundMode: 'skip' | 'rebind' = 'skip',
+): Promise<{
+  product: { id: number; product_code: string; name: string }
+  mode: 'skip' | 'rebind'
+  total: number
+  success: number
+  skipped: number
+  failed: number
+  items: {
+    task_id: string
+    ok: boolean
+    status: 'bound' | 'rebound' | 'skipped_bound' | 'failed'
+    image_type?: 'listing' | 'aplus'
+    image_count?: number
+    from_product?: BoundProductBrief
+    bound_product?: BoundProductBrief
+    error?: string
+  }[]
+}> {
+  const resp = await authorizedFetch(`${API}/tasks/batch-bind-product`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      task_client_ids: taskClientIds,
+      product_id: productId,
+      bound_mode: boundMode,
+    }),
+  })
+  await ensureOk(resp, '批量绑定产品')
+  const data = (await resp.json()) as { data?: any }
+  return data.data
+}
+
+/** 批量解除：多选任务解除产品绑定（逐条结果返回） */
+export async function unbindTasksFromProduct(taskClientIds: string[]): Promise<{
+  total: number
+  success: number
+  failed: number
+  unbound: number
+  items: { task_id: string; ok: boolean; unbound?: number; error?: string }[]
+}> {
+  const resp = await authorizedFetch(`${API}/tasks/batch-unbind-product`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ task_client_ids: taskClientIds }),
+  })
+  await ensureOk(resp, '批量解除绑定')
+  const data = (await resp.json()) as { data?: any }
+  return data.data
+}
+
+/** 解除任务图片与产品的绑定 */
+export async function unbindTaskFromProduct(taskClientId: string): Promise<{ unbound: number }> {
+  const resp = await authorizedFetch(`${API}/tasks/${encodeURIComponent(taskClientId)}/bind-product`, {
+    method: 'DELETE',
+  })
+  await ensureOk(resp, '解除绑定')
+  const data = (await resp.json()) as { data?: any }
+  return data.data || { unbound: 0 }
 }
 
 /** 产品在各店铺的在线 Listing（标题按店铺本地化） */

@@ -236,6 +236,16 @@ export interface TaskRecord {
   maskImageId?: string | null
   /** 输出图片的 image store id 列表 */
   outputImages: string[]
+  /** 绑定到的产品（图片工作台「绑定产品」后由服务端下发；未绑定为 null/undefined） */
+  boundProduct?: {
+    id: number
+    productCode?: string
+    name: string
+    imageType: 'listing' | 'aplus'
+    imageCount?: number
+  } | null
+  /** 服务端按任务记录自动区分的绑定类型（Listing图片 / A+图片），绑定弹窗直接使用 */
+  autoBindType?: 'listing' | 'aplus'
   /** 流式生成的中间步骤图片 id 列表，仅失败时保留供排查/下载 */
   streamPartialImageIds?: string[]
   /** API 返回的原始图片 HTTP URL（非 base64 时记录） */
@@ -268,12 +278,16 @@ export interface TaskRecord {
   imageEditContext?: TaskImageEditContext
   /** 历史筛选分类元数据；旧任务可为空并由前端推断 */
   category?: {
+    /** 产品名称（任务筛选与同一商品归套主键；旧任务回退 productTitle） */
+    productName?: string
     productTitle?: string
     workflow?: TaskWorkflow
     amazonSlot?: string
     aPlusType?: 'standard' | 'standard-large' | 'premium' | 'mobile'
     marketplaceId?: AmazonMarketplaceId
     styleReferenceImageId?: string
+    /** 媒体任务中心图片业务线单据 ID：工作台自动编排生成时随任务落库，服务端关联 ai_studio_tasks */
+    mediaRequestId?: number
   }
   /**
    * 管理员视角才有值：该任务属于其他用户时，服务端补上的归属人用户名。
@@ -293,6 +307,8 @@ export interface AmazonVisualSystem {
 }
 
 export interface AmazonPlannerSessionDraft {
+  /** 产品名称（必填，用于任务筛选与归套） */
+  productName?: string
   productTitle: string
   category: string
   brand: string

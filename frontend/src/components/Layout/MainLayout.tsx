@@ -17,7 +17,7 @@ import {
   Modal,
   Breadcrumb,
 } from "antd";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, Outlet } from "react-router-dom";
 import {
   Home,
   Package,
@@ -67,6 +67,8 @@ import {
   X,
   Send,
   Wallet,
+  BookOpen,
+  FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
@@ -82,7 +84,8 @@ const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
 interface MainLayoutProps {
-  children: React.ReactNode;
+  /** 布局路由（<Route element={<MainLayout />}>）下不传，改用 <Outlet /> 渲染子路由 */
+  children?: React.ReactNode;
 }
 
 interface Notification {
@@ -105,6 +108,7 @@ const HOME_TAB: PageTab = { path: "/", title: "首页" };
 
 // 不在侧边栏菜单中的页面：补充面包屑层级（不含首页）
 const EXTRA_PAGE_TRAILS: Record<string, string[]> = {
+  "/knowledge/forbidden-words": ["知识库", "违禁词库"],
   "/business-settings": ["系统设置", "业务设置"],
   "/scheduled-tasks": ["系统设置", "定时任务设置"],
   "/development/new": ["开发机器人", "添加新品"],
@@ -267,6 +271,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     "/shipment",
     "/warehouses",
     "/suppliers",
+    "/supplier-documents",
     "/base-table",
   ];
   const systemPaths = [
@@ -470,10 +475,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    ...(hasPermission("finance:view")
+      ? [
+          {
+            key: "/finance",
+            icon: <Wallet size={20} />,
+            label: "财务机器人",
+            shortLabel: "财务",
+          },
+        ]
+      : []),
     {
       key: "/oa",
       icon: <ClipboardList size={20} />,
-      label: "行政OA系统",
+      label: "宝鑫华盛行政OA系统",
       shortLabel: "行政",
     },
     ...(hasPermission("product:view")
@@ -486,6 +501,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    {
+      // 知识库：侧边栏可展开收起的分组（子项页面暂未开放，点击无反应）
+      key: "knowledge-base-group",
+      icon: <BookOpen size={20} />,
+      label: "知识库",
+      shortLabel: "知识",
+      children: [
+        {
+          key: "/knowledge/forbidden-words",
+          icon: <Shield size={18} />,
+          label: "违禁词库",
+        },
+      ],
+    },
     {
       key: "inventory-group",
       icon: <Boxes size={20} />,
@@ -515,6 +544,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <ArrowDownCircle size={18} />,
               label: '入库管理',
             }] : []),
+        ...(hasPermission('shipment:view')
+          ? [{
+              key: '/shipment',
+              icon: <Ship size={18} />,
+              label: '发货管理',
+            }] : []),
         ...(hasPermission('outbound:view')
           ? [{
               key: '/outbound',
@@ -533,12 +568,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <Layers size={18} />,
               label: '呆滞库存',
             }] : []),
-        ...(hasPermission('shipment:view')
-          ? [{
-              key: '/shipment',
-              icon: <Ship size={18} />,
-              label: '发货管理',
-            }] : []),
         ...(hasPermission('warehouse:view')
           ? [{
               key: '/warehouses',
@@ -550,6 +579,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               key: '/suppliers',
               icon: <Contact size={18} />,
               label: '供应商管理',
+            }] : []),
+        ...(hasPermission('supplier:view')
+          ? [{
+              key: '/supplier-documents',
+              icon: <FolderUp size={18} />,
+              label: '供应商资料',
             }] : []),
         ...(hasPermission('base_table:view')
           ? [{
@@ -683,6 +718,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/dead-stock": "呆滞库存",
       "/shipment": "发货管理",
       "/suppliers": "供应商管理",
+      "/supplier-documents": "供应商资料",
       "/warehouses": "仓库管理",
       '/base-table': '底表管理',
       "/operation-logs": "操作日志",
@@ -690,7 +726,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/product-selection": "选品机器人",
       "/development": "开发机器人",
       "/admin-robot": "行政机器人",
-      "/oa": "行政OA系统",
+      "/oa": "宝鑫华盛行政OA系统",
       "/development/new": "添加新品",
       '/ai-creation': 'AI视频',
       '/ai-image-aplus': 'A+套图',
@@ -744,6 +780,10 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     if (index === -1) return;
     const nextTabs = pageTabs.filter((tab) => tab.path !== path);
     setPageTabs(nextTabs);
+    // 立即落盘：下面可能 navigate 到别的路由，而每个路由各挂一个 MainLayout 实例，
+    // 换路由 = 旧实例卸载、新实例挂载并从 sessionStorage 恢复。若等 effect 落盘，
+    // 新实例会读回旧列表，刚关掉的页签就"复活"了（实测：关闭激活页签后页签仍在）。
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
     // 关闭的是当前页时，切到相邻页签（优先右侧，没有则左侧）
     if (location.pathname === path) {
       const fallback = nextTabs[Math.min(index, nextTabs.length - 1)];
@@ -752,16 +792,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   };
 
   const closeOtherTabs = () => {
-    setPageTabs((prev) =>
-      prev.filter(
-        (tab) =>
-          tab.path === HOME_TAB.path || tab.path === location.pathname,
-      ),
+    const nextTabs = pageTabs.filter(
+      (tab) => tab.path === HOME_TAB.path || tab.path === location.pathname,
     );
+    setPageTabs(nextTabs);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify(nextTabs));
   };
 
   const closeAllTabs = () => {
     setPageTabs([HOME_TAB]);
+    sessionStorage.setItem(PAGE_TAB_STORAGE_KEY, JSON.stringify([HOME_TAB]));
     if (location.pathname !== HOME_TAB.path) navigate(HOME_TAB.path);
   };
 
@@ -1052,19 +1092,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 flexShrink: 0,
               }}
             >
-              <Bot size={collapsed ? 28 : 32} color={currentTheme.primary} />
-              {!collapsed && (
-                <span
-                  style={{
-                    marginLeft: 8,
-                    fontSize: 18,
-                    fontWeight: "bold",
-                    color: currentTheme.primary,
-                  }}
-                >
-                  宝鑫华盛AI
-                </span>
-              )}
+              <img
+                src={collapsed ? "/logo-icon.png" : "/logo2.png"}
+                alt="宝鑫华盛"
+                style={{
+                  width: "100%",
+                  height: collapsed ? 26 : undefined,
+                  maxHeight: collapsed ? undefined : 40,
+                  objectFit: "contain",
+                  display: "block",
+                }}
+              />
             </div>
 
             {/* 菜单搜索框（折叠时显示搜索图标，点击展开侧边栏） */}
@@ -1108,6 +1146,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             ) : (
               <Menu
                 mode="inline"
+                /* 折叠态由自定义菜单渲染，禁用 Menu 内置折叠动画：Sider 内部状态晚一帧同步，
+                   不显式关闭会导致展开瞬间菜单先套用 collapsed 样式，文字淡入闪烁 */
+                inlineCollapsed={false}
                 inlineIndent={16}
                 selectedKeys={[location.pathname.startsWith("/development") ? "/development" : location.pathname]}
                 openKeys={isMenuSearching ? searchedOpenKeys : openKeys}
@@ -1371,7 +1412,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           >
             {/* 页面级错误边界：单个页面崩溃不影响侧边栏/顶栏，切换路由自动重置 */}
             <ErrorBoundary resetKey={location.pathname}>
-              {children}
+              {children ?? <Outlet />}
             </ErrorBoundary>
             {/* keep-alive宿主：常驻缓存页面，切换路由仅隐藏不卸载；独立错误边界避免被页面崩溃波及 */}
             <ErrorBoundary>
