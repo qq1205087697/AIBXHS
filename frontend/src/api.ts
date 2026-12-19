@@ -1342,6 +1342,7 @@ export const outboundOrdersApi = {
     logistics_company?: string;
     shipping_channel?: string;
     weight_kg?: number;
+    box_count?: number;
     goods_location?: string;
     goods_images?: string[];
     items: {
@@ -1363,6 +1364,7 @@ export const outboundOrdersApi = {
       logistics_company?: string;
       shipping_channel?: string;
       weight_kg?: number;
+      box_count?: number;
       goods_location?: string;
       goods_images?: string[];
     },
@@ -3051,9 +3053,9 @@ export const mediaCheckApi = {
   /** 检测批次进度 */
   run: (id: number) =>
     apiClient.get<{ success: boolean; data: MediaCheckRun & { started_at?: string } }>(`/media-check/runs/${id}`),
-  /** 手动检测：all / selected / single（all 时可带店铺/状态筛选） */
+  /** 手动检测：all / selected / single / undetected（all 时可带店铺/状态筛选） */
   scan: (data: {
-    mode: "all" | "selected" | "single";
+    mode: "all" | "selected" | "single" | "undetected";
     targets?: { asin: string; site: string }[];
     stores?: number[];
     sites?: string[];

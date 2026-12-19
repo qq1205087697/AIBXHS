@@ -749,12 +749,13 @@ async def get_low_star_listings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """低分产品统计：从数据库按租户读取，过滤无评分(0星)后取 0 < last_star <= star_max。"""
+    """低分产品统计：从数据库按租户读取，仅取在售（排除停售）、过滤无评分(0星)后取 0 < last_star <= star_max。"""
     try:
         tenant_id = current_user.tenant_id
         query = db.query(LowStarListing).filter(
             LowStarListing.tenant_id == tenant_id,
             LowStarListing.deleted_at.is_(None),
+            LowStarListing.status == 1,  # 仅显示在售，排除停售（status=0）
             LowStarListing.last_star.isnot(None),
             LowStarListing.last_star > 0,
             LowStarListing.last_star <= star_max,

@@ -268,6 +268,19 @@ const MediaCheckCenter: React.FC = () => {
     }
   }
 
+  // 补测未检测：对所有存在「未检测」列的记录重新检测并覆盖原结果
+  const rescanUndetected = async () => {
+    setScanning(true)
+    try {
+      const res = await mediaCheckApi.scan({ mode: 'undetected' })
+      message.success(`已启动补测，目标 ${res.data.data.count} 条`)
+      setPollRunId(res.data.data.run_id)
+    } catch (e: any) {
+      setScanning(false)
+      message.error(e?.response?.data?.detail || '启动补测失败')
+    }
+  }
+
   const handleUpload = async (file: File) => {
     setScanning(true)
     try {
@@ -410,6 +423,7 @@ const MediaCheckCenter: React.FC = () => {
     items: [
       { key: 'all', label: '全量检测' },
       { key: 'selected', label: '勾选行检测' },
+      { key: 'undetected', label: '补测未检测' },
       { type: 'divider' as const },
       { key: 'upload', label: <span><UploadOutlined /> 上传文件检测</span> },
       { key: 'template', label: <span><DownloadOutlined /> 上传文件模板</span> },
@@ -417,6 +431,7 @@ const MediaCheckCenter: React.FC = () => {
     onClick: ({ key }) => {
       if (key === 'all') openScanModal()
       else if (key === 'selected') startScan('selected')
+      else if (key === 'undetected') rescanUndetected()
       else if (key === 'upload') setUploadOpen(true)
       else if (key === 'template') downloadTemplate()
     },

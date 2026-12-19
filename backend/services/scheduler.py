@@ -14,7 +14,6 @@ def acquire_distributed_lock(db, lock_key: str, timeout_minutes: int = 30) -> bo
     返回 True 表示成功获取锁，可以执行任务
     """
     from sqlalchemy import text
-    lock_expires_at = datetime.utcnow() + timedelta(minutes=timeout_minutes)
     
     try:
         # 先检查锁表是否存在，不存在直接返回 True（允许执行）
@@ -24,16 +23,17 @@ def acquire_distributed_lock(db, lock_key: str, timeout_minutes: int = 30) -> bo
             logger.warning(f"scheduler_locks 表不存在，不使用锁: {lock_key}")
             return True
         
-        # 尝试获取锁：插入记录
+        # 尝试获取锁：插入记录（过期时间统一用数据库 NOW() 计算，避免应用与数据库时区不一致）
         insert_sql = text("""
             INSERT INTO scheduler_locks (lock_key, acquired_at, expires_at, is_active)
-            VALUES (:key, NOW(), :expires, TRUE)
+            VALUES (:key, NOW(), DATE_ADD(NOW(), INTERVAL :minutes MINUTE), TRUE)
             ON DUPLICATE KEY UPDATE
                 acquired_at = IF(is_active = FALSE OR expires_at < NOW(), NOW(), acquired_at),
-                expires_at = IF(is_active = FALSE OR expires_at < NOW(), :expires, expires_at),
+                expires_at = IF(is_active = FALSE OR expires_at < NOW(),
+                                DATE_ADD(NOW(), INTERVAL :minutes MINUTE), expires_at),
                 is_active = IF(is_active = FALSE OR expires_at < NOW(), TRUE, is_active)
         """)
-        result = db.execute(insert_sql, {"key": lock_key, "expires": lock_expires_at})
+        result = db.execute(insert_sql, {"key": lock_key, "minutes": timeout_minutes})
         
         # 检查是否真的获取到了锁（影响行数 > 0 说明是第一个）
         if result.rowcount > 0:
@@ -55,10 +55,10 @@ def acquire_distributed_lock(db, lock_key: str, timeout_minutes: int = 30) -> bo
                 UPDATE scheduler_locks
                 SET is_active = TRUE,
                     acquired_at = NOW(),
-                    expires_at = :expires
+                    expires_at = DATE_ADD(NOW(), INTERVAL :minutes MINUTE)
                 WHERE lock_key = :key
             """)
-            db.execute(update_sql, {"key": lock_key, "expires": lock_expires_at})
+            db.execute(update_sql, {"key": lock_key, "minutes": timeout_minutes})
             db.commit()
             logger.info(f"🔄 锁已过期，重新获取: {lock_key}")
             return True
@@ -2285,8 +2285,8 @@ def media_gap_scan_job():
     from config import get_settings
     from sqlalchemy import text
 
-    LOCK_KEY = "media_gap_scan"
     tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
+    LOCK_KEY = f"media_gap_scan:{tenant_id}"
     db = SessionLocal()
     try:
         cfg = gap.get_config(db, tenant_id)
