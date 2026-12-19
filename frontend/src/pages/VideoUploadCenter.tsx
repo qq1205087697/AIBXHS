@@ -260,6 +260,15 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
     load()
   }, [load])
 
+  // KeepAlive 下页面不会重新挂载：首页 KPI 卡片再次跳转带 ?stage= 时同步切换阶段页签；
+  // 不带参数（如侧边栏返回）则保留当前页签，符合常驻缓存预期。
+  const stageParam = searchParams.get('stage')
+  useEffect(() => {
+    if (!stageParam || !STAGES.includes(stageParam as MediaStage)) return
+    setStage((prev) => (prev === stageParam ? prev : (stageParam as MediaStage)))
+    setPage(1)
+  }, [stageParam])
+
   // 页签缓存（keep-alive）返回刷新：首次进入挂载走上方初始化 effect（默认「待提交」第 1 页）；
   // 从其他页签返回（active false→true）时保留阶段页签/分页/筛选/勾选等全部状态，
   // 仅静默拉取最新列表与计数（load(true)：不置 loading、失败不弹错，新数据回来无缝替换）。
