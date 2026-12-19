@@ -98,8 +98,8 @@ const URGENCY_OPTIONS = ["一般", "十分紧急"].map((value) => ({ label: valu
 // 状态筛选（与 KPI 卡片联动：?tab=purchase|six_face|designer|review）
 const STATUS_FILTER_OPTIONS = [
   { label: "待填采购单价", value: "purchase" },
-  { label: "待上传六面图", value: "six_face" },
-  { label: "已上传六面图", value: "six_face_uploaded" },
+  { label: "未上传", value: "six_face" },
+  { label: "仓库已上传图片", value: "six_face_uploaded" },
   { label: "待上传产品图", value: "designer" },
   { label: "待审核产品图", value: "review" },
   { label: "美工未通过", value: "review_rejected" },
