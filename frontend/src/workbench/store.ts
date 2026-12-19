@@ -94,6 +94,8 @@ const falRecoveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const customRecoveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const openAIWatchdogTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const agentRoundControllers = new Map<string, AbortController>()
+/** 本页面会话里仍有 executeTask 在执行的任务 id（含媒体中心后台生成），初始化重载任务时不得误判为「请求中断」 */
+const activeOpenAITaskExecutions = new Set<string>()
 const OPENAI_INTERRUPTED_ERROR = '请求中断'
 const AGENT_STOPPED_MESSAGE = '已停止生成。'
 const AGENT_CONVERSATION_TITLE_MAX_LENGTH = 28
@@ -1765,9 +1767,19 @@ function isAsyncCustomProviderTask(settings: AppSettings, provider: string, hasI
 }
 
 export function markInterruptedOpenAIRunningTasks(tasks: TaskRecord[], now = Date.now()) {
+  const localTasks = useStore.getState().tasks
   const interruptedTasks: TaskRecord[] = []
   const updatedTasks = tasks.map((task) => {
     if (!isRunningOpenAITask(task) || task.customTaskId) return task
+
+    // 本页面会话里正在执行的任务（例如媒体任务中心页内后台生成期间用户打开工作台）
+    // 不是上次会话遗留的僵尸任务，必须保留运行态，否则会被误写成「请求中断」。
+    if (activeOpenAITaskExecutions.has(task.id)) {
+      return localTasks.find((item) => item.id === task.id) ?? task
+    }
+    // 服务端首页快照可能滞后于本页面刚完成的任务：以本地终态为准，避免用陈旧 running 覆盖。
+    const local = localTasks.find((item) => item.id === task.id)
+    if (local && local.status !== 'running') return local
 
     const updated: TaskRecord = {
       ...task,
@@ -2568,7 +2580,15 @@ export async function submitTaskWithInput(request: SubmitTaskWithInputRequest): 
   }
 
   insertNewTask(task)
-  await putTask(task)
+  // 从创建开始就登记为「本页面正在执行」：putTask 是异步的，若这期间工作台挂载
+  // 重新拉取首页任务，不能把这条刚落库、状态还是 running 的任务误判为请求中断。
+  activeOpenAITaskExecutions.add(taskId)
+  try {
+    await putTask(task)
+  } catch (err) {
+    activeOpenAITaskExecutions.delete(taskId)
+    throw err
+  }
   useStore.getState().showToast('任务已提交', 'success')
   void executeTask(taskId)
   return taskId
@@ -4237,6 +4257,15 @@ async function executeAgentRound(
 }
 
 async function executeTask(taskId: string) {
+  activeOpenAITaskExecutions.add(taskId)
+  try {
+    await executeTaskBody(taskId)
+  } finally {
+    activeOpenAITaskExecutions.delete(taskId)
+  }
+}
+
+async function executeTaskBody(taskId: string) {
   const { settings } = useStore.getState()
   const task = useStore.getState().tasks.find((t) => t.id === taskId)
   if (!task) return
@@ -4554,7 +4583,13 @@ export async function retryTask(task: TaskRecord) {
     }
 
     insertNewTask(newTask)
-    await putTask(newTask)
+    activeOpenAITaskExecutions.add(taskId)
+    try {
+      await putTask(newTask)
+    } catch (err) {
+      activeOpenAITaskExecutions.delete(taskId)
+      throw err
+    }
 
     if (isImageEdit) useStore.getState().setSeedreamEditorDraft({ engine: editorEngine, latestTaskId: taskId })
 

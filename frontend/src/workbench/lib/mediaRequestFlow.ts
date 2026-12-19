@@ -37,9 +37,10 @@ import {
 } from './listingPlanner'
 import { DEFAULT_AMAZON_PROMPT_DRAFT, type AmazonPromptDraft } from './amazonPrompt'
 import { DEFAULT_STYLE_PRESET_ID, ensureStylePresetImageStored, getStylePresetById } from './stylePresets'
+import { loadServerConfig } from './serverConfig'
 import { loadServerSettings, loadStudioEntry, mergeServerSettingsInto } from './studioSettingsSync'
 import type { StudioEntryProfile, StudioEntryResponse } from './studioSettingsApi'
-import { submitTaskWithInput, useStore } from '../store'
+import { ensureIdentityMatchesStore, submitTaskWithInput, useStore } from '../store'
 import { putAmazonPlannerSession } from './db'
 import { DEFAULT_PARAMS, type AmazonPlannerSession, type ApiProfile, type AppSettings } from '../types'
 
@@ -138,13 +139,23 @@ async function loadStyleReference(presetId: string, hooks?: MediaRequestFlowHook
  * 结果写回 store —— submitTaskWithInput 解析 profile 只认 store.settings。
  */
 export async function prepareMediaFlowSettings(): Promise<AppSettings> {
+  // 媒体中心页内后台生成不挂载工作台 App，先做账号/租户隔离校验：
+  // SPA 内切换账号（如管理员 k → demo）后，store 模块单例里可能仍残留上一账号的
+  // API 配置（含服务端下发的明文 Key），不校验会让当前账号借用上一账号的 Key 生成。
+  ensureIdentityMatchesStore()
   const local = useStore.getState().settings
-  const serverDoc = await loadServerSettings(true).catch(() => null)
+  // 页内后台生成不挂载工作台 App，启动阶段的托管状态/入口视图不会自动加载；
+  // 这里补齐，保证 applyServerProfile 能把服务端已有配置统一路由到 ERP 代理，
+  // 并使用入口里的真实 provider（而不是冷启动时的默认 relay）。
+  await loadServerConfig().catch(() => {})
+  const [serverDoc, entry] = await Promise.all([
+    loadServerSettings(true).catch(() => null),
+    loadStudioEntry(true).catch(() => null),
+  ])
   if (serverDoc?.settings) {
     useStore.getState().setSettings(mergeServerSettingsInto(local, serverDoc.settings))
     return useStore.getState().settings
   }
-  const entry = await loadStudioEntry(true).catch(() => null)
   if (entry?.has_server_settings && (entry.profiles?.length ?? 0) > 0) {
     useStore.getState().setSettings(entryToAppSettings(entry))
     return useStore.getState().settings
@@ -279,6 +290,7 @@ async function savePlannerSessionForAutoFlow(args: {
  */
 export async function runMediaRequestAutoFlow(input: MediaRequestFlowInput): Promise<MediaRequestFlowResult> {
   const { requestId, hooks } = input
+  ensureIdentityMatchesStore()
   // submitTaskWithInput 解析生图 profile 只认 store.settings，未显式传入时直接取 store
   const settings = input.settings ?? useStore.getState().settings
   const draft = input.draft ?? DEFAULT_AMAZON_PROMPT_DRAFT
