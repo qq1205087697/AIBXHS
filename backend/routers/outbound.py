@@ -86,6 +86,7 @@ class OutboundOrderCreate(BaseModel):
     logistics_company: Optional[str] = None
     shipping_channel: Optional[str] = None
     weight_kg: Optional[float] = None
+    box_count: Optional[int] = None
     goods_location: Optional[str] = None
     goods_images: Optional[List[str]] = None
     items: List[OutboundItemCreate]
@@ -103,6 +104,7 @@ class OutboundOrderUpdate(BaseModel):
     logistics_company: Optional[str] = None
     shipping_channel: Optional[str] = None
     weight_kg: Optional[float] = None
+    box_count: Optional[int] = None
     goods_location: Optional[str] = None
     goods_images: Optional[List[str]] = None
     items: Optional[List[OutboundItemCreate]] = None
@@ -173,7 +175,7 @@ async def get_outbound_orders(
                    oo.logistics_company, oo.shipping_channel, oo.weight_kg,
                    oo.goods_location, oo.goods_images,
                    oo.invoice_urls, oo.invoice_names, oo.invoice_status,
-                   oo.box_label_urls, oo.box_label_status
+                   oo.box_label_urls, oo.box_label_status, oo.box_count
             FROM outbound_orders oo
             LEFT JOIN store_groups sg ON oo.store_group_id = sg.id AND sg.deleted_at IS NULL
             WHERE {where_clause}
@@ -276,6 +278,7 @@ async def get_outbound_orders(
                 "invoice_status": row[23] or "",
                 "box_label_urls": _parse_json_list(row[24]),
                 "box_label_status": row[25] or "",
+                "box_count": int(row[26]) if row[26] is not None else None,
                 "items": order_items,
             })
 
@@ -325,10 +328,10 @@ async def create_outbound_order(
         db.execute(text("""
             INSERT INTO outbound_orders (tenant_id, order_number, outbound_type,
                 warehouse, handler, outbound_date, total_quantity, total_amount, status, store_group_id, notes, created_by, created_at, updated_at,
-                logistics_company, shipping_channel, weight_kg, goods_location, goods_images)
+                logistics_company, shipping_channel, weight_kg, box_count, goods_location, goods_images)
             VALUES (:tenant_id, :order_number, :outbound_type,
                 :warehouse, :handler, :outbound_date, :total_quantity, :total_amount, 'draft', :store_group_id, :notes, :created_by, :created_at, :updated_at,
-                :logistics_company, :shipping_channel, :weight_kg, :goods_location, :goods_images)
+                :logistics_company, :shipping_channel, :weight_kg, :box_count, :goods_location, :goods_images)
         """), {
             "tenant_id": current_user.tenant_id,
             "order_number": data.order_number,
@@ -346,6 +349,7 @@ async def create_outbound_order(
             "logistics_company": (data.logistics_company or "").strip() or None,
             "shipping_channel": (data.shipping_channel or "").strip() or None,
             "weight_kg": data.weight_kg,
+            "box_count": data.box_count,
             "goods_location": (data.goods_location or "").strip() or None,
             "goods_images": json.dumps([u for u in (data.goods_images or []) if u], ensure_ascii=False) if data.goods_images else None,
         })
@@ -416,7 +420,7 @@ async def update_outbound_order(
         updates = []
         params = {"id": order_id}
         for field in ["order_number", "outbound_type", "warehouse", "handler", "outbound_date", "store_group_id", "notes",
-                      "logistics_company", "shipping_channel", "weight_kg", "goods_location"]:
+                      "logistics_company", "shipping_channel", "weight_kg", "box_count", "goods_location"]:
             val = getattr(data, field)
             if val is not None:
                 if field in ("logistics_company", "shipping_channel", "goods_location"):

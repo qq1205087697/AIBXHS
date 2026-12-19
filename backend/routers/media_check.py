@@ -242,6 +242,31 @@ async def start_scan(
         targets = gap.build_targets(db, tenant_id, cfg.get("scope", "active"),
                                     store_ids=body.stores, sites=body.sites,
                                     statuses=body.statuses)
+    elif body.mode == "undetected":
+        # 补测未检测：取每个 (check_site, asin) 最新一条结果中图片/A+ 为 NULL（或状态未知）的行
+        rows = db.execute(text("""
+            SELECT r.asin, r.site, r.check_site, r.product_id, r.product_code
+            FROM media_check_results r
+            WHERE r.tenant_id = :tid
+              AND r.id IN (
+                  SELECT MAX(id) FROM media_check_results
+                  WHERE tenant_id = :tid
+                  GROUP BY check_site, asin
+              )
+              AND (
+                  (r.status = 'ok' AND (r.image_count IS NULL OR r.has_aplus IS NULL))
+                  OR r.status NOT IN ('ok', 'blocked', 'not_found', 'error')
+              )
+        """), {"tid": tenant_id}).fetchall()
+        targets = []
+        for asin, site, check_site, pid, pcode in rows:
+            asin = (asin or "").strip().upper()
+            if not ASIN_RE.match(asin):
+                continue
+            site_val = (site or "").strip() or (check_site or "美国")
+            targets.append({"asin": asin, "site": site_val,
+                            "check_site": check_site or gap.check_site_of(site_val),
+                            "product_id": pid, "product_code": pcode})
     else:
         # 单条/勾选行增量补测：复用固定批次，结论完成后直接覆盖原数据行
         targets = []
@@ -252,41 +277,52 @@ async def start_scan(
             site = gap.normalize_site(t.site)
             targets.append({"asin": asin, "site": site, "check_site": gap.check_site_of(site)})
     if not targets:
-        raise HTTPException(status_code=400, detail="没有可检测的目标")
+        raise HTTPException(status_code=400, detail="没有需要补测的未检测项" if body.mode == "undetected" else "没有可检测的目标")
 
-    if body.mode == "all":
-        run_id = gap.create_run(db, tenant_id, "manual_all", total_targets=len(targets))
-        patch = False
-    else:
-        run_id = gap.get_or_create_patch_run(db, tenant_id)
-        existing = db.execute(text(
-            "SELECT status FROM media_check_runs WHERE id = :rid"
-        ), {"rid": run_id}).fetchone()
-        if existing and existing[0] == "running":
-            # 判断是否僵尸批次：结果 10 分钟未推进且批次启动超过 2 分钟仍无结果 → 自动恢复
-            last = db.execute(text(
-                "SELECT MAX(checked_at) FROM media_check_results WHERE run_id = :rid"
-            ), {"rid": run_id}).scalar()
-            started = db.execute(text(
-                "SELECT started_at FROM media_check_runs WHERE id = :rid"
-            ), {"rid": run_id}).scalar()
-            from datetime import datetime
-            progressing = bool(last and (datetime.now() - last).total_seconds() < 600)
-            just_started = bool(started and (datetime.now() - started).total_seconds() < 120)
-            if progressing or (not last and just_started):
-                raise HTTPException(status_code=400, detail="上一次增量检测还在进行中，请稍候")
-            gap._kill_orphan_browsers(run_id)
-        # 清掉上次补测遗留的未合并行（本次会重新检测这些目标）
-        db.execute(text("DELETE FROM media_check_results WHERE run_id = :rid"), {"rid": run_id})
-        db.execute(text("""
-            UPDATE media_check_runs SET status = 'running', started_at = NOW(),
-                   total_targets = :n, scanned = 0, finished_at = NULL
-            WHERE id = :rid
-        """), {"n": len(targets), "rid": run_id})
-        db.commit()
-        patch = True
-    gap.start_scan(tenant_id, run_id, targets, workers=int(cfg.get("workers") or 6),
-                   auto_create=bool(body.auto_create), patch=patch)
+    # 同一租户同时只允许一个检测批次（定时/全量/文件/勾选/单条/补测共用一把锁）
+    lock_key = gap.scan_lock_key(tenant_id)
+    if not gap.acquire_scan_lock(db, tenant_id):
+        raise HTTPException(status_code=400, detail="已有检测任务正在进行中，请稍候")
+
+    started = False
+    try:
+        if body.mode == "all":
+            run_id = gap.create_run(db, tenant_id, "manual_all", total_targets=len(targets))
+            patch = False
+        else:
+            run_id = gap.get_or_create_patch_run(db, tenant_id)
+            existing = db.execute(text(
+                "SELECT status FROM media_check_runs WHERE id = :rid"
+            ), {"rid": run_id}).fetchone()
+            if existing and existing[0] == "running":
+                # 判断是否僵尸批次：结果 10 分钟未推进且批次启动超过 2 分钟仍无结果 → 自动恢复
+                last = db.execute(text(
+                    "SELECT MAX(checked_at) FROM media_check_results WHERE run_id = :rid"
+                ), {"rid": run_id}).scalar()
+                started_at = db.execute(text(
+                    "SELECT started_at FROM media_check_runs WHERE id = :rid"
+                ), {"rid": run_id}).scalar()
+                from datetime import datetime
+                progressing = bool(last and (datetime.now() - last).total_seconds() < 600)
+                just_started = bool(started_at and (datetime.now() - started_at).total_seconds() < 120)
+                if progressing or (not last and just_started):
+                    raise HTTPException(status_code=400, detail="上一次增量检测还在进行中，请稍候")
+                gap._kill_orphan_browsers(run_id)
+            # 清掉上次补测遗留的未合并行（本次会重新检测这些目标）
+            db.execute(text("DELETE FROM media_check_results WHERE run_id = :rid"), {"rid": run_id})
+            db.execute(text("""
+                UPDATE media_check_runs SET status = 'running', started_at = NOW(),
+                       total_targets = :n, scanned = 0, finished_at = NULL
+                WHERE id = :rid
+            """), {"n": len(targets), "rid": run_id})
+            db.commit()
+            patch = True
+        gap.start_scan(tenant_id, run_id, targets, workers=int(cfg.get("workers") or 6),
+                       auto_create=bool(body.auto_create), patch=patch, lock_key=lock_key)
+        started = True
+    finally:
+        if not started:
+            gap.release_scan_lock(db, tenant_id)
     return {"success": True, "data": {"run_id": run_id, "count": len(targets)}}
 
 
@@ -344,9 +380,18 @@ async def scan_upload(
         raise HTTPException(status_code=400, detail="没有有效的 ASIN+站点 行")
 
     cfg = gap.get_config(db, tenant_id)
-    run_id = gap.create_run(db, tenant_id, "manual_file", total_targets=len(targets))
-    gap.start_scan(tenant_id, run_id, targets, workers=int(cfg.get("workers") or 6),
-                   auto_create=False)
+    lock_key = gap.scan_lock_key(tenant_id)
+    if not gap.acquire_scan_lock(db, tenant_id):
+        raise HTTPException(status_code=400, detail="已有检测任务正在进行中，请稍候")
+    started = False
+    try:
+        run_id = gap.create_run(db, tenant_id, "manual_file", total_targets=len(targets))
+        gap.start_scan(tenant_id, run_id, targets, workers=int(cfg.get("workers") or 6),
+                       auto_create=False, lock_key=lock_key)
+        started = True
+    finally:
+        if not started:
+            gap.release_scan_lock(db, tenant_id)
     return {"success": True, "data": {"run_id": run_id, "count": len(targets), "invalid": invalid}}
 
 
