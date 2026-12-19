@@ -191,6 +191,29 @@ const buildDevImageName = (nameZh: string | null | undefined, dateStr: string | 
   return `新品_${sanitizeFileNamePart(nameZh)}_${d}_${index + 1}`;
 };
 
+// 详情弹窗图片：加载失败时显示失败原因占位、重试与查看原图，不再静默隐藏
+const SafeImage: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  if (failed) {
+    return (
+      <div style={{ width: "100%", height: 120, borderRadius: 6, background: "#fff1f2", border: "1px solid #fecdd3", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 12, color: "#be123c", padding: 6, textAlign: "center" }}>
+        <span>图片加载失败</span>
+        <div style={{ display: "flex", gap: 6 }}>
+          <Button size="small" onClick={() => { setFailed(false); setRetry((r) => r + 1); }}>重试</Button>
+          <Button size="small" type="link" href={src} target="_blank">查看原图</Button>
+        </div>
+      </div>
+    );
+  }
+  const sep = src.includes("?") ? "&" : "?";
+  return (
+    <img src={retry ? `${src}${sep}_retry=${retry}` : src} alt={alt} loading="lazy"
+      style={{ width: "100%", height: 120, objectFit: "cover", borderRadius: 6, background: "#f8fafc" }}
+      onError={() => setFailed(true)} />
+  );
+};
+
 // 详情弹窗分区标题
 const DetailSection: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <div style={{ marginTop: 18 }}>
@@ -447,10 +470,7 @@ const ProductDevelopmentBot: React.FC = () => {
   // 勾选生成补货单
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [replenishOpen, setReplenishOpen] = useState(false);
-  const [replenishQty, setReplenishQty] = useState<Record<string, number>>({});
   const [replenishNotes, setReplenishNotes] = useState("");
-  const [storeGroupId, setStoreGroupId] = useState<number>();
-  const [storeGroups, setStoreGroups] = useState<{ id: number; name: string }[]>([]);
   const [replenishSaving, setReplenishSaving] = useState(false);
 
   // 四类部门协作弹窗
@@ -459,8 +479,17 @@ const ProductDevelopmentBot: React.FC = () => {
   const [purchaseSaving, setPurchaseSaving] = useState(false);
   const [warehouseRecord, setWarehouseRecord] = useState<DevelopmentProject | null>(null);
   const [warehouseImages, setWarehouseImages] = useState<string[]>([]);
+  const [warehouseSizeImages, setWarehouseSizeImages] = useState<string[]>([]);
+  const [warehouseFlatImages, setWarehouseFlatImages] = useState<string[]>([]);
   const [warehouseNote, setWarehouseNote] = useState("");
   const [warehouseSaving, setWarehouseSaving] = useState(false);
+  const openWarehouseModal = (item: DevelopmentProject) => {
+    setWarehouseImages(item.six_face_images || []);
+    setWarehouseSizeImages(item.size_images || []);
+    setWarehouseFlatImages(item.flat_images || []);
+    setWarehouseNote(item.warehouse_note || "");
+    setWarehouseRecord(item);
+  };
   const [designerRecord, setDesignerRecord] = useState<DevelopmentProject | null>(null);
   const [designerImages, setDesignerImages] = useState<string[]>([]);
   const [designerSaving, setDesignerSaving] = useState(false);
@@ -628,9 +657,7 @@ const ProductDevelopmentBot: React.FC = () => {
         purchaseForm.setFieldsValue({ purchase_price: item.purchase_price, purchased: item.purchased || "未采购", purchase_note: item.purchase_note || "" });
         setPurchaseRecord(item);
       } else if (tab === "six_face" || tab === "warehouse") {
-        setWarehouseImages(item.six_face_images || []);
-        setWarehouseNote(item.warehouse_note || "");
-        setWarehouseRecord(item);
+        openWarehouseModal(item);
       } else if (tab === "designer") {
         setDesignerImages(item.designer_images || []);
         setDesignerRecord(item);
@@ -654,18 +681,11 @@ const ProductDevelopmentBot: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams, items, loading]);
 
-  // 店铺分组（生成补货单选择）
-  React.useEffect(() => {
-    storeGroupsApi
-      .getList()
-      .then((res) => {
-        const list = res.data?.data || res.data || [];
-        if (Array.isArray(list)) setStoreGroups(list.map((g: any) => ({ id: g.id, name: g.name })).filter((g: any) => g.id));
-      })
-      .catch(() => {});
-  }, []);
-
   const selectedRecords = useMemo(() => items.filter((i) => selectedIds.has(i.record_id)), [items, selectedIds]);
+  const replenishMissingRecords = useMemo(
+    () => selectedRecords.filter((r) => !(r.store_quantities || []).some((s) => (s.store || "").trim() && (s.quantity || 0) > 0)),
+    [selectedRecords],
+  );
 
   const toggleSelect = (recordId: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -678,19 +698,25 @@ const ProductDevelopmentBot: React.FC = () => {
 
   const handleReplenishSubmit = async () => {
     if (selectedRecords.length === 0) return;
+    if (replenishMissingRecords.length > 0) {
+      message.warning(`以下新品未填写店铺采购数量，无法生成补货单：${replenishMissingRecords.map((r) => r.product_name_zh || r.title || r.record_id).join("、")}`);
+      return;
+    }
     setReplenishSaving(true);
     try {
       const res = await developmentBotApi.createReplenishment({
-        store_group_id: storeGroupId,
         notes: replenishNotes.trim() || undefined,
-        items: selectedRecords.map((r) => ({ record_id: r.record_id, quantity: replenishQty[r.record_id] ?? 100 })),
+        items: selectedRecords.map((r) => ({ record_id: r.record_id })),
       });
       if (res.data?.success) {
         const d = res.data.data || {};
-        message.success(`补货单 ${d.order_number || ""} 已生成（${d.item_count} 条明细），可在进销存-补货管理中查看`);
+        const orders: { order_number?: string; store_group_name?: string }[] = d.orders || [];
+        const orderText = orders.length
+          ? `：${orders.map((o) => `${o.order_number || ""}（${o.store_group_name || "未分组"}）`).join("、")}`
+          : "";
+        message.success(`已生成 ${d.order_count ?? orders.length} 张补货单（${d.item_count ?? 0} 条明细）${orderText}，可在进销存-补货管理中查看`);
         setReplenishOpen(false);
         setSelectedIds(new Set());
-        setReplenishQty({});
         setReplenishNotes("");
         fetchData();
       }
@@ -722,17 +748,33 @@ const ProductDevelopmentBot: React.FC = () => {
 
   const handleWarehouseSave = async () => {
     if (!warehouseRecord) return;
+    if (warehouseImages.length > 6) {
+      message.error("六面图最多上传6张，请重新上传");
+      return;
+    }
+    const missing: string[] = [];
+    if (warehouseImages.length < 6) missing.push(`六面图上传（需6张，当前${warehouseImages.length}张）`);
+    if (warehouseSizeImages.length === 0) missing.push("尺寸图上传");
+    if (warehouseFlatImages.length === 0) missing.push("平铺图上传");
+    if (missing.length > 0) {
+      message.error(`缺少${missing.join("、")}，请重新上传`);
+      return;
+    }
     setWarehouseSaving(true);
     try {
       await developmentBotApi.updateWarehouse(warehouseRecord.record_id, {
         six_face_images: warehouseImages,
+        size_images: warehouseSizeImages,
+        flat_images: warehouseFlatImages,
         warehouse_note: warehouseNote.trim() || undefined,
       });
-      message.success("已保存六面图与仓库备注");
+      message.success("已保存六面图、尺寸图、平铺图与仓库备注");
       setWarehouseRecord(null);
       fetchData();
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+      const detail = e?.response?.data?.detail;
+      const reason = typeof detail === "string" && detail ? detail : detail ? JSON.stringify(detail) : "网络异常";
+      message.error(`保存失败：${reason}${reason.includes("请重新上传") ? "" : "，请重新上传"}`);
     } finally {
       setWarehouseSaving(false);
     }
@@ -901,7 +943,8 @@ const ProductDevelopmentBot: React.FC = () => {
     pendingTotal: number;
     pushed: number;
     failed: string[];
-  }>({ feishu_updated: 0, feishu_created: 0, pendingTotal: 0, pushed: 0, failed: [] });
+    warnings: string[];
+  }>({ feishu_updated: 0, feishu_created: 0, pendingTotal: 0, pushed: 0, failed: [], warnings: [] });
   const syncAbortRef = React.useRef(false);
   // 组件卸载（切换到其他模块）时置中断标记，停止发送后续回传批次
   React.useEffect(() => () => { syncAbortRef.current = true; }, []);
@@ -910,31 +953,64 @@ const ProductDevelopmentBot: React.FC = () => {
     setSyncOpen(true);
     setSyncStage("pull");
     syncAbortRef.current = false;
-    setSyncInfo({ feishu_updated: 0, feishu_created: 0, pendingTotal: 0, pushed: 0, failed: [] });
+    setSyncInfo({ feishu_updated: 0, feishu_created: 0, pendingTotal: 0, pushed: 0, failed: [], warnings: [] });
     let pushed = 0;
     const failed: string[] = [];
+    const warnings: string[] = [];
     try {
-      const pull = await developmentBotApi.feishuSyncPull();
-      const d = pull.data?.data || {};
+      // 拉取改为后台任务 + 轮询，避免整表拉取耗时触发 nginx 60s 超时
+      const startRes = await developmentBotApi.feishuSyncPullStart();
+      const jobId = startRes.data?.data?.job_id;
+      if (!jobId) throw new Error("未获取到同步任务ID");
+      let d: any = null;
+      let pollErrors = 0;
+      while (true) {
+        if (syncAbortRef.current) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        let st: any = null;
+        try {
+          const stRes = await developmentBotApi.feishuSyncPullStatus(jobId);
+          st = stRes.data?.data || {};
+          pollErrors = 0;
+        } catch (pollErr: any) {
+          // 偶发网络抖动/网关超时：连续失败 4 次才判失败，避免误报“同步失败”（后台任务其实仍在执行）
+          pollErrors += 1;
+          if (pollErrors >= 4) throw pollErr;
+          continue;
+        }
+        if (st.status === "done") { d = st.result || {}; break; }
+        if (st.status === "error") {
+          const err: any = new Error(st.error || "飞书拉取失败");
+          err.response = { data: { detail: st.error || "飞书拉取失败" } };
+          throw err;
+        }
+      }
+      if (!d) {
+        setSyncStage("done");
+        return;
+      }
       const pending: { record_id: string; name: string }[] = d.pending || [];
+      (d.warnings || []).forEach((w: string) => warnings.push(w));
       setSyncInfo((s) => ({
         ...s,
         feishu_updated: d.feishu_updated ?? 0,
         feishu_created: d.feishu_created ?? 0,
         pendingTotal: pending.length,
+        warnings: [...warnings],
       }));
       setSyncStage("push");
-      for (let i = 0; i < pending.length; i += 5) {
+      for (let i = 0; i < pending.length; i += 20) {
         if (syncAbortRef.current) break;
-        const ids = pending.slice(i, i + 5).map((p) => p.record_id);
+        const ids = pending.slice(i, i + 20).map((p) => p.record_id);
         try {
           const r = await developmentBotApi.feishuSyncPush(ids);
           pushed += r.data?.data?.pushed ?? 0;
           (r.data?.data?.failed || []).forEach((f: string) => failed.push(f));
+          (r.data?.data?.warnings || []).forEach((w: string) => { if (!warnings.includes(w)) warnings.push(w); });
         } catch (e: any) {
           failed.push(e?.response?.data?.detail || "批次推送失败");
         }
-        setSyncInfo((s) => ({ ...s, pushed, failed: [...failed] }));
+        setSyncInfo((s) => ({ ...s, pushed, failed: [...failed], warnings: [...warnings] }));
       }
       setSyncStage("done");
       if (!syncAbortRef.current) {
@@ -1090,7 +1166,9 @@ const ProductDevelopmentBot: React.FC = () => {
                 重置
               </Button>
               <Button icon={<RefreshCw size={15} />} onClick={() => fetchData()}>刷新</Button>
-              <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
+              {(roles?.can_sync ?? roles?.is_admin) && (
+                <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
+              )}
             </Space>
             <Button type="primary" icon={<Plus size={16} />} onClick={() => navigate("/development/new")}>添加新品</Button>
           </div>
@@ -1193,7 +1271,7 @@ const ProductDevelopmentBot: React.FC = () => {
                             <Button size="small" icon={<span style={{ fontSize: 13, fontWeight: 600, lineHeight: 1 }}>¥</span>} onClick={() => { purchaseForm.setFieldsValue({ purchase_price: product.purchase_price, purchased: product.purchased || "未采购", purchase_note: product.purchase_note || "" }); setPurchaseRecord(product); }}>采购填写</Button>
                           )}
                           {roles?.can_warehouse && (
-                            <Button size="small" icon={<Warehouse size={13} />} onClick={() => { setWarehouseImages(product.six_face_images || []); setWarehouseNote(product.warehouse_note || ""); setWarehouseRecord(product); }}>仓库上传</Button>
+                            <Button size="small" icon={<Warehouse size={13} />} onClick={() => openWarehouseModal(product)}>仓库上传</Button>
                           )}
                           {roles?.can_design && (
                             <Button size="small" icon={<ImagePlus size={13} />} onClick={() => { setDesignerImages(product.designer_images || []); setDesignerRecord(product); }}>美工传图</Button>
@@ -1402,19 +1480,26 @@ const ProductDevelopmentBot: React.FC = () => {
                 </DetailSection>
 
                 {(() => {
-                  const sixImgs = (detailRecord.six_face_images || [])
-                    .filter((u: string) => /^(https?:\/\/|\/)/i.test(u));
-                  return sixImgs.length > 0 ? (
-                    <DetailSection title="六面图">
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: 10 }}>
-                        {sixImgs.map((u: string, i: number) => (
-                          <img key={i} src={u} alt={`六面图${i + 1}`} loading="lazy"
-                            style={{ width: "100%", height: 120, objectFit: "cover", borderRadius: 6, background: "#f8fafc" }}
-                            onError={(e) => { e.currentTarget.style.visibility = "hidden"; }} />
-                        ))}
-                      </div>
-                    </DetailSection>
-                  ) : null;
+                  const renderImageSection = (title: string, urls?: string[]) => {
+                    const imgs = (urls || []).filter((u: string) => /^(https?:\/\/|\/)/i.test(u));
+                    if (imgs.length === 0) return null;
+                    return (
+                      <DetailSection title={`${title}（${imgs.length}张）`}>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: 10 }}>
+                          {imgs.map((u: string, i: number) => (
+                            <SafeImage key={`${u}-${i}`} src={u} alt={`${title}${i + 1}`} />
+                          ))}
+                        </div>
+                      </DetailSection>
+                    );
+                  };
+                  return (
+                    <>
+                      {renderImageSection("六面图", detailRecord.six_face_images)}
+                      {renderImageSection("尺寸图", detailRecord.size_images)}
+                      {renderImageSection("平铺图", detailRecord.flat_images)}
+                    </>
+                  );
                 })()}
               </div>
             )}
@@ -1589,7 +1674,7 @@ const ProductDevelopmentBot: React.FC = () => {
         </Form>
       </Modal>
 
-      {/* 勾选生成补货单 */}
+      {/* 勾选生成补货单：按新品的店铺采购数量生成 */}
       <Modal
         open={replenishOpen}
         title="生成进销存补货单"
@@ -1597,48 +1682,50 @@ const ProductDevelopmentBot: React.FC = () => {
         okText="生成补货单"
         cancelText="取消"
         confirmLoading={replenishSaving}
+        okButtonProps={{ disabled: selectedRecords.length === 0 || replenishMissingRecords.length > 0 }}
         onOk={handleReplenishSubmit}
         onCancel={() => setReplenishOpen(false)}
       >
         <div style={{ marginBottom: 12 }}>
-          <Text type="secondary">勾选的商品将生成一张补货申请单（状态：待审批），可在「进销存 - 补货管理」中查看与审批。</Text>
+          <Text type="secondary">按新品的店铺采购数量生成补货单：每个店铺分组生成一张补货申请单（状态：待审批），明细即对应产品与数量（如 A美 × 70）。</Text>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 12, marginBottom: 12 }}>
-          <div>
-            <Text type="secondary" style={{ fontSize: 12 }}>店铺分组（可选）</Text>
-            <Select
-              showSearch
-              optionFilterProp="label"
-              allowClear
-              placeholder="选择店铺分组"
-              style={{ width: "100%", marginTop: 4 }}
-              value={storeGroupId}
-              onChange={(v) => setStoreGroupId(v)}
-              options={storeGroups.map((g) => ({ label: g.name, value: g.id }))}
-            />
-          </div>
-          <div>
-            <Text type="secondary" style={{ fontSize: 12 }}>补货单备注（可选）</Text>
-            <Input style={{ marginTop: 4 }} value={replenishNotes} onChange={(e) => setReplenishNotes(e.target.value)} placeholder="备注" />
-          </div>
+        {replenishMissingRecords.length > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={`以下新品未填写店铺采购数量，无法生成补货单：${replenishMissingRecords.map((r) => r.product_name_zh || r.title || r.record_id).join("、")}`}
+          />
+        )}
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>补货单备注（可选）</Text>
+          <Input style={{ marginTop: 4 }} value={replenishNotes} onChange={(e) => setReplenishNotes(e.target.value)} placeholder="备注" />
         </div>
-        <div style={{ maxHeight: 320, overflowY: "auto", display: "grid", gap: 8 }}>
-          {selectedRecords.map((r) => (
-            <div key={r.record_id} style={{ display: "flex", alignItems: "center", gap: 10, border: "1px solid #f1f5f9", borderRadius: 8, padding: "8px 12px" }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <Text ellipsis={{ tooltip: r.title }} style={{ display: "block", maxWidth: "100%" }}>{r.title || "-"}</Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>{r.product_code || "暂无"} · {r.product_name_zh || "-"}</Text>
+        <div style={{ maxHeight: 340, overflowY: "auto", display: "grid", gap: 8 }}>
+          {selectedRecords.map((r) => {
+            const sqs = (r.store_quantities || []).filter((s) => (s.store || "").trim() && (s.quantity || 0) > 0);
+            return (
+              <div key={r.record_id} style={{ border: "1px solid #f1f5f9", borderRadius: 8, padding: "8px 12px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <Text ellipsis={{ tooltip: r.title }} style={{ display: "block", maxWidth: "100%" }}>{r.title || "-"}</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>{r.product_code || "暂无"} · {r.product_name_zh || "-"}</Text>
+                  </div>
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  {sqs.length > 0 ? (
+                    <Space size={[6, 6]} wrap>
+                      {sqs.map((s, i) => (
+                        <Tag key={i} color="blue" style={{ margin: 0 }}>{s.store} × {s.quantity}</Tag>
+                      ))}
+                    </Space>
+                  ) : (
+                    <Text type="danger" style={{ fontSize: 12 }}>未填写店铺采购数量</Text>
+                  )}
+                </div>
               </div>
-              <span style={{ fontSize: 12, color: "#64748b", flexShrink: 0 }}>数量</span>
-              <InputNumber
-                min={1}
-                precision={0}
-                value={replenishQty[r.record_id] ?? 100}
-                onChange={(v) => setReplenishQty((prev) => ({ ...prev, [r.record_id]: v || 1 }))}
-                style={{ width: 100, flexShrink: 0 }}
-              />
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Modal>
 
@@ -1735,19 +1822,28 @@ const ProductDevelopmentBot: React.FC = () => {
         </Form>
       </Modal>
 
-      {/* 仓库上传六面图 + 仓库备注弹窗 */}
+      {/* 仓库上传六面图/尺寸图/平铺图 + 仓库备注弹窗 */}
       <Modal
         open={!!warehouseRecord}
         title={`仓库上传 - ${warehouseRecord?.product_name_zh || warehouseRecord?.title || ""}`}
-        width={720}
+        width={760}
         okText="保存"
         cancelText="取消"
         confirmLoading={warehouseSaving}
         onOk={handleWarehouseSave}
         onCancel={() => setWarehouseRecord(null)}
       >
-        <Form.Item label="六面图" style={{ marginBottom: 16 }}>
-          <ImagesUpload maxCount={9} placeholder="上传六面图" value={warehouseImages} onChange={setWarehouseImages} />
+        <Text type="secondary" style={{ display: "block", marginBottom: 12 }}>
+          六面图须上传满 6 张，尺寸图、平铺图须至少上传 1 张，齐全后方可保存。
+        </Text>
+        <Form.Item label="六面图（必传6张）" required style={{ marginBottom: 16 }}>
+          <ImagesUpload maxCount={6} placeholder="上传六面图" value={warehouseImages} onChange={setWarehouseImages} />
+        </Form.Item>
+        <Form.Item label="尺寸图（必传）" required style={{ marginBottom: 16 }}>
+          <ImagesUpload maxCount={0} placeholder="上传尺寸图" value={warehouseSizeImages} onChange={setWarehouseSizeImages} />
+        </Form.Item>
+        <Form.Item label="平铺图（必传）" required style={{ marginBottom: 16 }}>
+          <ImagesUpload maxCount={0} placeholder="上传平铺图" value={warehouseFlatImages} onChange={setWarehouseFlatImages} />
         </Form.Item>
         <Form.Item label="仓库备注" style={{ marginBottom: 0 }}>
           <Input.TextArea rows={3} value={warehouseNote} onChange={(e) => setWarehouseNote(e.target.value)} placeholder="填写仓库备注" />
@@ -1844,6 +1940,11 @@ const ProductDevelopmentBot: React.FC = () => {
             {syncInfo.failed.length > 0 && (
               <div style={{ marginTop: 10, fontSize: 12, color: "#dc2626", maxHeight: 120, overflowY: "auto" }}>
                 {syncInfo.failed.map((f, i) => <div key={i}>· {f}</div>)}
+              </div>
+            )}
+            {syncInfo.warnings.length > 0 && (
+              <div style={{ marginTop: 10, fontSize: 12, color: "#b45309", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 6, padding: "8px 10px", maxHeight: 120, overflowY: "auto" }}>
+                {syncInfo.warnings.map((w, i) => <div key={i}>· {w}</div>)}
               </div>
             )}
           </div>

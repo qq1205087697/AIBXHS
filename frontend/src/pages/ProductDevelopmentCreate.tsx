@@ -156,6 +156,8 @@ const ProductDevelopmentCreate: React.FC = () => {
   const [warehouseLoading, setWarehouseLoading] = React.useState(false);
   const [warehouseNotFound, setWarehouseNotFound] = React.useState(false);
   const [sixFaceImages, setSixFaceImages] = React.useState<string[]>([]);
+  const [sizeImages, setSizeImages] = React.useState<string[]>([]);
+  const [flatImages, setFlatImages] = React.useState<string[]>([]);
   const [warehouseNote, setWarehouseNote] = React.useState("");
   // 模板导入
   const [importOpen, setImportOpen] = React.useState(false);
@@ -204,7 +206,7 @@ const ProductDevelopmentCreate: React.FC = () => {
         purchase_items: (r.purchase_items || []).map((it: any) => ({ link: it.link || "", images: [], info: it.info || "" })),
         purchase_info: "",
         urgency: r.urgency || "一般",
-        seasonality: r.seasonality || "日常",
+        seasonality: r.seasonality || undefined,
         competitors: r.competitors || "",
         purchase_price: r.purchase_price ?? undefined,
         selling_price: undefined,
@@ -254,6 +256,8 @@ const ProductDevelopmentCreate: React.FC = () => {
           const item = res.data.data;
           setWarehouseRecord(item);
           setSixFaceImages(item.six_face_images || []);
+          setSizeImages(item.size_images || []);
+          setFlatImages(item.flat_images || []);
           setWarehouseNote(item.warehouse_note || "");
         } else {
           setWarehouseNotFound(true);
@@ -272,7 +276,7 @@ const ProductDevelopmentCreate: React.FC = () => {
     purchase_items: [{ link: "", info: "" }],
     purchase_info: "",
     urgency: "一般",
-    seasonality: "日常",
+    seasonality: undefined,
     competitors: "",
     purchase_price: undefined,
     selling_price: undefined,
@@ -319,7 +323,7 @@ const ProductDevelopmentCreate: React.FC = () => {
             }],
             purchase_info: "",
             urgency: "一般",
-            seasonality: "日常",
+            seasonality: undefined,
             competitors: it.asin || "",
             purchase_price: it.purchase_price ?? undefined,
             selling_price: it.price ?? undefined,
@@ -338,16 +342,32 @@ const ProductDevelopmentCreate: React.FC = () => {
 
   const handleWarehouseSave = async () => {
     if (!warehouseRecord) return;
+    if (sixFaceImages.length > 6) {
+      message.error("六面图最多上传6张，请重新上传");
+      return;
+    }
+    const missing: string[] = [];
+    if (sixFaceImages.length < 6) missing.push(`六面图上传（需6张，当前${sixFaceImages.length}张）`);
+    if (sizeImages.length === 0) missing.push("尺寸图上传");
+    if (flatImages.length === 0) missing.push("平铺图上传");
+    if (missing.length > 0) {
+      message.error(`缺少${missing.join("、")}，请重新上传`);
+      return;
+    }
     setSaving(true);
     try {
       await developmentBotApi.updateWarehouse(warehouseRecord.record_id, {
         six_face_images: sixFaceImages,
+        size_images: sizeImages,
+        flat_images: flatImages,
         warehouse_note: warehouseNote.trim() || undefined,
       });
-      message.success("六面图与仓库备注已保存");
+      message.success("六面图、尺寸图、平铺图与仓库备注已保存");
       navigate("/development");
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+      const detail = e?.response?.data?.detail;
+      const reason = typeof detail === "string" && detail ? detail : detail ? JSON.stringify(detail) : "网络异常";
+      message.error(`保存失败：${reason}${reason.includes("请重新上传") ? "" : "，请重新上传"}`);
     } finally {
       setSaving(false);
     }
@@ -372,7 +392,7 @@ const ProductDevelopmentCreate: React.FC = () => {
         message.success("新品已保存，关联选品已审批通过，产品与补货单已自动创建");
         navigate("/product-selection");
       } else {
-        message.success(`已提交 ${payloads.length} 条新品到数据库，已按部门推送采购/仓库/美工提醒`);
+        message.success(`已提交 ${payloads.length} 条新品到数据库；如填写了店铺采购数量，已自动生成补货单可在进销存-补货管理中查看；已按部门推送采购/仓库/美工提醒`);
         navigate("/development");
       }
     } catch (e: any) {
@@ -390,8 +410,8 @@ const ProductDevelopmentCreate: React.FC = () => {
       <div style={{ padding: "24px 32px 40px", maxWidth: 1200, margin: "0 auto", fontSize: 15 }}>
           <Space direction="vertical" size={4} style={{ marginBottom: 20 }}>
             <Button type="link" icon={<ArrowLeft size={16} />} onClick={() => navigate("/development")} style={{ padding: 0 }}>返回新品记录</Button>
-            <Title level={2} style={{ margin: 0 }}>上传六面图与仓库备注</Title>
-            <Text type="secondary">保存后写入产品开发数据库对应记录的六面图与仓库备注字段。</Text>
+            <Title level={2} style={{ margin: 0 }}>上传六面图、尺寸图、平铺图与仓库备注</Title>
+            <Text type="secondary">六面图须上传满 6 张，尺寸图、平铺图须至少上传 1 张，齐全后方可保存。</Text>
           </Space>
           {warehouseLoading ? (
             <Card bordered={false}><div style={{ display: "flex", justifyContent: "center", padding: 40 }}><Spin /></div></Card>
@@ -406,8 +426,14 @@ const ProductDevelopmentCreate: React.FC = () => {
                 <Descriptions.Item label="类目">{warehouseRecord.category || "-"}</Descriptions.Item>
                 <Descriptions.Item label="开发人员">{warehouseRecord.developer || "-"}</Descriptions.Item>
               </Descriptions>
-              <Form.Item label="六面图" style={{ marginBottom: 20 }}>
-                <ImagesUpload maxCount={9} placeholder="上传六面图" value={sixFaceImages} onChange={setSixFaceImages} />
+              <Form.Item label="六面图（必传6张）" required style={{ marginBottom: 20 }}>
+                <ImagesUpload maxCount={6} placeholder="上传六面图" value={sixFaceImages} onChange={setSixFaceImages} />
+              </Form.Item>
+              <Form.Item label="尺寸图（必传）" required style={{ marginBottom: 20 }}>
+                <ImagesUpload maxCount={0} placeholder="上传尺寸图" value={sizeImages} onChange={setSizeImages} />
+              </Form.Item>
+              <Form.Item label="平铺图（必传）" required style={{ marginBottom: 20 }}>
+                <ImagesUpload maxCount={0} placeholder="上传平铺图" value={flatImages} onChange={setFlatImages} />
               </Form.Item>
               <Form.Item label="仓库备注" style={{ marginBottom: 24 }}>
                 <Input.TextArea rows={3} value={warehouseNote} onChange={(e) => setWarehouseNote(e.target.value)} placeholder="填写仓库备注" />
@@ -510,8 +536,8 @@ const ProductDevelopmentCreate: React.FC = () => {
                         </Form.Item>
                       </Col>
                       <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "seasonality"]} label="产品季节性">
-                          <Select showSearch optionFilterProp="label" placeholder="选择季节性" options={SEASONALITY_OPTIONS} />
+                        <Form.Item name={[field.name, "seasonality"]} label="产品季节性" rules={[{ required: true, message: "请选择产品季节性" }]}>
+                          <Select showSearch optionFilterProp="label" placeholder="请选择季节性" options={SEASONALITY_OPTIONS} />
                         </Form.Item>
                       </Col>
                       <Col xs={24} md={8}>

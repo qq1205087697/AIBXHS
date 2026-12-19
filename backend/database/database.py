@@ -371,6 +371,14 @@ def init_db():
                  "ALTER TABLE outbound_orders ADD COLUMN box_label_status VARCHAR(20) NULL COMMENT '箱唛RPA状态：待RPA/已完成/触发失败'"),
                 ("outbound_orders", "rpa_triggered_at",
                  "ALTER TABLE outbound_orders ADD COLUMN rpa_triggered_at DATETIME NULL COMMENT 'RPA任务写入飞书时间'"),
+                # 开发机器人仓库上传：新增尺寸图、平铺图（六面图必传6张）
+                ("ad_product_info", "size_image",
+                 "ALTER TABLE ad_product_info ADD COLUMN size_image TEXT NULL COMMENT '尺寸图（仓库上传，URL文本）'"),
+                ("ad_product_info", "flat_image",
+                 "ALTER TABLE ad_product_info ADD COLUMN flat_image TEXT NULL COMMENT '平铺图（仓库上传，URL文本）'"),
+                # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
+                ("ad_product_info", "feishu_record_id",
+                 "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),
             ])
             conn.commit()
 
