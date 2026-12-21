@@ -16,7 +16,7 @@ router = APIRouter(prefix="/oa-extra/staff", tags=["oa-extra-staff"])
 
 _STR_COLS = ("title", "phone", "id_number", "birthday", "id_address", "living_address",
              "bank_card", "bank_name", "bank_branch", "hire_date", "fund", "ethnicity",
-             "annual_note", "emergency_contact")
+             "annual_note", "emergency_contact", "ziniao_terminal_code", "ziniao_accounts")
 
 
 def _clean(v) -> str:
@@ -53,7 +53,9 @@ async def import_profiles(file: UploadFile = File(...), db: Session = Depends(ge
              "生日": "birthday", "身份证地址": "id_address", "居住地址": "living_address",
              "银行卡号": "bank_card", "银行名称": "bank_name", "开户行名称": "bank_branch",
              "入职时间": "hire_date", "公积金": "fund", "民族": "ethnicity",
-             "年假": "annual_note", "紧急联系人": "emergency_contact"}
+             "年假": "annual_note", "紧急联系人": "emergency_contact",
+             "紫鸟终端码": "ziniao_terminal_code", "终端码": "ziniao_terminal_code",
+             "经常登录的紫鸟账号": "ziniao_accounts", "紫鸟账号": "ziniao_accounts"}
     for i, row in enumerate(rows[:5]):
         cells = [_clean(c) for c in row or []]
         if "姓名" in cells:
@@ -116,6 +118,8 @@ class ProfileIn(BaseModel):
     ethnicity: Optional[str] = None
     annual_note: Optional[str] = None
     emergency_contact: Optional[str] = None
+    ziniao_terminal_code: Optional[str] = None
+    ziniao_accounts: Optional[str] = None
 
 
 def _serialize(p: OaEmployeeProfile) -> dict:
@@ -174,7 +178,8 @@ def export_profiles(db: Session = Depends(get_db), user: User = Depends(get_curr
     import urllib.parse as _up
 
     headers = ["职务", "姓名", "电话", "身份号", "生日", "身份证地址", "居住地址",
-               "银行卡号", "银行名称", "开户行名称", "入职时间", "公积金", "民族", "年假", "紧急联系人"]
+               "银行卡号", "银行名称", "开户行名称", "入职时间", "公积金", "民族", "年假", "紧急联系人",
+               "紫鸟终端码", "经常登录的紫鸟账号"]
     rows = db.query(OaEmployeeProfile).filter(
         OaEmployeeProfile.deleted_at.is_(None),
         OaEmployeeProfile.tenant_id == (getattr(user, "tenant_id", 0) or 0)).all()
@@ -190,8 +195,9 @@ def export_profiles(db: Session = Depends(get_db), user: User = Depends(get_curr
     for p in rows:
         ws.append([p.title, p.nickname, p.phone, p.id_number, p.birthday, p.id_address,
                    p.living_address, p.bank_card, p.bank_name, p.bank_branch,
-                   p.hire_date, p.fund, p.ethnicity, p.annual_note, p.emergency_contact])
-    for col, w in zip("ABCDEFGHIJKLMNO", [12, 10, 14, 20, 12, 30, 30, 20, 12, 18, 12, 8, 8, 8, 22]):
+                   p.hire_date, p.fund, p.ethnicity, p.annual_note, p.emergency_contact,
+                   p.ziniao_terminal_code, p.ziniao_accounts])
+    for col, w in zip("ABCDEFGHIJKLMNOPQ", [12, 10, 14, 20, 12, 30, 30, 20, 12, 18, 12, 8, 8, 8, 22, 36, 40]):
         ws.column_dimensions[col].width = w
 
     buf = _io.BytesIO()

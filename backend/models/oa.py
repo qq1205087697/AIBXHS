@@ -131,6 +131,8 @@ class OaEmployeeProfile(BaseModel):
     ethnicity = Column(String(32), comment="民族")
     annual_note = Column(String(255), comment="年假备注")
     emergency_contact = Column(String(255), comment="紧急联系人")
+    ziniao_terminal_code = Column(String(255), comment="紫鸟终端码")
+    ziniao_accounts = Column(Text, comment="经常登录的紫鸟账号")
 
 
 class OaModulePerm(BaseModel):

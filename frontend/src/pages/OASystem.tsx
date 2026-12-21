@@ -5868,6 +5868,7 @@ function StaffModule() {
       bank_card: p.bank_card || "", bank_name: p.bank_name || "", bank_branch: p.bank_branch || "",
       hire_date: toDate(p.hire_date), fund: p.fund || "", ethnicity: p.ethnicity || "",
       annual_note: p.annual_note || "", emergency_contact: p.emergency_contact || "",
+      ziniao_terminal_code: p.ziniao_terminal_code || "", ziniao_accounts: p.ziniao_accounts || "",
     });
   };
 
@@ -5950,6 +5951,8 @@ function StaffModule() {
       ["民族", p.ethnicity || "—"],
       ["年假备注", p.annual_note || "—"],
       ["紧急联系人", p.emergency_contact || "—"],
+      ["紫鸟终端码", p.ziniao_terminal_code || "—"],
+      ["经常登录的紫鸟账号", p.ziniao_accounts || "—"],
       ["邮箱", v?.email || "—"],
       ["部门", v?.department_names || "未分配"],
       ["系统账号", v?.username || "未关联"],
@@ -5985,6 +5988,29 @@ function StaffModule() {
       <Text strong>{u.nickname || u.username}</Text>
       <Text type="secondary" style={{ fontSize: 12 }}>{u.department_names || "未分配部门"}</Text>
       {u.status === "active" ? <Tag color="green">在职</Tag> : <Tag color="red">已离职</Tag>}
+      {(p.ziniao_terminal_code || p.ziniao_accounts) && (
+        <Tooltip
+          title={
+            <div style={{ fontSize: 12 }}>
+              <div>紫鸟终端码：{p.ziniao_terminal_code || "—"}</div>
+              <div>经常登录的紫鸟账号：{p.ziniao_accounts || "—"}</div>
+            </div>
+          }
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {p.ziniao_terminal_code && (
+              <Tag color="cyan" style={{ margin: 0 }}>
+                紫鸟终端 {String(p.ziniao_terminal_code).slice(0, 8)}…
+              </Tag>
+            )}
+            {p.ziniao_accounts && (
+              <Tag color="purple" style={{ margin: 0 }}>
+                紫鸟账号 {String(p.ziniao_accounts).split("、").filter(Boolean).length} 个
+              </Tag>
+            )}
+          </span>
+        </Tooltip>
+      )}
       <div style={{ flex: 1 }} />
       {isAdmin && u.status === "active" && (
         <Button size="small" danger style={{ marginRight: 6 }} onClick={() => setOffTarget(u)}>
@@ -6161,6 +6187,12 @@ function StaffModule() {
             <Form.Item name="emergency_contact" label="紧急联系人" >
               <Input placeholder="姓名 + 电话" />
             </Form.Item>
+            <Form.Item name="ziniao_terminal_code" label="紫鸟终端码">
+              <Input placeholder="紫鸟终端码（多个用顿号分隔）" />
+            </Form.Item>
+            <Form.Item name="ziniao_accounts" label="经常登录的紫鸟账号">
+              <Input.TextArea rows={2} placeholder="经常登录的紫鸟账号（多个用顿号分隔）" />
+            </Form.Item>
           </div>
           <Descriptions column={2} size="small" bordered style={{ marginTop: 4 }}>
             <Descriptions.Item label="部门">{viewing?.department_names || "未分配"}</Descriptions.Item>
@@ -6274,6 +6306,8 @@ function PersonalCenterModule() {
             <Descriptions.Item label="民族">{profile.ethnicity || "—"}</Descriptions.Item>
             <Descriptions.Item label="年假备注">{profile.annual_note || "—"}</Descriptions.Item>
             <Descriptions.Item label="紧急联系人">{profile.emergency_contact || "—"}</Descriptions.Item>
+            <Descriptions.Item label="紫鸟终端码">{profile.ziniao_terminal_code || "—"}</Descriptions.Item>
+            <Descriptions.Item label="经常登录的紫鸟账号">{profile.ziniao_accounts || "—"}</Descriptions.Item>
           </Descriptions>
         ) : (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无档案信息（管理员可在人事管理导入员工信息表）" />
