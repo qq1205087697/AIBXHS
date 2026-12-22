@@ -134,6 +134,18 @@ def get_grade_map(db: Session, tenant_id: int, asin_store_pairs: list) -> dict:
     return grade_map
 
 
+def _parse_ai_listing_content(raw) -> Optional[dict]:
+    """解析 ai_listing_content（TEXT 存 JSON 字符串），解析失败返回 None"""
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_string_score(val: Optional[str]) -> Optional[float]:
     """将字符串评分（如"4.5"）转换为浮点数"""
     if not val:
@@ -232,7 +244,8 @@ def calc_total_score(
     # 竞品价格（满分10）
     total += min(competitor_price_score, 10)
 
-    return min(total, 100)
+    # 取整返回，避免小数评分浮点相加产生 48.099999... 之类的尾巴
+    return int(round(min(total, 100)))
 
 
 class ProductPageInfoResponse(BaseModel):
@@ -265,6 +278,7 @@ class ProductPageInfoResponse(BaseModel):
     has_aplus: Optional[int] = 0
     has_video: Optional[bool] = False
     rating_status: int = 0
+    full_rating_count: int = 0
     total_score: int = 0
     traffic_keywords: Optional[str] = None
 
@@ -284,6 +298,7 @@ async def get_product_page_info_list(
     rated_no_video: Optional[bool] = Query(None, description="已评分但无视频筛选：rating_status=1 且 has_video 为 0/NULL"),
     pending: Optional[bool] = Query(None, description="待评分筛选：pending_rating=1（已提交待评分队列）"),
     grade: Optional[str] = Query(None, description="月销量等级筛选：S/A/B/C/D/E，逗号分隔多个"),
+    score_sort: Optional[str] = Query(None, description="分数排序：desc=总分从高到低，asc=从低到高；不传则按最近更新排序"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -379,8 +394,11 @@ async def get_product_page_info_list(
                 display_store = store_abbr_map.get(item.store, item.store) if item.store else item.store
                 filtered.append((item, total_score, display_store, has_ad_val, has_aplus_val, has_video_val))
 
-        # 按updated_at降序排序
-        filtered.sort(key=lambda x: x[0].updated_at if x[0].updated_at else None, reverse=True)
+        # 排序：默认按updated_at降序；选择了分数排序时按总分排（同分保持最近更新优先）
+        _epoch = datetime(1970, 1, 1)
+        filtered.sort(key=lambda x: x[0].updated_at or _epoch, reverse=True)
+        if score_sort in ("desc", "asc"):
+            filtered.sort(key=lambda x: x[1], reverse=(score_sort == "desc"))
 
         # 等级筛选：全量计算等级后过滤再分页
         if grades:
@@ -430,6 +448,7 @@ async def get_product_page_info_list(
                 "has_video": has_video_val,
                 "rating_status": item.rating_status or 0,
                 "pending_rating": item.pending_rating or 0,
+                "full_rating_count": item.full_rating_count or 0,
                 "total_score": total_score,
                 "grade": grade_map.get((item.asin, item.store or "")),
                 "main_image_url": main_image_map.get(item.asin, ""),
@@ -521,10 +540,17 @@ async def get_product_page_info_list(
         grade_from = ""
 
     where_clause = " AND ".join(raw_where)
+    if score_sort == "desc":
+        # 分数排序：按落库总分排序（total_score 在评分字段/竞品价格变更时重算），同分保持最近更新优先
+        order_clause = "ORDER BY total_score DESC, updated_at DESC LIMIT :limit OFFSET :offset"
+    elif score_sort == "asc":
+        order_clause = "ORDER BY total_score ASC, updated_at DESC LIMIT :limit OFFSET :offset"
+    else:
+        order_clause = "ORDER BY updated_at DESC LIMIT :limit OFFSET :offset"
     raw_sql = text(f"""
         SELECT * FROM product_page_info{grade_from}
         WHERE {where_clause}
-        ORDER BY updated_at DESC LIMIT :limit OFFSET :offset
+        {order_clause}
     """)
     if expanding_params:
         raw_sql = raw_sql.bindparams(*[bindparam(p, expanding=True) for p in expanding_params])
@@ -570,18 +596,8 @@ async def get_product_page_info_list(
         has_video_val = bool(item.has_video) if item.has_video is not None else False
 
         competitor_rank, competitor_score = calc_competitor_price_score(item.price, item.competitor_price)
-        total_score = calc_total_score(
-            item.title_rating,
-            item.description_rating,
-            item.keywords_rating,
-            item.image_rating,
-            item.star_rating,
-            item.ad_rating,
-            item.aplus_rating,
-            item.video_rating,
-            item.product_description_rating,
-            competitor_score,
-        )
+        # 总分直接读落库值（与排序口径一致；评分字段/竞品价格变更时已重算落库）
+        total_score = int(item.total_score or 0)
 
         # 店铺名映射：store显示为shop_abbr，保留原始store用于ASIN链接
         display_store = store_abbr_map.get(item.store, item.store) if item.store else item.store
@@ -618,6 +634,7 @@ async def get_product_page_info_list(
             "has_video": has_video_val,
             "rating_status": item.rating_status or 0,
             "pending_rating": item.pending_rating or 0,
+            "full_rating_count": item.full_rating_count or 0,
             "total_score": total_score,
             "grade": grade_map.get((item.asin, item.store or "")),
             "main_image_url": main_image_map.get(item.asin, ""),
@@ -816,7 +833,9 @@ async def get_product_page_info_detail(
             "has_video": has_video_val,
             "total_score": total_score,
             "rating_status": item.rating_status or 0,
+            "full_rating_count": item.full_rating_count or 0,
             "traffic_keywords": item.traffic_keywords,
+            "ai_listing_content": _parse_ai_listing_content(item.ai_listing_content),
             "updated_at": item.updated_at.strftime('%Y-%m-%d %H:%M:%S') if item.updated_at else None,
             "gross_margin": gross_margin,
             "main_image_url": main_image_url,
@@ -961,6 +980,9 @@ async def add_competitor_price(
         competitor_score,
     )
 
+    # 竞品价格变更影响总分，重算落库供列表按总分排序
+    item.total_score = total_score
+
     db.commit()
 
     return {
@@ -1051,6 +1073,9 @@ async def delete_competitor_price(
         competitor_score,
     )
 
+    # 竞品价格变更影响总分，重算落库供列表按总分排序
+    item.total_score = total_score
+
     db.commit()
     print(f"[DEBUG] 删除成功，新排名: {competitor_rank}, 新得分: {competitor_score}")
 
@@ -1075,7 +1100,8 @@ async def submit_rating(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """提交评分到飞书webhook"""
+    """加入待评分队列（不再直接发送飞书——飞书推送由全量评分流水线统一执行：
+    每周全量跑完后，未填竞品价格的记录自动推送飞书，已填竞品价格的自动评分收官）"""
     if not request.ids:
         return {"success": False, "message": "未选择任何数据"}
 
@@ -1088,53 +1114,51 @@ async def submit_rating(
     if not items:
         return {"success": False, "message": "未找到选中数据"}
 
-    # 构造飞书请求格式
-    feishu_data_list = []
-    for item in items:
-        feishu_data_list.append({
-            "sku": item.sku or "",
-            "asin": item.asin or "",
-            "店铺": item.store or "",
-            "标题": item.title or "",
-            "五点描述": item.bullet_points or "",
-            "关键词": item.keywords or "",
-            "图片数": str(item.image_count) if item.image_count else "0",
-            "产品描述": item.product_description or "",
-            "价格": item.price or "",
-            "数据库ID": str(item.id),
-        })
+    # 加入待评分队列：pending_rating=1，评分状态重置未评分，飞书推送标记复位
+    # （等全量流水线补全数据后统一推送飞书/评分收官）
+    db.query(ProductPageInfo).filter(
+        ProductPageInfo.id.in_(request.ids),
+        ProductPageInfo.tenant_id == current_user.tenant_id
+    ).update({"rating_status": 0, "pending_rating": 1, "feishu_pushed": 0},
+             synchronize_session="fetch")
+    db.commit()
 
-    # 发送到飞书webhook（地址从 .env 读取，避免在业务代码中暴露）
-    from config import get_settings as _get_settings
-    feishu_webhook_url = _get_settings().FEISHU_PAGE_INFO_WEBHOOK_URL
+    return {
+        "success": True,
+        "message": f"已加入待评分队列 {len(items)} 条（飞书推送由全量评分流水线统一执行）",
+        "data": {"count": len(items)}
+    }
 
-    try:
-        async with httpx.AsyncClient() as client:
-            # 每条数据单独发送
-            for data in feishu_data_list:
-                response = await client.post(
-                    feishu_webhook_url,
-                    json=data,
-                    headers={"Content-Type": "application/json"},
-                    timeout=10.0
-                )
-                print(f"[DEBUG] 飞书响应: {response.status_code}, 数据ID: {data['数据库ID']}")
 
-        # 提交成功后，将选中记录标记为待评分（pending_rating=1），评分状态重置为未评分(0)
-        db.query(ProductPageInfo).filter(
-            ProductPageInfo.id.in_(request.ids),
-            ProductPageInfo.tenant_id == current_user.tenant_id
-        ).update({"rating_status": 0, "pending_rating": 1}, synchronize_session="fetch")
-        db.commit()
+@router.post("/remove-from-rating")
+async def remove_from_rating(
+    request: SubmitRatingRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """移出待评分队列：pending_rating=0，取消待评分状态"""
+    if not request.ids:
+        return {"success": False, "message": "未选择任何数据"}
 
-        return {
-            "success": True,
-            "message": f"成功提交 {len(feishu_data_list)} 条数据",
-            "data": {"count": len(feishu_data_list)}
-        }
-    except Exception as e:
-        print(f"[DEBUG] 飞书请求失败: {str(e)}")
-        return {"success": False, "message": f"发送到飞书失败: {str(e)}"}
+    items = db.query(ProductPageInfo).filter(
+        ProductPageInfo.id.in_(request.ids),
+        ProductPageInfo.tenant_id == current_user.tenant_id
+    ).all()
+
+    if not items:
+        return {"success": False, "message": "未找到选中数据"}
+
+    db.query(ProductPageInfo).filter(
+        ProductPageInfo.id.in_(request.ids),
+        ProductPageInfo.tenant_id == current_user.tenant_id
+    ).update({"pending_rating": 0}, synchronize_session="fetch")
+    db.commit()
+
+    return {
+        "success": True,
+        "message": f"已移出待评分队列 {len(items)} 条",
+        "data": {"count": len(items)}
+    }
 
 
 @router.post("/delete-records")
@@ -1631,6 +1655,92 @@ def _check_forbidden_terms(text: str, forbidden_list: list) -> list:
     return hits
 
 
+def _truncate_at_word_boundary(text: str, max_len: int) -> str:
+    """按词边界截断文本到 max_len 字符以内（在最后一个空格处断开，避免截断半个单词）"""
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    if " " in cut:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip()
+
+
+async def _enforce_field_length(field_type: str, content: str, item_id: int) -> str:
+    """AI生成后的字段长度硬执行（代码层强制，不依赖提示词遵守）。
+
+    亚马逊官方口径：标题≤75字符且单行、五点每条≤200字符、产品描述1段≤1000字符、搜索词≤250字节。
+    标题超限时先让AI压缩重试一次（保持通顺），仍超限再按词边界截断；其余字段直接硬处理。
+    """
+    if field_type == "title":
+        # 标题压成单行（截图案例：AI返回了两行标题）
+        result = re.sub(r"\s*\n+\s*", " ", content).strip()
+        result = re.sub(r"\s{2,}", " ", result)
+        if len(result) > 75 and ai_client:
+            # 先让AI压缩重试一次，保持通顺并保留靠前的核心词
+            try:
+                resp = await asyncio.to_thread(
+                    ai_client.chat.completions.create,
+                    model=settings.OPENAI_MODEL,
+                    messages=[
+                        {"role": "system", "content": (
+                            "你是Listing标题压缩助手。将给定标题压缩到75个字符以内（含空格），"
+                            "保持语句通顺自然，优先保留位置靠前的最重要核心关键词，"
+                            "不要添加任何解释或多余字符，只输出压缩后的标题。"
+                        )},
+                        {"role": "user", "content": result}
+                    ],
+                    temperature=0.3,
+                    timeout=settings.OPENAI_TIMEOUT
+                )
+                retry = resp.choices[0].message.content.strip() if resp.choices else ""
+                retry = re.sub(r"\s*\n+\s*", " ", retry or "").strip()
+                retry = re.sub(r"\s{2,}", " ", retry)
+                if retry and len(retry) <= 75:
+                    logger.info(f"[AI编写] 标题超75字符已AI压缩重试: {len(result)}→{len(retry)}字符 (item_id={item_id})")
+                    return retry
+                logger.warning(f"[AI编写] 标题压缩重试仍超限，改用截断 (item_id={item_id})")
+            except Exception as te:
+                logger.warning(f"[AI编写] 标题压缩重试失败，改用截断: {te} (item_id={item_id})")
+        if len(result) > 75:
+            before = len(result)
+            result = _truncate_at_word_boundary(result, 75)
+            logger.info(f"[AI编写] 标题超75字符已按词边界截断: {before}→{len(result)}字符 (item_id={item_id})")
+        return result
+    if field_type == "product_description":
+        # 产品描述必须是1个自然段：换行压成空格；超1000字符按词边界截断
+        result = re.sub(r"\s*\n+\s*", " ", content).strip()
+        if len(result) > 1000:
+            before = len(result)
+            result = _truncate_at_word_boundary(result, 1000)
+            logger.info(f"[AI编写] 产品描述超1000字符已按词边界截断: {before}→{len(result)}字符 (item_id={item_id})")
+        return result
+    if field_type == "bullet_points":
+        # 五点描述逐条（按行分割）检查，单条超200字符按词边界截断
+        fixed = []
+        truncated = False
+        for ln in content.splitlines():
+            if len(ln) > 200:
+                truncated = True
+                fixed.append(_truncate_at_word_boundary(ln, 200))
+            else:
+                fixed.append(ln)
+        if truncated:
+            logger.info(f"[AI编写] 五点描述存在超200字符条目已按词边界截断 (item_id={item_id})")
+        return "\n".join(fixed)
+    if field_type == "keywords":
+        # 搜索词按UTF-8字节限制250，超限从末尾逐词删除（英文/数字与字节1:1）
+        if len(content.encode("utf-8")) > 250:
+            before = len(content.encode("utf-8"))
+            words = content.split()
+            while words and len(" ".join(words).encode("utf-8")) > 250:
+                words.pop()
+            result = " ".join(words)
+            logger.info(f"[AI编写] 搜索词超250字节已删词截断: {before}→{len(result.encode('utf-8'))}字节 (item_id={item_id})")
+            return result
+        return content
+    return content
+
+
 def _get_library_forbidden_words(db: Session, tenant_id: int, site_group: str, position_label: str) -> list:
     """从违禁词库读取当前租户+站点区域+适用位置匹配的生效词条
 
@@ -1845,8 +1955,8 @@ async def ai_write_content(
         "price": item.price,
         "store": item.store,
     }
-    # 流量词转为结构化数组（记录仅存关键词文本，无搜索量等指标）
-    traffic_kw_list = [{"keyword": w} for w in traffic_keywords.split() if w.strip()]
+    # 流量词转为结构化数组（兼容空格/顿号/逗号等分隔；仅存关键词文本，无搜索量等指标）
+    traffic_kw_list = [{"keyword": w} for w in re.split(r"[\s,，、;；]+", traffic_keywords) if w.strip()]
     # 原Listing各位置内容：当前生成字段使用传入的content，其余从记录读取
     original_parts = {
         "title": content if field_type == "title" else (item.title or ""),
@@ -1893,19 +2003,56 @@ async def ai_write_content(
         )
         output_rule_index = "4"
     # 亚马逊后台字符限制（官方：搜索词<250字节，字母数字与字节1:1）；要求尽量填满额度
+    # 2026-12 对齐亚马逊官方口径：标题≤75字符、五点每条≤200、产品描述1段≤1000
     field_length_rules = {
         "keywords": "【长度要求-重要】亚马逊后台搜索词（Search Terms）长度限制为250字节（英文字母/数字/空格与字节1:1），生成内容必须控制在230~250字节之间，尽量填满限制额度：充分利用提供的流量词、同义词、相关长尾词和不同表达方式，不要提前结束",
-        "title": "【长度要求】标题不超过200个字符（含空格），尽量写到180~200字符，充分利用字符额度融入更多核心关键词",
-        "bullet_points": "【长度要求】五点描述每条不超过250个字符（含空格），每条尽量写到200字符以上，充分利用字符额度融入更多核心关键词",
-        "product_description": "【长度要求】产品描述不超过2000个字符（含空格），内容充实完整，覆盖产品卖点、材质规格与使用场景",
+        "title": "【长度要求-重要】标题长度限制为75个字符（含空格），生成内容必须控制在65~75字符之间，充分利用字符额度融入核心关键词，绝不能超过75字符",
+        "bullet_points": "【长度要求】五点描述每条不超过200个字符（含空格），每条尽量写到160字符以上，充分利用字符额度融入更多核心关键词",
+        "product_description": "【长度要求-重要】产品描述必须是1个自然段（整段不换行），长度不超过1000个字符（含空格），尽量写到800字符以上，内容充实完整，覆盖产品卖点、材质规格与使用场景",
     }
     length_rule = field_length_rules.get(field_type, "")
+
+    # ====== 评分导向提示：按本地评分器标准（与待评分队列评分一致，10分制）要求生成高分内容 ======
+    # 评分维度：加权覆盖 + 位置质量 + 词频健康（堆砌扣分）+ 结构完整
+    scoring_rules_by_field = {
+        "title": (
+            "【评分导向-重要】本地评分器按10分制给标题评分：标题前40字符覆盖的流量词加权覆盖率×0.6 + 其余部分×0.4。"
+            "标题限制75字符，无法容纳全部流量词，这是正常现象，为在该限制下拿到尽量高的分，必须做到："
+            "①把最重要的1~2个核心流量词放进标题最前面的40个字符内（移动端优先展示位）；"
+            "②其余流量词按重要性递减，尽量安排进后35个字符，能融入多少就融入多少，且保持语句通顺；"
+            "③同一个词全标题出现不超过1次（重复堆砌会扣分）；"
+            "④75字符上限优先于覆盖词数，绝不为塞词而超长"
+        ),
+        "bullet_points": (
+            "【评分导向-重要】本地评分器按10分制给五点描述评分：流量词在五点中的加权覆盖率换算10分制。"
+            "为拿到9~10分，必须做到：①每个流量词至少出现在某一条五点描述中（尽量全覆盖，不要遗漏任何一词）；"
+            "②不同五点覆盖不同的词，分散布局；③同一个词全篇出现不超过2次（重复堆砌会扣分）"
+        ),
+        "product_description": (
+            "【评分导向-重要】本地评分器按10分制给产品描述评分：流量词在描述中的加权覆盖率换算10分制。"
+            "产品描述必须是1个自然段（整段不换行）。为拿到9~10分，必须做到："
+            "①所有流量词都自然融入描述段落（一个都不要遗漏）；②同一个词出现不超过2次（重复堆砌会扣分）"
+        ),
+        "keywords": (
+            "【评分导向-重要】本地评分器按10分制给后台搜索词评分：流量词在搜索词中的加权覆盖率换算10分制。"
+            "为拿到9~10分，必须做到：①在250字节额度内100%覆盖全部流量词（一个都不要遗漏）；"
+            "②同一个词只出现1次（重复堆砌会扣分），额度富余时用同义词、相关长尾表达补足"
+        ),
+    }
+    scoring_block = scoring_rules_by_field.get(field_type, "")
+    if scoring_block:
+        # 标题75字符装不下全部流量词，按"尽量多融入"表述；其余字段要求全部融入
+        traffic_goal = ("按重要性尽量多融入流量词（受75字符限制，无法全部覆盖是正常的）"
+                        if field_type == "title" else "必须全部融入")
+        scoring_block += f"\n【参考流量词-{traffic_goal}】{traffic_keywords}"
+
     common_rules = (
         "\n\n通用输出规则（必须严格遵守，优先级高于上方指令中的输出格式要求）：\n"
         "1. 根据原始内容决定流量词的插入位置，使内容通顺自然，不能直接追加在末尾\n"
         f"{punctuation_rule}\n"
         f"{output_rule_index}. 本次仅生成单个字段内容：只输出该字段的最终文本内容本身，不要JSON结构、不要Markdown代码块、不要字段名说明或任何解释"
         + (f"\n{length_rule}" if length_rule else "")
+        + (f"\n\n{scoring_block}" if scoring_block else "")
     )
 
     # Listing建议块：存在时插入指令与通用规则之间，要求AI按建议优化
@@ -2002,6 +2149,80 @@ async def ai_write_content(
         generated = extract_text_content(generated)
         if not generated:
             return {"success": False, "message": "AI生成内容为空"}
+        # 长度硬执行：AI可能无视提示词长度约束（实测出现140字符标题），代码层强制限制
+        generated = await _enforce_field_length(field_type, generated, item_id)
+        if not generated:
+            return {"success": False, "message": "AI生成内容为空"}
+        # 本地评分器实测生成内容的字段得分（评分标准与待评分队列评分完全一致）
+        # 仅把生成内容放入对应位置评分，field_coverage 即该字段对全部流量词的加权覆盖率
+        score_preview = None
+        try:
+            from services.listing_scoring_service import score_embedding
+            emb = score_embedding(
+                traffic_kw_list,
+                {
+                    "title": generated if field_type == "title" else "",
+                    "bullets": [generated] if field_type == "bullet_points" else [],
+                    "description": generated if field_type == "product_description" else "",
+                },
+                backend_keywords=generated if field_type == "keywords" else "",
+            )
+            fc = emb.get("field_coverage", {})
+            if field_type == "title":
+                raw = (fc.get("title_front_40", 0) * 0.6 + fc.get("title_rest", 0) * 0.4) / 10
+            elif field_type == "bullet_points":
+                raw = fc.get("bullets", 0) / 10
+            elif field_type == "product_description":
+                raw = fc.get("description", 0) / 10
+            else:
+                raw = fc.get("backend_keywords", 0) / 10
+            covered = [d["keyword"] for d in emb.get("keyword_detail", []) if d["covered"]]
+            missing = [d["keyword"] for d in emb.get("keyword_detail", []) if not d["covered"]]
+            score_preview = {
+                "field_score": int(max(0, min(10, raw)) + 0.5),
+                "coverage_pct": round(len(covered) / len(traffic_kw_list) * 100) if traffic_kw_list else 0,
+                "covered_count": len(covered),
+                "total_count": len(traffic_kw_list),
+                "missing": missing,
+            }
+        except Exception as se:
+            logger.warning(f"[AI编写] 字段得分实测失败: {se} (item_id={item_id}, field={field_type})")
+        # 生成结果写入 ai_listing_content（JSON：生成时间 + 各字段内容与得分）
+        # 并发安全：前端四个字段并发生成，写入时用 SELECT ... FOR UPDATE 行锁 +
+        # 实时读取最新值再合并，避免后完成的字段把先完成的覆盖掉
+        try:
+            import datetime as _dt
+            from database.database import SessionLocal as _SessionLocal
+            from sqlalchemy import text as _text
+            wdb = _SessionLocal()
+            try:
+                row = wdb.execute(_text(
+                    "SELECT ai_listing_content FROM product_page_info "
+                    "WHERE id = :id FOR UPDATE"
+                ), {"id": item_id}).mappings().first()
+                existing = {}
+                if row and row["ai_listing_content"]:
+                    try:
+                        existing = json.loads(row["ai_listing_content"])
+                    except (TypeError, ValueError):
+                        existing = {}
+                fields_map = existing.get("fields") or {}
+                entry = {"content": generated}
+                if score_preview:
+                    entry["score"] = score_preview.get("field_score")
+                    entry["coverage_pct"] = score_preview.get("coverage_pct")
+                    entry["missing"] = score_preview.get("missing")
+                fields_map[field_type] = entry
+                existing["fields"] = fields_map
+                existing["generated_at"] = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                wdb.execute(_text(
+                    "UPDATE product_page_info SET ai_listing_content = :c WHERE id = :id"
+                ), {"c": json.dumps(existing, ensure_ascii=False), "id": item_id})
+                wdb.commit()
+            finally:
+                wdb.close()
+        except Exception as we:
+            logger.warning(f"[AI编写] ai_listing_content 写入失败: {we} (item_id={item_id}, field={field_type})")
         # 代码层禁用词校验（配置文件禁用词 + 违禁词库主词）：命中时记录日志并随响应返回，供前端提示
         forbidden_hits = _check_forbidden_terms(generated, all_forbidden_terms)
         if forbidden_hits:
@@ -2023,7 +2244,8 @@ async def ai_write_content(
             translation = extract_text_content(translation) if translation else ""
         except Exception as te:
             logger.warning(f"[AI编写] 中文翻译生成失败: {te} (item_id={item_id}, field={field_type})")
-        return {"success": True, "data": {"content": generated, "forbidden_hits": forbidden_hits, "translation": translation}}
+        return {"success": True, "data": {"content": generated, "forbidden_hits": forbidden_hits,
+                                          "translation": translation, "score_preview": score_preview}}
     except Exception as e:
         logger.error(f"AI编写失败: {e}")
         return {"success": False, "message": f"AI生成失败: {str(e)}"}
@@ -2056,8 +2278,9 @@ async def save_ai_suggest_log(
         action="create",
         target_type="ai_suggest",
         target_id=item.id,
-        after_data=suggestions,
-        summary=f"{current_user.nickname or current_user.username}生成了AI建议，SKU：{item.sku}",
+        # 不再存各字段内容到日志：内容与得分由数据表 ai_listing_content 承载
+        after_data=None,
+        summary=f"{current_user.nickname or current_user.username}生成了Listing内容，SKU：{item.sku}",
     )
     db.commit()
     return {"success": True}
@@ -2133,9 +2356,14 @@ async def update_rating_status(
     if not item:
         return {"success": False, "message": "记录不存在"}
 
+    old_status = int(item.rating_status or 0)
     item.rating_status = rating_status
+    # 全量评分次数：评分状态从未评分(0)变为已评分(1)时 +1
+    if int(rating_status) == 1 and old_status != 1:
+        item.full_rating_count = int(item.full_rating_count or 0) + 1
     db.commit()
-    return {"success": True, "message": "评分状态已更新"}
+    return {"success": True, "message": "评分状态已更新",
+            "data": {"full_rating_count": int(item.full_rating_count or 0)}}
 
 
 # ==================== 开广告提交接口 ====================

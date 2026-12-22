@@ -246,6 +246,13 @@ class Settings(BaseSettings):
     LINGXING_APP_ID: str = ""
     LINGXING_APP_SECRET: str = ""
 
+    # 领星网页版内部网关（gw.lingxingerp.com，反查流量词等）；auth-token 过期需重新抓包
+    LINGXING_WEB_AUTH_TOKEN: str = ""
+    LINGXING_WEB_COMPANY_ID: str = ""
+    LINGXING_WEB_UID: str = ""
+    LINGXING_WEB_ZID: str = ""
+    LINGXING_WEB_ENV_KEY: str = "SAAS-77"
+
     # JWT配置
     SECRET_KEY: str = "your-secret-key-change-this-in-production"
     ALGORITHM: str = "HS256"
