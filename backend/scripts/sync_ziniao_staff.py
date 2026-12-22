@@ -6,6 +6,7 @@ ZINIAO_BITABLE_APP_TOKEN / ZINIAO_BITABLE_TABLE_ID 多维表。
 - 多维表「填写人」姓名 -> 花名册 oa_employee_profiles.nickname
 - 「终端码」-> ziniao_terminal_code（同一人多条记录去重合并）
 - 「经常登录的紫鸟账号」-> ziniao_accounts；值为「全选」/「全部」时写入该字段的全部选项（不含“全选”本身）
+- 「填写人」人员字段自带的飞书 Open ID -> feishu_open_id
 
 用法：
   python scripts/sync_ziniao_staff.py           # 仅预览
@@ -67,6 +68,10 @@ def ensure_columns(db):
         db.execute(text(
             "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_accounts TEXT NULL COMMENT '经常登录的紫鸟账号'"
         ))
+    if "feishu_open_id" not in cols:
+        db.execute(text(
+            "ALTER TABLE oa_employee_profiles ADD COLUMN feishu_open_id VARCHAR(64) NULL COMMENT '飞书Open ID（紫鸟花名册多维表填写人同步）'"
+        ))
     db.commit()
 
 
@@ -97,7 +102,7 @@ def fetch_bitable():
     items = []
     page_token = None
     while True:
-        url = f"{API}/bitable/v1/apps/{app_token}/tables/{table_id}/records?page_size=500"
+        url = f"{API}/bitable/v1/apps/{app_token}/tables/{table_id}/records?page_size=500&user_id_type=open_id"
         if page_token:
             url += f"&page_token={page_token}"
         resp = _get(url, token)
@@ -143,17 +148,23 @@ def main():
         persons = fv.get("填写人") or []
         if isinstance(persons, dict):
             persons = [persons]
-        names = []
+        person_list = []
         for p in persons if isinstance(persons, list) else []:
-            nm = str((p or {}).get("name") or "").strip() if isinstance(p, dict) else str(p).strip()
+            if isinstance(p, dict):
+                nm = str(p.get("name") or "").strip()
+                pid = str(p.get("id") or "").strip()
+            else:
+                nm, pid = str(p).strip(), ""
             if nm:
-                names.append(nm)
-        if not names:
+                person_list.append((nm, pid))
+        if not person_list:
             continue
         terminal = str(fv.get("终端码") or "").strip()
         accounts = normalize_accounts(fv.get("经常登录的紫鸟账号"), all_options)
-        for nm in names:
-            bucket = merged.setdefault(nm, {"terminals": [], "accounts": []})
+        for nm, pid in person_list:
+            bucket = merged.setdefault(nm, {"terminals": [], "accounts": [], "feishu_id": ""})
+            if pid and not bucket["feishu_id"]:
+                bucket["feishu_id"] = pid
             if terminal and terminal not in bucket["terminals"]:
                 bucket["terminals"].append(terminal)
             for a in accounts:
@@ -177,6 +188,7 @@ def main():
         for nm, info in merged.items():
             terminal_text = JOIN_SEP.join(info["terminals"]) or None
             account_text = JOIN_SEP.join(info["accounts"]) or None
+            feishu_id = info.get("feishu_id") or None
             targets = prof_by_name.get(nm, [])
             if not targets:
                 # 花名册暂无档案则新建
@@ -187,6 +199,7 @@ def main():
                     nickname=nm,
                     ziniao_terminal_code=terminal_text,
                     ziniao_accounts=account_text,
+                    feishu_open_id=feishu_id,
                 )
                 db.add(new_p)
                 created += 1
@@ -195,13 +208,15 @@ def main():
             for p in targets:
                 p.ziniao_terminal_code = terminal_text
                 p.ziniao_accounts = account_text
+                if feishu_id:
+                    p.feishu_open_id = feishu_id
                 matched += 1
             if len(targets) > 1:
                 print(f"  注意: {nm} 花名册存在 {len(targets)} 条同名档案，均已更新", flush=True)
 
         preview = list(merged.items())[:3]
         for nm, info in preview:
-            print(f"  样例 {nm}: 终端码={info['terminals']} | 账号={info['accounts']}", flush=True)
+            print(f"  样例 {nm}: 飞书ID={info.get('feishu_id')} | 终端码={info['terminals']} | 账号={info['accounts']}", flush=True)
 
         if args.apply:
             db.commit()

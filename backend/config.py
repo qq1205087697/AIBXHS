@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     
     FEISHU_APP_ID: str = ""
     FEISHU_APP_SECRET: str = ""
+    # 通知中心「机器人飞书通知中心」专用自建应用（私发消息/手机号邮箱解析联系人）。
+    # 留空时回退使用 FEISHU_APP_ID/FEISHU_APP_SECRET，避免多环境重复配置。
+    FEISHU_NOTIFY_APP_ID: str = ""
+    FEISHU_NOTIFY_APP_SECRET: str = ""
     FEISHU_INVENTORY_BASE_TOKEN: str = ""
     FEISHU_INVENTORY_TABLE_ID: str = ""
     FEISHU_REVIEW_BASE_TOKEN: str = ""
@@ -69,6 +73,9 @@ class Settings(BaseSettings):
     RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）
     ZINIAO_ACCOUNT_MAP: str = ""
+    # 紫鸟终端/账号花名册同步多维表（「填写人」人员字段用于回填花名册飞书 Open ID）
+    ZINIAO_BITABLE_APP_TOKEN: str = ""
+    ZINIAO_BITABLE_TABLE_ID: str = ""
     # 飞书 webhook - 邮件机器人自动化
     FEISHU_EMAIL_WEBHOOK_URL: str = ""
     # 飞书 webhook - 产品页信息自动化

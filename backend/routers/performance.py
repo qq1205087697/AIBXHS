@@ -289,7 +289,16 @@ def get_attendance(month: str, user_id: Optional[int] = None, db: Session = Depe
         NotifyNode.start_date <= month_end, NotifyNode.end_date >= month_start).all()
     holidays = [{"name": n.name, "start_date": n.start_date, "end_date": n.end_date} for n in nodes]
     return {"success": True, "data": {
-        "records": [{"date": r.date, "user_id": r.user_id, "status": r.status, "remark": r.remark} for r in recs],
+        "records": [{
+            "date": r.date,
+            "user_id": r.user_id,
+            "status": r.status,
+            "remark": r.remark,
+            "check_in": getattr(r, "check_in", None),
+            "check_out": getattr(r, "check_out", None),
+            "late_count": getattr(r, "late_count", 0) or 0,
+            "missing_punch": getattr(r, "missing_punch", 0) or 0,
+        } for r in recs],
         "holidays": holidays,
     }}
 

@@ -29,6 +29,7 @@ import {
 import {
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   ImageOff,
@@ -54,6 +55,9 @@ import {
   storeGroupsApi,
   type DevelopmentProject,
   type DevMyRoles,
+  type LingxingImportJob,
+  type LingxingImportPreview,
+  type LingxingImportResult,
   type ProductDevelopmentPayload,
   type ProjectDocInfo,
 } from "../api";
@@ -1025,6 +1029,112 @@ const ProductDevelopmentBot: React.FC = () => {
     }
   };
 
+  // 领星在售 Listing -> 开发机器人：预览 -> 异步执行 -> 轮询进度
+  const [lxOpen, setLxOpen] = useState(false);
+  const [lxPreviewLoading, setLxPreviewLoading] = useState(false);
+  const [lxPreview, setLxPreview] = useState<LingxingImportPreview | null>(null);
+  const [lxPreviewError, setLxPreviewError] = useState<string | null>(null);
+  const [lxCreateProducts, setLxCreateProducts] = useState(true);
+  const [lxRunning, setLxRunning] = useState(false);
+  const [lxJob, setLxJob] = useState<LingxingImportJob | null>(null);
+  const [lxResult, setLxResult] = useState<LingxingImportResult | null>(null);
+  const lxAbortRef = React.useRef(false);
+  React.useEffect(() => () => { lxAbortRef.current = true; }, []);
+
+  const loadLingxingPreview = async () => {
+    setLxPreviewLoading(true);
+    setLxPreviewError(null);
+    try {
+      const res = await developmentBotApi.lingxingImportPreview(true);
+      setLxPreview(res.data?.data || null);
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || e?.message || "加载领星导入预览失败";
+      setLxPreviewError(detail);
+    } finally {
+      setLxPreviewLoading(false);
+    }
+  };
+
+  const openLingxingImport = () => {
+    setLxOpen(true);
+    setLxPreview(null);
+    setLxPreviewError(null);
+    setLxJob(null);
+    setLxResult(null);
+    setLxRunning(false);
+    setLxCreateProducts(true);
+    lxAbortRef.current = false;
+    void loadLingxingPreview();
+  };
+
+  const closeLingxingImport = () => {
+    if (lxRunning) return;
+    lxAbortRef.current = true;
+    setLxOpen(false);
+  };
+
+  const handleLingxingImport = async () => {
+    if (!lxPreview?.new_names || lxRunning) return;
+    setLxRunning(true);
+    setLxResult(null);
+    setLxJob({
+      status: "running",
+      stage: "starting",
+      processed: 0,
+      total: lxPreview.new_names,
+      inserted: 0,
+      product_linked: 0,
+      product_created: 0,
+      failed: 0,
+    });
+    lxAbortRef.current = false;
+    try {
+      const startRes = await developmentBotApi.lingxingImportRunStart(lxCreateProducts);
+      const jobId = startRes.data?.data?.job_id;
+      if (!jobId) throw new Error("未获取到导入任务 ID");
+
+      let pollErrors = 0;
+      while (true) {
+        if (lxAbortRef.current) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        let job: LingxingImportJob | null = null;
+        try {
+          const statusRes = await developmentBotApi.lingxingImportRunStatus(jobId);
+          job = statusRes.data?.data || null;
+          pollErrors = 0;
+        } catch (pollErr: any) {
+          pollErrors += 1;
+          if (pollErrors >= 4) throw pollErr;
+          continue;
+        }
+        if (!job) continue;
+        setLxJob(job);
+        if (job.status === "done") {
+          const result = job.result || null;
+          setLxResult(result);
+          if (result) {
+            if (result.failed > 0) {
+              message.warning(`导入完成：新增 ${result.inserted} 条，失败 ${result.failed} 条`);
+            } else {
+              message.success(`领星导入完成：新增 ${result.inserted} 条，新建产品 ${result.product_created} 个`);
+            }
+          }
+          fetchData();
+          break;
+        }
+        if (job.status === "error") {
+          throw new Error(job.error || "领星导入失败");
+        }
+      }
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || e?.message || "领星导入失败，请稍后重试";
+      setLxJob({ status: "error", error: detail });
+      message.error(detail);
+    } finally {
+      setLxRunning(false);
+    }
+  };
+
   // 复制商品：以原记录字段生成一条新记录（开发人员为当前账号），随后可编辑修改
   const handleCopyProduct = async (record: DevelopmentProject) => {
     setCopyingId(record.record_id);
@@ -1167,7 +1277,10 @@ const ProductDevelopmentBot: React.FC = () => {
               </Button>
               <Button icon={<RefreshCw size={15} />} onClick={() => fetchData()}>刷新</Button>
               {(roles?.can_sync ?? roles?.is_admin) && (
-                <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
+                <>
+                  <Button icon={<Download size={15} />} onClick={openLingxingImport}>从领星导入</Button>
+                  <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
+                </>
               )}
             </Space>
             <Button type="primary" icon={<Plus size={16} />} onClick={() => navigate("/development/new")}>添加新品</Button>
@@ -1948,6 +2061,165 @@ const ProductDevelopmentBot: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+      </Modal>
+
+      {/* 领星在售 Listing -> 开发机器人：预览、执行进度、结果 */}
+      <Modal
+        open={lxOpen}
+        title={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><Download size={17} />从领星导入在售商品</span>}
+        width={760}
+        closable={!lxRunning}
+        maskClosable={false}
+        onCancel={closeLingxingImport}
+        footer={
+          lxRunning ? null : [
+            <Button key="close" onClick={closeLingxingImport}>{lxResult ? "完成" : "取消"}</Button>,
+            lxJob?.status === "error" ? (
+              <Button key="retry" type="primary" onClick={() => void handleLingxingImport()}>重试导入</Button>
+            ) : null,
+            !lxResult && lxPreview && lxPreview.new_names > 0 && lxJob?.status !== "error" ? (
+              <Button key="run" type="primary" onClick={() => void handleLingxingImport()}>
+                开始导入 {lxPreview.new_names} 个品名
+              </Button>
+            ) : null,
+          ].filter(Boolean)
+        }
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="导入口径"
+          description="只处理领星在售（status=1）、未软删且有中文本地名的 Listing；按归一化中文品名折叠，同一品名在多店铺/多站点/MSKU/ASIN 下的 offer 合并为一条开发机器人记录，完整 offer 明细写入 lingxing_data。开发机器人中任意来源已有相同中文名都会跳过；产品编码复用产品管理「精确同名 → LIKE 包含 → 新建成品」策略。导入记录暂无飞书记录 ID，下次飞书整表同步时会按页面手工新建相同规则回传多维表。"
+        />
+
+        {lxPreviewLoading && (
+          <div style={{ textAlign: "center", padding: "28px 0" }}>
+            <Spin />
+            <div style={{ marginTop: 12, color: "#64748b", fontSize: 13 }}>正在统计领星快照与重名情况…</div>
+          </div>
+        )}
+
+        {lxPreviewError && (
+          <Alert
+            type="error"
+            showIcon
+            message="预览加载失败"
+            description={lxPreviewError}
+            action={<Button size="small" onClick={() => void loadLingxingPreview()}>重试</Button>}
+          />
+        )}
+
+        {!lxPreviewLoading && !lxPreviewError && lxPreview && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <Descriptions column={2} size="small" bordered>
+              <Descriptions.Item label="领星在售 offer">{lxPreview.on_sale_offers}</Descriptions.Item>
+              <Descriptions.Item label="无中文名跳过">{lxPreview.empty_name_offers}</Descriptions.Item>
+              <Descriptions.Item label="折叠后中文品名">{lxPreview.distinct_names}</Descriptions.Item>
+              <Descriptions.Item label="已存在品名跳过">
+                {lxPreview.skipped_existing_names}（{lxPreview.skipped_existing_offers} offer）
+              </Descriptions.Item>
+              <Descriptions.Item label="本次待新增">
+                <Text strong type={lxPreview.new_names > 0 ? "success" : undefined}>
+                  {lxPreview.new_names} 个品名 / {lxPreview.new_offers} offer
+                </Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="可关联产品编码">
+                精确 {lxPreview.product_exact_match}；LIKE {lxPreview.product_like_fallback_match}
+              </Descriptions.Item>
+              <Descriptions.Item label="无匹配将新建产品" span={2}>
+                <Text type={lxPreview.product_would_create > 0 ? "warning" : undefined}>
+                  {lxPreview.product_would_create} 个
+                </Text>
+              </Descriptions.Item>
+            </Descriptions>
+
+            <Checkbox
+              checked={lxCreateProducts}
+              disabled={lxRunning || !!lxResult}
+              onChange={(e) => setLxCreateProducts(e.target.checked)}
+            >
+              未匹配到产品管理商品时自动新建成品（仍先做精确/LIKE 同名匹配，避免产生同名产品）
+            </Checkbox>
+
+            {lxPreview.product_would_create > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message={`以下 ${lxPreview.product_would_create} 个品名无精确/LIKE 匹配，将新建产品（最多展示 30 个）`}
+                description={
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 110, overflowY: "auto" }}>
+                    {(lxPreview.would_create_names_sample || []).map((name) => (
+                      <Tag key={name} color="orange">{name}</Tag>
+                    ))}
+                  </div>
+                }
+              />
+            )}
+
+            {lxPreview.new_names > 0 && (
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>待新增品名样本（最多 30 个）</Text>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, maxHeight: 130, overflowY: "auto" }}>
+                  {(lxPreview.new_names_sample || []).map((name) => (
+                    <Tag key={name}>{name}</Tag>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {lxPreview.new_names === 0 && (
+              <Alert
+                type="success"
+                showIcon
+                message="没有待新增品名"
+                description="当前领星在售商品的中文名均已存在于开发机器人；重复执行导入不会产生重复记录。"
+              />
+            )}
+          </div>
+        )}
+
+        {lxRunning && (
+          <div style={{ marginTop: 14 }}>
+            <div style={{ marginBottom: 8, fontSize: 13, color: "#334155" }}>
+              正在写入 {lxJob?.processed ?? 0}/{lxJob?.total || lxPreview?.new_names || 0}；
+              已新增 {lxJob?.inserted ?? 0}，关联 {lxJob?.product_linked ?? 0}，
+              新建产品 {lxJob?.product_created ?? 0}，失败 {lxJob?.failed ?? 0}
+            </div>
+            <Progress
+              percent={
+                (lxJob?.total || lxPreview?.new_names || 0) > 0
+                  ? Math.min(100, Math.round(((lxJob?.processed ?? 0) / (lxJob?.total || lxPreview!.new_names)) * 100))
+                  : 0
+              }
+              status="active"
+            />
+            <div style={{ marginTop: 6, fontSize: 12, color: "#64748b" }}>每 50 条提交一次，任务在后端线程执行，请勿重复点击。</div>
+          </div>
+        )}
+
+        {!lxRunning && lxJob?.status === "error" && (
+          <Alert style={{ marginTop: 12 }} type="error" showIcon message="导入失败" description={lxJob.error} />
+        )}
+
+        {lxResult && (
+          <Alert
+            style={{ marginTop: 12 }}
+            type={lxResult.failed > 0 ? "warning" : "success"}
+            showIcon
+            message="导入完成"
+            description={
+              <div style={{ fontSize: 13 }}>
+                <div>新增开发机器人记录：<b>{lxResult.inserted}</b>；关联产品编码：<b>{lxResult.product_linked}</b>；新建产品：<b>{lxResult.product_created}</b>；失败：<b>{lxResult.failed}</b>。</div>
+                {lxResult.failed_names.length > 0 && (
+                  <div style={{ marginTop: 8, maxHeight: 120, overflowY: "auto", color: "#b91c1c" }}>
+                    {lxResult.failed_names.map((name, i) => <div key={`${name}-${i}`}>· {name}</div>)}
+                  </div>
+                )}
+              </div>
+            }
+          />
         )}
       </Modal>
     </div>

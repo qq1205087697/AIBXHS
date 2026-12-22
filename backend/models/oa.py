@@ -2,7 +2,7 @@
 
 包含：公告通知、请假申请、耗材领用登记 三张表，均按租户隔离。
 """
-from sqlalchemy import Column, String, Text, Integer, Date, DateTime, Float, JSON
+from sqlalchemy import Column, String, Text, Integer, Date, DateTime, Float, JSON, Numeric, UniqueConstraint
 from sqlalchemy.sql import func
 
 from models.base import BaseModel
@@ -133,6 +133,7 @@ class OaEmployeeProfile(BaseModel):
     emergency_contact = Column(String(255), comment="紧急联系人")
     ziniao_terminal_code = Column(String(255), comment="紫鸟终端码")
     ziniao_accounts = Column(Text, comment="经常登录的紫鸟账号")
+    feishu_open_id = Column(String(64), nullable=True, comment="飞书Open ID（紫鸟花名册多维表填写人同步）")
 
 
 class OaModulePerm(BaseModel):
@@ -296,6 +297,41 @@ class OaInterview(BaseModel):
     interview_time = Column(String(30), comment="面试时间 YYYY-MM-DD HH:MM")
     interviewer = Column(String(64), comment="面试人")
     creator = Column(String, comment="记录人")
+
+
+class OaAttendanceSetting(BaseModel):
+    """考勤加班计算全局设置（每租户一行）"""
+    __tablename__ = "oa_attendance_settings"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", name="uk_ot_setting_tenant"),
+        {"comment": "考勤加班计算全局设置"},
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, index=True, comment="租户ID")
+    off_work_time = Column(String(8), nullable=False, default="18:30", comment="下班起算时间 HH:MM")
+    grace_minutes = Column(Integer, nullable=False, default=0, comment="签退宽限分钟数")
+    rounding = Column(String(16), nullable=False, default="minute", comment="取整方式：minute=精确到分钟 floor30=满30分钟取整")
+    count_rest_day = Column(Integer, nullable=False, default=0, comment="是否计算休息日/节假日加班 1是 0否（一期默认关）")
+    ot_offset_leave = Column(Integer, nullable=False, default=0, comment="是否允许加班时长抵扣请假时长 1是 0否")
+    ot_offset_leave_types = Column(String(100), nullable=False, default="事假,病假", comment="参与加班抵扣的请假类型，逗号分隔")
+    updated_by = Column(String(64), comment="最后修改人")
+
+
+class OaRoleOvertimeRule(BaseModel):
+    """角色加班费规则：哪些角色享有加班费及单价（每租户每角色一行）"""
+    __tablename__ = "oa_overtime_role_rules"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "role_id", name="uk_ot_role"),
+        {"comment": "角色加班费规则"},
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="主键ID")
+    tenant_id = Column(Integer, nullable=False, default=0, index=True, comment="租户ID")
+    role_id = Column(Integer, nullable=False, index=True, comment="角色ID（roles.id）")
+    eligible = Column(Integer, nullable=False, default=0, comment="是否享有加班费 1是 0否")
+    hourly_rate = Column(Numeric(10, 2), nullable=True, comment="加班费单价 元/小时")
+    updated_by = Column(String(64), comment="最后修改人")
 
 
 class OaRecruitCandidate(BaseModel):

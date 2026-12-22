@@ -2439,6 +2439,137 @@ async def feishu_sync_pull_status(
     return {"success": True, "data": job}
 
 
+# ==================== 领星在售 Listing -> 开发机器人导入 ====================
+
+from services.lingxing_dev_import import build_preview, run_import
+
+
+class LingxingImportRunRequest(BaseModel):
+    create_products: bool = True
+
+
+_LX_IMPORT_JOBS: dict = {}
+_LX_IMPORT_TASKS: dict = {}
+
+
+def _lx_import_job_worker(job_id: str, tenant_id: int, create_products: bool) -> None:
+    """在线程中执行批量导入，避免长事务/产品匹配阻塞 FastAPI 事件循环。"""
+    from database.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        def on_progress(p: dict) -> None:
+            job = _LX_IMPORT_JOBS.get(job_id)
+            if job is None:
+                return
+            job.update(p)
+            job["status"] = "running"
+            job["tenant_id"] = tenant_id
+            job["updated_at"] = time.time()
+
+        result = run_import(
+            db,
+            tenant_id,
+            create_products=create_products,
+            progress=None,
+            on_progress=on_progress,
+        )
+        _LX_IMPORT_JOBS[job_id] = {
+            "status": "done",
+            "tenant_id": tenant_id,
+            "progress": {
+                "stage": "done",
+                "processed": result.get("candidate_new_names", result.get("inserted", 0)),
+                "total": result.get("candidate_new_names", 0),
+                "inserted": result.get("inserted", 0),
+                "product_linked": result.get("product_linked", 0),
+                "product_created": result.get("product_created", 0),
+                "failed": result.get("failed", 0),
+            },
+            "result": result,
+            "finished_at": time.time(),
+        }
+    except Exception as e:
+        db.rollback()
+        logger.error(f"领星导入开发机器人后台任务失败({job_id}): {e}", exc_info=True)
+        _LX_IMPORT_JOBS[job_id] = {
+            "status": "error",
+            "tenant_id": tenant_id,
+            "error": str(e),
+            "finished_at": time.time(),
+        }
+    finally:
+        db.close()
+
+
+async def _run_lx_import_job(job_id: str, tenant_id: int, create_products: bool) -> None:
+    await asyncio.to_thread(_lx_import_job_worker, job_id, tenant_id, create_products)
+
+
+@router.get("/projects/lingxing-import/preview")
+def lingxing_import_preview(
+    count_like_fallback: bool = Query(True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """预览领星在售 Listing 按中文名折叠后，将新增/跳过/新建产品的数量。"""
+    _require_sync_permission(db, current_user)
+    data = build_preview(db, current_user.tenant_id, count_like_fallback=count_like_fallback)
+    return {"success": True, "data": data}
+
+
+@router.post("/projects/lingxing-import/run/async")
+async def lingxing_import_run_start(
+    payload: LingxingImportRunRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """启动领星 -> 开发机器人导入后台任务，返回 job_id 供轮询。"""
+    _require_sync_permission(db, current_user)
+
+    now = time.time()
+    for jid in [k for k, v in list(_LX_IMPORT_JOBS.items()) if now - (v.get("finished_at") or now) > 1800]:
+        _LX_IMPORT_JOBS.pop(jid, None)
+        _LX_IMPORT_TASKS.pop(jid, None)
+
+    if any(
+        j.get("status") == "running" and j.get("tenant_id") == current_user.tenant_id
+        for j in _LX_IMPORT_JOBS.values()
+    ):
+        raise HTTPException(status_code=409, detail="当前租户已有领星导入任务正在执行，请等待完成")
+
+    job_id = uuid.uuid4().hex
+    _LX_IMPORT_JOBS[job_id] = {
+        "status": "running",
+        "stage": "starting",
+        "processed": 0,
+        "total": 0,
+        "inserted": 0,
+        "product_linked": 0,
+        "product_created": 0,
+        "failed": 0,
+        "tenant_id": current_user.tenant_id,
+        "created_at": now,
+    }
+    _LX_IMPORT_TASKS[job_id] = asyncio.create_task(
+        _run_lx_import_job(job_id, current_user.tenant_id, payload.create_products)
+    )
+    return {"success": True, "data": {"job_id": job_id}}
+
+
+@router.get("/projects/lingxing-import/jobs/{job_id}")
+async def lingxing_import_run_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sync_permission(db, current_user)
+    job = _LX_IMPORT_JOBS.get(job_id)
+    if not job or job.get("tenant_id") != current_user.tenant_id:
+        raise HTTPException(status_code=404, detail="导入任务不存在或已过期，请重新打开领星导入")
+    return {"success": True, "data": job}
+
+
 @router.post("/projects/{record_id}/push-to-feishu")
 async def push_project_to_feishu(
     record_id: str,

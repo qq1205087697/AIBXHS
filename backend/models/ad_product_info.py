@@ -5,6 +5,7 @@
 开发机器人（ProductDevelopmentBot）以该表为数据源做增删改查。
 """
 from sqlalchemy import Column, String, Text, LargeBinary, Float, Integer, UniqueConstraint
+from sqlalchemy.dialects.mysql import LONGTEXT
 
 from models.base import BaseModel
 
@@ -13,6 +14,8 @@ class AdProductInfo(BaseModel):
     __tablename__ = "ad_product_info"
     __table_args__ = (
         UniqueConstraint("tenant_id", "record_id", name="uk_adp_tenant_record"),
+        # 领星 Listing 导入按归一化中文名幂等（MySQL 唯一索引允许多个 NULL，历史行不受影响）
+        UniqueConstraint("tenant_id", "lingxing_name_key", name="uk_adp_tenant_lx_name"),
         {"comment": "广告产品信息表（原飞书多维表产品库同步）"},
     )
 
@@ -54,3 +57,11 @@ class AdProductInfo(BaseModel):
     purchase_date = Column(String(255), comment="记录日期（YYYY-MM-DD）")
     doc_name = Column(Text, comment="产品开发文档标题")
     doc_link = Column(Text, comment="飞书文档链接")
+
+    # ===== 领星 Listing 导入来源（2026-12 新增）=====
+    source = Column(String(32), nullable=False, default="legacy", server_default="legacy",
+                    comment="数据来源：legacy(历史/飞书/手工) / lingxing(领星Listing导入)")
+    lingxing_name_key = Column(String(191), nullable=True,
+                               comment="领星导入中文名归一化键（租户内幂等去重，同名只生成一条）")
+    lingxing_data = Column(LONGTEXT, nullable=True,
+                           comment="领星同中文名聚合 offers 快照 JSON（sid/MSKU/ASIN/价格/销量/库存等）")

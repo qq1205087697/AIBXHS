@@ -19,6 +19,7 @@ import {
   Image,
   Modal,
   Popconfirm,
+  Progress,
   Segmented,
   Select,
   Space,
@@ -36,10 +37,13 @@ import {
 import { UploadOutlined } from "@ant-design/icons";
 import zhCN from "antd/locale/zh_CN";
 import {
+  ArrowLeft,
   BarChart3,
   Bell,
+  Bot,
   Building2,
   ClipboardList,
+  Copy,
   Download,
   Eye,
   ChevronDown,
@@ -52,10 +56,16 @@ import {
   Menu as MenuIcon,
   PartyPopper,
   Plus,
+  RefreshCw,
   Search,
+  Send,
+  Settings2,
+  ShieldCheck,
   Trash2,
   Upload as UploadIcon,
+  UserPlus,
   Users,
+  Warehouse,
 } from "lucide-react";
 import dayjs, { Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
@@ -120,7 +130,7 @@ export const NAV_MODULE_CATALOG: { key: string; label: string; group: string }[]
   { key: "sub:notif-sms", label: "验证码", group: "通知中心" },
   { key: "sub:notif-call", label: "来电通知", group: "通知中心" },
   { key: "sub:notif-holiday", label: "放假通知", group: "通知中心" },
-  { key: "sub:notif-custom", label: "自定义", group: "通知中心" },
+  { key: "sub:notif-custom", label: "机器人飞书通知中心", group: "通知中心" },
   { key: "sub:notif-task", label: "任务中心", group: "通知中心" },
   { key: "sub:notif-ziniao", label: "紫鸟IP监控", group: "通知中心" },
   { key: "sec:规章制度", label: "规章制度", group: "规章制度" },
@@ -1062,10 +1072,37 @@ function statusTag(status?: string | null) {
 
 async function copyText(text: string) {
   try {
-    await navigator.clipboard.writeText(text);
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (!ok) throw new Error("execCommand copy failed");
+    }
     message.success("已复制");
   } catch {
-    message.error("复制失败");
+    Modal.info({
+      title: "复制内容（请手动全选复制）",
+      width: 520,
+      content: (
+        <Input.TextArea
+          readOnly
+          value={text}
+          autoSize={{ minRows: 6, maxRows: 14 }}
+          onFocus={(e) => e.target.select()}
+          onClick={(e) => (e.target as HTMLTextAreaElement).select()}
+        />
+      ),
+      okText: "关闭",
+    });
   }
 }
 
@@ -5260,7 +5297,7 @@ function LeaveModule() {
           rowKey="id"
           size="small"
           dataSource={items}
-          pagination={{ pageSize: 10 }}
+          pagination={{ defaultPageSize: 10 }}
           columns={[
             { title: "申请人", dataIndex: "username", width: 100, render: (v, r) => v || r.applicant || "—" },
             { title: "类型", dataIndex: "leave_type", width: 90 },
@@ -5331,8 +5368,26 @@ function SocialSecurityModule() {
   const [saving, setSaving] = useState(false);
   const [savingAll, setSavingAll] = useState(false);
   const [inheritedFrom, setInheritedFrom] = useState<string>(""); // 当前月沿用数据来源月份
+  // 筛选栏
+  const [filterCompany, setFilterCompany] = useState<string>();
+  const [filterRole, setFilterRole] = useState<string>();
+  const [filterTier, setFilterTier] = useState<string>();
+  const [filterSocialStatus, setFilterSocialStatus] = useState<"已缴纳" | "未缴纳">();
+  const [filterFundStatus, setFilterFundStatus] = useState<"已缴纳" | "未缴纳">();
+  const [roleNameMap, setRoleNameMap] = useState<Record<number, string>>({});
   const { user } = useAuth();
   const isAdmin = isAdminRole((user as any)?.role);
+
+  // 角色分类：来自 roles 表（与花名册一致）
+  useEffect(() => {
+    permissionsApi.getRoles()
+      .then((res: any) => {
+        const m: Record<number, string> = {};
+        (res?.data?.data || []).forEach((r: any) => { if (r?.id != null) m[r.id] = r.name; });
+        setRoleNameMap(m);
+      })
+      .catch(() => setRoleNameMap({}));
+  }, []);
 
   // 深圳社保价目（不预填写、不展示，仅供补交差额计算参考）
   const [prices, setPrices] = useState<Record<string, number>>({});
@@ -5385,6 +5440,9 @@ function SocialSecurityModule() {
           username: user?.username,
           nickname: own.name || user?.nickname || user?.username,
           department_names: own.department || (user as any)?.department_names || "未分配",
+          role_id: (user as any)?.role_id,
+          role_name: (user as any)?.role_name,
+          role: (user as any)?.role,
         }];
       }
       const recMap: Record<string, any> = {};
@@ -5396,6 +5454,9 @@ function SocialSecurityModule() {
           username: u.username,
           name: u.nickname || u.username,
           department: u.department_names || "未分配",
+          role_id: u.role_id,
+          role_name: u.role_name,
+          role: u.role,
           company: rec?.company || "",
           social_tier: rec?.social_tier || "",
           social_amount: rec?.social_amount != null ? Number(rec.social_amount) : null,
@@ -5419,6 +5480,9 @@ function SocialSecurityModule() {
           username: r.username,
           name: r.name || r.username,
           department: r.department || "",
+          role_id: null,
+          role_name: null,
+          role: null,
           company: r.company || "",
           social_tier: r.social_tier || "",
           social_amount: r.social_amount != null ? Number(r.social_amount) : null,
@@ -5444,6 +5508,42 @@ function SocialSecurityModule() {
   useEffect(() => { load(month); }, [load, month]);
 
   const isPaid = (v?: string | null) => !!v && v !== "未缴纳";
+
+  // 筛选栏选项（包含历史导入中可能出现的非标准值）
+  const companyOptions = useMemo(() => {
+    const base = (isDemoUser(user) ? DEMO_COMPANY_OPTIONS : COMPANY_OPTIONS) as string[];
+    const extra = staff.map((r: any) => (r.company || "").trim()).filter(Boolean);
+    return Array.from(new Set([...base, ...extra])).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [staff, user]);
+  // 角色分类：roles 表角色名（优先 role_id 映射，其次 role_name/role，兜底未分配角色）
+  const roleCategoryOf = useCallback((r: any) => {
+    const byId = r?.role_id != null ? roleNameMap[r.role_id] : "";
+    return String(byId || r?.role_name || r?.role || "未分配角色").trim() || "未分配角色";
+  }, [roleNameMap]);
+  const roleOptions = useMemo(
+    () => Array.from(new Set(staff.map((r: any) => roleCategoryOf(r)))).sort((a, b) => a.localeCompare(b, "zh-CN")),
+    [staff, roleCategoryOf],
+  );
+  const tierOptions = useMemo(() => {
+    const extra = staff.map((r: any) => (r.social_tier || "").trim()).filter(Boolean);
+    return Array.from(new Set(["社保一档", "社保二档", ...extra])).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [staff]);
+
+  const filteredStaff = useMemo(() => {
+    return staff.filter((r: any) => {
+      if (filterCompany && (r.company || "").trim() !== filterCompany) return false;
+      if (filterRole && roleCategoryOf(r) !== filterRole) return false;
+      if (filterTier && (r.social_tier || "").trim() !== filterTier) return false;
+      if (filterSocialStatus === "已缴纳" && !isPaid(r.social_status)) return false;
+      if (filterSocialStatus === "未缴纳" && isPaid(r.social_status)) return false;
+      if (filterFundStatus === "已缴纳" && !isPaid(r.fund_status)) return false;
+      if (filterFundStatus === "未缴纳" && isPaid(r.fund_status)) return false;
+      return true;
+    });
+  }, [staff, filterCompany, filterRole, filterTier, filterSocialStatus, filterFundStatus, roleCategoryOf]);
+
+  // 筛选条件变化时回到第一页
+  useEffect(() => { setSsPage(1); }, [filterCompany, filterRole, filterTier, filterSocialStatus, filterFundStatus]);
 
   // 补交规则：已缴纳但记录金额低于当前价目 → 补交差额
   const backPayOf = (r: any): number => {
@@ -5550,6 +5650,69 @@ function SocialSecurityModule() {
         <Button type="primary" onClick={() => save(true)} loading={savingAll} disabled={!isAdmin}>生成全员明细并保存</Button>
       </div>
 
+      {/* 筛选栏：单位 / 部门 / 社保档位 / 是否缴纳社保 / 是否缴纳公积金 */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
+        <Select
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          placeholder="全部单位"
+          style={{ width: 170 }}
+          value={filterCompany}
+          onChange={(v) => setFilterCompany(v)}
+          options={companyOptions.map((c) => ({ value: c, label: c }))}
+        />
+        <Select
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          placeholder="全部角色分类"
+          style={{ width: 170 }}
+          value={filterRole}
+          onChange={(v) => setFilterRole(v)}
+          options={roleOptions.map((r) => ({ value: r, label: r }))}
+        />
+        <Select
+          allowClear
+          placeholder="全部社保档位"
+          style={{ width: 140 }}
+          value={filterTier}
+          onChange={(v) => setFilterTier(v)}
+          options={tierOptions.map((t) => ({ value: t, label: t }))}
+        />
+        <Select
+          allowClear
+          placeholder="社保是否缴纳"
+          style={{ width: 140 }}
+          value={filterSocialStatus}
+          onChange={(v) => setFilterSocialStatus(v)}
+          options={[{ value: "已缴纳", label: "已缴纳社保" }, { value: "未缴纳", label: "未缴纳社保" }]}
+        />
+        <Select
+          allowClear
+          placeholder="公积金是否缴纳"
+          style={{ width: 150 }}
+          value={filterFundStatus}
+          onChange={(v) => setFilterFundStatus(v)}
+          options={[{ value: "已缴纳", label: "已缴纳公积金" }, { value: "未缴纳", label: "未缴纳公积金" }]}
+        />
+        <Button
+          size="small"
+          onClick={() => {
+            setFilterCompany(undefined);
+            setFilterRole(undefined);
+            setFilterTier(undefined);
+            setFilterSocialStatus(undefined);
+            setFilterFundStatus(undefined);
+          }}
+        >
+          重置筛选
+        </Button>
+        {(filterCompany || filterRole || filterTier || filterSocialStatus || filterFundStatus) && (
+          <Text type="secondary" style={{ fontSize: 12 }}>筛选后 {filteredStaff.length} 人 / 全员 {staff.length} 人</Text>
+        )}
+      </div>
+
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: 16, marginBottom: 16 }}>
         <Card size="small"><div style={{ fontSize: 13, color: "#8c8c8c" }}>全员人数</div><div style={{ fontSize: 26, fontWeight: 600 }}>{stats.total}</div></Card>
         <Card size="small"><div style={{ fontSize: 13, color: "#8c8c8c" }}>已缴社保</div><div style={{ fontSize: 26, fontWeight: 600, color: "#3370ff" }}>{stats.ss}</div></Card>
@@ -5564,11 +5727,13 @@ function SocialSecurityModule() {
 
       {staff.length === 0 ? (
         <Empty description="暂无人员数据（来自系统组织管理）" />
+      ) : filteredStaff.length === 0 ? (
+        <Empty description="当前筛选条件下暂无人员数据" />
       ) : (
         <Table
           rowKey="username"
           size="small"
-          dataSource={staff}
+          dataSource={filteredStaff}
           pagination={{
             current: ssPage,
             pageSize: ssPageSize,
@@ -5582,7 +5747,7 @@ function SocialSecurityModule() {
           }}
           columns={[
             { title: "姓名", dataIndex: "name", width: 100, render: (v) => <Text strong>{v}</Text> },
-            { title: "部门", dataIndex: "department", width: 130, ellipsis: true, render: (v) => v || "未分配" },
+            { title: "角色分类", dataIndex: "role_category", width: 140, ellipsis: true, render: (_: any, r: any) => roleCategoryOf(r) },
             {
               title: "缴纳单位",
               dataIndex: "company",
@@ -5807,6 +5972,8 @@ function StaffModule() {
   const [offConfirming, setOffConfirming] = useState(false);
   const [profForm] = Form.useForm();
   const [savingProfile, setSavingProfile] = useState(false);
+  const [syncingFeishu, setSyncingFeishu] = useState(false);
+  const [feishuReport, setFeishuReport] = useState<any>(null);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -5869,7 +6036,25 @@ function StaffModule() {
       hire_date: toDate(p.hire_date), fund: p.fund || "", ethnicity: p.ethnicity || "",
       annual_note: p.annual_note || "", emergency_contact: p.emergency_contact || "",
       ziniao_terminal_code: p.ziniao_terminal_code || "", ziniao_accounts: p.ziniao_accounts || "",
+      feishu_open_id: p.feishu_open_id || "",
     });
+  };
+
+  // 从紫鸟花名册多维表「填写人」同步飞书 ID 并回填
+  const syncFeishuIds = async () => {
+    if (syncingFeishu) return;
+    setSyncingFeishu(true);
+    try {
+      const res: any = await oaApi.staffSyncFeishuId({ user_id_type: "open_id", dry_run: false });
+      const d = res?.data?.data || {};
+      setFeishuReport(d);
+      message.success(res?.data?.message || "飞书 ID 同步完成");
+      load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "飞书 ID 同步失败");
+    } finally {
+      setSyncingFeishu(false);
+    }
   };
 
   // 保存档案修改
@@ -5953,6 +6138,7 @@ function StaffModule() {
       ["紧急联系人", p.emergency_contact || "—"],
       ["紫鸟终端码", p.ziniao_terminal_code || "—"],
       ["经常登录的紫鸟账号", p.ziniao_accounts || "—"],
+      ["飞书ID", p.feishu_open_id ? <Text code style={{ fontSize: 12 }}>{p.feishu_open_id}</Text> : "—"],
       ["邮箱", v?.email || "—"],
       ["部门", v?.department_names || "未分配"],
       ["系统账号", v?.username || "未关联"],
@@ -6050,6 +6236,22 @@ function StaffModule() {
         <Text strong>公司全员（{users.length} 人）</Text>
         <Text type="secondary" style={{ fontSize: 12 }}>按角色分类（roles 表），行内显示部门，数据来自系统组织管理</Text>
         <div style={{ flex: 1 }} />
+        <Popconfirm
+          title="同步飞书 ID"
+          description="从紫鸟花名册多维表读取「填写人」的飞书 ID，并按姓名回填到花名册，是否继续？"
+          okText="同步"
+          cancelText="取消"
+          onConfirm={syncFeishuIds}
+        >
+          <Button
+            size="small"
+            icon={<RefreshCw size={13} />}
+            loading={syncingFeishu}
+            style={{ marginRight: 8 }}
+          >
+            同步飞书ID
+          </Button>
+        </Popconfirm>
         <Button
           size="small"
           icon={<Download size={13} />}
@@ -6108,6 +6310,60 @@ function StaffModule() {
           该员工是否依旧离职？确认后 <b>{offTarget?.nickname || offTarget?.username}</b> 的系统账号将被停用，
           并自动通知<b>财务部</b>与<b>人事部</b>处理交接与结算事宜。
         </Text>
+      </Modal>
+      {/* 飞书 ID 同步结果弹窗 */}
+      <Modal
+        open={!!feishuReport}
+        title="飞书 ID 同步结果"
+        width={840}
+        footer={null}
+        onCancel={() => setFeishuReport(null)}
+      >
+        {feishuReport && (
+          <div>
+            <Space size={8} wrap style={{ marginBottom: 12 }}>
+              <Tag color="blue">多维表填写人 {feishuReport.total_persons ?? 0} 人</Tag>
+              <Tag color="geekblue">匹配花名册 {feishuReport.matched_persons ?? 0} 人</Tag>
+              <Tag color="green">更新档案 {feishuReport.updated_rows ?? 0} 条</Tag>
+              <Tag>已一致 {feishuReport.unchanged_rows ?? 0} 条</Tag>
+            </Space>
+            {(feishuReport.unmatched || []).length ? (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message={`${feishuReport.unmatched.length} 人未匹配到花名册档案`}
+                description={(feishuReport.unmatched || []).map((x: any) => x.name).join("、")}
+              />
+            ) : (
+              <Alert type="success" showIcon style={{ marginBottom: 12 }} message="全部填写人均已匹配并回填" />
+            )}
+            <Table
+              size="small"
+              rowKey={(r: any, i) => `${r.profile_id || "x"}-${i}`}
+              pagination={false}
+              scroll={{ y: 320 }}
+              dataSource={feishuReport.details || []}
+              columns={[
+                { title: "姓名", dataIndex: "name", width: 90 },
+                { title: "系统账号", dataIndex: "username", width: 110, render: (v: string) => v || "—" },
+                { title: "档案ID", dataIndex: "profile_id", width: 70 },
+                {
+                  title: "结果", dataIndex: "changed", width: 70,
+                  render: (v: boolean) => v ? <Tag color="green">更新</Tag> : <Tag>一致</Tag>,
+                },
+                {
+                  title: "原飞书ID", dataIndex: "old_value",
+                  render: (v: string) => v ? <Text code style={{ fontSize: 11 }}>{v}</Text> : "—",
+                },
+                {
+                  title: "同步飞书ID", dataIndex: "new_value",
+                  render: (v: string) => v ? <Text code style={{ fontSize: 11 }}>{v}</Text> : "—",
+                },
+              ]}
+            />
+          </div>
+        )}
       </Modal>
       {users.length === 0 ? (
         <Empty description="暂无人员数据" />
@@ -6192,6 +6448,9 @@ function StaffModule() {
             </Form.Item>
             <Form.Item name="ziniao_accounts" label="经常登录的紫鸟账号">
               <Input.TextArea rows={2} placeholder="经常登录的紫鸟账号（多个用顿号分隔）" />
+            </Form.Item>
+            <Form.Item name="feishu_open_id" label="飞书ID（由紫鸟多维表「填写人」自动同步，也可手动修正）">
+              <Input placeholder="ou_ 开头的飞书 Open ID" />
             </Form.Item>
           </div>
           <Descriptions column={2} size="small" bordered style={{ marginTop: 4 }}>
@@ -6308,6 +6567,7 @@ function PersonalCenterModule() {
             <Descriptions.Item label="紧急联系人">{profile.emergency_contact || "—"}</Descriptions.Item>
             <Descriptions.Item label="紫鸟终端码">{profile.ziniao_terminal_code || "—"}</Descriptions.Item>
             <Descriptions.Item label="经常登录的紫鸟账号">{profile.ziniao_accounts || "—"}</Descriptions.Item>
+            <Descriptions.Item label="飞书ID">{profile.feishu_open_id ? <Text code style={{ fontSize: 12 }}>{profile.feishu_open_id}</Text> : "—"}</Descriptions.Item>
           </Descriptions>
         ) : (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无档案信息（管理员可在人事管理导入员工信息表）" />
@@ -7484,6 +7744,11 @@ ${raw.slice(0, 30000)}`;
     borderBottom: "1px solid #f0f0f0",
   };
 
+  // 管理员「全部点单」升级为全宽人员统计工作台（已点/未点/部门/明细）
+  if (viewMode === "all" && isAdmin) {
+    return <TeaAdminWorkspace onBack={() => setViewMode("order")} />;
+  }
+
   return (
     <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
       <div style={{ flex: 1, minWidth: 0 }}>
@@ -7858,6 +8123,574 @@ ${raw.slice(0, 30000)}`;
           </Text>
         </div>
       </Modal>
+    </div>
+  );
+}
+
+// ==================== 下午茶·全部点单管理员工作台 ====================
+
+const TEA_AVATAR_COLORS = ["#f56a00", "#7265e6", "#00a2ae", "#eb2f96", "#1677ff", "#52c41a", "#fa8c16", "#0fc6c2"];
+
+function teaAvatarColor(name: string) {
+  let h = 0;
+  const s = String(name || "?");
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return TEA_AVATAR_COLORS[h % TEA_AVATAR_COLORS.length];
+}
+
+function TeaPersonAvatar({ name, size = 38 }: { name: string; size?: number }) {
+  return (
+    <Avatar
+      size={size}
+      style={{ backgroundColor: teaAvatarColor(name), flexShrink: 0, fontSize: Math.round(size * 0.38), fontWeight: 600 }}
+    >
+      {(name || "?").slice(-2)}
+    </Avatar>
+  );
+}
+
+function TeaKpiCard({ label, value, suffix, color, sub, percent }: {
+  label: string;
+  value: React.ReactNode;
+  suffix?: string;
+  color: string;
+  sub?: string;
+  percent?: number;
+}) {
+  return (
+    <Card size="small" style={{ borderRadius: 10 }} styles={{ body: { padding: "14px 16px" } }}>
+      <div style={{ fontSize: 12, color: "#86909c" }}>{label}</div>
+      <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 4 }}>
+        <span style={{ fontSize: 26, fontWeight: 700, color, lineHeight: 1.15 }}>{value}</span>
+        {suffix ? <span style={{ fontSize: 13, color: "#86909c" }}>{suffix}</span> : null}
+      </div>
+      {percent !== undefined && (
+        <Progress percent={percent} size="small" strokeColor="#00b42a" style={{ margin: "6px 0 0" }} />
+      )}
+      {sub ? <div style={{ fontSize: 11, color: "#a9aeb8", marginTop: 4, lineHeight: 1.4 }}>{sub}</div> : null}
+    </Card>
+  );
+}
+
+function TeaAdminWorkspace({ onBack }: { onBack: () => void }) {
+  const [date, setDate] = useState<Dayjs>(dayjs());
+  const [data, setData] = useState<any>(null);
+  const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState<string>("ordered");
+  const [kw, setKw] = useState("");
+  // 下午茶人员只做「仓库 / 办公室」两类粗筛选（办公室=非仓库角色）
+  const [grp, setGrp] = useState<string | undefined>(undefined);
+  const [busyId, setBusyId] = useState<number | null>(null);
+  const [includeSystem, setIncludeSystem] = useState<boolean>(
+    () => localStorage.getItem("tea_include_system") === "1",
+  );
+
+  const dateStr = date.format("YYYY-MM-DD");
+
+  const load = useCallback(async (d: string, inc: boolean) => {
+    setLoading(true);
+    try {
+      const r: any = await oaApi.getTeaOverview(d, inc);
+      setData(r?.data?.data || null);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "加载点单统计失败");
+      setData(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load(dateStr, includeSystem);
+  }, [dateStr, includeSystem, load]);
+
+  const toggleSystem = (v: boolean) => {
+    setIncludeSystem(v);
+    localStorage.setItem("tea_include_system", v ? "1" : "0");
+  };
+
+  const reload = () => load(dateStr, includeSystem);
+
+  const handleFinish = async (id: number) => {
+    setBusyId(id);
+    try {
+      await oaApi.finishTeaOrder(id);
+      message.success("已标记为已完成");
+      reload();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCancel = async (id: number) => {
+    setBusyId(id);
+    try {
+      await oaApi.cancelTeaOrder(id);
+      message.success("已取消该商品");
+      reload();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const summary = data?.summary || {};
+  const orderedAll: any[] = data?.ordered || [];
+  const unorderedAll: any[] = data?.unordered || [];
+  const roles: any[] = data?.roles || [];
+
+  const kwNorm = kw.trim().toLowerCase();
+  const matchKw = useCallback(
+    (...fields: any[]) => !kwNorm || fields.some((f) => String(f ?? "").toLowerCase().includes(kwNorm)),
+    [kwNorm],
+  );
+  const inGroup = useCallback(
+    (g?: string | null) => !grp || (g || "office") === grp,
+    [grp],
+  );
+  // 姓名按拼音首字母 A→Z 排序（后端已排，前端用 ICU 拼音排序兜底，保证复制/渲染顺序一致）
+  const byName = useCallback(
+    (a: any, b: any) =>
+      String(a?.nickname || a?.username || "").localeCompare(
+        String(b?.nickname || b?.username || ""), "zh-Hans-CN", { sensitivity: "base", numeric: true }),
+    [],
+  );
+
+  const ordered = orderedAll.filter(
+    (p) => inGroup(p.group)
+      && matchKw(p.nickname, p.username, p.role_name,
+        ...(p.items || []).flatMap((it: any) => [it.brand, it.item, it.spec])),
+  ).sort(byName);
+  const absent = unorderedAll.filter(
+    (u) => inGroup(u.group) && matchKw(u.nickname, u.username, u.role_name),
+  ).sort(byName);
+
+  // 未点名单固定按「仓库 / 办公室」两组展示，组内保持拼音序；空组不渲染
+  const absentGroups = useMemo(() => ([
+    { key: "warehouse", label: "仓库", color: "#ff7d00", bg: "#fff7e8", border: "#ffe4ba" },
+    { key: "office", label: "办公室", color: "#3370ff", bg: "#f2f6ff", border: "#d4e0ff" },
+  ].map((g) => ({
+    ...g,
+    list: absent.filter((u) => (u.group || "office") === g.key),
+  })).filter((g) => g.list.length > 0)), [absent]);
+
+  const groupOptions = [
+    { label: "仓库", value: "warehouse" },
+    { label: "办公室（非仓库）", value: "office" },
+  ];
+
+  const copyAbsent = () => {
+    if (absent.length === 0) {
+      message.info(kw || grp ? "当前筛选下没有未点人员" : "当天全员都已点单");
+      return;
+    }
+    const names = absent.map((u) => u.nickname || u.username).join("、");
+    copyText(`【${dateStr} 下午茶】以下 ${absent.length} 位同事尚未点单：\n${names}`);
+  };
+
+  const pushFinance = () => {
+    const persons = orderedAll.filter((p) => !p.excluded);
+    const validItems = (p: any) => (p.items || []).filter((it: any) => it.status !== "已取消");
+    const details = persons
+      .map((p) => {
+        const items = validItems(p);
+        if (!items.length) return null;
+        const brands = Array.from(new Set(items.map((it: any) => it.brand).filter(Boolean))).join("/");
+        const content = `${p.nickname || p.username}｜${brands || "下午茶"}｜`
+          + items.map((it: any) => `${it.qty}×${it.item}(${it.spec || "标准"})`).join("、");
+        return { content, date: dateStr, amount: Number(p.amount || 0) };
+      })
+      .filter(Boolean) as { content: string; date: string; amount: number }[];
+    if (details.length === 0) {
+      message.warning(`${dateStr} 暂无有效点单，无法推送账目明细`);
+      return;
+    }
+    const total = Number((summary.total_amount ?? details.reduce((s, d) => s + d.amount, 0)).toFixed(2));
+    const detailText = details.map((d) => `${d.content}｜¥${d.amount.toFixed(2)}`).join("\n");
+    Modal.confirm({
+      title: `推送 ${dateStr} 账目明细给财务管理员`,
+      width: 580,
+      content: (
+        <div style={{ fontSize: 13 }}>
+          <div>当日共 <Text strong>{summary.order_count ?? 0} 个批次 / {details.length} 人</Text>，合计 <Text type="danger" strong>¥{total.toFixed(2)}</Text></div>
+          <div style={{ marginTop: 8, maxHeight: 240, overflow: "auto", whiteSpace: "pre-wrap", background: "#fafafa", padding: 8, borderRadius: 6, fontSize: 12, lineHeight: 1.8 }}>
+            {detailText}
+          </div>
+          <div style={{ marginTop: 8, color: "#8c8c8c" }}>将以「下午茶点单」类型生成报销申请，进入报销审批流程；测试/管理员账号订单与已取消商品不计入。</div>
+        </div>
+      ),
+      okText: "确认推送",
+      onOk: async () => {
+        try {
+          await oaApi.createReimbursement({
+            type: "下午茶点单",
+            reason: `${dateStr} 下午茶点单账目（共 ${summary.order_count ?? details.length} 单 / ${details.length} 人）`,
+            details,
+            total,
+          });
+          message.success("已推送账目明细，等待财务管理员审批");
+        } catch (e: any) {
+          message.error(e?.response?.data?.detail || "推送失败，请稍后重试");
+        }
+      },
+    });
+  };
+
+  const detailRows = useMemo(() => orderedAll.flatMap((p) =>
+    (p.items || []).map((it: any) => ({
+      ...it,
+      person_name: p.nickname || p.username,
+      person_excluded: p.excluded,
+    })),
+  ).sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || ""))), [orderedAll]);
+
+  const detailColumns = [
+    { title: "时间", dataIndex: "created_at", width: 64, render: (v: string) => (v || "").slice(11, 16) },
+    {
+      title: "人员", dataIndex: "person_name", width: 150,
+      render: (v: string, r: any) => (
+        <Space size={6}>
+          <TeaPersonAvatar name={v} size={24} />
+          <span style={{ fontWeight: 600, color: "#1f2329" }}>{v}</span>
+          {r.person_excluded && <Tag style={{ margin: 0, fontSize: 10 }}>测试</Tag>}
+        </Space>
+      ),
+    },
+    { title: "品牌", dataIndex: "brand", width: 100, render: (v: string) => <Tag color="geekblue" style={{ margin: 0 }}>{v}</Tag> },
+    {
+      title: "饮品", dataIndex: "item",
+      render: (v: string, r: any) => (
+        <span style={{ color: r.status === "已取消" ? "#b0b6bf" : "#1f2329", textDecoration: r.status === "已取消" ? "line-through" : "none" }}>
+          {r.qty}× {v}
+          <span style={{ color: "#86909c", fontSize: 12 }}>（{r.spec || "标准"}）</span>
+        </span>
+      ),
+    },
+    { title: "金额", dataIndex: "total", width: 80, render: (v: any) => `¥${Number(v || 0).toFixed(1)}` },
+    {
+      title: "状态", dataIndex: "status", width: 86,
+      render: (s: string) => s === "已取消"
+        ? <Tag color="red" style={{ margin: 0 }}>已取消</Tag>
+        : s === "已完成" ? <Tag color="green" style={{ margin: 0 }}>已完成</Tag>
+        : <Tag color="blue" style={{ margin: 0 }}>{s}</Tag>,
+    },
+    {
+      title: "操作", key: "op", width: 120,
+      render: (_: any, r: any) => r.status === "已下单" ? (
+        <Space size={2}>
+          <Button size="small" type="link" style={{ padding: "0 4px" }} loading={busyId === r.id} onClick={() => handleFinish(r.id)}>完成</Button>
+          <Popconfirm title={`确定取消「${r.item}」这杯吗？`} onConfirm={() => handleCancel(r.id)}>
+            <Button size="small" type="link" danger style={{ padding: "0 4px" }}>取消</Button>
+          </Popconfirm>
+        </Space>
+      ) : null,
+    },
+  ];
+
+  const totalPeople = Number(summary.total_people || 0);
+  const orderedCount = Number(summary.ordered_count || 0);
+  const orderedPct = totalPeople ? Math.round((orderedCount / totalPeople) * 100) : 0;
+
+  const filterBar = (
+    <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+      <Input
+        allowClear
+        prefix={<Search size={14} color="#86909c" />}
+        placeholder="搜索姓名 / 角色 / 饮品 / 品牌"
+        value={kw}
+        onChange={(e) => setKw(e.target.value)}
+        style={{ width: 260 }}
+      />
+      <Select
+        allowClear
+        placeholder="全部（仓库 / 办公室）"
+        value={grp}
+        onChange={(v) => setGrp(v)}
+        options={groupOptions}
+        style={{ width: 200 }}
+      />
+      {(kw || grp) && (
+        <Button type="text" size="small" onClick={() => { setKw(""); setGrp(undefined); }}>清除筛选</Button>
+      )}
+    </div>
+  );
+
+  return (
+    <div style={{ padding: "4px 0 40px" }}>
+      {/* 顶部工具条 */}
+      <Card size="small" style={{ borderRadius: 10, marginBottom: 12 }} styles={{ body: { padding: "10px 16px" } }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <Button type="text" size="small" icon={<ArrowLeft size={15} />} onClick={onBack}>返回点单</Button>
+          <Text strong style={{ fontSize: 16 }}>全部点单 · 人员统计</Text>
+          <DatePicker
+            value={date}
+            onChange={(d) => d && setDate(d)}
+            allowClear={false}
+            disabledDate={(c) => (c ? c > dayjs().endOf("day") : false)}
+          />
+          <Tooltip title="开启后，k、test 等管理员/测试账号也纳入应点人数与统计口径（默认排除）">
+            <Space size={6}>
+              <Switch size="small" checked={includeSystem} onChange={toggleSystem} />
+              <Text type="secondary" style={{ fontSize: 12 }}>含测试/管理员账号</Text>
+            </Space>
+          </Tooltip>
+          <Space size={8} style={{ marginLeft: "auto" }} wrap>
+            <Button size="small" icon={<RefreshCw size={14} />} loading={loading} onClick={reload}>刷新</Button>
+            <Button size="small" icon={<Copy size={14} />} onClick={copyAbsent}>
+              复制未点名单（{absent.length}）
+            </Button>
+            <Button size="small" type="primary" icon={<CircleDollarSign size={14} />} onClick={pushFinance}>
+              推送账目明细
+            </Button>
+          </Space>
+        </div>
+      </Card>
+
+      <Spin spinning={loading}>
+        {/* KPI 卡片 */}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10, marginBottom: 12 }}>
+          <TeaKpiCard label="应点人数" value={totalPeople} suffix="人" color="#3370ff"
+            sub={includeSystem ? "全体在职（含测试/管理员）" : "在职员工，已排除 k/test"} />
+          <TeaKpiCard label="已点人数" value={orderedCount} suffix="人" color="#00b42a" percent={orderedPct}
+            sub={`${summary.order_count || 0} 个批次 · 已点率 ${orderedPct}%`} />
+          <TeaKpiCard label="未点人数" value={summary.absent_count || 0} suffix="人" color="#f53f3f"
+            sub="当日无有效订单（整单取消算未点）" />
+          <TeaKpiCard label="总杯数" value={summary.cup_count || 0} suffix="杯" color="#ff7d00"
+            sub={summary.canceled_cup_count ? `另有 ${summary.canceled_cup_count} 杯已取消` : "有效订单杯数"} />
+          <TeaKpiCard label="有效金额" value={`¥${Number(summary.total_amount || 0).toFixed(2)}`} color="#722ed1"
+            sub={summary.canceled_amount ? `取消金额 ¥${Number(summary.canceled_amount).toFixed(2)}` : "有效订单合计"} />
+        </div>
+
+        {!!data?.excluded_ordered?.length && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12, borderRadius: 8 }}
+            message={(
+              <span style={{ fontSize: 13 }}>
+                测试/管理员账号当日有 {data.excluded_ordered.length} 个有效订单（
+                {data.excluded_ordered.map((x: any) =>
+                  `${x.nickname || x.username} ${x.cup_count}杯/¥${Number(x.amount).toFixed(2)}`).join("，")}
+                ），不计入上方人数、金额与财务推送；如需清理可在「已点」或「订单明细」中取消。
+              </span>
+            )}
+          />
+        )}
+
+        <Card style={{ borderRadius: 10 }} styles={{ body: { padding: "14px 16px 18px" } }}>
+          <Tabs
+            activeKey={tab}
+            onChange={setTab}
+            items={[
+              {
+                key: "ordered",
+                label: <span>已点 <Badge count={ordered.length} showZero color="#00b42a" overflowCount={999} style={{ marginLeft: 4 }} /></span>,
+                children: (
+                  <>
+                    {filterBar}
+                    {ordered.length === 0 ? (
+                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={kw || grp ? "没有符合筛选的已点人员" : "当天还没有人点单"} style={{ margin: "30px 0" }} />
+                    ) : (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 10 }}>
+                        {ordered.map((p) => (
+                          <Card key={p.username} size="small" hoverable style={{ borderRadius: 10 }} styles={{ body: { padding: 12 } }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                              <TeaPersonAvatar name={p.nickname || p.username} size={40} />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <span style={{ fontSize: 16, fontWeight: 700, color: "#1f2329", lineHeight: 1.3 }}>
+                                    {p.nickname || p.username}
+                                  </span>
+                                  {p.excluded && <Tag style={{ margin: 0, fontSize: 10 }}>测试账号</Tag>}
+                                  {!p.in_directory && <Tag color="orange" style={{ margin: 0, fontSize: 10 }}>账号缺失</Tag>}
+                                </div>
+                                <div style={{ fontSize: 12, color: "#86909c", marginTop: 2, display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                                  <ShieldCheck size={12} style={{ flexShrink: 0, color: "#3370ff" }} />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {p.in_directory ? (p.role_name || "未分配角色") : "账号缺失"}
+                                  </span>
+                                </div>
+                              </div>
+                              <div style={{ textAlign: "right", flexShrink: 0 }}>
+                                <div style={{ fontSize: 17, fontWeight: 700, color: "#f53f3f", lineHeight: 1.2 }}>
+                                  ¥{Number(p.amount || 0).toFixed(1)}
+                                </div>
+                                <div style={{ fontSize: 11, color: "#86909c", marginTop: 2 }}>{p.order_count} 单 · {p.cup_count} 杯</div>
+                              </div>
+                            </div>
+                            {p.brands?.length > 0 && (
+                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 8 }}>
+                                {p.brands.map((b: string) => <Tag key={b} color="geekblue" style={{ margin: 0, fontSize: 11 }}>{b}</Tag>)}
+                              </div>
+                            )}
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4, borderTop: "1px dashed #f0f0f0", paddingTop: 8, marginTop: 8 }}>
+                              {(p.items || []).map((it: any) => (
+                                <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+                                  <span style={{
+                                    flex: 1, minWidth: 0,
+                                    color: it.status === "已取消" ? "#b0b6bf" : "#1f2329",
+                                    textDecoration: it.status === "已取消" ? "line-through" : "none",
+                                  }}>
+                                    <b>{it.qty}</b>× {it.item}
+                                    <span style={{ color: "#86909c", fontSize: 12 }}>（{it.spec || "标准"}）</span>
+                                    <span style={{ color: "#86909c", fontSize: 12, marginLeft: 6 }}>¥{Number(it.total || 0).toFixed(1)}</span>
+                                  </span>
+                                  {it.status === "已取消" ? (
+                                    <Tag color="red" style={{ margin: 0, fontSize: 11 }}>已取消</Tag>
+                                  ) : it.status === "已完成" ? (
+                                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>已完成</Tag>
+                                  ) : (
+                                    <Space size={0}>
+                                      <Button size="small" type="link" style={{ padding: "0 4px", height: 22 }} loading={busyId === it.id} onClick={() => handleFinish(it.id)}>完成</Button>
+                                      <Popconfirm title={`确定取消「${it.item}」这杯吗？`} onConfirm={() => handleCancel(it.id)}>
+                                        <Button size="small" type="link" danger style={{ padding: "0 4px", height: 22 }}>取消</Button>
+                                      </Popconfirm>
+                                    </Space>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                            <div style={{ fontSize: 11, color: "#b0b6bf", marginTop: 6 }}>
+                              下单时段 {(p.first_at || "").slice(11, 16)} ~ {(p.last_at || "").slice(11, 16)}
+                            </div>
+                          </Card>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ),
+              },
+              {
+                key: "absent",
+                label: <span>未点 <Badge count={absent.length} showZero color="#f53f3f" overflowCount={999} style={{ marginLeft: 4 }} /></span>,
+                children: (
+                  <>
+                    {filterBar}
+                    {absent.length === 0 ? (
+                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={kw || grp ? "没有符合筛选的未点人员" : "当天全员都已点单"} style={{ margin: "30px 0" }} />
+                    ) : (
+                      <>
+                        <div style={{
+                          display: "flex", alignItems: "center", gap: 10, marginBottom: 14,
+                          padding: "10px 14px", borderRadius: 8, background: "#fff2f0", border: "1px solid #ffccc7",
+                        }}>
+                          <Users size={18} color="#cf1322" />
+                          <span style={{ fontSize: 14, fontWeight: 600, color: "#cf1322" }}>
+                            {dateStr} 共 {absent.length} 人尚未点单（按仓库 / 办公室分组，组内按姓名首字母排序）
+                          </span>
+                          <Button size="small" danger style={{ marginLeft: "auto" }} icon={<Copy size={13} />} onClick={copyAbsent}>
+                            复制名单
+                          </Button>
+                        </div>
+                        {absentGroups.map((g) => (
+                          <div key={g.key} style={{ marginBottom: 16 }}>
+                            <div style={{
+                              fontSize: 13, fontWeight: 600, color: "#4e5969", marginBottom: 8,
+                              display: "flex", alignItems: "center", gap: 8,
+                            }}>
+                              {g.key === "warehouse"
+                                ? <Warehouse size={15} color={g.color} />
+                                : <Building2 size={15} color={g.color} />}
+                              {g.label}
+                              <Tag color={g.key === "warehouse" ? "orange" : "blue"} style={{ margin: 0 }}>
+                                {g.list.length} 人未点
+                              </Tag>
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                              {g.list.map((u) => (
+                                <Tooltip key={u.username} title={u.role_name ? `角色：${u.role_name}` : u.username}>
+                                  <div
+                                    style={{
+                                      display: "flex", alignItems: "center", gap: 8,
+                                      padding: "5px 14px 5px 5px", borderRadius: 20,
+                                      background: "#fff7f6", border: "1px solid #ffd8d4",
+                                    }}
+                                  >
+                                    <TeaPersonAvatar name={u.nickname || u.username} size={26} />
+                                    <span style={{ fontSize: 14, fontWeight: 700, color: "#cb2634" }}>{u.nickname || u.username}</span>
+                                    {u.role_name && (
+                                      <span style={{
+                                        fontSize: 11, color: "#86909c", fontWeight: 400,
+                                        paddingLeft: 8, marginLeft: 0, borderLeft: "1px solid #ffd8d4",
+                                      }}>
+                                        {u.role_name}
+                                      </span>
+                                    )}
+                                  </div>
+                                </Tooltip>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                  </>
+                ),
+              },
+              {
+                key: "role",
+                label: "按角色",
+                children: roles.length === 0 ? (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无角色与人员数据" style={{ margin: "30px 0" }} />
+                ) : (
+                  <>
+                    <div style={{ fontSize: 12, color: "#86909c", marginBottom: 10 }}>
+                      按员工在「角色管理」中分配的主角色（角色表 roles）区分，成员按姓名首字母排序；角色与人员归属请在系统的角色/员工管理中维护。
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 12 }}>
+                      {roles.map((rl) => {
+                        const pct = rl.total ? Math.round((rl.ordered / rl.total) * 100) : 0;
+                        return (
+                          <Card key={rl.name} size="small" style={{ borderRadius: 10 }} styles={{ body: { padding: 14 } }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                              <Space size={6}>
+                                <ShieldCheck size={15} color="#3370ff" />
+                                <Text strong style={{ fontSize: 14 }}>{rl.name}</Text>
+                              </Space>
+                              <Text type="secondary" style={{ fontSize: 12 }}>{rl.ordered}/{rl.total} 已点</Text>
+                            </div>
+                            <Progress percent={pct} size="small" strokeColor={pct === 100 ? "#00b42a" : "#3370ff"} style={{ marginBottom: 10 }} />
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              {[...rl.members].sort(byName).map((m: any) => (
+                                <div key={m.username} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: m.ordered ? "#00b42a" : "#c9cdd4", flexShrink: 0 }} />
+                                  <span style={{ flex: 1, fontWeight: m.ordered ? 600 : 500, color: m.ordered ? "#1f2329" : "#86909c" }}>
+                                    {m.nickname}
+                                  </span>
+                                  {m.ordered
+                                    ? <Tag color="green" style={{ margin: 0, fontSize: 11 }}>{m.cup_count} 杯</Tag>
+                                    : <Tag style={{ margin: 0, fontSize: 11, color: "#86909c" }}>未点</Tag>}
+                                </div>
+                              ))}
+                            </div>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </>
+                ),
+              },
+              {
+                key: "detail",
+                label: "订单明细",
+                children: (
+                  <Table
+                    size="small"
+                    rowKey="id"
+                    columns={detailColumns as any}
+                    dataSource={detailRows}
+                    pagination={{ pageSize: 20, showSizeChanger: false, size: "small" }}
+                    scroll={{ x: 820 }}
+                  />
+                ),
+              },
+            ]}
+          />
+        </Card>
+      </Spin>
     </div>
   );
 }
@@ -8340,6 +9173,10 @@ function LeaveRequestModule() {
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [reviewingId, setReviewingId] = useState<number | null>(null);
+  // 多选与批量操作
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  // 月份筛选
+  const [monthFilter, setMonthFilter] = useState<Dayjs | null>(null);
   const [form] = Form.useForm();
   const { user } = useAuth();
   const isAdmin = isAdminRole(user?.role);
@@ -8469,28 +9306,38 @@ function LeaveRequestModule() {
       const startAt: string = v.startTime.format("YYYY-MM-DD HH:mm");
       const endAt: string = v.endTime.format("YYYY-MM-DD HH:mm");
       const duration = v.duration ?? autoDuration ?? 1;
-      await oaApi.createLeave({
+      const leaveUnit = LEAVE_UNITS[v.leave_type] || "天";
+      // 时长/时段随假单一起提交，后端同事务写 oa_leave_ext（导出请假时长以此为准）
+      const created: any = await oaApi.createLeave({
         leave_type: v.leave_type,
         start_date: start,
         end_date: end,
         reason: v.reason,
+        duration: Number(duration),
+        unit: leaveUnit,
+        start_at: startAt,
+        end_at: endAt,
       });
-      // 关联时长扩展与附件（找到刚创建的请假单）
+      // 附件关联（优先用接口返回的新假单 id；旧后端不返回 id 时回退到列表匹配）
       try {
-        const list: any = await oaApi.listLeaves("mine");
-        const mine = list?.data?.data || list?.data || [];
-        // 日期可能带时间后缀（序列化差异），统一取前 10 位比较
-        const latest = mine.find((r: any) => r.leave_type === v.leave_type && String(r.start_date || "").slice(0, 10) === start && String(r.end_date || "").slice(0, 10) === end);
-        if (latest?.id) {
-          await oaApi.saveLeaveExt({ leave_id: latest.id, duration: Number(duration), unit: LEAVE_UNITS[v.leave_type] || "天", start_at: startAt, end_at: endAt });
-          // 事假：保存通知部门主管截图
-          if (v.leave_type === "事假") {
-            const urls = attFiles.map((f: any) => f.url).filter(Boolean);
-            if (urls.length) await oaApi.saveLeaveAttachments({ leave_id: latest.id, attachments: urls });
+        let leaveId: number | undefined = created?.data?.data?.id;
+        if (!leaveId) {
+          const list: any = await oaApi.listLeaves("mine");
+          const mine = list?.data?.data || list?.data || [];
+          // 日期可能带时间后缀（序列化差异），统一取前 10 位比较；列表按 id 倒序，find 命中最新一条
+          const latest = mine.find((r: any) => r.leave_type === v.leave_type && String(r.start_date || "").slice(0, 10) === start && String(r.end_date || "").slice(0, 10) === end);
+          leaveId = latest?.id;
+          if (leaveId) {
+            await oaApi.saveLeaveExt({ leave_id: leaveId, duration: Number(duration), unit: leaveUnit, start_at: startAt, end_at: endAt });
           }
         }
+        // 事假：保存通知部门主管截图
+        if (leaveId && v.leave_type === "事假") {
+          const urls = attFiles.map((f: any) => f.url).filter(Boolean);
+          if (urls.length) await oaApi.saveLeaveAttachments({ leave_id: leaveId, attachments: urls });
+        }
       } catch {
-        /* 时长/附件关联失败不影响申请 */
+        /* 附件关联失败不影响申请（时长已随主单保存） */
       }
       message.success("请假申请已提交，等待审批");
       setOpen(false);
@@ -8586,6 +9433,104 @@ function LeaveRequestModule() {
     }
   };
 
+  // 批量审批（仅管理员，只处理选中的「待审批」记录）
+  const batchReview = (status: "已通过" | "已驳回") => {
+    const ids = rows
+      .filter((r: any) => selectedRowKeys.includes(r.id) && r.status === "待审批")
+      .map((r: any) => r.id);
+    if (!ids.length) {
+      message.warning("请先勾选待审批的请假单");
+      return;
+    }
+    let note: string | undefined;
+    if (status === "已驳回") {
+      const input = window.prompt(`批量驳回 ${ids.length} 条请假申请，请输入驳回原因（可选）`);
+      if (input === null) return;
+      note = input || undefined;
+    }
+    Modal.confirm({
+      title: `确认批量${status === "已通过" ? "通过" : "驳回"} ${ids.length} 条请假申请？`,
+      content: status === "已驳回" && note ? `驳回原因：${note}` : undefined,
+      okText: "确认",
+      cancelText: "取消",
+      onOk: async () => {
+        setReviewingId(-1);
+        let ok = 0;
+        const failed: string[] = [];
+        for (const id of ids) {
+          try {
+            await oaApi.reviewLeave(id, { status, approve_note: note });
+            ok += 1;
+          } catch (e: any) {
+            const r = rows.find((x: any) => x.id === id);
+            failed.push(`${r?.nickname || r?.username || id}：${e?.response?.data?.detail || "失败"}`);
+          }
+        }
+        setReviewingId(null);
+        oaApi.compDays().then((r: any) => setCompDays(r?.data?.data?.days ?? null)).catch(() => {});
+        setSelectedRowKeys([]);
+        await load();
+        if (failed.length) {
+          message.warning(`成功 ${ok} 条，失败 ${failed.length} 条：${failed.slice(0, 3).join("；")}`, 6);
+        } else {
+          message.success(`已批量${status === "已通过" ? "通过" : "驳回"} ${ok} 条请假申请`);
+        }
+      },
+    });
+  };
+
+  // 批量删除（管理员删除任意记录；普通用户撤销自己的待审批记录）
+  const batchDelete = () => {
+    const ids = rows
+      .filter((r: any) => selectedRowKeys.includes(r.id) && (isAdmin || r.status === "待审批"))
+      .map((r: any) => r.id);
+    if (!ids.length) {
+      message.warning(isAdmin ? "请先勾选要删除的请假单" : "请先勾选待审批的请假单（已审批的不可撤销）");
+      return;
+    }
+    Modal.confirm({
+      title: isAdmin ? `确认删除选中的 ${ids.length} 条请假单？` : `确认撤销选中的 ${ids.length} 条请假单？`,
+      content: "删除/撤销后将同步处理关联审批流程与考勤/调休数据，请谨慎操作。",
+      okText: isAdmin ? "确认删除" : "确认撤销",
+      okButtonProps: { danger: true },
+      cancelText: "取消",
+      onOk: async () => {
+        let ok = 0;
+        const failed: string[] = [];
+        for (const id of ids) {
+          try {
+            await oaApi.deleteLeave(id);
+            ok += 1;
+          } catch (e: any) {
+            const r = rows.find((x: any) => x.id === id);
+            failed.push(`${r?.nickname || r?.username || id}：${e?.response?.data?.detail || "失败"}`);
+          }
+        }
+        setSelectedRowKeys([]);
+        await load();
+        if (failed.length) {
+          message.warning(`成功 ${ok} 条，失败 ${failed.length} 条：${failed.slice(0, 3).join("；")}`, 6);
+        } else {
+          message.success(`已${isAdmin ? "删除" : "撤销"} ${ok} 条请假单`);
+        }
+      },
+    });
+  };
+
+  // 按月份筛选（请假时间段与所选月份有交集即展示）
+  const filteredRows = useMemo(() => {
+    if (!monthFilter) return rows;
+    const mStart = monthFilter.startOf("month");
+    const mEnd = monthFilter.endOf("month");
+    return rows.filter((r: any) => {
+      const s = dayjs(timeAtMap[r.id]?.start || r.start_date);
+      if (!s.isValid()) return false;
+      const eRaw = dayjs(timeAtMap[r.id]?.end || r.end_date || r.start_date);
+      const e = eRaw.isValid() ? eRaw : s;
+      return !s.isAfter(mEnd, "day") && !e.isBefore(mStart, "day");
+    });
+  }, [rows, monthFilter, timeAtMap]);
+
   const leaveStatusTag = (s: string) => {
     const map: Record<string, { c: string; t: string }> = {
       待审批: { c: "orange", t: "待审批" },
@@ -8645,13 +9590,47 @@ function LeaveRequestModule() {
             </Tooltip>
           )}
         </div>
-        <Button type="primary" onClick={() => setOpen(true)}>申请请假</Button>
+        <Space wrap>
+          <DatePicker
+            picker="month"
+            allowClear
+            placeholder="选择月份"
+            format="YYYY年MM月"
+            value={monthFilter}
+            onChange={(v) => { setMonthFilter(v); setSelectedRowKeys([]); }}
+            style={{ width: 150 }}
+          />
+          {selectedRowKeys.length > 0 && (
+            <>
+              <Text type="secondary" style={{ fontSize: 12 }}>已选 {selectedRowKeys.length} 条</Text>
+              {isAdmin && (
+                <>
+                  <Button size="small" type="primary" disabled={reviewingId !== null} onClick={() => batchReview("已通过")}>批量通过</Button>
+                  <Button size="small" danger disabled={reviewingId !== null} onClick={() => batchReview("已驳回")}>批量驳回</Button>
+                </>
+              )}
+              <Button size="small" danger icon={<Trash2 size={13} />} onClick={batchDelete}>{isAdmin ? "批量删除" : "批量撤销"}</Button>
+              <Button size="small" onClick={() => setSelectedRowKeys([])}>取消选择</Button>
+            </>
+          )}
+          <Button type="primary" onClick={() => setOpen(true)}>申请请假</Button>
+        </Space>
       </div>
       <Table
         rowKey="id"
         size="small"
-        dataSource={rows}
-        pagination={{ pageSize: 10, showSizeChanger: false }}
+        dataSource={filteredRows}
+        rowSelection={{
+          selectedRowKeys,
+          onChange: (keys) => setSelectedRowKeys(keys),
+          preserveSelectedRowKeys: true,
+        }}
+        pagination={{
+          defaultPageSize: 10,
+          showSizeChanger: true,
+          pageSizeOptions: [10, 20, 50, 100],
+          showTotal: (t) => `共 ${t} 条`,
+        }}
         columns={[
           ...(isAdmin ? [{ title: "申请人", dataIndex: "nickname", width: 100, render: (v: string, r: any) => v || r.username }] : []),
           { title: "请假类型", dataIndex: "leave_type", width: 100, render: (v: string) => <Tag color={typeColor[v] || "default"}>{v}</Tag> },
@@ -8925,6 +9904,13 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
   const isAdmin = isAdminRole(user?.role);
   const category = panel === "att" ? "考勤绩效" : "业绩绩效";
   const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
+  // 导出考勤加班表的日期区间（默认当前考勤月整月；切换月份时同步重置为该月）
+  const [exportRange, setExportRange] = useState<[Dayjs, Dayjs]>([
+    dayjs().startOf("month"), dayjs().endOf("month"),
+  ]);
+  useEffect(() => {
+    setExportRange([dayjs(month).startOf("month"), dayjs(month).endOf("month")]);
+  }, [month]);
   const [loading, setLoading] = useState(false);
   const [grouped, setGrouped] = useState<any[]>([]);
   const [mine, setMine] = useState<any>(null);
@@ -9619,11 +10605,152 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
   }, [isAdmin, grouped, selId, user?.id, user?.username, user?.nickname, (user as any)?.department_names, mine]);
 
   // 考勤记录（日历）：panel === "att" 时内容看板下半部分展示，可录入 正常/异常
-  const [attRecords, setAttRecords] = useState<Record<string, { status: string; remark?: string }>>({});
+  const [attRecords, setAttRecords] = useState<Record<string, { status: string; remark?: string; check_in?: string | null; check_out?: string | null; late_count?: number; missing_punch?: number }>>({});
   const [importing, setImporting] = useState(false);
   const [attHolidays, setAttHolidays] = useState<{ name: string; start_date: string; end_date: string }[]>([]);
   const [attModal, setAttModal] = useState<{ open: boolean; date?: string; status?: string; remark?: string }>({ open: false });
   const [attLoading, setAttLoading] = useState(false);
+
+  // 加班与加班费设置（按签退时间算加班 + 按角色配单价）与加班考勤表导出
+  const [otSettingOpen, setOtSettingOpen] = useState(false);
+  const [otSettingLoading, setOtSettingLoading] = useState(false);
+  const [otSaving, setOtSaving] = useState(false);
+  const [otExporting, setOtExporting] = useState<"" | "one" | "all">("");
+  const [otForm, setOtForm] = useState<{
+    off_work_time: string;
+    grace_minutes: number;
+    rounding: string;
+    count_rest_day: boolean;
+    ot_offset_leave: boolean;
+    ot_offset_leave_types: string[];
+    rules: { role_id: number; name: string; eligible: boolean; hourly_rate: number | null }[];
+  }>({
+    off_work_time: "18:30", grace_minutes: 0, rounding: "minute", count_rest_day: false,
+    ot_offset_leave: false, ot_offset_leave_types: ["事假", "病假"], rules: [],
+  });
+
+  const openOtSettings = async () => {
+    setOtSettingOpen(true);
+    setOtSettingLoading(true);
+    try {
+      const r: any = await oaApi.getOvertimeSettings();
+      const d = r?.data?.data || {};
+      const s = d.setting || {};
+      setOtForm({
+        off_work_time: s.off_work_time || "18:30",
+        grace_minutes: s.grace_minutes ?? 0,
+        rounding: s.rounding || "minute",
+        count_rest_day: !!s.count_rest_day,
+        ot_offset_leave: !!s.ot_offset_leave,
+        ot_offset_leave_types: Array.isArray(s.ot_offset_leave_types) && s.ot_offset_leave_types.length
+          ? s.ot_offset_leave_types
+          : ["事假", "病假"],
+        rules: (d.roles || []).map((x: any) => ({
+          role_id: x.role_id,
+          name: x.name,
+          eligible: !!x.eligible,
+          hourly_rate: x.hourly_rate ?? null,
+        })),
+      });
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "加载加班设置失败");
+    } finally {
+      setOtSettingLoading(false);
+    }
+  };
+
+  const saveOtSettings = async () => {
+    if (!/^\d{1,2}:\d{2}$/.test(otForm.off_work_time.trim())) {
+      message.warning("下班时间格式应为 HH:MM，如 18:30");
+      return;
+    }
+    const bad = otForm.rules.find(
+      (r) => r.eligible && (r.hourly_rate == null || Number.isNaN(Number(r.hourly_rate)) || Number(r.hourly_rate) < 0),
+    );
+    if (bad) {
+      message.warning(`角色「${bad.name}」已开启加班费，请填写单价（元/小时，可为 0）`);
+      return;
+    }
+    if (otForm.ot_offset_leave && otForm.ot_offset_leave_types.length === 0) {
+      message.warning("已开启加班抵扣请假，请至少选择一种参与抵扣的请假类型");
+      return;
+    }
+    setOtSaving(true);
+    try {
+      await oaApi.saveOvertimeSettings({
+        off_work_time: otForm.off_work_time.trim(),
+        grace_minutes: Number(otForm.grace_minutes) || 0,
+        rounding: otForm.rounding,
+        count_rest_day: otForm.count_rest_day,
+        ot_offset_leave: otForm.ot_offset_leave,
+        ot_offset_leave_types: otForm.ot_offset_leave_types,
+        rules: otForm.rules.map((r) => ({
+          role_id: r.role_id,
+          eligible: r.eligible,
+          hourly_rate: r.eligible ? Number(r.hourly_rate) : null,
+        })),
+      });
+      message.success("加班与加班费设置已保存");
+      setOtSettingOpen(false);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+    } finally {
+      setOtSaving(false);
+    }
+  };
+
+  const exportOt = async (scope: "one" | "all") => {
+    if (scope === "one" && !selUser?.user_id) {
+      message.warning("请先在左侧选择员工，或使用「导出全部」");
+      return;
+    }
+    if (!exportRange?.[0] || !exportRange?.[1]) {
+      message.warning("请先选择导出的起止日期");
+      return;
+    }
+    const rs = exportRange[0].startOf("day");
+    const re = exportRange[1].startOf("day");
+    if (rs.isAfter(re)) {
+      message.warning("导出开始日期不能晚于结束日期");
+      return;
+    }
+    const start_date = rs.format("YYYY-MM-DD");
+    const end_date = re.format("YYYY-MM-DD");
+    // 整月区间文件名沿用 YYYY-MM，自定义区间用 start_end
+    const isWholeMonth = rs.date() === 1
+      && re.date() === re.daysInMonth()
+      && rs.format("YYYY-MM") === re.format("YYYY-MM");
+    const stem = isWholeMonth ? rs.format("YYYY-MM") : `${start_date}_${end_date}`;
+    setOtExporting(scope);
+    try {
+      const r: any = await oaApi.exportOvertimeAttendance({
+        start_date,
+        end_date,
+        ...(scope === "one" && selUser?.user_id ? { user_id: selUser.user_id } : {}),
+      });
+      const blob = r?.data instanceof Blob ? r.data : new Blob([r?.data ?? r]);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const who = scope === "one" ? `_${selUser?.nickname || selUser?.username || ""}` : "_全部";
+      a.download = `${stem}_考勤加班表${who}.xlsx`;
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success("已导出考勤加班表");
+    } catch (e: any) {
+      const data = e?.response?.data;
+      if (data instanceof Blob) {
+        try {
+          const j = JSON.parse(await data.text());
+          message.error(j?.detail || "导出失败");
+          return;
+        } catch { /* fallthrough */ }
+      }
+      message.error(e?.response?.data?.detail || e?.message || "导出失败");
+    } finally {
+      setOtExporting("");
+    }
+  };
 
   const loadAttendance = useCallback(async () => {
     if (!selUser) { setAttRecords({}); setAttHolidays([]); return; }
@@ -9631,8 +10758,14 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
     try {
       const r: any = await perfApi.getAttendance(month, selUser.user_id);
       const d = r?.data?.data || {};
-      const recs: Record<string, { status: string; remark?: string }> = {};
-      (d.records || []).forEach((x: any) => { recs[x.date] = { status: x.status, remark: x.remark }; });
+      const recs: Record<string, { status: string; remark?: string; check_in?: string | null; check_out?: string | null; late_count?: number; missing_punch?: number }> = {};
+      (d.records || []).forEach((x: any) => {
+        recs[x.date] = {
+          status: x.status, remark: x.remark,
+          check_in: x.check_in ?? null, check_out: x.check_out ?? null,
+          late_count: x.late_count || 0, missing_punch: x.missing_punch || 0,
+        };
+      });
       setAttRecords(recs);
       setAttHolidays(d.holidays || []);
     } catch { /* ignore */ } finally {
@@ -9733,7 +10866,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
       <Space size={10} wrap style={{ marginBottom: 10 }}>
         <Text strong style={{ fontSize: 14 }}>考勤记录</Text>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          {isAdmin ? "点击日期录入考勤：" : ""}正常=绿色｜异常=红色｜未到日期/未记录=白色｜放假日期节点按正常显示绿色｜请假日期显示请假类型
+          {isAdmin ? "点击日期录入考勤：" : ""}正常=绿色｜异常=红色｜未到日期/未记录=白色｜仅「假·正常放假通知」节点日期为放假，无节点的周末（大小周上班周六）按正常考勤｜请假日期显示请假类型
         </Text>
         {isAdmin && (
           <Upload
@@ -9759,6 +10892,43 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
           >
             <Button size="small" icon={<UploadIcon size={13} />} loading={importing}>导入考勤Excel</Button>
           </Upload>
+        )}
+        {isAdmin && (
+          <>
+            <Button size="small" icon={<Settings2 size={13} />} onClick={openOtSettings}>
+              加班与加班费设置
+            </Button>
+            <span style={{ fontSize: 12, color: "#6b7280", whiteSpace: "nowrap" }}>导出区间</span>
+            <DatePicker.RangePicker
+              size="small"
+              format="YYYY-MM-DD"
+              allowClear={false}
+              value={exportRange as any}
+              onChange={(vals) => {
+                if (vals && vals[0] && vals[1]) setExportRange([vals[0], vals[1]]);
+              }}
+            />
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              icon={<Download size={13} />}
+              loading={otExporting === "one"}
+              onClick={() => exportOt("one")}
+            >
+              导出当前员工加班表
+            </Button>
+            <Tooltip title="按所选区间导出全部员工：首页「月度汇总」含办公区域（仓库/办公室，已排序）、请假时长、加班与加班费（开启抵扣时另列抵扣与抵扣后请假）；其后每位员工一个独立明细 sheet，逐日列出打卡、加班分钟与请假时长，表尾附请假/抵扣计算过程。">
+              <Button
+                size="small"
+                icon={<Download size={13} />}
+                loading={otExporting === "all"}
+                onClick={() => exportOt("all")}
+              >
+                导出全部（一人一表）
+              </Button>
+            </Tooltip>
+          </>
         )}
       </Space>
       {/* 个人假期概况：年假 / 调休 / 迟到 / 异常 / 请假 */}
@@ -9809,19 +10979,26 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
           let bg = "#ffffff", border = "#e5e6eb", label = "", labelColor = "#646a73";
           if (rec?.remark?.startsWith("请假·")) { bg = "#f4f1ff"; border = "#a18cf5"; label = rec.remark; labelColor = "#6e5ae0"; }
           else if (rec?.remark?.startsWith("迟到")) { bg = "#fff8e6"; border = "#f0c14b"; label = rec.remark; labelColor = "#d48806"; }
-          else if (rec?.remark === "放假") { bg = "#e8f7ec"; border = "#b7dfc2"; label = "放假"; labelColor = "#3a9a5c"; }
-          else if (rec?.status === "正常") { bg = "#e8f7ec"; border = "#6fbf85"; label = "正常"; labelColor = "#3a9a5c"; }
           else if (rec?.status === "异常") { bg = "#fdeaea"; border = "#e5545b"; label = "异常"; labelColor = "#d03a3f"; }
+          else if (rec?.status === "正常") { bg = "#e8f7ec"; border = "#6fbf85"; label = "正常"; labelColor = "#3a9a5c"; }
           else if (hol) { bg = "#e8f7ec"; border = "#b7dfc2"; label = `假·${hol.name}`; labelColor = "#3a9a5c"; }
+          // 注：周末不默认放假；仅命中放假通知节点（hol）才显示「假·节点名」。
+          // 历史遗留的 remark==="放假" 记录按其状态（正常）渲染，后缀处忽略该误导性备注。
           if (future && !rec && !hol) { bg = "#ffffff"; border = "#f2f3f5"; label = ""; }
           return (
             <div
               key={d}
+              title={rec ? `${d}${rec.check_in ? ` 签到 ${rec.check_in}` : ""}${rec.check_out ? ` 签退 ${rec.check_out}` : ""}${rec.remark ? `\n${rec.remark}` : ""}` : undefined}
               onClick={() => isAdmin && setAttModal({ open: true, date: d, status: rec?.status || "正常", remark: rec?.remark || "" })}
-              style={{ border: `1px solid ${border}`, background: bg, borderRadius: 8, padding: "7px 8px", minHeight: 58, cursor: isAdmin ? "pointer" : "default" }}
+              style={{ border: `1px solid ${border}`, background: bg, borderRadius: 8, padding: "7px 8px", minHeight: 64, cursor: isAdmin ? "pointer" : "default" }}
             >
               <div style={{ fontSize: 13, color: future && !rec ? "#bbbfc4" : "#1f2329" }}>{dayjs(d).date()}</div>
-              {label && <div style={{ fontSize: 11, color: labelColor, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}{rec?.remark && !label.includes(rec.remark) && rec.status !== "异常" ? `·${rec.remark}` : ""}</div>}
+              {label && <div style={{ fontSize: 11, color: labelColor, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}{rec?.remark && rec.remark !== "放假" && !label.includes(rec.remark) && rec.status !== "异常" ? `·${rec.remark}` : ""}</div>}
+              {(rec?.check_in || rec?.check_out) && (
+                <div style={{ fontSize: 10, color: "#8f959e", marginTop: 1, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {rec.check_in || "--"}~{rec.check_out || "--"}
+                </div>
+              )}
             </div>
           );
         })}
@@ -10423,6 +11600,151 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
             onChange={(e) => setAttModal((p) => ({ ...p, remark: e.target.value }))}
           />
         </div>
+      </Modal>
+
+      {/* 加班与加班费设置：签退起算口径 + 角色单价 */}
+      <Modal
+        title="加班与加班费设置"
+        open={otSettingOpen}
+        onCancel={() => setOtSettingOpen(false)}
+        onOk={saveOtSettings}
+        confirmLoading={otSaving}
+        okText="保存设置"
+        cancelText="取消"
+        width={680}
+        destroyOnClose
+      >
+        <Spin spinning={otSettingLoading}>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message="加班分钟按每日「最后签退时间 − 下班起算时间」计算，精确到分钟（如 18:32 计 2 分钟，18:30 计 0）。数据来自导入的飞书考勤 Excel，重新导入会覆盖当日打卡数据；休息日/节假日加班一期暂不计入。"
+          />
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 18, alignItems: "flex-end" }}>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 6 }}>下班起算时间</Text>
+              <Input
+                value={otForm.off_work_time}
+                style={{ width: 110 }}
+                placeholder="18:30"
+                maxLength={5}
+                onChange={(e) => setOtForm((p) => ({ ...p, off_work_time: e.target.value }))}
+              />
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 6 }}>签退宽限（分钟）</Text>
+              <InputNumber
+                min={0}
+                max={120}
+                value={otForm.grace_minutes}
+                style={{ width: 120 }}
+                onChange={(v) => setOtForm((p) => ({ ...p, grace_minutes: Number(v) || 0 }))}
+              />
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 6 }}>取整方式</Text>
+              <Select
+                value={otForm.rounding}
+                style={{ width: 160 }}
+                onChange={(v) => setOtForm((p) => ({ ...p, rounding: v }))}
+                options={[
+                  { value: "minute", label: "精确到分钟" },
+                  { value: "floor30", label: "满 30 分钟取整" },
+                ]}
+              />
+            </div>
+            <Tooltip title="一期暂未启用：休息日/节假日加班仍走调休体系，避免重复计算">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4, cursor: "not-allowed" }}>
+                <Switch checked={false} disabled size="small" />
+                <Text type="secondary" style={{ fontSize: 12 }}>休息日加班也计算（暂未启用）</Text>
+              </div>
+            </Tooltip>
+          </div>
+
+          {/* 加班抵扣请假时长开关 + 参与抵扣假别 */}
+          <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: "10px 12px", marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
+              <div style={{ flex: 1 }}>
+                <Text strong style={{ fontSize: 13 }}>加班抵扣请假时长</Text>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    开启后导出的月度汇总与个人表按「加班小时 1:1 抵扣所选假别请假时长」计算抵扣后请假，并在个人 sheet 表尾写出明细过程。请假时长联动已通过请假申请（单位小时，最小 0.5 小时，整天按 8 小时）。
+                  </Text>
+                </div>
+              </div>
+              <Switch
+                checked={otForm.ot_offset_leave}
+                onChange={(v) => setOtForm((p) => ({ ...p, ot_offset_leave: v }))}
+              />
+            </div>
+            {otForm.ot_offset_leave && (
+              <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <Text style={{ fontSize: 12, whiteSpace: "nowrap" }}>参与抵扣假别</Text>
+                <Select
+                  mode="multiple"
+                  size="small"
+                  style={{ minWidth: 320, maxWidth: "100%", flex: 1 }}
+                  placeholder="选择参与加班抵扣的请假类型"
+                  value={otForm.ot_offset_leave_types}
+                  onChange={(v: string[]) => setOtForm((p) => ({ ...p, ot_offset_leave_types: v }))}
+                  options={["事假", "病假", "年假", "调休", "婚假", "产假", "其他"].map((v) => ({ value: v, label: v }))}
+                />
+              </div>
+            )}
+          </div>
+
+          <div style={{ marginBottom: 8, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <Text strong style={{ fontSize: 14 }}>角色加班费</Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>开启后，该角色员工的月度汇总自动按「加班小时 × 单价」计算加班费</Text>
+          </div>
+          <Table
+            size="small"
+            rowKey="role_id"
+            pagination={false}
+            dataSource={otForm.rules}
+            columns={[
+              { title: "角色", dataIndex: "name", width: 200 },
+              {
+                title: "享有加班费",
+                dataIndex: "eligible",
+                width: 110,
+                align: "center" as const,
+                render: (v: boolean, row: any) => (
+                  <Switch
+                    size="small"
+                    checked={v}
+                    onChange={(checked) => setOtForm((p) => ({
+                      ...p,
+                      rules: p.rules.map((r) => r.role_id === row.role_id
+                        ? { ...r, eligible: checked, hourly_rate: checked ? (r.hourly_rate ?? 22) : r.hourly_rate }
+                        : r),
+                    }))}
+                  />
+                ),
+              },
+              {
+                title: "加班费单价（元/小时）",
+                dataIndex: "hourly_rate",
+                render: (v: number | null, row: any) => (
+                  <InputNumber
+                    min={0}
+                    step={0.5}
+                    precision={2}
+                    disabled={!row.eligible}
+                    value={v}
+                    placeholder={row.eligible ? "如 22" : "先开启开关"}
+                    style={{ width: 180 }}
+                    onChange={(nv) => setOtForm((p) => ({
+                      ...p,
+                      rules: p.rules.map((r) => r.role_id === row.role_id ? { ...r, hourly_rate: nv } : r),
+                    }))}
+                  />
+                ),
+              },
+            ]}
+          />
+        </Spin>
       </Modal>
       {reportModals}
     </Spin>
@@ -11266,6 +12588,796 @@ function HolidayNotifyModule() {
   );
 }
 
+/**
+ * 通知中心 → 机器人飞书通知中心（原「自定义」菜单替换）
+ * 飞书自建应用机器人私发：手动发消息 / 联系人簿 / 发送记录。
+ * 其他业务板块的自动私发走后端 feishu_dm_service 或 /notify-bots/feishu-dm/send，记录同样展示在这里。
+ */
+function FeishuDmCenter() {
+  const { user } = useAuth();
+  const isAdmin = isAdminRole(user?.role);
+  const { Text } = Typography;
+  const [tab, setTab] = useState("apps");
+
+  const [cfg, setCfg] = useState<any>(null);
+  const [testing, setTesting] = useState(false);
+
+  const [apps, setApps] = useState<any[]>([]);
+  const [contacts, setContacts] = useState<any[]>([]);
+  const [oaUsers, setOaUsers] = useState<any[]>([]);
+  const [logs, setLogs] = useState<any[]>([]);
+  const [loadingApps, setLoadingApps] = useState(false);
+  const [loadingContacts, setLoadingContacts] = useState(false);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  // 发消息表单状态
+  const [targetMode, setTargetMode] = useState<"contacts" | "oa">("contacts");
+  const [selectedContacts, setSelectedContacts] = useState<number[]>([]);
+  const [selectedOaUsers, setSelectedOaUsers] = useState<number[]>([]);
+  const [sendAppId, setSendAppId] = useState<number | undefined>(undefined);
+  const [sendTitle, setSendTitle] = useState("");
+  const [sendText, setSendText] = useState("");
+  const [sending, setSending] = useState(false);
+
+  // 飞书应用配置弹窗
+  const [appModalOpen, setAppModalOpen] = useState(false);
+  const [editingAppId, setEditingAppId] = useState<number | null>(null);
+  const [savingApp, setSavingApp] = useState(false);
+  const [testingAppId, setTestingAppId] = useState<number | null>(null);
+  const [importingEnv, setImportingEnv] = useState(false);
+  const [appForm] = Form.useForm();
+
+  // 联系人弹窗
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [savingContact, setSavingContact] = useState(false);
+  const [resolving, setResolving] = useState(false);
+  const [contactForm] = Form.useForm();
+
+  const loadCfg = useCallback(async () => {
+    try {
+      const res: any = await notifyApi.dmConfig();
+      setCfg(res?.data?.data || null);
+    } catch { /* 配置拉取失败时页面仍可尝试操作，由接口报错提示 */ }
+  }, []);
+
+  const loadApps = useCallback(async () => {
+    setLoadingApps(true);
+    try {
+      const res: any = await notifyApi.dmApps();
+      setApps(res?.data?.data || []);
+    } catch { /* 非管理员或接口异常时列表为空，不阻塞其他页签 */ } finally {
+      setLoadingApps(false);
+    }
+  }, []);
+
+  const loadContacts = useCallback(async () => {
+    setLoadingContacts(true);
+    try {
+      const res: any = await notifyApi.dmContacts();
+      setContacts(res?.data?.data || []);
+    } finally {
+      setLoadingContacts(false);
+    }
+  }, []);
+
+  const loadOaUsers = useCallback(async () => {
+    try {
+      const res: any = await notifyApi.dmOaUsers();
+      setOaUsers(res?.data?.data || []);
+    } catch { /* 非管理员或接口异常时忽略，OA 员工选择器为空 */ }
+  }, []);
+
+  const loadLogs = useCallback(async () => {
+    setLoadingLogs(true);
+    try {
+      const res: any = await notifyApi.dmLogs();
+      setLogs(res?.data?.data || []);
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCfg();
+    loadApps();
+    loadContacts();
+    loadOaUsers();
+    loadLogs();
+  }, [loadCfg, loadApps, loadContacts, loadOaUsers, loadLogs]);
+
+  const testConnection = async () => {
+    setTesting(true);
+    try {
+      const res: any = await notifyApi.dmTest();
+      message.success(res?.data?.message || "连接正常");
+      loadCfg();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "连接检测失败");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const doSend = async () => {
+    const text = sendText.trim();
+    const cids = targetMode === "contacts" ? selectedContacts : [];
+    const uids = targetMode === "oa" ? selectedOaUsers : [];
+    if (!text) { message.warning("请填写消息内容"); return; }
+    if (!cids.length && !uids.length) { message.warning("请选择至少一个收件人"); return; }
+    setSending(true);
+    try {
+      const res: any = await notifyApi.dmSend({
+        contact_ids: cids, oa_user_ids: uids, text,
+        title: sendTitle.trim() || undefined, scene: "manual",
+        app_config_id: sendAppId || undefined,
+      });
+      message.success(res?.data?.message || "发送完成");
+      setSendText("");
+      setSendTitle("");
+      setSelectedContacts([]);
+      setSelectedOaUsers([]);
+      loadLogs();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "发送失败");
+      loadLogs();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const openCreate = () => {
+    setEditingId(null);
+    contactForm.resetFields();
+    contactForm.setFieldsValue({ receive_id_type: "open_id", enabled: true });
+    setModalOpen(true);
+  };
+
+  const openEdit = (r: any) => {
+    setEditingId(r.id);
+    contactForm.resetFields();
+    contactForm.setFieldsValue({
+      name: r.name, oa_user_id: r.oa_user_id,
+      receive_id_type: r.receive_id_type || "open_id", receive_id: r.receive_id,
+      open_id: r.open_id, email: r.email, mobile: r.mobile,
+      remark: r.remark, enabled: !!r.enabled,
+    });
+    setModalOpen(true);
+  };
+
+  const saveContact = async () => {
+    const v = await contactForm.validateFields();
+    const payload = {
+      ...v,
+      name: String(v.name || "").trim(),
+      receive_id: String(v.receive_id || "").trim(),
+      open_id: String(v.open_id || "").trim(),
+      email: String(v.email || "").trim(),
+      mobile: String(v.mobile || "").trim(),
+      remark: v.remark ? String(v.remark).trim() : undefined,
+    };
+    setSavingContact(true);
+    try {
+      if (editingId) {
+        await notifyApi.dmUpdateContact(editingId, payload);
+        message.success("联系人已更新");
+      } else {
+        await notifyApi.dmCreateContact(payload);
+        message.success("联系人已新增");
+      }
+      setModalOpen(false);
+      loadContacts();
+    } catch (e: any) {
+      if (e?.errorFields) return; // 表单校验错误由 Form 展示
+      message.error(e?.response?.data?.detail || e?.message || "保存失败");
+    } finally {
+      setSavingContact(false);
+    }
+  };
+
+  const removeContact = async (id: number) => {
+    try {
+      await notifyApi.dmDeleteContact(id);
+      message.success("已删除");
+      setSelectedContacts((prev) => prev.filter((x) => x !== id));
+      loadContacts();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "删除失败");
+    }
+  };
+
+  const resolveOpenId = async () => {
+    const mobile = contactForm.getFieldValue("mobile");
+    const email = contactForm.getFieldValue("email");
+    if (!mobile && !email) { message.warning("请先填写手机号或邮箱"); return; }
+    setResolving(true);
+    try {
+      const res: any = await notifyApi.dmResolve({ mobile: mobile || undefined, email: email || undefined });
+      const matched: any[] = res?.data?.data || [];
+      if (!matched.length) {
+        message.info(res?.data?.message || "未匹配到飞书账号");
+        return;
+      }
+      const m = matched[0];
+      contactForm.setFieldsValue({
+        open_id: m.open_id, receive_id_type: "open_id", receive_id: m.open_id,
+        mobile: m.mobile || mobile, email: m.email || email,
+      });
+      message.success(`已解析 open_id：${m.open_id}`);
+      if (matched.length > 1) message.info(`共匹配 ${matched.length} 个账号，已填入第一个，可手动更换`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "解析失败");
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  // ---------- 飞书应用配置（类似放假通知的群机器人管理） ----------
+
+  const openCreateApp = () => {
+    setEditingAppId(null);
+    appForm.resetFields();
+    appForm.setFieldsValue({ enabled: true, is_default: apps.length === 0 });
+    setAppModalOpen(true);
+  };
+
+  const openEditApp = (r: any) => {
+    setEditingAppId(r.id);
+    appForm.resetFields();
+    appForm.setFieldsValue({
+      name: r.name, app_id: r.app_id, app_secret: "",
+      enabled: !!r.enabled, is_default: !!r.is_default, remark: r.remark || "",
+    });
+    setAppModalOpen(true);
+  };
+
+  const saveApp = async () => {
+    const v = await appForm.validateFields();
+    const payload = {
+      name: String(v.name || "").trim(),
+      app_id: String(v.app_id || "").trim(),
+      app_secret: v.app_secret ? String(v.app_secret).trim() : undefined,
+      enabled: !!v.enabled,
+      is_default: !!v.is_default,
+      remark: v.remark ? String(v.remark).trim() : undefined,
+    };
+    setSavingApp(true);
+    try {
+      if (editingAppId) {
+        await notifyApi.dmUpdateApp(editingAppId, payload);
+        message.success("应用配置已更新");
+      } else {
+        await notifyApi.dmCreateApp(payload);
+        message.success("应用已添加");
+      }
+      setAppModalOpen(false);
+      await Promise.all([loadApps(), loadCfg()]);
+    } catch (e: any) {
+      if (e?.errorFields) return; // 表单校验错误由 Form 展示
+      message.error(e?.response?.data?.detail || e?.message || "保存失败");
+    } finally {
+      setSavingApp(false);
+    }
+  };
+
+  const removeApp = async (id: number) => {
+    try {
+      await notifyApi.dmDeleteApp(id);
+      message.success("已删除");
+      if (sendAppId === id) setSendAppId(undefined);
+      await Promise.all([loadApps(), loadCfg()]);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "删除失败");
+    }
+  };
+
+  const testApp = async (r: any) => {
+    setTestingAppId(r.id);
+    try {
+      const res: any = await notifyApi.dmTestApp(r.id);
+      message.success(res?.data?.message || `「${r.name}」连接正常`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "连接检测失败");
+    } finally {
+      setTestingAppId(null);
+    }
+  };
+
+  const setDefaultApp = async (r: any) => {
+    try {
+      await notifyApi.dmUpdateApp(r.id, {
+        name: r.name, app_id: r.app_id, enabled: !!r.enabled, is_default: true, remark: r.remark,
+      });
+      message.success(`已将「${r.name}」设为默认应用`);
+      await Promise.all([loadApps(), loadCfg()]);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "设置失败");
+    }
+  };
+
+  const importEnvApp = async () => {
+    setImportingEnv(true);
+    try {
+      const res: any = await notifyApi.dmImportEnvApp();
+      message.success(res?.data?.message || "已导入服务器配置");
+      await Promise.all([loadApps(), loadCfg()]);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "导入失败");
+    } finally {
+      setImportingEnv(false);
+    }
+  };
+
+  const appColumns: any[] = [
+    {
+      title: "应用名称", dataIndex: "name", width: 220,
+      render: (v: string, r: any) => (
+        <Space size={6} wrap>
+          <span style={{ fontWeight: 600 }}>{v}</span>
+          {r.is_default && <Tag color="blue">默认</Tag>}
+          {!r.enabled && <Tag>停用</Tag>}
+        </Space>
+      ),
+    },
+    { title: "App ID", dataIndex: "app_id", width: 210, render: (v: string) => <Text code style={{ fontSize: 12 }}>{v}</Text> },
+    {
+      title: "App Secret", width: 150,
+      render: (_: any, r: any) => r.has_secret
+        ? <Tag color="green">{r.secret_masked || "已保存"}</Tag>
+        : <Tag color="red">未设置</Tag>,
+    },
+    { title: "备注", dataIndex: "remark", ellipsis: true, render: (v: string) => v || "—" },
+  ];
+  if (isAdmin) {
+    appColumns.push({
+      title: "操作", key: "op", width: 230, fixed: "right" as const,
+      render: (_: any, r: any) => (
+        <Space size={4} wrap>
+          <Button size="small" loading={testingAppId === r.id} onClick={() => testApp(r)}>测试</Button>
+          {!r.is_default && <Button size="small" onClick={() => setDefaultApp(r)}>设为默认</Button>}
+          <a onClick={() => openEditApp(r)}>编辑</a>
+          <Popconfirm title="确认删除该应用配置？" onConfirm={() => removeApp(r.id)}>
+            <a style={{ color: "#ff4d4f" }}>删除</a>
+          </Popconfirm>
+        </Space>
+      ),
+    });
+  }
+
+  const contactColumns: any[] = [
+    {
+      title: "姓名/备注", dataIndex: "name", width: 190,
+      render: (v: string, r: any) => (
+        <Space direction="vertical" size={0}>
+          <span style={{ fontWeight: 600 }}>{v}</span>
+          {r.oa_name && <Text type="secondary" style={{ fontSize: 12 }}>OA：{r.oa_name}</Text>}
+        </Space>
+      ),
+    },
+    { title: "接收方式", dataIndex: "receive_id_type", width: 100, render: (v: string) => <Tag>{v}</Tag> },
+    {
+      title: "接收目标", width: 230,
+      render: (_: any, r: any) => <Text code style={{ fontSize: 12 }}>{r.receive_id || r.open_id || "-"}</Text>,
+    },
+    {
+      title: "手机/邮箱", width: 200,
+      render: (_: any, r: any) => (
+        <Space direction="vertical" size={0}>
+          <span style={{ fontSize: 12 }}>{r.mobile || "—"}</span>
+          <Text type="secondary" style={{ fontSize: 12 }}>{r.email || ""}</Text>
+        </Space>
+      ),
+    },
+    {
+      title: "状态", dataIndex: "enabled", width: 76,
+      render: (v: boolean) => (v ? <Tag color="green">启用</Tag> : <Tag>停用</Tag>),
+    },
+    { title: "备注", dataIndex: "remark", ellipsis: true, render: (v: string) => v || "—" },
+  ];
+  if (isAdmin) {
+    contactColumns.push({
+      title: "操作", key: "op", width: 118, fixed: "right" as const,
+      render: (_: any, r: any) => (
+        <Space size={4}>
+          <a onClick={() => openEdit(r)}>编辑</a>
+          <Popconfirm title="确认删除该联系人？" onConfirm={() => removeContact(r.id)}>
+            <a style={{ color: "#ff4d4f" }}>删除</a>
+          </Popconfirm>
+        </Space>
+      ),
+    });
+  }
+
+  const logColumns: any[] = [
+    { title: "时间", dataIndex: "created_at", width: 158 },
+    {
+      title: "场景", dataIndex: "scene", width: 104,
+      render: (v: string, r: any) => (
+        <Tag color={r.trigger === "test" ? "orange" : r.trigger === "auto" ? "purple" : "blue"}>
+          {v === "manual" ? "手动发送" : v}
+        </Tag>
+      ),
+    },
+    {
+      title: "收件人", width: 180,
+      render: (_: any, r: any) => (
+        <Space direction="vertical" size={0}>
+          <span>{r.recipient_name || (r.oa_user_id ? `OA用户#${r.oa_user_id}` : "未知")}</span>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            {r.receive_id_type}:{r.receive_id ? `${String(r.receive_id).slice(0, 16)}${String(r.receive_id).length > 16 ? "…" : ""}` : "-"}
+          </Text>
+        </Space>
+      ),
+    },
+    {
+      title: "内容", dataIndex: "content", ellipsis: true,
+      render: (v: string, r: any) => (
+        <Tooltip title={<div style={{ whiteSpace: "pre-wrap", maxWidth: 440, maxHeight: 300, overflow: "auto" }}>{v}</div>}>
+          <span>{r.title ? <b>{r.title}　</b> : null}{v}</span>
+        </Tooltip>
+      ),
+    },
+    {
+      title: "状态", dataIndex: "status", width: 84,
+      render: (v: string, r: any) => v === "success"
+        ? <Tag color="green">成功</Tag>
+        : <Tooltip title={r.error || "发送失败"}><Tag color="red" style={{ cursor: "help" }}>失败</Tag></Tooltip>,
+    },
+    {
+      title: "来源/操作人", dataIndex: "sender_name", width: 120,
+      render: (v: string, r: any) => v || (r.trigger === "auto" ? "系统自动" : r.trigger === "api" ? "接口调用" : "—"),
+    },
+    {
+      title: "飞书消息ID", dataIndex: "feishu_message_id", width: 150, ellipsis: true,
+      render: (v: string) => (v ? <Text code style={{ fontSize: 11 }}>{v}</Text> : "—"),
+    },
+  ];
+
+  return (
+    <div>
+      <Card size="small" style={{ marginBottom: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <Space size={8} wrap>
+            <span style={{ fontSize: 16, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Bot size={18} color="#3370ff" />
+              机器人飞书通知中心
+            </span>
+            <Tag color={cfg?.configured ? "green" : "red"}>{cfg?.configured ? "应用已配置" : "应用未配置"}</Tag>
+            {cfg?.app_id_masked && (
+              <Tag color={cfg?.source === "db" ? "blue" : "default"}>
+                {cfg.source === "db" && cfg.app_name ? `${cfg.app_name} · ` : ""}
+                {cfg.app_id_masked}
+                {cfg.source === "db" ? "（页面配置）"
+                  : cfg.source === "env_notify" ? "（服务器专用应用）"
+                  : "（服务器全局应用）"}
+              </Tag>
+            )}
+          </Space>
+          <Space>
+            <Button size="small" icon={<RefreshCw size={14} />} onClick={() => { loadCfg(); loadApps(); loadContacts(); loadLogs(); }}>刷新</Button>
+            <Button size="small" type="primary" ghost loading={testing} onClick={testConnection}>连通性检测</Button>
+          </Space>
+        </div>
+        <Alert
+          style={{ marginTop: 10 }}
+          type="info"
+          showIcon
+          message="通过飞书自建应用机器人向飞书联系人私发消息。其他业务板块（审批、考勤、下午茶等）可调用后端 feishu_dm_service 或 POST /notify-bots/feishu-dm/send 接入自动私发；所有手动与自动消息均在「发送记录」留痕。"
+        />
+      </Card>
+
+      <Tabs
+        activeKey={tab}
+        onChange={setTab}
+        items={[
+          {
+            key: "apps",
+            label: `应用配置 (${apps.length})`,
+            children: (
+              <Card
+                size="small"
+                title="飞书应用机器人（与放假通知的群机器人一样可在页面维护）"
+                extra={isAdmin ? (
+                  <Space>
+                    <Button size="small" loading={importingEnv} onClick={importEnvApp}>导入服务器配置</Button>
+                    <Button type="primary" size="small" icon={<Plus size={14} />} onClick={openCreateApp}>新增应用</Button>
+                  </Space>
+                ) : <Tag>仅管理员可维护</Tag>}
+              >
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message="支持配置多个飞书自建应用并指定一个默认应用：「私发消息」页可临时切换应用，其他业务板块的自动私发默认走默认应用；页面未配置任何应用时，使用服务器 .env 中的 FEISHU_NOTIFY_APP_ID/SECRET（或全局 FEISHU_APP_ID/SECRET）。"
+                />
+                <Table
+                  rowKey="id"
+                  size="small"
+                  loading={loadingApps}
+                  dataSource={apps}
+                  columns={appColumns}
+                  scroll={{ x: 900 }}
+                  pagination={false}
+                />
+                {apps.length === 0 && (
+                  <Alert
+                    style={{ marginTop: 12 }}
+                    type="warning"
+                    showIcon
+                    message={cfg?.configured
+                      ? "当前使用服务器 .env 中的飞书应用。点右上角「导入服务器配置」可直接转为页面管理（Secret 一并迁入数据库），或点「新增应用」填写新的 App ID / Secret。"
+                      : "尚未配置飞书应用：请点「新增应用」填写飞书开放平台应用的 App ID / App Secret，或在服务器 .env 配置 FEISHU_NOTIFY_APP_ID/SECRET。"}
+                  />
+                )}
+                <Alert
+                  style={{ marginTop: 12 }}
+                  type="warning"
+                  showIcon
+                  message="应用需在飞书开放平台开通 im:message（以应用身份发送消息）等权限、将收件人加入「可用范围」并发布版本后才能私发；App Secret 仅保存在业务数据库，列表只显示后 4 位掩码，编辑时留空表示不修改。"
+                />
+              </Card>
+            ),
+          },
+          {
+            key: "send",
+            label: "私发消息",
+            children: (
+              <Card size="small" title="新建私发消息">
+                <Form layout="vertical" style={{ maxWidth: 760 }}>
+                  <Form.Item label="发送应用（不选则使用默认应用；配置多个飞书应用时可切换）">
+                    <Select
+                      allowClear
+                      showSearch
+                      optionFilterProp="label"
+                      placeholder="默认应用（页面默认应用，或服务器 .env 配置）"
+                      value={sendAppId}
+                      onChange={(v) => setSendAppId(v as number | undefined)}
+                      options={apps.filter((a) => a.enabled !== false).map((a) => ({
+                        value: a.id,
+                        label: `${a.name} · ${a.app_id_masked}${a.is_default ? "（默认）" : ""}`,
+                      }))}
+                    />
+                  </Form.Item>
+                  <Form.Item label="收件人来源">
+                    <Segmented
+                      value={targetMode}
+                      onChange={(v) => setTargetMode(v as "contacts" | "oa")}
+                      options={[
+                        { label: "联系人簿", value: "contacts" },
+                        { label: "OA 员工", value: "oa" },
+                      ]}
+                    />
+                  </Form.Item>
+                  {targetMode === "contacts" ? (
+                    <Form.Item label="选择联系人（可多选）" required>
+                      <Select
+                        mode="multiple"
+                        showSearch
+                        allowClear
+                        optionFilterProp="label"
+                        placeholder="从飞书联系人簿选择收件人"
+                        value={selectedContacts}
+                        onChange={(v) => setSelectedContacts(v as number[])}
+                        options={contacts.map((c) => ({
+                          value: c.id,
+                          label: `${c.name}${c.enabled === false ? "（停用）" : ""} · ${c.receive_id_type}:${c.receive_id || c.open_id || "未配置目标"}`,
+                        }))}
+                      />
+                      {!contacts.length && (
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          联系人簿为空，可先到「飞书联系人」页签新增（支持手机号/邮箱解析）。
+                        </Text>
+                      )}
+                    </Form.Item>
+                  ) : (
+                    <Form.Item label="选择 OA 员工（需已绑定飞书联系人，或员工档案有邮箱）" required>
+                      <Select
+                        mode="multiple"
+                        showSearch
+                        allowClear
+                        optionFilterProp="label"
+                        placeholder="按 OA 用户选择收件人"
+                        value={selectedOaUsers}
+                        onChange={(v) => setSelectedOaUsers(v as number[])}
+                        options={oaUsers.map((u) => ({
+                          value: u.id,
+                          label: `${u.nickname || u.username}（${u.username}）${u.email ? "" : " · 无邮箱"}`,
+                        }))}
+                      />
+                    </Form.Item>
+                  )}
+                  <Form.Item label="标题（可选，作为消息首行发送）">
+                    <Input
+                      value={sendTitle}
+                      onChange={(e) => setSendTitle(e.target.value)}
+                      maxLength={100}
+                      placeholder="例如：请假待审批提醒"
+                    />
+                  </Form.Item>
+                  <Form.Item label="消息内容" required>
+                    <Input.TextArea
+                      rows={6}
+                      value={sendText}
+                      onChange={(e) => setSendText(e.target.value)}
+                      maxLength={2000}
+                      showCount
+                      placeholder="输入要私发给飞书联系人的文本内容…"
+                    />
+                  </Form.Item>
+                  <Space>
+                    <Button type="primary" icon={<Send size={14} />} loading={sending} onClick={doSend}>发送私信</Button>
+                    <Button onClick={() => { setSendText(""); setSendTitle(""); }}>清空内容</Button>
+                  </Space>
+                </Form>
+                <Alert
+                  style={{ marginTop: 14 }}
+                  type="warning"
+                  showIcon
+                  message="收件人必须在该飞书应用的「可用范围」内，且应用已开通 im:message（以应用身份发送消息）权限；不满足时飞书会返回错误，可在「发送记录」的失败标签上悬停查看原因。"
+                />
+              </Card>
+            ),
+          },
+          {
+            key: "contacts",
+            label: `飞书联系人 (${contacts.length})`,
+            children: (
+              <Card
+                size="small"
+                title="飞书联系人簿"
+                extra={isAdmin
+                  ? <Button type="primary" size="small" icon={<UserPlus size={14} />} onClick={openCreate}>新增联系人</Button>
+                  : <Tag>仅管理员可维护</Tag>}
+              >
+                <Table
+                  rowKey="id"
+                  size="small"
+                  loading={loadingContacts}
+                  dataSource={contacts}
+                  columns={contactColumns}
+                  scroll={{ x: 1000 }}
+                  pagination={{ defaultPageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50] }}
+                />
+              </Card>
+            ),
+          },
+          {
+            key: "logs",
+            label: "发送记录",
+            children: (
+              <Card
+                size="small"
+                title="私发消息记录（最近 300 条，含各板块自动发送）"
+                extra={<Button size="small" icon={<RefreshCw size={14} />} onClick={loadLogs} loading={loadingLogs}>刷新</Button>}
+              >
+                <Table
+                  rowKey="id"
+                  size="small"
+                  loading={loadingLogs}
+                  dataSource={logs}
+                  columns={logColumns}
+                  scroll={{ x: 1100 }}
+                  pagination={{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: [20, 50, 100] }}
+                />
+              </Card>
+            ),
+          },
+        ]}
+      />
+
+      <Modal
+        title={editingId ? "编辑飞书联系人" : "新增飞书联系人"}
+        open={modalOpen}
+        width={580}
+        confirmLoading={savingContact}
+        onOk={saveContact}
+        onCancel={() => setModalOpen(false)}
+        okText="保存"
+        cancelText="取消"
+      >
+        <Form form={contactForm} layout="vertical" style={{ marginTop: 8 }}>
+          <Form.Item name="name" label="联系人姓名/备注" rules={[{ required: true, message: "请填写联系人姓名" }]}>
+            <Input placeholder="例如：张三（仓库主管）" maxLength={100} />
+          </Form.Item>
+          <Form.Item name="oa_user_id" label="关联 OA 员工（可选，用于其他板块按 OA 用户自动私发）">
+            <Select
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择 OA 员工"
+              options={oaUsers.map((u) => ({ value: u.id, label: `${u.nickname || u.username}（${u.username}）` }))}
+            />
+          </Form.Item>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Form.Item name="mobile" label="手机号（用于解析 open_id）">
+              <Input placeholder="飞书账号手机号" maxLength={30} />
+            </Form.Item>
+            <Form.Item name="email" label="邮箱（用于解析 open_id）">
+              <Input placeholder="飞书账号邮箱" maxLength={200} />
+            </Form.Item>
+          </div>
+          <Space style={{ marginBottom: 12 }} wrap>
+            <Button icon={<Search size={14} />} loading={resolving} onClick={resolveOpenId}>用手机号/邮箱解析 open_id</Button>
+            <Text type="secondary" style={{ fontSize: 12 }}>需应用开通「通过手机号或邮箱获取用户 ID」权限</Text>
+          </Space>
+          <Form.Item name="open_id" label="飞书 open_id（解析后自动填入，也可手动填写）">
+            <Input placeholder="ou_ 开头" maxLength={64} />
+          </Form.Item>
+          <Form.Item name="receive_id_type" label="接收 ID 类型" initialValue="open_id">
+            <Select
+              onChange={(t: string) => {
+                const f = contactForm.getFieldsValue();
+                if (t === "open_id" && f.open_id) contactForm.setFieldValue("receive_id", f.open_id);
+                if (t === "email" && f.email) contactForm.setFieldValue("receive_id", f.email);
+              }}
+              options={["open_id", "email", "user_id", "union_id"].map((v) => ({ value: v, label: v }))}
+            />
+          </Form.Item>
+          <Form.Item
+            name="receive_id"
+            label="接收目标（实际发送 ID）"
+            rules={[{ required: true, message: "请填写接收目标，或先用手机号/邮箱解析 open_id" }]}
+          >
+            <Input placeholder="open_id / 邮箱 / 手机号" maxLength={255} />
+          </Form.Item>
+          <Form.Item name="remark" label="备注">
+            <Input placeholder="可选" maxLength={200} />
+          </Form.Item>
+          <Form.Item name="enabled" label="启用" valuePropName="checked" initialValue={true}>
+            <Switch />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={editingAppId ? "编辑飞书应用" : "新增飞书应用"}
+        open={appModalOpen}
+        width={560}
+        confirmLoading={savingApp}
+        onOk={saveApp}
+        onCancel={() => setAppModalOpen(false)}
+        okText="保存"
+        cancelText="取消"
+        destroyOnClose
+      >
+        <Form form={appForm} layout="vertical" style={{ marginTop: 8 }}>
+          <Form.Item name="name" label="应用 / 机器人名称" rules={[{ required: true, message: "请填写应用名称" }]}>
+            <Input placeholder="例如：宝鑫华盛通知机器人" maxLength={100} />
+          </Form.Item>
+          <Form.Item name="app_id" label="App ID（飞书开放平台 → 凭证与基础信息，cli_ 开头）"
+            rules={[{ required: true, message: "请填写 App ID" }]}>
+            <Input placeholder="cli_aba..." maxLength={64} autoComplete="off" />
+          </Form.Item>
+          <Form.Item
+            name="app_secret"
+            label={editingAppId ? "App Secret（留空表示不修改原 Secret）" : "App Secret"}
+            rules={editingAppId ? [] : [{ required: true, message: "请填写 App Secret" }]}
+          >
+            <Input.Password placeholder={editingAppId ? "留空则保持原 Secret 不变" : "填写飞书应用 App Secret"}
+              maxLength={200} autoComplete="new-password" />
+          </Form.Item>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Form.Item name="is_default" label="设为默认应用" valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="enabled" label="启用" valuePropName="checked" initialValue={true}>
+              <Switch />
+            </Form.Item>
+          </div>
+          <Form.Item name="remark" label="备注">
+            <Input placeholder="可选，例如：用于审批/下午茶私发通知" maxLength={200} />
+          </Form.Item>
+          <Alert
+            type="warning"
+            showIcon
+            message="保存后请在列表点「测试」验证连通；并确认应用已开通 im:message 权限、收件人在「可用范围」内且应用版本已发布。"
+          />
+        </Form>
+      </Modal>
+    </div>
+  );
+}
+
 function NotificationModule({ kindKey }: { kindKey: string }) {
   if (kindKey === "holiday") return <HolidayNotifyModule />;
   const kind = NOTIF_KINDS[kindKey] || NOTIF_KINDS.custom;
@@ -11527,7 +13639,7 @@ function OASystemInner() {
           { key: "sub:notif-sms", label: "验证码" },
           { key: "sub:notif-call", label: "来电通知" },
           { key: "sub:notif-holiday", label: "放假通知" },
-          { key: "sub:notif-custom", label: "自定义" },
+          { key: "sub:notif-custom", label: "机器人飞书通知中心" },
           { key: "sub:notif-task", label: "任务中心" },
           { key: "sub:notif-ziniao", label: "紫鸟IP监控" },
         ],
@@ -11620,6 +13732,7 @@ function OASystemInner() {
     if (active === "sub:notif-sms") return <SmsModule />;
     if (active === "sub:meeting") return <MeetingRoomModule />;
     if (active === "sub:notif-task") return <OaPublishTask />;
+    if (active === "sub:notif-custom") return <FeishuDmCenter />;
     if (active?.startsWith("sub:notif-")) return <NotificationModule kindKey={active.replace("sub:notif-", "")} />;
     if (active === "sub:ap-expense") return <ReimbursementModule />;
     if (active === "sub:ap-hiring") return <HiringRequestModule />;

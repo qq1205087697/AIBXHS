@@ -1,16 +1,27 @@
 """OA请假扩展路由：事假附件、主管代请、调休日期、考勤导入（oa.py/oa_ext.py 为 pyc 不可改，扩展功能挂这里）"""
-from datetime import datetime, date as date_cls
+import calendar
+import io
+import json
+import re
+from decimal import Decimal
+from urllib.parse import quote
+from datetime import datetime, date as date_cls, time as time_cls, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database.database import get_db, engine
 from dependencies import get_current_user, get_current_admin_user
-from models.oa import OaLeaveRequest, OaCompDay
+from models.oa import (
+    OaLeaveRequest, OaCompDay,
+    OaAttendanceSetting, OaRoleOvertimeRule,
+)
 from models.notify_bot import NotifyNode
+from models.permission import Role
 from models.performance import PerfAttendance
 from models.user import User
 from services.oa_audit import log_oa_action
@@ -105,11 +116,142 @@ def _parse_xlsx_date(v) -> Optional[str]:
         return None
 
 
+# ==================== 打卡时段解析 & 加班分钟计算（纯函数，可单测） ====================
+
+_HM_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})(?:[:.]\d{1,2})?\s*$")
+_RULE_TEXT_RE = re.compile(
+    r"\d{1,2}[.:]\d{2}(?:[.:]\d{2})?\s*[-~～至]\s*\d{1,2}[.:]\d{2}(?:[.:]\d{2})?"
+)
+_MISSING_KEYS = ("漏卡", "缺卡", "未打卡", "缺签", "未签退", "未签到")
+
+
+def _norm_hm(v) -> Optional[str]:
+    """Excel 时间/字符串 → HH:MM；无法识别返回 None"""
+    if v is None:
+        return None
+    if isinstance(v, time_cls):
+        return v.strftime("%H:%M")
+    if isinstance(v, datetime):
+        return v.strftime("%H:%M")
+    s = str(v).strip()
+    if not s:
+        return None
+    m = _HM_RE.match(s)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return f"{h:02d}:{mi:02d}"
+    m = re.search(r"(\d{1,2}):(\d{2})", s)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return f"{h:02d}:{mi:02d}"
+    return None
+
+
+def _hm_to_minutes(v) -> Optional[int]:
+    hm = _norm_hm(v)
+    if not hm:
+        return None
+    h, mi = hm.split(":")
+    return int(h) * 60 + int(mi)
+
+
+def calc_overtime_minutes(check_out, off_work: str = "18:30",
+                          grace: int = 0, rounding: str = "minute") -> int:
+    """按签退时间计算单个加班分钟：max(0, 签退 - 下班时间 - 宽限)。
+    rounding=floor30 时向下取整到 30 分钟；默认精确到分钟（18:32→2）。"""
+    co = _hm_to_minutes(check_out)
+    off = _hm_to_minutes(off_work)
+    if co is None or off is None:
+        return 0
+    minutes = co - off - max(0, int(grace or 0))
+    if minutes <= 0:
+        return 0
+    if rounding == "floor30":
+        minutes = (minutes // 30) * 30
+    return max(0, minutes)
+
+
+def _extract_punches(row: tuple):
+    """解析飞书考勤详情行的三个打卡时段（列 base=4/7/10：签到/签退/结果）。
+    返回 (punches, first_cin, last_cout, missing_punch)"""
+    punches: list = []
+    first_cin: Optional[str] = None
+    last_cout: Optional[str] = None
+    missing = 0
+    for base in (4, 7, 10):
+        cin_raw = row[base] if len(row) > base else None
+        cout_raw = row[base + 1] if len(row) > base + 1 else None
+        cres = str(row[base + 2]).strip() if len(row) > base + 2 and row[base + 2] else ""
+        cin = _norm_hm(cin_raw)
+        cout = _norm_hm(cout_raw)
+        if cin and not first_cin:
+            first_cin = cin
+        if cout:
+            last_cout = cout
+        if cin or cout or cres:
+            punches.append({"in": cin, "out": cout, "result": cres or None})
+        if any(k in cres for k in _MISSING_KEYS):
+            missing = 1
+    result_txt = str(row[13]).strip() if len(row) > 13 and row[13] else ""
+    if any(k in result_txt for k in ("漏卡", "缺卡", "未打卡", "缺签")):
+        missing = 1
+    return punches, first_cin, last_cout, missing
+
+
+def _clean_rule_text(s: str) -> str:
+    # 飞书规则单元格常带结尾分号，如 "09:01:00-18:30:00;"
+    return s.strip().rstrip(";；").strip()[:100]
+
+
+def _extract_group_rule(row: tuple):
+    """识别考勤组名称与考勤规则。
+    飞书「考勤详情表」固定列：C(index2)=考勤组（可能是「全员考勤模板」或部门组如「仓库」），
+    D(index3)=考勤规则（如 09:01:00-18:30:00;）。优先按固定列取，列缺失时再全文本兜底。"""
+    group_name: Optional[str] = None
+    rule_text: Optional[str] = None
+    if len(row) > 2 and isinstance(row[2], str) and row[2].strip():
+        group_name = row[2].strip()[:100]
+    if len(row) > 3 and isinstance(row[3], str) and row[3].strip():
+        rule_text = _clean_rule_text(row[3])
+    if group_name and rule_text:
+        return group_name, rule_text
+    # 兜底：表头位置变化时按特征文本识别
+    for cv in row:
+        if not isinstance(cv, str):
+            continue
+        s = cv.strip()
+        if not s or len(s) > 100:
+            continue
+        if rule_text is None and _RULE_TEXT_RE.search(s):
+            rule_text = _clean_rule_text(s)
+        if group_name is None and ("考勤组" in s or "考勤模板" in s):
+            group_name = s
+    return group_name, rule_text
+
+
+def _row_to_json(row: tuple) -> Optional[str]:
+    def _safe(v):
+        if v is None:
+            return None
+        if isinstance(v, (datetime, date_cls, time_cls)):
+            return v.isoformat()
+        return str(v)
+    try:
+        return json.dumps([_safe(v) for v in row], ensure_ascii=False)[:20000]
+    except Exception:
+        return None
+
+
 @router.post("/attendance/import")
 async def attendance_import(file: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(get_current_admin_user)):
     """导入飞书考勤结果统计 Excel（考勤详情表）→ 考勤记录：
     - 按「该日考勤结果」写 正常/异常
-    - 异常但命中正常放假（周末/放假通知节点）→ 记「正常」
+    - 周末是否休息以「正常放假通知」节点（NotifyNode）/工作日历覆盖为准；
+      无放假节点的周六周日（如大小周上班周六）按正常工作日处理，不再一律算放假
+    - 异常但命中放假通知节点 → 不写个人考勤，日历由放假节点渲染「假·节点名」，
+      同时清除旧版本误写的「正常·放假」记录
     - 命中已通过请假的日期 → 记「正常」，备注「请假·类型」（日历显示请假类型）
     """
     try:
@@ -174,14 +316,14 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             continue
         result = str(row[13]).strip() if len(row) > 13 and row[13] else ""
         d = datetime.strptime(dstr, "%Y-%m-%d").date()
-        # 迟到判定：考勤结果异常时，首个签到时间落在 09:00~09:30 → 迟到（不算异常）
-        def _first_cin() -> Optional[str]:
-            for base in (4, 7, 10):
-                v = str(row[base]).strip() if len(row) > base and row[base] else ""
-                if v:
-                    return v
-            return None
 
+        # 解析全部打卡时段 / 首签 / 最后签退 / 漏卡标记 / 考勤组与规则（加班导出依据）
+        punches, first_cin, last_cout, missing_punch = _extract_punches(row)
+        group_name, rule_text = _extract_group_rule(row)
+        raw_json = _row_to_json(row)
+        day_late_count = 0
+
+        # 迟到判定：考勤结果异常时，首个签到时间落在 09:00~09:30 → 迟到（不算异常）
         def _is_late(cin: str) -> bool:
             try:
                 t = datetime.strptime(cin.split(":")[0] + ":" + cin.split(":")[1], "%H:%M").time()
@@ -207,15 +349,21 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             status, remark = "正常", _leave_remark(lv_type, ext_map.get(lv_id, {}), dstr, lv_s, lv_e)
             leave_marked += 1
         elif result == "异常" and _is_rest_day(db, dstr, getattr(u, "tenant_id", None)):
-            status, remark = "正常", "放假"
+            # 法定/公司放假节点（如「正常放假通知」的大小周时段）：不写个人考勤记录，
+            # 日历直接显示节点标签「假·节点名」；顺手清除旧版本误写的「正常·放假」记录
+            db.query(PerfAttendance).filter(
+                PerfAttendance.user_id == u.id, PerfAttendance.date == dstr,
+                PerfAttendance.deleted_at.is_(None)).delete()
             rest_fixed += 1
-        elif result == "异常" and _first_cin() and _is_late(_first_cin()):
-            status, remark = "正常", f"迟到·{_first_cin()}"
+            continue
+        elif result == "异常" and first_cin and _is_late(first_cin):
+            status, remark = "正常", f"迟到·{first_cin}"
+            day_late_count = 1
             late_count += 1
-        elif result == "异常" and _first_cin() and _late_within_3h(_first_cin()):
+        elif result == "异常" and first_cin and _late_within_3h(first_cin):
             # 晚到 3 小时以内：保持异常待审批；自动生成请假申请，通过后联动改为「请假·类型」
             status, remark = "异常", None
-            auto_late_cin = _first_cin()
+            auto_late_cin = first_cin
             auto_leaves.append((u, dstr, auto_late_cin))
         elif result == "正常":
             status, remark = "正常", None
@@ -248,11 +396,21 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             tenant_id=getattr(u, "tenant_id", 0) or 0,
             user_id=u.id, username=u.username, date=dstr,
             status=status, remark=remark,
+            check_in=first_cin,
+            check_out=last_cout,
+            punches_json=json.dumps(punches, ensure_ascii=False) if punches else None,
+            late_count=day_late_count,
+            missing_punch=missing_punch,
+            attendance_group=group_name,
+            rule_text=rule_text,
+            raw_json=raw_json,
         ))
         upserted += 1
     db.commit()
 
     # 晚到 3 小时以内：自动生成请假申请（事假，待审批；通过后考勤联动改为「请假·类型」）
+    # 同时按「09:00~实际签到」以 0.5h 为单位计算请假时长写入 oa_leave_ext；
+    # 历史已生成但缺时长扩展的单据在重新导入时自愈补算（已有人工时长不覆盖）
     created_auto = 0
     for u, dstr, cin in auto_leaves:
         exists = db.query(OaLeaveRequest).filter(
@@ -261,8 +419,9 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             OaLeaveRequest.start_date == dstr, OaLeaveRequest.end_date == dstr,
             OaLeaveRequest.reason.like("考勤晚到自动生成%")).first()
         if exists:
+            _ensure_auto_leave_ext(db, exists)
             continue
-        db.add(OaLeaveRequest(
+        row = OaLeaveRequest(
             tenant_id=getattr(u, "tenant_id", 0) or 0,
             username=u.username,
             nickname=(getattr(u, "nickname", None) or u.username),
@@ -270,7 +429,10 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
             start_date=dstr, end_date=dstr,
             reason=f"考勤晚到自动生成（签到 {cin}，晚到 3 小时以内）",
             status="待审批",
-        ))
+        )
+        db.add(row)
+        db.flush()
+        _ensure_auto_leave_ext(db, row)
         created_auto += 1
     db.commit()
     wb.close()
@@ -282,29 +444,36 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
         "auto_leave_count": created_auto,
         "unknown_names": skipped_unknown,
         "message": f"已导入 {upserted} 条考勤记录（迟到 {late_count} 条）"
-        + (f"，放假校正 {rest_fixed} 条，请假标记 {leave_marked} 条" if (rest_fixed or leave_marked) else "")
+        + (f"，放假日跳过/清理 {rest_fixed} 条，请假标记 {leave_marked} 条" if (rest_fixed or leave_marked) else "")
         + (f"，自动生成请假申请 {created_auto} 条" if created_auto else ""),
     }}
 
 # ==================== 调休日期（与年假额度对应展示） ====================
 
+def _find_holiday_node(db: Session, date_str: str, tenant_id: Optional[int] = None):
+    """命中该日期的放假通知节点 NotifyNode（按租户隔离，兼容 tenant_id 为空的全局节点）"""
+    q = db.query(NotifyNode).filter(
+        NotifyNode.start_date <= date_str, NotifyNode.end_date >= date_str)
+    if tenant_id is not None:
+        q = q.filter((NotifyNode.tenant_id == tenant_id) | (NotifyNode.tenant_id.is_(None)))
+    return q.first()
+
+
 def _is_rest_day(db: Session, date_str: str, tenant_id: Optional[int] = None) -> bool:
-    """休息日判定：工作日历覆盖优先 → 周六/周日 → 放假通知节点区间（按租户隔离）"""
+    """休息日判定（与考勤日历的「假·节点名」标签保持同一口径）：
+    1) 工作日历覆盖优先：oa_workday_overrides 中 is_workday=1 调休上班 / 0 放假
+    2) 其次命中放假通知节点 NotifyNode（如「正常放假通知」的大小周/法定假日时段）
+    3) 其余日期一律为正常工作日——包括无放假节点的周六周日（大小周上班周六），
+       不再按星期几默认周末休息
+    """
     try:
-        d = datetime.strptime(date_str, "%Y-%m-%d")
+        datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
         return False
     ov = _workday_override(db, date_str, tenant_id)
     if ov is not None:
         return not bool(ov.get("is_workday"))
-    if d.weekday() >= 5:
-        return True
-    q = db.query(NotifyNode).filter(
-        NotifyNode.start_date <= date_str, NotifyNode.end_date >= date_str)
-    if tenant_id is not None:
-        q = q.filter((NotifyNode.tenant_id == tenant_id) | (NotifyNode.tenant_id.is_(None)))
-    node = q.first()
-    return bool(node)
+    return bool(_find_holiday_node(db, date_str, tenant_id))
 
 
 def sync_comp_on_attendance(db: Session, user_id: int, username: str, date_str: str, status: str, tenant_id: Optional[int] = None):
@@ -640,6 +809,21 @@ def proxy_create(data: ProxyCreate, db: Session = Depends(get_db), user: User = 
         db.add(row)
         db.flush()
         row.attachments = {"proxy_start_at": item.start_at, "proxy_end_at": item.end_at}
+        # 代请时段 → 按工作时段重叠计算时长（0.5h 单位）落 oa_leave_ext，供考勤导出读取
+        try:
+            proxy_hours = _work_period_hours(item.start_at, item.end_at)
+            db.execute(text(
+                "INSERT INTO oa_leave_ext (tenant_id, leave_id, username, duration, unit, start_at, end_at) "
+                "VALUES (:t, :i, :u, :d, '小时', :sa, :ea) "
+                "ON DUPLICATE KEY UPDATE duration = VALUES(duration), unit = VALUES(unit), "
+                "start_at = VALUES(start_at), end_at = VALUES(end_at)"
+            ), {
+                "t": getattr(user, "tenant_id", 0) or 0, "i": row.id,
+                "u": item.username, "d": proxy_hours,
+                "sa": item.start_at[:16], "ea": item.end_at[:16],
+            })
+        except Exception as _e:
+            print("主管代请时长扩展保存跳过:", _e)
         created += 1
     db.commit()
     return {"success": True, "data": {"created": created}}
@@ -893,3 +1077,880 @@ def cancel_leave(leave_id: int, body: Optional[LeaveCancelIn] = None,
                   summary=f"销假：{row.nickname or row.username} 的{row.leave_type}申请（至 {row.end_date}）")
     db.commit()
     return {"success": True, "data": {"id": row.id, "status": row.status, "end_date": str(row.end_date)}}
+
+
+# ==================== 加班计算 & 角色加班费设置 ====================
+
+DEFAULT_OFF_WORK = "18:30"
+DEFAULT_ATTENDANCE_GROUP = "全员考勤模板"
+DEFAULT_RULE_TEXT = "09:00-18:30"
+# 加班抵扣请假：默认仅事假、病假参与；请假时长以小时计、最小单位 0.5 小时
+DEFAULT_OFFSET_LEAVE_TYPES = ["事假", "病假"]
+LEAVE_TYPE_CHOICES = ["事假", "病假", "年假", "调休", "婚假", "产假", "其他"]
+
+
+class OtRoleRuleIn(BaseModel):
+    role_id: int
+    eligible: bool = False
+    hourly_rate: Optional[float] = None
+
+
+class OtSettingIn(BaseModel):
+    off_work_time: str = DEFAULT_OFF_WORK
+    grace_minutes: int = 0
+    rounding: str = "minute"  # minute / floor30
+    count_rest_day: bool = False
+    ot_offset_leave: bool = False
+    ot_offset_leave_types: List[str] = DEFAULT_OFFSET_LEAVE_TYPES
+    rules: List[OtRoleRuleIn] = []
+
+
+def _tenant_id(user: User) -> int:
+    return user.tenant_id if user.tenant_id is not None else 0
+
+
+def _parse_offset_types(raw: Optional[str]) -> List[str]:
+    if not raw:
+        return list(DEFAULT_OFFSET_LEAVE_TYPES)
+    return [t.strip() for t in str(raw).split(",") if t.strip()]
+
+
+def _get_ot_setting(db: Session, tenant_id: int) -> dict:
+    row = db.query(OaAttendanceSetting).filter(
+        OaAttendanceSetting.tenant_id == tenant_id,
+        OaAttendanceSetting.deleted_at.is_(None),
+    ).first()
+    if row:
+        return {
+            "off_work_time": row.off_work_time or DEFAULT_OFF_WORK,
+            "grace_minutes": int(row.grace_minutes or 0),
+            "rounding": row.rounding or "minute",
+            "count_rest_day": bool(row.count_rest_day),
+            "ot_offset_leave": bool(getattr(row, "ot_offset_leave", 0) or 0),
+            "ot_offset_leave_types": _parse_offset_types(
+                getattr(row, "ot_offset_leave_types", None)),
+        }
+    return {"off_work_time": DEFAULT_OFF_WORK, "grace_minutes": 0,
+            "rounding": "minute", "count_rest_day": False,
+            "ot_offset_leave": False,
+            "ot_offset_leave_types": list(DEFAULT_OFFSET_LEAVE_TYPES)}
+
+
+def _user_role_rule(db: Session, user: User, tenant_id: int):
+    """解析用户角色（优先 role_id 外键，兼容旧 role 字符串→Role.code）及其加班费规则"""
+    role = None
+    rid = getattr(user, "role_id", None)
+    if rid:
+        role = db.query(Role).filter(Role.id == rid, Role.deleted_at.is_(None)).first()
+    if role is None:
+        legacy = (getattr(user, "role", "") or "").strip()
+        if legacy:
+            q = db.query(Role).filter(Role.code == legacy, Role.deleted_at.is_(None))
+            if tenant_id is not None:
+                q = q.filter(Role.tenant_id == tenant_id)
+            role = q.first()
+    rule = None
+    if role is not None:
+        rule = db.query(OaRoleOvertimeRule).filter(
+            OaRoleOvertimeRule.tenant_id == tenant_id,
+            OaRoleOvertimeRule.role_id == role.id,
+            OaRoleOvertimeRule.deleted_at.is_(None),
+        ).first()
+    return role, rule
+
+
+@router.get("/overtime-settings")
+def get_overtime_settings(db: Session = Depends(get_db),
+                          admin: User = Depends(get_current_admin_user)):
+    """加班全局设置 + 当前租户全部角色的加班费规则（未配置的角色默认不享有）"""
+    tid = _tenant_id(admin)
+    setting = _get_ot_setting(db, tid)
+    roles = db.query(Role).filter(
+        Role.tenant_id == tid, Role.deleted_at.is_(None)
+    ).order_by(Role.sort_order.asc(), Role.id.asc()).all()
+    rules = {r.role_id: r for r in db.query(OaRoleOvertimeRule).filter(
+        OaRoleOvertimeRule.tenant_id == tid,
+        OaRoleOvertimeRule.deleted_at.is_(None),
+    ).all()}
+    role_list = []
+    for role in roles:
+        rule = rules.get(role.id)
+        role_list.append({
+            "role_id": role.id,
+            "name": role.name,
+            "code": role.code,
+            "is_system": bool(role.is_system),
+            "eligible": bool(rule.eligible) if rule else False,
+            "hourly_rate": float(rule.hourly_rate) if rule and rule.hourly_rate is not None else None,
+        })
+    return {"success": True, "data": {"setting": setting, "roles": role_list}}
+
+
+@router.put("/overtime-settings")
+def save_overtime_settings(body: OtSettingIn, db: Session = Depends(get_db),
+                           admin: User = Depends(get_current_admin_user)):
+    """保存加班计算口径与角色加班费规则（upsert，幂等）"""
+    tid = _tenant_id(admin)
+    off = (body.off_work_time or "").strip()
+    if _hm_to_minutes(off) is None:
+        raise HTTPException(400, "下班起算时间格式应为 HH:MM，如 18:30")
+    if body.rounding not in ("minute", "floor30"):
+        raise HTTPException(400, "取整方式不合法")
+    if not (0 <= int(body.grace_minutes or 0) <= 120):
+        raise HTTPException(400, "宽限分钟数需在 0~120 之间")
+
+    offset_types: List[str] = []
+    for t in (body.ot_offset_leave_types or []):
+        t = (t or "").strip()
+        if not t:
+            continue
+        if t not in LEAVE_TYPE_CHOICES:
+            raise HTTPException(400, f"不支持的请假类型：{t}")
+        if t not in offset_types:
+            offset_types.append(t)
+    if body.ot_offset_leave and not offset_types:
+        raise HTTPException(400, "开启加班抵扣请假时，至少需要选择一种参与抵扣的请假类型")
+
+    setting = db.query(OaAttendanceSetting).filter(
+        OaAttendanceSetting.tenant_id == tid,
+        OaAttendanceSetting.deleted_at.is_(None),
+    ).first()
+    if setting is None:
+        setting = OaAttendanceSetting(tenant_id=tid)
+        db.add(setting)
+    setting.off_work_time = off
+    setting.grace_minutes = int(body.grace_minutes or 0)
+    setting.rounding = body.rounding
+    setting.count_rest_day = 1 if body.count_rest_day else 0
+    setting.ot_offset_leave = 1 if body.ot_offset_leave else 0
+    setting.ot_offset_leave_types = ",".join(offset_types or DEFAULT_OFFSET_LEAVE_TYPES)
+    setting.updated_by = admin.username
+
+    role_ids = [r.role_id for r in body.rules]
+    valid_roles = db.query(Role).filter(
+        Role.tenant_id == tid, Role.id.in_(role_ids), Role.deleted_at.is_(None)
+    ).all() if role_ids else []
+    valid_ids = {r.id for r in valid_roles}
+    for item in body.rules:
+        if item.role_id not in valid_ids:
+            raise HTTPException(400, f"角色不存在或不属于当前租户：id={item.role_id}")
+        rate = None
+        if item.eligible:
+            if item.hourly_rate is None or item.hourly_rate < 0:
+                raise HTTPException(400, "开启加班费的角色必须填写不小于 0 的单价（元/小时）")
+            rate = Decimal(str(item.hourly_rate))
+        rule = db.query(OaRoleOvertimeRule).filter(
+            OaRoleOvertimeRule.tenant_id == tid,
+            OaRoleOvertimeRule.role_id == item.role_id,
+            OaRoleOvertimeRule.deleted_at.is_(None),
+        ).first()
+        if rule is None:
+            rule = OaRoleOvertimeRule(tenant_id=tid, role_id=item.role_id)
+            db.add(rule)
+        rule.eligible = 1 if item.eligible else 0
+        rule.hourly_rate = rate
+        rule.updated_by = admin.username
+
+    db.commit()
+    return {"success": True, "message": "加班与加班费设置已保存"}
+
+
+# ==================== 考勤加班表导出（对标飞书参考格式：明细 + 月度汇总） ====================
+
+def _rec_late_missing(rec: Optional[PerfAttendance]):
+    late = int(rec.late_count or 0) if rec else 0
+    missing = int(rec.missing_punch or 0) if rec else 0
+    remark = (rec.remark or "") if rec else ""
+    if late == 0 and remark.startswith("迟到"):
+        late = 1
+    if "漏卡" in remark or "缺卡" in remark:
+        missing = max(missing, 1)
+    return late, missing
+
+
+def _rec_check_in(rec: Optional[PerfAttendance]) -> Optional[str]:
+    if rec and rec.check_in:
+        return rec.check_in
+    # 兼容旧导入：异常备注中含「签到HH:MM」时段文本，取第一个
+    if rec and rec.remark:
+        times = re.findall(r"签到\s*(\d{1,2}:\d{2})", rec.remark)
+        if times:
+            return times[0]
+    return None
+
+
+def _rec_check_out(rec: Optional[PerfAttendance]) -> Optional[str]:
+    if rec and rec.check_out:
+        return rec.check_out
+    # 兼容旧导入：异常备注中含「签退HH:MM」时段文本，取最后一个
+    if rec and rec.remark:
+        times = re.findall(r"签退\s*(\d{1,2}:\d{2})", rec.remark)
+        if times:
+            return times[-1]
+    return None
+
+
+def _leave_ext_day_interval(ext: Optional[dict], ds: str):
+    """解析 oa_leave_ext.start_at/end_at（'YYYY-MM-DD HH:MM' 或 'HH:MM'），
+    返回请假区间在 ds(YYYY-MM-DD) 当天裁剪后的 (start_min, end_min)；无完整起止返回 None。"""
+    if not ext:
+        return None
+    s_txt, e_txt = ext.get("start_at"), ext.get("end_at")
+    if not s_txt or not e_txt:
+        return None
+
+    def _parse(v):
+        v = str(v).strip()
+        m = re.match(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})", v)
+        if m:
+            return m.group(1), int(m.group(2)) * 60 + int(m.group(3))
+        m = re.match(r"(\d{1,2}):(\d{2})", v)
+        if m:
+            return ds, int(m.group(1)) * 60 + int(m.group(2))
+        return None
+
+    s, e = _parse(s_txt), _parse(e_txt)
+    if not s or not e:
+        return None
+    s_day, s_min = s
+    e_day, e_min = e
+    if e_day < ds or s_day > ds:
+        return None
+    start_min = 0 if s_day < ds else s_min
+    end_min = 24 * 60 if e_day > ds else e_min
+    if end_min < start_min:
+        return None
+    return start_min, end_min
+
+
+def _leave_covers_early_checkout(day_leaves: list, ext_map: dict, ds: str,
+                                  cout_min: int, off_min: int) -> bool:
+    """早签退形成的未在岗窗口 [cout_min, off_min] 是否被当天已通过请假覆盖。
+
+    有精确 ext 时段的按区间相交判断（如上午晚到自动假 09:00-09:43 不覆盖下午 15:30 早走）；
+    无 ext 或 ext 无完整起止时间的请假按整日覆盖。
+    """
+    for lv in day_leaves or []:
+        ext = (ext_map or {}).get(getattr(lv, "id", None))
+        if not ext or not ext.get("start_at") or not ext.get("end_at"):
+            return True  # 无精确时段 → 整日请假覆盖
+        interval = _leave_ext_day_interval(ext, ds)
+        if interval is None:
+            continue
+        s_min, e_min = interval
+        if s_min <= off_min and e_min >= cout_min:
+            return True
+    return False
+
+
+def _early_checkout_missing(rec: Optional[PerfAttendance], day_leaves: list,
+                            ext_map: dict, ds: str, is_rest: bool,
+                            off_work: str = DEFAULT_OFF_WORK) -> int:
+    """签退早于下班时间且无对应时段请假 → 导出态记 1 次漏卡（只读计算，不回写数据库）。
+
+    休息日不判；无签退时间（含全天无打卡的「/」异常行）不在本规则范围。
+    """
+    if is_rest:
+        return 0
+    cout = _hm_to_minutes(_rec_check_out(rec))
+    off = _hm_to_minutes(off_work)
+    if cout is None or off is None or cout >= off:
+        return 0
+    if _leave_covers_early_checkout(day_leaves, ext_map, ds, cout, off):
+        return 0
+    return 1
+
+
+def _round_half_hour(x: Optional[float]) -> float:
+    """请假时长最小单位 0.5 小时：四舍五入到最近的 0.5 的倍数（如 0.87→1.0、0.72→0.5）"""
+    from decimal import Decimal, ROUND_HALF_UP
+    v = Decimal(str(float(x or 0)))
+    return float((v * 2).quantize(Decimal("1"), rounding=ROUND_HALF_UP) / 2)
+
+
+# 考勤晚到自动生成的请假单事由前缀与签到时间解析（如「考勤晚到自动生成（签到 09:58，晚到 3 小时以内）」）
+AUTO_LATE_LEAVE_PREFIX = "考勤晚到自动生成"
+_AUTO_LATE_CIN_RE = re.compile(r"签到\s*(\d{1,2}):(\d{2})")
+# 标准上班时间 09:00；晚到时长 = 签到 - 09:00
+_STANDARD_START_MIN = 9 * 60
+
+
+def _auto_late_check_in(reason: Optional[str]) -> Optional[str]:
+    """从自动生成请假单事由中提取签到时间 HH:MM；非自动请假或解析失败返回 None"""
+    if not reason or AUTO_LATE_LEAVE_PREFIX not in reason:
+        return None
+    m = _AUTO_LATE_CIN_RE.search(reason)
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return f"{hh:02d}:{mm:02d}"
+    return None
+
+
+def _late_minutes_to_hours(cin: str) -> Optional[float]:
+    """签到 HH:MM 相对 09:00 的晚到小时数（0.5 小时四舍五入，最小 0.5）；准时/无法解析返回 None"""
+    try:
+        hh, mm = map(int, cin.split(":")[:2])
+    except (ValueError, AttributeError):
+        return None
+    minutes = hh * 60 + mm - _STANDARD_START_MIN
+    if minutes <= 0:
+        return None
+    return max(0.5, _round_half_hour(minutes / 60.0))
+
+
+def _auto_late_leave_hours(reason: Optional[str]) -> Optional[float]:
+    """自动晚到请假单 → 请假时长（小时，0.5 单位）"""
+    cin = _auto_late_check_in(reason)
+    return _late_minutes_to_hours(cin) if cin else None
+
+
+def _ensure_auto_leave_ext(db: Session, lv) -> bool:
+    """为「考勤晚到自动生成」请假单补写 oa_leave_ext 时长（09:00~签到，0.5h 取整）。
+
+    已有 ext 行（含人工修改过的时长）一律不覆盖。返回是否新写入。
+    """
+    cin = _auto_late_check_in(getattr(lv, "reason", None))
+    lid = getattr(lv, "id", None)
+    if not cin or not lid:
+        return False
+    existed = db.execute(text(
+        "SELECT 1 FROM oa_leave_ext WHERE leave_id = :i"), {"i": lid}).first()
+    if existed:
+        return False
+    hours = _late_minutes_to_hours(cin)
+    if hours is None:
+        return False
+    dstr = str(getattr(lv, "start_date", ""))[:10]
+    db.execute(text(
+        "INSERT INTO oa_leave_ext (tenant_id, leave_id, username, duration, unit, start_at, end_at) "
+        "VALUES (:t, :i, :u, :d, '小时', :sa, :ea)"
+    ), {
+        "t": getattr(lv, "tenant_id", 0) or 0, "i": lid,
+        "u": getattr(lv, "username", "") or "", "d": hours,
+        "sa": f"{dstr} 09:00", "ea": f"{dstr} {cin}",
+    })
+    return True
+
+
+def _work_period_hours(ps: str, pe: str) -> float:
+    """按工作时段 09:00~12:30、14:00~18:30 计算起止时间的重叠小时（0.5 单位，单日最低 0.5）。
+
+    与 oa_ext._work_hours / 前端 autoDuration 同口径，供主管代请等后端建单场景使用。
+    """
+    from datetime import datetime as _dt, time as _time, timedelta as _td
+    try:
+        s = _dt.strptime((ps or "")[:16], "%Y-%m-%d %H:%M")
+        e = _dt.strptime((pe or "")[:16], "%Y-%m-%d %H:%M")
+    except (ValueError, TypeError):
+        return 8.0
+    if e <= s:
+        return 0.5
+    total = 0.0
+    d = s.date()
+    while d <= e.date():
+        for ws_t, we_t in ((_time(9, 0), _time(12, 30)), (_time(14, 0), _time(18, 30))):
+            ws, we = _dt.combine(d, ws_t), _dt.combine(d, we_t)
+            ov_s, ov_e = max(s, ws), min(e, we)
+            if ov_e > ov_s:
+                total += (ov_e - ov_s).total_seconds() / 60.0
+        d += _td(days=1)
+    return max(0.5, _round_half_hour(total / 60.0))
+
+
+def _leave_hours_for_user(leaves: list, ext_map: dict,
+                          start_d: date_cls, end_d: date_cls,
+                          offset_types: set):
+    """汇总单个员工在 [start_d, end_d] 区间内已通过请假的逐日小时数。
+
+    返回 dict：
+      daily   {YYYY-MM-DD: 小时}（同一天多张假单累加，值为 0.5 的整数倍）
+      total   请假总小时
+      eligible 可参与加班抵扣的假别小时（offset_types 内）
+      items   [(leave_type, 区间内小时, 是否可抵扣)]
+    时长来源：oa_leave_ext.duration（单位 小时/天，1 天=8h）优先；
+    无扩展时长时按覆盖的每个自然日 8 小时（整日请假）。
+    """
+    daily: dict = {}
+    items: list = []
+    total = 0.0
+    eligible = 0.0
+
+    def _add_day(ds: str, hours: float):
+        daily[ds] = round(daily.get(ds, 0.0) + hours, 2)
+
+    for lv in leaves:
+        try:
+            ls = datetime.strptime(str(lv.start_date)[:10], "%Y-%m-%d").date()
+            le = datetime.strptime(str(lv.end_date)[:10], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            continue
+        if le < start_d or ls > end_d:
+            continue
+        s = max(ls, start_d)
+        e = min(le, end_d)
+        n_in = (e - s).days + 1
+        if n_in <= 0:
+            continue
+        ext = ext_map.get(lv.id) or {}
+        raw_duration = ext.get("duration")
+        if raw_duration:
+            dur = float(raw_duration)
+            if (ext.get("unit") or "小时") == "天":
+                dur *= 8.0
+            total_days = max(1, (le - ls).days + 1)
+            dur_in = dur * n_in / total_days  # 跨月/跨区间按覆盖天数比例切分
+        else:
+            # 无时长扩展：考勤晚到自动生成的单日请假按「签到−09:00」算实际晚到时长；
+            # 其余老请假单按覆盖自然日 8h（整日请假）兜底
+            auto_hours = _auto_late_leave_hours(getattr(lv, "reason", None))
+            if auto_hours is not None and (le - ls).days == 0:
+                dur_in = auto_hours
+            else:
+                dur_in = 8.0 * n_in
+        # 逐日分配：每日先按 0.5h 取整，最后一天补残差，保证合计等于取整后的总时长
+        target_total = _round_half_hour(dur_in)
+        per = _round_half_hour(target_total / n_in) if n_in else target_total
+        assigned = 0.0
+        cur = s
+        idx = 0
+        while cur <= e:
+            idx += 1
+            if idx == n_in:
+                h = _round_half_hour(target_total - assigned)
+            else:
+                h = per
+                assigned = round(assigned + h, 2)
+            if h > 0:
+                _add_day(cur.strftime("%Y-%m-%d"), h)
+            cur = date_cls.fromordinal(cur.toordinal() + 1)
+        ltype = (lv.leave_type or "其他").strip()
+        is_eligible = ltype in offset_types
+        items.append((ltype, target_total, is_eligible))
+        total = round(total + target_total, 2)
+        if is_eligible:
+            eligible = round(eligible + target_total, 2)
+
+    return {"daily": daily, "total": total, "eligible": eligible, "items": items}
+
+
+@router.get("/attendance/export-overtime")
+def export_overtime_attendance(month: Optional[str] = None,
+                               start_date: Optional[str] = None,
+                               end_date: Optional[str] = None,
+                               user_id: Optional[int] = None,
+                               db: Session = Depends(get_db),
+                               admin: User = Depends(get_current_admin_user)):
+    """导出对标参考格式的考勤加班 Excel（一人一 sheet）：
+    - 首位「月度汇总」：办公区域/上班天数/实际天数/迟到次数/漏卡次数/请假时长/加班抵扣/加班时长/单价/加班费/提成，
+      姓名可点击跳转；按办公区域（办公室→仓库）排序
+    - 其后每位员工一个独立 sheet（以姓名命名）：区间内每天一行的 13 列考勤加班明细，
+      F 列为联动请假申请记录的当日请假时长（小时），G/H 为迟到/漏卡次数，L/M 在该员工 sheet 内纵向合并合计；
+      签退早于下班时间且无对应时段请假的日期记 1 次漏卡（导出态实时判定）；
+      角色未勾选「享有加班费」时该员工单个/合计加班分钟与小时全部为 0；
+      开启「加班抵扣请假」时 sheet 末尾写出抵扣计算块
+    - 时间范围：传 month=YYYY-MM 导整月，或传 start_date/end_date=YYYY-MM-DD 导任意区间
+    """
+    # ---------- 时间范围解析：start_date/end_date 优先，否则用 month ----------
+    if start_date or end_date:
+        if not (start_date and end_date):
+            raise HTTPException(400, "自定义区间需同时提供 start_date 和 end_date（YYYY-MM-DD）")
+        try:
+            start_d = datetime.strptime(start_date.strip(), "%Y-%m-%d").date()
+            end_d = datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+        if start_d > end_d:
+            raise HTTPException(400, "开始日期不能晚于结束日期")
+        if (end_d - start_d).days > 366:
+            raise HTTPException(400, "单次导出区间不能超过 366 天")
+        range_mode = "custom"
+        month = f"{start_d.year:04d}-{start_d.month:02d}"
+    else:
+        if not re.fullmatch(r"\d{4}-\d{2}", (month or "").strip()):
+            raise HTTPException(400, "请提供 month=YYYY-MM 或 start_date/end_date 日期区间")
+        month = month.strip()
+        year, mon = int(month[:4]), int(month[5:7])
+        if not (1 <= mon <= 12):
+            raise HTTPException(400, "月份不合法")
+        start_d = date_cls(year, mon, 1)
+        end_d = date_cls(year, mon, calendar.monthrange(year, mon)[1])
+        range_mode = "month"
+
+    tid = _tenant_id(admin)
+    setting = _get_ot_setting(db, tid)
+    offset_enabled = bool(setting.get("ot_offset_leave"))
+    offset_types = set(setting.get("ot_offset_leave_types") or DEFAULT_OFFSET_LEAVE_TYPES)
+
+    all_dates = []
+    cur_d = start_d
+    while cur_d <= end_d:
+        all_dates.append(cur_d.strftime("%Y-%m-%d"))
+        cur_d = date_cls.fromordinal(cur_d.toordinal() + 1)
+    rest_map = {ds: _is_rest_day(db, ds, tid) for ds in all_dates}
+    range_start_s = start_d.strftime("%Y-%m-%d")
+    range_end_s = end_d.strftime("%Y-%m-%d")
+    if range_mode == "month":
+        period_label = f"{start_d.month}月"
+        file_stem = month
+    else:
+        period_label = f"{start_d.month}/{start_d.day}-{end_d.month}/{end_d.day}"
+        file_stem = f"{range_start_s}_{range_end_s}"
+
+    # 目标员工：指定 user_id 导单人；否则导区间内有考勤记录或有已通过请假的全部员工
+    user_q = db.query(User).filter(User.deleted_at.is_(None), User.tenant_id == tid)
+    if user_id:
+        target = user_q.filter(User.id == user_id).first()
+        if not target:
+            raise HTTPException(404, "员工不存在")
+        users = [target]
+    else:
+        att_id_rows = db.query(PerfAttendance.user_id).filter(
+            PerfAttendance.tenant_id == tid,
+            PerfAttendance.date >= range_start_s,
+            PerfAttendance.date <= range_end_s,
+            PerfAttendance.deleted_at.is_(None),
+        ).distinct().all()
+        att_ids = {r[0] for r in att_id_rows}
+        leave_name_rows = db.query(OaLeaveRequest.username).filter(
+            OaLeaveRequest.tenant_id == tid,
+            OaLeaveRequest.status == "已通过",
+            OaLeaveRequest.deleted_at.is_(None),
+            OaLeaveRequest.start_date <= end_d,
+            OaLeaveRequest.end_date >= start_d,
+        ).distinct().all()
+        leave_names = {r[0] for r in leave_name_rows if r[0]}
+        all_users = user_q.order_by(User.id.asc()).all()
+        users = [u for u in all_users
+                 if u.id in att_ids or (u.username and u.username in leave_names)]
+        if not users:
+            raise HTTPException(400, "所选时间区间暂无考勤/请假记录，请先导入飞书考勤 Excel 或调整日期范围")
+
+    # 预取区间内全部已通过请假单 + 时长扩展，按 username 分组
+    leave_rows = db.query(OaLeaveRequest).filter(
+        OaLeaveRequest.tenant_id == tid,
+        OaLeaveRequest.status == "已通过",
+        OaLeaveRequest.deleted_at.is_(None),
+        OaLeaveRequest.start_date <= end_d,
+        OaLeaveRequest.end_date >= start_d,
+    ).all()
+    leaves_by_name: dict = {}
+    for lv in leave_rows:
+        leaves_by_name.setdefault(lv.username, []).append(lv)
+    ext_map = _leave_ext_map(db, tid)
+
+    # 预解析角色（办公区域 + 加班费规则），并按办公区域排序：办公室在前、仓库在后，区域内按 user_id
+    user_ctx = []
+    for u in users:
+        role, rule = _user_role_rule(db, u, tid)
+        area = "仓库" if (role is not None and (
+            (role.code or "") == "warehouseman" or "仓库" in (role.name or ""))) else "办公室"
+        user_ctx.append((u, role, rule, area))
+    area_order = {"办公室": 0, "仓库": 1}
+    user_ctx.sort(key=lambda x: (area_order.get(x[3], 9), x[0].id))
+
+    # ---------- 样式 ----------
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    header_fill = PatternFill("solid", fgColor="C6E0B4")
+    body_fill = PatternFill("solid", fgColor="F2F8EC")
+    warn_fill = PatternFill("solid", fgColor="FFFF00")
+    total_fill = PatternFill("solid", fgColor="E2EFDA")
+    thin = Side(style="thin", color="9E9E9E")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_font = Font(bold=True, size=11)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+    wb = Workbook()
+    wb.remove(wb.active)  # 删除默认 sheet，统一按「汇总 + 一人一 sheet」创建
+
+    detail_headers = ["姓名", "日期", "考勤组", "考勤规则", "备注", "请假时长(小时)",
+                      "迟到（次）", "漏卡（次）", "签到时间1", "签退时间1", "单个加班分钟",
+                      "合计加班分钟", "合计加班小时"]
+    detail_widths = [10, 12, 14, 20, 26, 13, 9, 9, 11, 11, 12, 12, 12]
+    # 汇总列随「加班抵扣请假」开关动态扩展
+    summary_headers = ["姓名", "办公区域", f"{period_label}上班天数", "实际上班天数", "迟到次数",
+                       "漏卡次数", "请假时长(小时)"]
+    if offset_enabled:
+        summary_headers += ["加班抵扣时长(小时)", "抵扣后请假时长(小时)"]
+    summary_headers += ["加班时长(小时)", "加班单价(元/小时)", "加班费(元)", "提成"]
+    summary_widths = [12, 10, 15, 13, 10, 10, 14]
+    if offset_enabled:
+        summary_widths += [16, 17]
+    summary_widths += [14, 16, 13, 12]
+    used_sheet_names: set = set()
+
+    def _make_sheet_name(u: User) -> str:
+        """员工姓名 → 合法且唯一的 sheet 名（Excel sheet 名 ≤31 字符且禁含 : \\ / ? * [ ]）"""
+        base = re.sub(r"[:\\/?*\[\]]", "_", str(u.nickname or u.username or f"user{u.id}")).strip()
+        base = (base or f"user{u.id}")[:31]
+        name = base
+        if name in used_sheet_names:
+            tag = f"_{u.id}"
+            name = base[: max(1, 31 - len(tag))] + tag
+        used_sheet_names.add(name)
+        return name
+
+    def _build_detail_sheet(sheet_name: str, u: User, recs: dict, leave_info: dict,
+                            ot_eligible: bool = True, user_leaves: Optional[list] = None) -> dict:
+        """构建单个员工的区间明细 sheet，返回汇总指标（含请假/抵扣/漏卡）。
+        ot_eligible=False（角色未勾选享有加班费）时，单个/合计加班分钟与小时全部写 0。"""
+        ws = wb.create_sheet(sheet_name)
+        ws.append(detail_headers)
+        for col in range(1, len(detail_headers) + 1):
+            c = ws.cell(row=1, column=col)
+            c.fill = header_fill
+            c.font = header_font
+            c.alignment = center
+            c.border = border
+
+        start_row = 2
+        ot_total = 0
+        late_total = 0
+        missing_total = 0
+        actual_days = 0
+        workdays = 0
+        emp_name = u.nickname or u.username
+
+        for ds in all_dates:
+            d = datetime.strptime(ds, "%Y-%m-%d").date()
+            rec = recs.get(ds)
+            rest = rest_map[ds]
+            if not rest:
+                workdays += 1
+            if rec and (rec.check_in or rec.check_out or rec.status in ("正常", "异常")):
+                actual_days += 1
+
+            late, missing = _rec_late_missing(rec)
+            late_total += late
+
+            if rec and rec.remark:
+                remark = rec.remark
+            elif rest:
+                remark = "休息"
+            else:
+                remark = ""
+
+            cin = _rec_check_in(rec)
+            cout = _rec_check_out(rec)
+
+            # 签退早于下班时间且无对应时段请假 → 追加 1 次漏卡（导出态实时判定，不回写库）
+            day_leaves = []
+            for lv in (user_leaves or []):
+                try:
+                    if lv.start_date <= d <= lv.end_date:
+                        day_leaves.append(lv)
+                except TypeError:
+                    if str(lv.start_date) <= ds <= str(lv.end_date):
+                        day_leaves.append(lv)
+            early_missing = _early_checkout_missing(
+                rec, day_leaves, ext_map, ds, rest, setting["off_work_time"])
+            if early_missing:
+                missing = max(missing, 1)
+                if "漏卡" not in remark and "缺卡" not in remark:
+                    tag = f"签退{cout}过早·漏卡" if cout else "签退过早·漏卡"
+                    remark = f"{remark} {tag}".strip() if remark else tag
+            missing_total += missing
+
+            ot = calc_overtime_minutes(
+                cout,
+                off_work=setting["off_work_time"],
+                grace=setting["grace_minutes"],
+                rounding=setting["rounding"],
+            )
+            if rest and not setting["count_rest_day"]:
+                ot = 0
+            if not ot_eligible:
+                # 未勾选「享有加班费」：单个加班分钟与合计加班分钟/小时一律写 0
+                ot = 0
+            ot_total += ot
+
+            group = (rec.attendance_group if rec and rec.attendance_group else None) or DEFAULT_ATTENDANCE_GROUP
+            rule_text = (rec.rule_text if rec and rec.rule_text else None) or DEFAULT_RULE_TEXT
+
+            leave_hours = leave_info["daily"].get(ds)
+            ws.append([
+                emp_name, d, group, rule_text, remark,
+                leave_hours if leave_hours else None,
+                late if late else None,
+                missing if missing else None,
+                cin, cout, ot,
+                None,  # L/M 合并后写左上角
+                None,
+            ])
+            r = ws.max_row
+            warn_row = missing > 0 or "漏卡" in remark or "缺卡" in remark
+            for col in range(1, 14):
+                cell = ws.cell(row=r, column=col)
+                cell.border = border
+                cell.alignment = left if col == 5 else center
+                cell.fill = warn_fill if warn_row else body_fill
+            ws.cell(row=r, column=2).number_format = "yyyy/mm/dd"
+            ws.cell(row=r, column=6).number_format = "0.0"
+
+        end_row = ws.max_row
+        hours = round(ot_total / 60.0, 2)
+        # L/M 在该员工自己的 sheet 内纵向合并区间合计（L=合计加班分钟，M=合计加班小时）
+        ws.merge_cells(start_row=start_row, start_column=12, end_row=end_row, end_column=12)
+        kc = ws.cell(row=start_row, column=12, value=ot_total)
+        kc.alignment = center
+        kc.font = Font(bold=True)
+        kc.fill = total_fill
+        ws.merge_cells(start_row=start_row, start_column=13, end_row=end_row, end_column=13)
+        lc = ws.cell(row=start_row, column=13, value=hours)
+        lc.alignment = center
+        lc.font = Font(bold=True)
+        lc.fill = total_fill
+        lc.number_format = "0.00"
+        for rr in range(start_row, end_row + 1):
+            ws.cell(row=rr, column=12).border = border
+            ws.cell(row=rr, column=13).border = border
+
+        # ---------- 请假 / 加班抵扣计算块（写在每日明细之后） ----------
+        leave_total = round(float(leave_info.get("total") or 0.0), 2)
+        eligible_leave = round(float(leave_info.get("eligible") or 0.0), 2)
+        if offset_enabled:
+            # 1:1 实际时间抵扣：加班小时与可抵扣假别请假小时取小
+            offset_hours = round(min(eligible_leave, hours), 2)
+            net_leave = round(max(leave_total - offset_hours, 0.0), 2)
+            block_title = f"请假与加班抵扣计算（{'、'.join(sorted(offset_types))}参与抵扣，加班 1:1 抵请假）"
+            block_rows = [
+                ("请假总时长(小时)", leave_total),
+                ("其中可抵扣假别时长(小时)", eligible_leave),
+                ("加班总时长(小时)", hours),
+                ("加班抵扣时长(小时)", offset_hours),
+                ("抵扣后请假时长(小时)", net_leave),
+            ]
+        else:
+            offset_hours = 0.0
+            net_leave = leave_total
+            block_title = "请假时长统计（未开启加班抵扣）"
+            block_rows = [
+                ("请假总时长(小时)", leave_total),
+                ("加班总时长(小时)", hours),
+            ]
+
+        br = end_row + 2
+        ws.merge_cells(start_row=br, start_column=1, end_row=br, end_column=13)
+        tc = ws.cell(row=br, column=1, value=block_title)
+        tc.font = Font(bold=True, size=10)
+        tc.fill = total_fill
+        tc.alignment = left
+        for j, (label, val) in enumerate(block_rows, start=1):
+            rr = br + j
+            lc2 = ws.cell(row=rr, column=5, value=label)
+            vc = ws.cell(row=rr, column=6, value=val)
+            lc2.font = Font(bold=True, size=10)
+            lc2.alignment = left
+            lc2.border = border
+            vc.alignment = center
+            vc.border = border
+            vc.number_format = "0.00"
+            lc2.fill = body_fill
+            vc.fill = body_fill
+
+        ws.auto_filter.ref = f"A1:M{end_row}"
+        ws.freeze_panes = "A2"
+        for i, w in enumerate(detail_widths, start=1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+
+        return {
+            "workdays": workdays, "actual_days": actual_days,
+            "late": late_total, "missing": missing_total,
+            "ot_minutes": ot_total, "hours": hours,
+            "leave_hours": leave_total,
+            "eligible_leave_hours": eligible_leave,
+            "offset_hours": offset_hours,
+            "net_leave_hours": net_leave,
+        }
+
+    summary_rows = []  # (u, sheet_name, totals, rate, pay, area)
+    for u, role, rule, area in user_ctx:
+        recs = {r.date: r for r in db.query(PerfAttendance).filter(
+            PerfAttendance.user_id == u.id,
+            PerfAttendance.date >= range_start_s,
+            PerfAttendance.date <= range_end_s,
+            PerfAttendance.deleted_at.is_(None),
+        ).all()}
+        leave_info = _leave_hours_for_user(
+            leaves_by_name.get(u.username, []), ext_map, start_d, end_d, offset_types)
+        rate = float(rule.hourly_rate) if rule and rule.eligible and rule.hourly_rate is not None else None
+
+        sheet_name = _make_sheet_name(u)
+        ot_eligible = bool(rule is not None and rule.eligible)
+        totals = _build_detail_sheet(
+            sheet_name, u, recs, leave_info,
+            ot_eligible=ot_eligible,
+            user_leaves=leaves_by_name.get(u.username, []))
+        pay = round(totals["hours"] * rate, 2) if rate is not None else None
+        summary_rows.append((u, sheet_name, totals, rate, pay, area))
+
+    # ---------- 首位：月度汇总（姓名带 sheet 跳转） ----------
+    ws2 = wb.create_sheet("月度汇总", 0)
+    ws2.append(summary_headers)
+    for col in range(1, len(summary_headers) + 1):
+        c = ws2.cell(row=1, column=col)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = center
+        c.border = border
+
+    link_font = Font(color="0563C1", underline="single", bold=True)
+    n_summary_cols = len(summary_headers)
+    for (u, sheet_name, t, rate, pay, area) in summary_rows:
+        row_values = [
+            u.nickname or u.username,
+            area,
+            t["workdays"],
+            t["actual_days"],
+            t["late"],
+            t["missing"],
+            t["leave_hours"],
+        ]
+        if offset_enabled:
+            row_values += [t["offset_hours"], t["net_leave_hours"]]
+        row_values += [
+            t["hours"],
+            rate,
+            pay,
+            None,  # 提成留空
+        ]
+        ws2.append(row_values)
+        r = ws2.max_row
+        for col in range(1, n_summary_cols + 1):
+            cell = ws2.cell(row=r, column=col)
+            cell.border = border
+            cell.alignment = center
+            cell.fill = body_fill
+        # 姓名 → 跳转对应员工明细 sheet
+        name_cell = ws2.cell(row=r, column=1)
+        name_cell.hyperlink = f"#'{sheet_name}'!A1"
+        name_cell.font = link_font
+        # 按表头名称定位数值列并设置格式
+        for idx, h in enumerate(summary_headers, start=1):
+            if "请假时长" in h or "抵扣时长" in h or "抵扣后请假" in h:
+                ws2.cell(row=r, column=idx).number_format = "0.00"
+            elif h == "加班时长(小时)":
+                ws2.cell(row=r, column=idx).number_format = "0.00"
+            elif h in ("加班单价(元/小时)", "加班费(元)"):
+                ws2.cell(row=r, column=idx).number_format = "0.00"
+
+    ws2.freeze_panes = "A2"
+    ws2.auto_filter.ref = f"A1:{get_column_letter(n_summary_cols)}{ws2.max_row}"
+    for i, w in enumerate(summary_widths, start=1):
+        ws2.column_dimensions[get_column_letter(i)].width = w
+    wb.active = 0
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = f"{file_stem}_考勤加班表.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )

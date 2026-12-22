@@ -16,9 +16,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 
 from database.database import get_db
-from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog, NotifyWeekSuppress
+from models.notify_bot import (
+    NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog, NotifyWeekSuppress,
+    NotifyFeishuApp, NotifyFeishuContact, NotifyDmLog,
+)
 from dependencies import get_current_user, get_current_admin_user
 from models.user import User
+from services import feishu_dm_service as dm_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/notify-bots", tags=["notify-bots"])
@@ -60,6 +64,43 @@ class CustomSendIn(BaseModel):
     content: str
     content_type: Optional[str] = "text"  # text 纯文本 / html 富文本（按平台降级发送）
     at_all: Optional[dict] = None  # 各机器人是否@所有人 {str(bot_id): True}（QQ官方平台不支持，自动忽略）
+
+
+# ---------- 机器人飞书通知中心：应用私聊 ----------
+
+class DmContactIn(BaseModel):
+    name: str
+    oa_user_id: Optional[int] = None
+    receive_id_type: str = "open_id"  # open_id/user_id/union_id/email/mobile
+    receive_id: str = ""
+    open_id: Optional[str] = None
+    email: Optional[str] = None
+    mobile: Optional[str] = None
+    remark: Optional[str] = None
+    enabled: bool = True
+
+
+class DmResolveIn(BaseModel):
+    mobile: Optional[str] = None
+    email: Optional[str] = None
+
+
+class DmSendIn(BaseModel):
+    contact_ids: list[int] = []       # 联系人簿 ID
+    oa_user_ids: list[int] = []        # 或直接按 OA 用户发送（需绑定联系人/有邮箱）
+    text: str
+    title: Optional[str] = None
+    scene: str = "manual"              # 业务场景码（其他板块经 HTTP 接入时可传）
+    app_config_id: Optional[int] = None  # 指定页面配置的飞书应用 ID；空=租户默认/.env
+
+
+class DmAppIn(BaseModel):
+    name: str
+    app_id: str
+    app_secret: Optional[str] = None   # 编辑时留空/不传表示不修改原 Secret
+    enabled: bool = True
+    is_default: bool = False
+    remark: Optional[str] = None
 
 
 # ---------- 渲染与发送 ----------
@@ -1183,6 +1224,400 @@ def list_logs(db: Session = Depends(get_db), current_user: User = Depends(get_cu
          "status": r.status, "error": r.error, "trigger": r.trigger,
          "sent_at": r.sent_at.strftime("%Y-%m-%d %H:%M:%S") if r.sent_at else None} for r in rows
     ]}
+
+
+# ==================== 机器人飞书通知中心：应用私聊 ====================
+# 与上面的「群机器人 webhook」不同，这里使用飞书自建应用（FEISHU_NOTIFY_APP_ID/SECRET）
+# 以机器人身份私发消息给飞书联系人；其他业务板块既可调用本组 HTTP 接口，
+# 也可直接在 Python 中调用 services.feishu_dm_service.send_dm_to_oausers / send_to_contacts。
+
+def _dm_contact_dict(r: NotifyFeishuContact, oa_name: Optional[str] = None) -> dict:
+    return {
+        "id": r.id, "name": r.name, "oa_user_id": r.oa_user_id, "oa_name": oa_name,
+        "receive_id_type": r.receive_id_type, "receive_id": r.receive_id,
+        "open_id": r.open_id, "email": r.email, "mobile": r.mobile,
+        "remark": r.remark, "enabled": bool(r.enabled),
+        "updated_at": r.updated_at.strftime("%Y-%m-%d %H:%M:%S") if r.updated_at else None,
+    }
+
+
+def _dm_log_dict(r: NotifyDmLog) -> dict:
+    return {
+        "id": r.id, "scene": r.scene, "trigger": r.trigger,
+        "sender_id": r.sender_id, "sender_name": r.sender_name,
+        "contact_id": r.contact_id, "oa_user_id": r.oa_user_id,
+        "recipient_name": r.recipient_name,
+        "receive_id_type": r.receive_id_type, "receive_id": r.receive_id,
+        "title": r.title, "content": r.content,
+        "feishu_message_id": r.feishu_message_id,
+        "status": r.status, "error": r.error,
+        "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else None,
+    }
+
+
+def _dm_app_dict(r: NotifyFeishuApp) -> dict:
+    return {
+        "id": r.id, "name": r.name, "app_id": r.app_id,
+        "app_id_masked": dm_service.mask_app_id(r.app_id),
+        "has_secret": bool(r.app_secret),
+        "secret_masked": dm_service.mask_secret(r.app_secret or ""),
+        "enabled": bool(r.enabled), "is_default": bool(r.is_default),
+        "remark": r.remark,
+        "updated_at": r.updated_at.strftime("%Y-%m-%d %H:%M:%S") if r.updated_at else None,
+    }
+
+
+def _ensure_single_default(db: Session, tenant_id: int, default_id: int) -> None:
+    """保证租户内至多一个默认私发应用：把其他应用的默认标记清掉"""
+    db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.tenant_id == tenant_id,
+        NotifyFeishuApp.id != default_id,
+        NotifyFeishuApp.is_default == True,  # noqa: E712
+    ).update({NotifyFeishuApp.is_default: False}, synchronize_session=False)
+
+
+@router.get("/feishu-dm/config")
+def dm_config(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """当前生效的私聊应用配置状态（不返回 Secret）：页面默认应用优先，其次 .env"""
+    creds = dm_service.get_tenant_creds(db, current_user.tenant_id)
+    return {"success": True, "data": {
+        "configured": bool(creds),
+        "app_id": creds.app_id,
+        "app_id_masked": dm_service.mask_app_id(creds.app_id),
+        # db=页面配置应用 / env_notify=.env 通知专用 / env_default=.env 全局飞书应用
+        "source": creds.source,
+        "credential_source": creds.source,  # 兼容旧字段名
+        "app_config_id": creds.app_pk,
+        "app_name": creds.name,
+    }}
+
+
+@router.get("/feishu-dm/apps")
+def dm_list_apps(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """页面配置的飞书应用列表（Secret 不回显，仅给后 4 位掩码）"""
+    rows = db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.tenant_id == current_user.tenant_id
+    ).order_by(NotifyFeishuApp.is_default.desc(), NotifyFeishuApp.id.asc()).all()
+    return {"success": True, "data": [_dm_app_dict(r) for r in rows]}
+
+
+@router.post("/feishu-dm/apps/import-env")
+def dm_import_env_app(db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_admin_user)):
+    """把服务器 .env 中配置的飞书应用一键保存到页面应用列表（同 app_id 幂等）"""
+    env = dm_service.get_env_creds()
+    if not env:
+        raise HTTPException(400, "服务器 .env 未配置飞书应用（FEISHU_NOTIFY_APP_ID/SECRET 或 FEISHU_APP_ID/SECRET）")
+    tenant_id = current_user.tenant_id
+    existed = db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.tenant_id == tenant_id,
+        NotifyFeishuApp.app_id == env.app_id,
+    ).first()
+    if existed:
+        has_default = db.query(NotifyFeishuApp).filter(
+            NotifyFeishuApp.tenant_id == tenant_id,
+            NotifyFeishuApp.is_default == True,  # noqa: E712
+        ).first()
+        if not has_default:
+            existed.is_default = True
+            db.commit()
+        return {"success": True, "message": f"该应用已在配置列表中（ID {existed.id}）",
+                "data": {"id": existed.id, "existed": True}}
+    has_any = db.query(NotifyFeishuApp).filter(NotifyFeishuApp.tenant_id == tenant_id).first()
+    row = NotifyFeishuApp(
+        tenant_id=tenant_id, name="通知机器人（导入自服务器配置）",
+        app_id=env.app_id, app_secret=env.app_secret, enabled=True,
+        is_default=not has_any, remark="由服务器 .env 配置导入",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "message": "已导入服务器应用配置，可在列表中编辑名称或设为默认",
+            "data": {"id": row.id, "existed": False}}
+
+
+@router.post("/feishu-dm/apps")
+def dm_create_app(payload: DmAppIn, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_admin_user)):
+    name = payload.name.strip()
+    app_id = payload.app_id.strip()
+    app_secret = (payload.app_secret or "").strip()
+    if not name:
+        raise HTTPException(400, "应用名称不能为空")
+    if not app_id:
+        raise HTTPException(400, "App ID 不能为空（cli_ 开头）")
+    if not app_secret:
+        raise HTTPException(400, "新建应用必须填写 App Secret")
+    tenant_id = current_user.tenant_id
+    want_default = bool(payload.is_default) or not db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.tenant_id == tenant_id).first()
+    row = NotifyFeishuApp(
+        tenant_id=tenant_id, name=name, app_id=app_id, app_secret=app_secret,
+        enabled=payload.enabled, is_default=want_default,
+        remark=(payload.remark or "").strip() or None,
+    )
+    db.add(row)
+    db.flush()
+    if want_default:
+        _ensure_single_default(db, tenant_id, row.id)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.put("/feishu-dm/apps/{app_pk}")
+def dm_update_app(app_pk: int, payload: DmAppIn, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_admin_user)):
+    row = db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.id == app_pk, NotifyFeishuApp.tenant_id == current_user.tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(404, "飞书应用不存在")
+    name = payload.name.strip()
+    app_id = payload.app_id.strip()
+    if not name:
+        raise HTTPException(400, "应用名称不能为空")
+    if not app_id:
+        raise HTTPException(400, "App ID 不能为空")
+    row.name, row.app_id = name, app_id
+    secret = (payload.app_secret or "").strip()
+    if secret:  # 留空表示不修改原 Secret
+        row.app_secret = secret
+    row.enabled = payload.enabled
+    row.remark = (payload.remark or "").strip() or None
+    if payload.is_default:
+        row.is_default = True
+        _ensure_single_default(db, current_user.tenant_id, row.id)
+    else:
+        row.is_default = False
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/feishu-dm/apps/{app_pk}")
+def dm_delete_app(app_pk: int, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_admin_user)):
+    row = db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.id == app_pk, NotifyFeishuApp.tenant_id == current_user.tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(404, "飞书应用不存在")
+    was_default = bool(row.is_default)
+    db.delete(row)
+    db.flush()
+    # 删除的是默认应用时，把最早的剩余启用应用提升为默认，避免无默认可用
+    if was_default:
+        nxt = db.query(NotifyFeishuApp).filter(
+            NotifyFeishuApp.tenant_id == current_user.tenant_id,
+            NotifyFeishuApp.enabled == True,  # noqa: E712
+        ).order_by(NotifyFeishuApp.id.asc()).first()
+        if nxt:
+            nxt.is_default = True
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/feishu-dm/apps/{app_pk}/test")
+def dm_test_app(app_pk: int, db: Session = Depends(get_db),
+                current_user: User = Depends(get_current_user)):
+    """对指定页面应用做连通性检测（换 token + 读机器人信息，不发送消息）"""
+    row = db.query(NotifyFeishuApp).filter(
+        NotifyFeishuApp.id == app_pk, NotifyFeishuApp.tenant_id == current_user.tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(404, "飞书应用不存在")
+    try:
+        creds = dm_service.get_tenant_creds(db, current_user.tenant_id, app_pk)
+        dm_service.get_tenant_access_token(creds)
+        bot = dm_service.get_bot_info(creds)
+    except dm_service.FeishuDmError as e:
+        raise HTTPException(400, str(e))
+    name = bot.get("app_name") or "未命名机器人"
+    return {"success": True, "message": f"「{row.name}」连接正常，机器人：{name}",
+            "data": {"app_name": bot.get("app_name"), "open_id": bot.get("open_id"), "active": bot.get("active")}}
+
+
+@router.post("/feishu-dm/test")
+def dm_test(app_config_id: Optional[int] = None, db: Session = Depends(get_db),
+            current_user: User = Depends(get_current_user)):
+    """连通性检测：换取 tenant_access_token 并读取机器人信息（不发送消息）"""
+    try:
+        creds = dm_service.get_tenant_creds(db, current_user.tenant_id, app_config_id)
+        dm_service.get_tenant_access_token(creds)
+        bot = dm_service.get_bot_info(creds)
+    except dm_service.FeishuDmError as e:
+        raise HTTPException(400, str(e))
+    name = bot.get("app_name") or "未命名机器人"
+    return {"success": True, "message": f"连接正常，机器人：{name}",
+            "data": {"app_name": bot.get("app_name"), "open_id": bot.get("open_id"),
+                     "active": bot.get("active"), "source": creds.source, "app_config_id": creds.app_pk}}
+
+
+@router.get("/feishu-dm/oa-users")
+def dm_oa_users(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """本租户 OA 用户简表（联系人绑定 / 按 OA 用户发送时选择）"""
+    rows = db.query(User).filter(
+        User.tenant_id == current_user.tenant_id, User.status == "active"
+    ).order_by(User.id.asc()).limit(1000).all()
+    return {"success": True, "data": [
+        {"id": u.id, "username": u.username, "nickname": u.nickname, "email": u.email} for u in rows
+    ]}
+
+
+@router.get("/feishu-dm/contacts")
+def dm_list_contacts(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(NotifyFeishuContact).filter(
+        NotifyFeishuContact.tenant_id == current_user.tenant_id
+    ).order_by(NotifyFeishuContact.enabled.desc(), NotifyFeishuContact.id.desc()).all()
+    oa_ids = {r.oa_user_id for r in rows if r.oa_user_id}
+    oa_map: dict = {}
+    if oa_ids:
+        for u in db.query(User).filter(User.id.in_(oa_ids)).all():
+            oa_map[u.id] = u.nickname or u.username
+    return {"success": True, "data": [_dm_contact_dict(r, oa_map.get(r.oa_user_id)) for r in rows]}
+
+
+@router.post("/feishu-dm/contacts")
+def dm_create_contact(payload: DmContactIn, db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_admin_user)):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(400, "联系人名称不能为空")
+    receive_id_type = payload.receive_id_type if payload.receive_id_type in dm_service.RECEIVE_ID_TYPES else "open_id"
+    receive_id = (payload.receive_id or "").strip()
+    open_id = (payload.open_id or "").strip()
+    # 选了 open_id 类型但只填了 receive_id 时同步冗余字段，方便后续按 OA 用户解析
+    if receive_id_type == "open_id" and not open_id:
+        open_id = receive_id
+    if not receive_id and open_id:
+        receive_id, receive_id_type = open_id, "open_id"
+    if not receive_id:
+        raise HTTPException(400, "请填写接收目标（open_id / 邮箱 / 手机号），或先用手机号邮箱解析")
+    row = NotifyFeishuContact(
+        tenant_id=current_user.tenant_id, name=name, oa_user_id=payload.oa_user_id,
+        receive_id_type=receive_id_type, receive_id=receive_id, open_id=open_id or None,
+        email=(payload.email or "").strip() or None, mobile=(payload.mobile or "").strip() or None,
+        remark=(payload.remark or "").strip() or None, enabled=payload.enabled,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.put("/feishu-dm/contacts/{contact_id}")
+def dm_update_contact(contact_id: int, payload: DmContactIn, db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_admin_user)):
+    row = db.query(NotifyFeishuContact).filter(
+        NotifyFeishuContact.id == contact_id, NotifyFeishuContact.tenant_id == current_user.tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(404, "联系人不存在")
+    receive_id_type = payload.receive_id_type if payload.receive_id_type in dm_service.RECEIVE_ID_TYPES else "open_id"
+    receive_id = (payload.receive_id or "").strip()
+    open_id = (payload.open_id or "").strip()
+    if receive_id_type == "open_id" and not open_id:
+        open_id = receive_id
+    if not receive_id and open_id:
+        receive_id, receive_id_type = open_id, "open_id"
+    if not receive_id:
+        raise HTTPException(400, "接收目标不能为空")
+    row.name = payload.name.strip()
+    row.oa_user_id = payload.oa_user_id
+    row.receive_id_type, row.receive_id = receive_id_type, receive_id
+    row.open_id = open_id or None
+    row.email = (payload.email or "").strip() or None
+    row.mobile = (payload.mobile or "").strip() or None
+    row.remark = (payload.remark or "").strip() or None
+    row.enabled = payload.enabled
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/feishu-dm/contacts/{contact_id}")
+def dm_delete_contact(contact_id: int, db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_admin_user)):
+    row = db.query(NotifyFeishuContact).filter(
+        NotifyFeishuContact.id == contact_id, NotifyFeishuContact.tenant_id == current_user.tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(404, "联系人不存在")
+    db.delete(row)
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/feishu-dm/resolve")
+def dm_resolve_id(payload: DmResolveIn, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_user)):
+    """用手机号/邮箱查询飞书 open_id（不写库，前端确认后随联系人保存）"""
+    mobile = (payload.mobile or "").strip()
+    email = (payload.email or "").strip()
+    if not mobile and not email:
+        raise HTTPException(400, "请填写手机号或邮箱")
+    try:
+        creds = dm_service.get_tenant_creds(db, current_user.tenant_id)
+        items = dm_service.resolve_open_id(mobiles=[mobile] if mobile else None,
+                                           emails=[email] if email else None, creds=creds)
+    except dm_service.FeishuDmError as e:
+        raise HTTPException(400, str(e))
+    matched = []
+    for it in items:
+        oid = it.get("open_id") or it.get("user_id")
+        if oid:
+            matched.append({
+                "open_id": oid, "mobile": it.get("mobile"), "email": it.get("email"),
+                "status": it.get("status"),
+            })
+    return {"success": True, "data": matched,
+            "message": "查询到 %d 个匹配账号" % len(matched) if matched else "未查询到匹配账号（可能未开通权限或对方不在应用可见范围）"}
+
+
+@router.post("/feishu-dm/send")
+def dm_send(payload: DmSendIn, db: Session = Depends(get_db),
+            current_user: User = Depends(get_current_user)):
+    """手动/跨板块 HTTP 私发入口：支持联系人簿 ID 与 OA 用户 ID 混发，逐人写发送记录"""
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(400, "消息内容不能为空")
+    if not payload.contact_ids and not payload.oa_user_ids:
+        raise HTTPException(400, "请选择至少一个收件人")
+    sender_name = current_user.nickname or current_user.username
+    try:
+        creds = dm_service.get_tenant_creds(db, current_user.tenant_id, payload.app_config_id)
+    except dm_service.FeishuDmError as e:
+        raise HTTPException(400, str(e))
+    results: list = []
+    ok = failed = 0
+    if payload.contact_ids:
+        r1 = dm_service.send_to_contacts(
+            db, current_user.tenant_id, payload.contact_ids, text,
+            title=(payload.title or None), scene=(payload.scene or "manual"), trigger="manual",
+            sender_id=current_user.id, sender_name=sender_name, creds=creds)
+        ok += r1["ok"]; failed += r1["failed"]; results.extend(r1["results"])
+    if payload.oa_user_ids:
+        r2 = dm_service.send_dm_to_oausers(
+            db, current_user.tenant_id, payload.oa_user_ids, text,
+            title=(payload.title or None), scene=(payload.scene or "manual"), trigger="manual",
+            sender_name=sender_name, creds=creds)
+        ok += r2["ok"]; failed += r2["failed"]; results.extend(r2["results"])
+    if ok == 0:
+        first_err = next((x.get("error") for x in results if x.get("error")), "全部收件人发送失败")
+        raise HTTPException(400, first_err)
+    msg = f"已提交 {ok + failed} 人：成功 {ok} 人"
+    if failed:
+        msg += f"，失败 {failed} 人（详见发送记录）"
+    return {"success": True, "message": msg, "data": {"ok": ok, "failed": failed, "results": results}}
+
+
+@router.get("/feishu-dm/logs")
+def dm_logs(scene: Optional[str] = None, limit: int = 100, db: Session = Depends(get_db),
+            current_user: User = Depends(get_current_user)):
+    q = db.query(NotifyDmLog).filter(NotifyDmLog.tenant_id == current_user.tenant_id)
+    if scene:
+        q = q.filter(NotifyDmLog.scene == scene)
+    rows = q.order_by(NotifyDmLog.id.desc()).limit(max(1, min(limit, 300))).all()
+    return {"success": True, "data": [_dm_log_dict(r) for r in rows]}
 
 
 # ---------- 定时任务：周五 18:00 常规发送 / 确认后发送日 18:00 发送 / 每 28 天推送管理员 ----------
