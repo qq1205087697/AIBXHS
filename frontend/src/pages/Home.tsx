@@ -39,7 +39,6 @@ const DEFAULT_SECTION_STATS: ReviewSectionStats = { sectionStats: {}, mySections
 const MEDIA_PENDING_STAGES: { key: string; label: string; color: string }[] = [
   { key: '待提交', label: '待提交', color: '#1677ff' },
   { key: '待生成', label: '待生成', color: '#722ed1' },
-  { key: '已生成', label: '已生成', color: '#fa8c16' },
   { key: '待确认', label: '待确认', color: '#eb2f96' },
   { key: '待上传', label: '待上传', color: '#13c2c2' },
 ]

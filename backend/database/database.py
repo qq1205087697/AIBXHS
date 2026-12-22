@@ -215,6 +215,8 @@ def init_db():
                  "ALTER TABLE reviews ADD COLUMN asin_rating FLOAT NULL COMMENT 'ASIN当前总评分（RPA抓取写入）'"),
                 ("reviews", "asin_review_num",
                  "ALTER TABLE reviews ADD COLUMN asin_review_num INT NULL COMMENT 'ASIN评论数（RPA抓取写入）'"),
+                ("reviews", "vine",
+                 "ALTER TABLE reviews ADD COLUMN vine VARCHAR(20) NULL COMMENT 'Vine评论标识（1=是，空/0=否）'"),
             ])
             # OA入职表新增入职资料字段（2026-10-26）
             onboarding_columns = [
@@ -314,6 +316,8 @@ def init_db():
                  "ALTER TABLE stores ADD COLUMN ozon_client_id VARCHAR(64) NULL COMMENT 'Ozon Seller API Client-Id'"),
                 ("stores", "ozon_api_key",
                  "ALTER TABLE stores ADD COLUMN ozon_api_key VARCHAR(255) NULL COMMENT 'Ozon Seller API Api-Key（不回传前端）'"),
+                ("stores", "ziniao_start_name",
+                 "ALTER TABLE stores ADD COLUMN ziniao_start_name VARCHAR(100) NULL COMMENT '紫鸟启动名（飞书上传表店铺列优先使用）'"),
                 ("product_selections", "store_group_ids",
                  "ALTER TABLE product_selections ADD COLUMN store_group_ids TEXT NULL COMMENT '申请店铺分组ID列表(JSON数组)'"),
                 # 申请店铺分组改为表格（店铺分组/数量两列），逐行记录各分组申请数量
@@ -653,7 +657,7 @@ def init_db():
                     no INT NOT NULL COMMENT '主单号（审核通过拆单时子单沿用）',
                     seq VARCHAR(20) NOT NULL COMMENT '单据关联号：1 / 1-1 / 1-2',
                     parent_id INT NULL COMMENT '子单的父单ID',
-                    product_id INT NOT NULL COMMENT '产品ID',
+                    product_id INT NULL COMMENT '产品ID（未绑定产品为空）',
                     product_code VARCHAR(100) NULL COMMENT '产品编码',
                     product_name VARCHAR(300) NULL COMMENT '产品名称',
                     product_image VARCHAR(1000) NULL COMMENT '产品主图',
@@ -837,6 +841,39 @@ def init_db():
                     conn.commit()
                 except Exception:
                     pass  # 列已存在则忽略
+            # 媒体检测申请：未绑定产品的 ASIN 也可建单（product_id 允许为空，产品编码/品名置空）
+            try:
+                _nullable = conn.execute(text(
+                    "SELECT IS_NULLABLE FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'media_requests' "
+                    "AND COLUMN_NAME = 'product_id'"
+                )).scalar()
+                if _nullable and str(_nullable).upper() == "NO":
+                    conn.execute(text(
+                        "ALTER TABLE media_requests MODIFY COLUMN product_id INT NULL "
+                        "COMMENT '产品ID（未绑定产品为空）'"
+                    ))
+                    print("列已调整为可空：media_requests.product_id")
+                conn.commit()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"调整 media_requests.product_id 可空失败: {e}")
+            # 媒体任务中心取消「已生成」页签：历史已生成单据直接流转到「待确认」（一次审批）
+            try:
+                conn.execute(text(
+                    "UPDATE media_requests SET stage = '待确认', updated_at = NOW() "
+                    "WHERE stage = '已生成' AND deleted_at IS NULL"
+                ))
+                conn.commit()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"迁移媒体任务已生成阶段失败: {e}")
             # 人名展示统一改为「姓名」：历史数据里的登录账号回填为昵称（无昵称的保持不变）
             _name_backfills = [
                 ("UPDATE ai_video_tasks t JOIN users u ON t.user_id = u.id AND u.tenant_id = t.tenant_id "

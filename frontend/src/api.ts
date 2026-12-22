@@ -588,6 +588,8 @@ export const storesApi = {
     platform?: string;
     site?: string;
     inventory_name?: string;
+    ziniao_account?: string;
+    ziniao_start_name: string;
     platform_store_id?: string;
     shop_abbr?: string;
     group_id?: number;
@@ -599,6 +601,9 @@ export const storesApi = {
       platform?: string;
       site?: string;
       inventory_name?: string;
+      ziniao_account?: string;
+      ziniao_start_name?: string;
+      shop_abbr?: string;
       platform_store_id?: string;
       group_id?: number;
       status?: string;
@@ -2803,7 +2808,7 @@ export interface OzonTaskStatusResult {
 
 /** ==================== 媒体创作中心 · 视频需求流转 ==================== */
 export type MediaStage =
-  | "待提交" | "待生成" | "已生成" | "待确认"
+  | "待提交" | "待生成" | "待确认"
   | "待上传" | "已上传";
 
 /** 提报时选中的目标平台 SKU（后端落库的展示字段） */
@@ -2818,6 +2823,8 @@ export interface MediaPlatformItem {
   offer_id?: string;
   has_asin?: boolean;
   has_credentials?: boolean;
+  /** 未绑定产品（媒体检测对未在产品管理中的 ASIN 建单） */
+  unbound?: boolean;
 }
 
 export interface MediaPlanShot {
@@ -2847,7 +2854,7 @@ export interface MediaRequestItem {
   no: number;
   seq: string;
   parent_id?: number | null;
-  product_id: number;
+  product_id: number | null;
   product_code: string;
   product_name: string;
   product_image?: string | null;
@@ -3096,7 +3103,7 @@ export const mediaRequestApi = {
   /** 美工点击生成：提交真实 AI 视频任务 */
   generate: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
-  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入已生成 */
+  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入待确认 */
   generateImage: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate-image`),
   /** 待生成页「AI 生成方案」：只生成 1 套方案并回填提示词（大模型耗时较长，单独放宽超时） */
@@ -3106,13 +3113,10 @@ export const mediaRequestApi = {
       undefined,
       { timeout: 600000 },
     ),
-  /** 美工审核成片 → 待确认 / 退回待生成 */
-  /** 待生成已有图片资产 → 跳过生成直接进入「已生成」成片审核（仅 Listing/普通A+） */
+  /** 待生成已有图片资产 → 跳过生成直接进入「待确认」审核（仅 Listing/普通A+） */
   skipGenerate: (id: number) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/skip-generate`),
-  genReview: (id: number, data: { passed: boolean; reason?: string }) =>
-    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
-  /** 运营二次审核 → 自动绑定产品进入待上传 / 退回待生成 */
+  /** 待确认一次审核 → 自动绑定产品进入待上传 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
   /** 图片工作台自动编排状态回写（新版图片业务线）：start=开始生成 / complete=全部完成（带成片地址） / fail=失败 */
@@ -3124,7 +3128,7 @@ export const mediaRequestApi = {
   /** 提报单图片资产列表（生成/编辑/上传全部历史，含版本与父子关系） */
   assets: (id: number) =>
     apiClient.get<{ items: MediaRequestAssetItem[]; count: number }>(`/media-requests/${id}/assets`),
-  /** 从单据资产中移除本地上传的图片（仅 uploaded；待生成/已生成阶段） */
+  /** 从单据资产中移除本地上传的图片（仅 uploaded；待生成/待确认阶段） */
   removeAsset: (id: number, rowId: number) =>
     apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}/assets/${rowId}`),
   /** 本地上传图片进入提报单资产（source_type=uploaded；parentAssetId 指定替换来源时版本递增） */
@@ -3153,14 +3157,25 @@ export const mediaRequestApi = {
   /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
    * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
    * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
-  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false) =>
+  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false, storeId?: number) =>
     apiClient.post<{ success: boolean; message: string; data?: Record<string, unknown>; item?: MediaRequestItem }>(
       `/media-requests/${id}/upload`,
       {
         confirm_language_mismatch: confirmLanguageMismatch,
         confirm_language_unknown: confirmLanguageUnknown,
+        ...(storeId ? { store_id: storeId } : {}),
       },
     ),
+  /** 未绑定产品单据上传时可选店铺（按任务站点匹配 Amazon 店铺） */
+  uploadStores: (id: number) =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        asin: string;
+        site: string;
+        stores: { id: number; name: string; site: string; ziniao_account: string; ziniao_start_name?: string; has_ziniao: boolean }[];
+      };
+    }>(`/media-requests/${id}/upload-stores`),
   /** 标记已完成：RPA 置为「已有图片需人工处理」后，人工确认完成收尾 */
   markCompleted: (id: number) =>
     apiClient.post<{ success: boolean; message: string; item?: MediaRequestItem }>(

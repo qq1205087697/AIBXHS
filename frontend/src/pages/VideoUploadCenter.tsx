@@ -30,23 +30,22 @@ import {
 /**
  * 媒体任务中心
  *
- * 运营提报（提交时按需求类型自动拆单）→ 美工微调提示词并生成 → 美工审核成片
- * → 运营二次审核 → 自动绑定产品（高清环节已取消）→ 待上传
+ * 运营提报（提交时按需求类型自动拆单）→ 美工微调提示词并生成 → 待确认一次审核
+ * → 自动绑定产品（高清环节已取消）→ 待上传
  * → Amazon（飞书 + RPA）/ Ozon（Seller API）上传 → 已上传
  *
  * 单据存 media_requests，生成走 AI 视频（MiniMax H3），
- * 成片在二次审核通过/图片确认通过/已有素材提报时自动写入产品（不单独审核绑定），
- * 上传走 video_bindings 统一通道。门禁在后端强校验：未绑定产品的成片不能上传。
+ * 成片在审核通过/图片确认通过/已有素材提报时自动写入产品（不单独审核绑定），
+ * 未绑定产品的单据在上传时选择目标店铺直传；上传走 video_bindings 统一通道。
  */
 
-const STAGES: MediaStage[] = ['待提交', '待生成', '已生成', '待确认', '待上传', '已上传']
+const STAGES: MediaStage[] = ['待提交', '待生成', '待确认', '待上传', '已上传']
 
 const STAGE_HINT: Record<MediaStage, string> = {
   待提交: '运营提报视频需求：选择产品与目标平台 SKU，填写需求类型与需求描述后提交；提交后直接进入「待生成」（多需求类型自动拆单）。可在此阶段修改需求描述/需求类型。',
-  待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后自动进入已生成。',
-  已生成: '美工审核成片内容：通过后进入待确认；不通过退回待生成，需重新生成。',
-  待确认: '运营二次审核内容：通过后自动绑定产品并进入待上传；驳回退回待生成重新生成。',
-  待上传: '成片已绑定产品，按提报时选择的平台 SKU 上传：Amazon 写飞书多维表由 RPA 上传，Ozon 走 Seller API 直传（异步审核）。点「上传」后单据变为「上传排队中」（按钮置灰），RPA/平台完成上传后自动进入已上传。「已有图片需人工处理」的单据由人工处理后，在「更多」中标记已完成。',
+  待生成: '美工微调提示词、上传参考图（1~9 张）并设置时长/比例，点击生成调用 AI 视频；图片类需求点「生成」按需求类型直接生图，A+ 类需求可在「参数」列设置版式、张数和无文字模式，完成后直接进入「待确认」。',
+  待确认: '一次审核成片内容：通过后自动绑定产品并进入待上传（未绑定产品/图片业务线按对应规则处理）；驳回退回待生成重新生成。',
+  待上传: '成片已绑定产品（未绑定产品的单据上传时选择店铺直传），按提报时选择的平台 SKU 上传：Amazon 写飞书多维表由 RPA 上传，Ozon 走 Seller API 直传（异步审核）。点「上传」后单据变为「上传排队中」（按钮置灰），RPA/平台完成上传后自动进入已上传。「已有图片需人工处理」的单据由人工处理后，在「更多」中标记已完成。',
   已上传: '流程结束（已完成）：RPA/平台完成上传后进入本页签，可查看上传时间与上传结果。',
 }
 
@@ -90,7 +89,7 @@ const errText = (e: any) => e?.response?.data?.detail || e?.message || '操作�
 
 /**
  * 页内后台生成编排：动态 import 共享编排模块（含工作台 store，避免进入媒体中心首屏），
- * 后台执行「读单据参数 → AI 策划 → 逐张提交生图 → 完成回写已生成」。
+ * 后台执行「读单据参数 → AI 策划 → 逐张提交生图 → 完成回写待确认」。
  * 不跳转工作台；完成后 onDone 刷新列表，失败时单据留在「待生成」可重新发起。
  */
 function startMediaRequestBackgroundFlow(
@@ -204,6 +203,12 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
   // 行内需求类型下拉（待提交）
   const [dtPopId, setDtPopId] = useState<number | null>(null)
   const [pickerTarget, setPickerTarget] = useState<{ kind: 'row'; item: MediaRequestItem } | null>(null)
+  // 未绑定产品单据上传：选择目标 Amazon 店铺
+  const [unboundUploadItem, setUnboundUploadItem] = useState<MediaRequestItem | null>(null)
+  const [unboundStores, setUnboundStores] = useState<{ id: number; name: string; site: string; ziniao_account: string; has_ziniao: boolean }[]>([])
+  const [unboundStoreId, setUnboundStoreId] = useState<number | undefined>()
+  const [unboundStoreLoading, setUnboundStoreLoading] = useState(false)
+  const [unboundUploading, setUnboundUploading] = useState(false)
 
   // ===== 新增提报 =====
   const [createOpen, setCreateOpen] = useState(false)
@@ -498,46 +503,47 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
     } catch (e: any) { message.error(errText(e)) }
   }
 
-  const doGenReview = async (id: number, passed: boolean, reason?: string) => {
-    try {
-      const r = await mediaRequestApi.genReview(id, { passed, reason })
-      await refreshAfter(r.data?.message || (passed ? '成片审核通过' : '已退回重新生成'))
-    } catch (e: any) { message.error(errText(e)) }
-  }
-
   const doConfirm = async (id: number, passed: boolean, reason?: string) => {
     try {
       const r = await mediaRequestApi.confirm(id, { passed, reason })
-      await refreshAfter(r.data?.message || (passed ? '二次审核通过' : '已驳回'))
+      await refreshAfter(r.data?.message || (passed ? '审核通过' : '已驳回'))
     } catch (e: any) { message.error(errText(e)) }
   }
 
-  // 待生成已有图片资产：跳过生成直接进入「已生成」成片审核（Listing/普通A+）
+  // 待生成已有图片资产：跳过生成直接进入「待确认」审批（Listing/普通A+）
   const doSkipGenerate = async (id: number) => {
     try {
       const r = await mediaRequestApi.skipGenerate(id)
-      await refreshAfter(r.data?.message || '已跳过生成，进入「已生成」等待成片审核')
+      await refreshAfter(r.data?.message || '已跳过生成，进入「待确认」等待审核')
     } catch (e: any) { message.error(errText(e)) }
   }
 
   // 真正发起上传；两个 confirmed 分别表示已确认「语言不匹配」「语言无法识别」弹窗
-  const runUpload = async (id: number, languageConfirmed = false, unknownConfirmed = false) => {
+  // storeId：未绑定产品单据上传时选择的目标 Amazon 店铺
+  const runUpload = async (
+    id: number,
+    languageConfirmed = false,
+    unknownConfirmed = false,
+    storeId?: number,
+  ): Promise<boolean> => {
     try {
-      await mediaRequestApi.upload(id, languageConfirmed, unknownConfirmed)
+      await mediaRequestApi.upload(id, languageConfirmed, unknownConfirmed, storeId)
       message.success('已添加上传任务', 3)
       await load(true)
+      return true
     } catch (e: any) {
       const mismatch = getLanguageMismatch(e)
       if (mismatch) {
-        confirmLanguageMismatch(mismatch, () => runUpload(id, true, unknownConfirmed), '上传')
-        return
+        confirmLanguageMismatch(mismatch, () => { void runUpload(id, true, unknownConfirmed, storeId) }, '上传')
+        return false
       }
       const unknown = getLanguageUnknown(e)
       if (unknown) {
-        confirmLanguageUnknown(unknown, () => runUpload(id, languageConfirmed, true), '上传')
-        return
+        confirmLanguageUnknown(unknown, () => { void runUpload(id, languageConfirmed, true, storeId) }, '上传')
+        return false
       }
       message.error(errText(e))
+      return false
     }
   }
 
@@ -557,8 +563,39 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
     })
   }
 
+  // 未绑定产品单据：打开店铺选择弹窗，选店铺后按 ASIN + 店铺直传
+  const openUnboundUpload = async (target: MediaRequestItem) => {
+    setUnboundUploadItem(target)
+    setUnboundStoreId(undefined)
+    setUnboundStores([])
+    setUnboundStoreLoading(true)
+    try {
+      const r = await mediaRequestApi.uploadStores(target.id)
+      setUnboundStores(r.data?.data?.stores || [])
+    } catch (e: any) {
+      message.error(errText(e))
+    } finally {
+      setUnboundStoreLoading(false)
+    }
+  }
+
+  const confirmUnboundUpload = async () => {
+    if (!unboundUploadItem || !unboundStoreId) return
+    setUnboundUploading(true)
+    try {
+      const ok = await runUpload(unboundUploadItem.id, false, false, unboundStoreId)
+      if (ok) setUnboundUploadItem(null)
+    } finally {
+      setUnboundUploading(false)
+    }
+  }
+
   const doUpload = (id: number) => {
     const target = items.find((i) => i.id === id)
+    if (target && !target.product_id) {
+      void openUnboundUpload(target)
+      return
+    }
     const isImageBiz = !!target?.image_business_type
     const isAplusBiz = target?.image_business_type === 'aplus_standard'
     const isImage = target?.media_type === 'image'
@@ -1087,7 +1124,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
     const editable = stage === '待生成'
 
     // 新版图片业务线成片预览（缩略图条 + 全部素材入口）：
-    // 已生成/待确认/待高清 与 待上传/已上传 各阶段统一使用，避免切换阶段后预览丢失
+    // 待确认 与 待上传/已上传 各阶段统一使用，避免切换阶段后预览丢失
     const renderImageBizPreview = (r: MediaRequestItem) => {
       const urls = mediaUrlsOf(r)
       if (!urls.length) return <span style={{ color: '#bfbfbf' }}>—</span>
@@ -1154,10 +1191,12 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
               ? <Image src={r.product_image} width={42} height={42} style={{ objectFit: 'cover', borderRadius: 6 }} preview={false} />
               : <div style={{ width: 42, height: 42, borderRadius: 6, background: '#f5f5f5' }} />}
             <div style={{ minWidth: 0, textAlign: 'center' }}>
-              <div style={{ fontWeight: 500 }}>{r.product_code}</div>
-              <div style={{ color: '#8c8c8c', fontSize: 12, maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.product_name}>
-                {r.product_name}
-              </div>
+              <div style={{ fontWeight: 500 }}>{r.product_code || ''}</div>
+              {r.product_name ? (
+                <div style={{ color: '#8c8c8c', fontSize: 12, maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.product_name}>
+                  {r.product_name}
+                </div>
+              ) : null}
             </div>
           </Space>
         ),
@@ -1168,14 +1207,19 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
           const list = r.platform_items || []
           if (!list.length) return '-'
           const first = list[0]
+          const isUnbound = !!(first.unbound || !first.pp_id)
+          const itemLabel = (i: typeof first) => (i.unbound || !i.pp_id
+            ? `${platformMeta(i.platform).label} · 未绑定产品 · ${i.asin || '-'}${i.site ? `（${i.site}）` : ''}`
+            : `${platformMeta(i.platform).label} · ${i.store_name || `店铺#${i.store_id}`} · ${i.sku || '-'}`)
           return (
-            <Tooltip
-              title={list.map((i) => `${platformMeta(i.platform).label} · ${i.store_name || `店铺#${i.store_id}`} · ${i.sku || '-'}`).join('；')}
-            >
+            <Tooltip title={list.map(itemLabel).join('；')}>
               <div style={{ textAlign: 'center' }}>
-                <div style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>{first.sku || '-'}</div>
+                <div style={{ fontFamily: 'Consolas, Menlo, monospace', fontSize: 12 }}>
+                  {isUnbound ? (first.asin || '-') : (first.sku || '-')}
+                </div>
                 <div style={{ color: '#8c8c8c', fontSize: 12 }}>
-                  {first.store_name || `店铺#${first.store_id}`}{first.site ? ` · ${first.site}` : ''}{list.length > 1 ? ` 等 ${list.length} 个` : ''}
+                  {isUnbound ? '未绑定产品' : (first.store_name || `店铺#${first.store_id}`)}
+                  {first.site ? ` · ${first.site}` : ''}{list.length > 1 ? ` 等 ${list.length} 个` : ''}
                 </div>
               </div>
             </Tooltip>
@@ -1269,7 +1313,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
       },
     ]
 
-    if (['待生成', '已生成', '待确认', '待上传', '已上传'].includes(stage)) {
+    if (['待生成', '待确认', '待上传', '已上传'].includes(stage)) {
       base.push({
         title: '提示词 / 方案', dataIndex: 'prompt', width: 280,
         render: (_, r) => editable
@@ -1376,14 +1420,14 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
               )}
               {!editable && !(r.ref_images || []).length && <span style={{ color: '#bfbfbf' }}>未上传</span>}
             </div>
-            {editable && (
+            {editable && r.product_id ? (
               <Button
                 size="small" type="link" icon={<PictureOutlined />} style={{ paddingInline: 0 }}
-                onClick={() => openProductPicker(r.product_id, r)}
+                onClick={() => openProductPicker(r.product_id!, r)}
               >
                 从产品图选择
               </Button>
-            )}
+            ) : null}
           </div>
         ),
       })
@@ -1547,7 +1591,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
       })
     }
 
-    if (['待生成', '已生成', '待确认', '待上传', '已上传'].includes(stage)) {
+    if (['待生成', '待确认', '待上传', '已上传'].includes(stage)) {
       base.push({ title: '生成时间', dataIndex: 'gen_time', width: 150, render: (v) => v || '-' })
     }
 
@@ -1555,7 +1599,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
       base.push({ title: '高清时间', dataIndex: 'hd_time', width: 150, render: (v) => v || '-' })
     }
 
-    if (['已生成', '待确认'].includes(stage)) {
+    if (stage === '待确认') {
       base.push({
         title: '成片', dataIndex: 'media_url', width: 120,
         render: (_, r) => {
@@ -1611,12 +1655,12 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
         }
         if (stage === '待生成' && canGenerate) {
           // 新版图片业务线（Listing/普通A+）：页面内后台生成——不跳转工作台，
-          // 动态加载共享编排模块后台执行（AI 策划 + 逐张生图），完成后自动回写「已生成」
+          // 动态加载共享编排模块后台执行（AI 策划 + 逐张生图），完成后自动回写「待确认」
           if (isImageBizDemand(r.demand_type)) {
             const isAplusBiz = r.image_business_type === 'aplus_standard'
             const busy = r.gen_status === '生成中'
             primary.push(
-              <Tooltip key="gen" title={busy ? '页面后台生成中：完成后自动进入「已生成」' : '在页面后台执行：载入文案与参数后 AI 智能策划并逐张生图，完成后自动回写「已生成」'}>
+              <Tooltip key="gen" title={busy ? '页面后台生成中：完成后自动进入「待确认」' : '在页面后台执行：载入文案与参数后 AI 智能策划并逐张生图，完成后自动回写「待确认」'}>
                 <Button
                   size="small" type="primary" icon={<ThunderboltOutlined />}
                   loading={busy} disabled={busy}
@@ -1632,7 +1676,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
                     try {
                       // 先置「生成中」（同用户幂等）并防他人抢占，再启动后台编排
                       await mediaRequestApi.workbenchCallback(r.id, 'start')
-                      message.info('已开始后台生成：AI 策划与生图将在页面后台执行，完成后自动回写「已生成」')
+                      message.info('已开始后台生成：AI 策划与生图将在页面后台执行，完成后自动回写「待确认」')
                       await load(true)
                       startMediaRequestBackgroundFlow(r.id, () => { void load(true) }, (m, t) => message[t ?? 'info'](m))
                     } catch (e: any) {
@@ -1644,11 +1688,11 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
                 </Button>
               </Tooltip>,
             )
-            // 待生成详情已存在本业务的可用图片资产：支持不生成，直接进入成片审核（已生成）
+            // 待生成详情已存在本业务的可用图片资产：支持不生成，直接进入待确认审核
             if (r.has_image_assets && !busy) {
               const assetLabel = isAplusBiz ? 'A+ 图片资产' : 'Listing 图资产'
               primary.push(
-                <Tooltip key="skip-gen" title={`已有可用${assetLabel}：不生成，直接进入「已生成」成片审核`}>
+                <Tooltip key="skip-gen" title={`已有可用${assetLabel}：不生成，直接进入「待确认」审核`}>
                   <Button
                     size="small" icon={<ForwardOutlined />}
                     onClick={() => doSkipGenerate(r.id)}
@@ -1665,7 +1709,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
             primary.push(
               <Tooltip
                 key="gen"
-                title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「已生成」' : undefined}
+                title={isImg ? '按需求类型 + 参考图调用 AI 生图，完成后自动进入「待确认」' : undefined}
               >
                 <Button
                   size="small" type="primary" icon={<ThunderboltOutlined />}
@@ -1677,27 +1721,22 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
             )
           }
         }
-        if (stage === '已生成' && canReview) {
-          primary.push(
-            <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doGenReview(r.id, true)}>通过</Button>,
-            <Button key="reject" size="small" danger onClick={() => askReason('成片审核不通过（退回待生成）', (reason) => doGenReview(r.id, false, reason))}>不通过</Button>,
-          )
-        }
         if (stage === '待确认' && canReview) {
           primary.push(
             <Button key="pass" size="small" type="primary" icon={<CheckCircleOutlined />} onClick={() => doConfirm(r.id, true)}>通过</Button>,
             <Button key="reject" size="small" danger onClick={() => askReason(
-              r.image_business_type ? '运营驳回（退回已生成）' : '运营驳回（退回待生成）',
+              '审核驳回（退回待生成）',
               (reason) => doConfirm(r.id, false, reason))}>不通过</Button>,
           )
         }
         if (stage === '待上传' && canUpload) {
           const bound = r.bind_status === '已通过'
+          const unbound = !r.product_id
           const queued = r.upload_status === '上传排队中'
           const running = r.upload_status === '上传中'
           const manual = r.upload_status === '已有图片需人工处理'
           primary.push(
-            <Tooltip key="upload" title={manual ? '已有图片需人工处理，不能上传平台；人工处理后请在「更多」中标记已完成' : queued ? '已提交上传、排队等待 RPA 处理' : running ? 'RPA 正在上传中，完成后自动进入已完成' : bound ? '' : '成片尚未绑定到产品（自动绑定失败），点「上传」会先重试绑定'}>
+            <Tooltip key="upload" title={manual ? '已有图片需人工处理，不能上传平台；人工处理后请在「更多」中标记已完成' : queued ? '已提交上传、排队等待 RPA 处理' : running ? 'RPA 正在上传中，完成后自动进入已完成' : unbound ? '未绑定产品：点击上传选择目标店铺后直传平台（不写回产品图集）' : bound ? '' : '成片尚未绑定到产品（自动绑定失败），点「上传」会先重试绑定'}>
               <Button
                 size="small" type="primary" icon={<CloudUploadOutlined />}
                 disabled={queued || running || manual} onClick={() => doUpload(r.id)}
@@ -1806,18 +1845,11 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
         },
       })
     }
-    if (stage === '已生成' && canReview) {
-      list.push({ label: '批量通过', type: 'primary', onClick: () => runBatch('批量成片审核通过', async (id) => { await mediaRequestApi.genReview(id, { passed: true }) }) })
+    if (stage === '待确认' && canReview) {
+      list.push({ label: '批量通过', type: 'primary', onClick: () => runBatch('批量审核通过', async (id) => { await mediaRequestApi.confirm(id, { passed: true }) }) })
       list.push({
         label: '批量不通过', danger: true,
-        onClick: () => askReason('批量成片审核不通过（退回待生成）', (reason) => runBatch('批量成片审核不通过', async (id) => { await mediaRequestApi.genReview(id, { passed: false, reason }) })),
-      })
-    }
-    if (stage === '待确认' && canReview) {
-      list.push({ label: '批量确认', type: 'primary', onClick: () => runBatch('批量二次审核通过', async (id) => { await mediaRequestApi.confirm(id, { passed: true }) }) })
-      list.push({
-        label: '批量驳回', danger: true,
-        onClick: () => askReason('批量运营驳回', (reason) => runBatch('批量运营驳回', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
+        onClick: () => askReason('批量审核不通过（退回待生成）', (reason) => runBatch('批量审核不通过', async (id) => { await mediaRequestApi.confirm(id, { passed: false, reason }) })),
       })
     }
     if (stage === '待上传' && canUpload) {
@@ -1866,7 +1898,7 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
         size="small"
         style={{ flexShrink: 0 }}
         title={<Space><VideoCameraOutlined /> 媒体任务中心</Space>}
-        extra={<span style={{ color: '#8c8c8c', fontSize: 12 }}>运营提报 → 美工生成 → 成片审核 → 运营二次审核 → 高清 → 自动绑定产品 → 平台上传</span>}
+        extra={<span style={{ color: '#8c8c8c', fontSize: 12 }}>运营提报 → 美工生成 → 待确认一次审核 → 自动绑定产品 → 平台上传</span>}
       >
         <Alert type="info" showIcon message={STAGE_HINT[stage]} />
       </Card>
@@ -2172,6 +2204,43 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
           : <Empty description="暂无操作记录" />}
       </Modal>
 
+      {/* ===== 未绑定产品：上传时选择店铺 ===== */}
+      <Modal
+        open={!!unboundUploadItem}
+        title="选择上传店铺"
+        onCancel={() => { if (!unboundUploading) setUnboundUploadItem(null) }}
+        onOk={confirmUnboundUpload}
+        confirmLoading={unboundUploading}
+        okText="确认上传"
+        okButtonProps={{ disabled: !unboundStoreId }}
+      >
+        {unboundUploadItem && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message={`该任务未绑定产品：${unboundUploadItem.platform_items?.[0]?.asin || '-'}${unboundUploadItem.platform_items?.[0]?.site ? `（${unboundUploadItem.platform_items[0].site}）` : ''}`}
+              description={unboundUploadItem.image_business_type
+                ? '选择目标 Amazon 店铺后，将按最终确认图片命名写入对应 Amazon 图片上传表，由 RPA 上传；不会写回产品图集。'
+                : '选择目标 Amazon 店铺后，将按 ASIN + 站点 + 店铺（紫鸟账号）直接写入飞书上传表，由 RPA 上传；不会写回产品图集/视频。'}
+            />
+            <Select
+              style={{ width: '100%' }}
+              placeholder={unboundStoreLoading ? '加载店铺中…' : '请选择目标店铺'}
+              loading={unboundStoreLoading}
+              value={unboundStoreId}
+              onChange={(v) => setUnboundStoreId(v)}
+              options={unboundStores.map((s) => ({
+                value: s.id,
+                disabled: !s.has_ziniao,
+                label: `${s.name || `店铺#${s.id}`}${s.site ? ` · ${s.site}` : ''}${s.ziniao_account ? ` · 紫鸟:${s.ziniao_account}` : ' · 未配置紫鸟账号'}`,
+              }))}
+              notFoundContent={unboundStoreLoading ? '加载中…' : '该站点没有可用的 Amazon 店铺，请先在店铺管理配置'}
+            />
+          </Space>
+        )}
+      </Modal>
+
       {/* ===== 详情 ===== */}
       <Modal
         open={!!detailItem || detailLoading}
@@ -2224,7 +2293,11 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
                 </Descriptions.Item>
                 <Descriptions.Item label="高清时间" contentStyle={NW}>{detailItem.hd_time || '-'}</Descriptions.Item>
                 <Descriptions.Item label="绑定状态" contentStyle={NW}>
-                  {detailItem.bind_status === '审核中' ? '审核中' : detailItem.bind_status === '已通过' ? '已通过' : detailItem.bind_status === '已拒绝' ? '已拒绝' : '-'}
+                  {detailItem.bind_status === '审核中' ? '审核中'
+                    : detailItem.bind_status === '已通过' ? '已通过'
+                    : detailItem.bind_status === '已拒绝' ? '已拒绝'
+                    : detailItem.bind_status === '未绑定产品' ? '未绑定产品'
+                    : '-'}
                 </Descriptions.Item>
                 <Descriptions.Item label="绑定申请" contentStyle={NW}>{detailItem.binding_request_id ? `#${detailItem.binding_request_id}` : '-'}</Descriptions.Item>
               </Descriptions>
@@ -2254,9 +2327,9 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
                 scroll={{ x: 'max-content' }}
                 columns={[
                   { title: '平台', dataIndex: 'platform', onCell: nwCell, render: (v) => <Tag color={platformMeta(v).color}>{platformMeta(v).label}</Tag> },
-                  { title: '店铺', dataIndex: 'store_name', onCell: nwCell },
+                  { title: '店铺', dataIndex: 'store_name', onCell: nwCell, render: (v, row) => (row.unbound || !row.pp_id) ? '未绑定产品' : (v || '-') },
                   { title: '站点', dataIndex: 'site', onCell: nwCell },
-                  { title: 'SKU / 货号', dataIndex: 'sku', onCell: nwCell },
+                  { title: 'SKU / 货号', dataIndex: 'sku', onCell: nwCell, render: (v) => v || '-' },
                   { title: 'ASIN', dataIndex: 'asin', onCell: nwCell, render: (v) => v || '-' },
                 ]}
               />
@@ -2283,11 +2356,11 @@ const VideoUploadCenter: React.FC<{ active?: boolean }> = ({ active = true }) =>
               const filtered = visibleAssets.filter((a) =>
                 (assetSourceFilter === 'all' || a.source_type === assetSourceFilter)
                 && (assetSlotFilter === 'all' || a.source_slot === assetSlotFilter))
-              const canUploadAsset = ['待生成', '已生成'].includes(detailItem.stage) && canReport
-              // 最终角色（V1.1 P4）：Listing MAIN/SIZE；A+ BRAND_BANNER。已生成（预选）/待确认（最终确认前更换）
+              const canUploadAsset = ['待生成', '待确认'].includes(detailItem.stage) && canReport
+              // 最终角色（V1.1 P4）：Listing MAIN/SIZE；A+ BRAND_BANNER。待确认阶段选择与更换
               const applicableRoles = detailItem.image_business_type === 'aplus_standard'
                 ? ['BRAND_BANNER'] : ['MAIN', 'SIZE']
-              const canSetFinalRole = ['已生成', '待确认'].includes(detailItem.stage) && (canReview || canGenerate)
+              const canSetFinalRole = detailItem.stage === '待确认' && (canReview || canGenerate)
               // 待上传池阈值：Listing ≥5 张（+主图/尺寸图合计≥7）；普通 A+ ≥4 张（+品牌横幅合计≥5）
               const uploadPoolNeed = detailItem.image_business_type === 'aplus_standard' ? 4 : 5
               // 资产卡片图标按钮样式：与图片工作台一致，悬浮时图标变色 + 浅色背景；

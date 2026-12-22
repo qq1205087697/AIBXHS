@@ -146,6 +146,7 @@ BUSINESS_DDLS = [
         name VARCHAR(100) NULL,
         site VARCHAR(50) NULL,
         ziniao_account VARCHAR(100) NULL,
+        ziniao_start_name VARCHAR(100) NULL,
         ozon_client_id VARCHAR(64) NULL,
         ozon_api_key VARCHAR(255) NULL,
         deleted_at DATETIME NULL

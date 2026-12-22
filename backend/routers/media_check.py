@@ -38,23 +38,26 @@ class ApplyBody(BaseModel):
 class ScanBody(BaseModel):
     mode: str = "all"  # all / selected / single
     targets: List[ApplyItem] = []
-    # 全量检测弹窗筛选：店铺ID / 状态（on_sale=在售, active=非在售, all=不限）
+    # 全量检测弹窗筛选：店铺ID / 站点 / 状态（on_sale=在售, active=非在售, all=不限）
     stores: List[int] = []
+    sites: List[str] = []
     statuses: List[str] = []
     # 检测完成后自动按缺失项生成「待提交」任务（规则同每周定时任务）
     auto_create: bool = False
 
 
-def _pending_sets(db: Session, tenant_id: int, product_ids: List[int]):
-    """批量构建「申请中」集合：video/image 按产品，aplus 按 (产品, 语言)。"""
+def _pending_sets(db: Session, tenant_id: int, product_ids: List[int] = None):
+    """批量构建「申请中」集合：video/image 按产品，aplus 按 (产品, 语言)；
+    同时按 platform_items 中的 (ASIN, 站点) 建索引，兼容未绑定产品的任务。"""
     rows = db.execute(text("""
-        SELECT product_id, demand_type, demand_types, description
+        SELECT product_id, demand_type, demand_types, description, platform_items
         FROM media_requests
         WHERE tenant_id = :tid AND deleted_at IS NULL AND stage <> '已上传'
     """), {"tid": tenant_id}).fetchall()
 
     videos, images, aplus = set(), set(), set()
-    for pid, dtype, dtypes, desc in rows:
+    u_videos, u_images, u_aplus = set(), set(), set()
+    for pid, dtype, dtypes, desc, items_raw in rows:
         types = []
         if dtype:
             types.append(dtype)
@@ -62,16 +65,37 @@ def _pending_sets(db: Session, tenant_id: int, product_ids: List[int]):
             types.extend(json.loads(dtypes) if dtypes else [])
         except Exception:
             pass
+        pairs = []
+        try:
+            items = json.loads(items_raw) if items_raw else []
+        except Exception:
+            items = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            a = (it.get("asin") or "").strip().upper()
+            s = gap.normalize_site(it.get("site") or "")
+            if a:
+                pairs.append((a, s))
         if "产品展示视频" in types:
-            videos.add(pid)
+            if pid:
+                videos.add(pid)
+            for a, s in pairs:
+                u_videos.add((a, s))
         if "白底图" in types:
-            images.add(pid)
+            if pid:
+                images.add(pid)
+            for a, s in pairs:
+                u_images.add((a, s))
         if "高级A+图" in types:
             lang = ""
             if desc and "目标语言：" in desc:
                 lang = desc.split("目标语言：", 1)[1].split("）", 1)[0].strip()
-            aplus.add((pid, lang))
-    return videos, images, aplus
+            if pid:
+                aplus.add((pid, lang))
+            for a, s in pairs:
+                u_aplus.add((a, s, lang))
+    return videos, images, aplus, u_videos, u_images, u_aplus
 
 
 def _state(ok: bool, missing: bool, pending: bool) -> str:
@@ -152,7 +176,7 @@ async def list_results(
     """), params).fetchall()
 
     pids = sorted({r.product_id for r in rows if r.product_id})
-    pv, pim, pap = _pending_sets(db, tenant_id, pids)
+    pv, pim, pap, u_videos, u_images, u_aplus = _pending_sets(db, tenant_id, pids)
 
     items = []
     for r in rows:
@@ -167,13 +191,21 @@ async def list_results(
             "error": "检测异常",
         }.get(r.status or "", "未检测")
         lang = gap.lang_of_site(r.site or "")
+        asin_key = (r.asin or "").strip().upper()
+        site_key = gap.normalize_site(r.site or "")
         if ok:
-            video_state = _state(True, not r.has_video, r.product_id in pv)
+            video_pending = bool(r.product_id and r.product_id in pv) or (asin_key, site_key) in u_videos
+            image_pending = bool(r.product_id and r.product_id in pim) or (asin_key, site_key) in u_images
+            aplus_pending = (
+                bool(r.product_id and (r.product_id, lang) in pap)
+                or (asin_key, site_key, lang) in u_aplus
+            )
+            video_state = _state(True, not r.has_video, video_pending)
             # image_count/has_aplus 为 NULL 表示该项未检测（如历史视频结果导入），显示未检测而非缺失
             image_state = "未检测" if r.image_count is None else _state(
-                True, r.image_count == 0, r.product_id in pim)
+                True, r.image_count == 0, image_pending)
             aplus_state = "未检测" if r.has_aplus is None else _state(
-                True, not r.has_aplus, (r.product_id, lang) in pap)
+                True, not r.has_aplus, aplus_pending)
         else:
             video_state = image_state = aplus_state = fail_state
         item = {
@@ -335,13 +367,19 @@ async def scan_upload(
     tenant_id = current_user.tenant_id
     if not (file.filename or "").lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(status_code=400, detail="请上传 .xlsx 文件")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="文件为空")
     try:
         import openpyxl
-        wb = openpyxl.load_workbook(file.file, read_only=True, data_only=True)
+        # 先读入内存再解析：UploadFile.file 是 SpooledTemporaryFile，部分 Python 版本
+        # 不兼容 openpyxl/zipfile 对 seekable() 的调用，直接传文件对象会报解析失败
+        wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Excel 解析失败: {e}")
     ws = wb.active
     rows = list(ws.iter_rows(values_only=True))
+    wb.close()
     if not rows:
         raise HTTPException(status_code=400, detail="文件为空")
 
