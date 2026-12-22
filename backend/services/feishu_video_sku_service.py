@@ -214,7 +214,8 @@ async def create_sku_video_records(
                 fields = {
                     "ASIN": e.get("asin") or "",
                     "紫鸟账号": e.get("ziniao_account") or "",
-                    "店铺": e.get("ziniao_start_name") or "",
+                    # 店铺优先取紫鸟启动名；未配置 ZINIAO_ACCOUNT_MAP 时回退店铺名称，避免写空
+                    "店铺": e.get("ziniao_start_name") or e.get("store_name") or "",
                     "站点": e.get("site") or "",
                     "日期": today_ms,
                     "状态": "待上传",

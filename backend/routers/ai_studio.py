@@ -12,7 +12,7 @@ import json
 import logging
 import re
 
-import jwt
+from jose import jwt
 from typing import List, Optional
 
 import httpx

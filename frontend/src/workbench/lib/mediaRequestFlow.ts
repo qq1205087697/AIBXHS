@@ -87,7 +87,7 @@ export interface MediaRequestFlowResult {
   failedTaskCount: number
 }
 
-/** 媒体单据回调：start（生成中）/ complete（已生成 + 成片）/ fail */
+/** 媒体单据回调：start（生成中）/ complete（待确认 + 成片）/ fail */
 export async function postMediaRequestCallback(
   requestId: number,
   event: 'start' | 'complete' | 'fail',
@@ -285,7 +285,7 @@ async function savePlannerSessionForAutoFlow(args: {
 /**
  * 媒体单据自动编排（V1.1 P2/P3 编排骨架的共享版）：
  * 拉单据上下文（文案/站点/张数/分辨率/风格/参考图）→ AI 策划 → 逐张提交生图 →
- * 轮询完成后把成片 URL 回写单据「已生成」。服务端关联由 upsert_tasks 从
+ * 轮询完成后把成片 URL 回写单据「待确认」。服务端关联由 upsert_tasks 从
  * TaskRecord.category.mediaRequestId 核验落库。
  */
 export async function runMediaRequestAutoFlow(input: MediaRequestFlowInput): Promise<MediaRequestFlowResult> {
@@ -591,6 +591,6 @@ export async function runMediaRequestAutoFlow(input: MediaRequestFlowInput): Pro
 
   await postMediaRequestCallback(requestId, 'complete', mediaUrls, collectedAssets)
   const failedNote = failedTaskCount ? `（另有 ${failedTaskCount} 张任务失败未计入）` : ''
-  toast?.(`已生成 ${mediaUrls.length} 张图片并回写媒体单据「已生成」${failedNote}`, 'success')
+  toast?.(`已生成 ${mediaUrls.length} 张图片并回写媒体单据「待确认」${failedNote}`, 'success')
   return { mediaUrls, taskIds, failedTaskCount }
 }

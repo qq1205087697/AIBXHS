@@ -212,6 +212,21 @@ async def create_final_images_sku_records(
 
     ok, failed, errors = 0, 0, []
     async with httpx.AsyncClient(timeout=120) as client:
+        # 「站点」字段类型以表结构为准：不同客户可能是多选或单选（泽通 Listing 表为单选），
+        # 单选传数组会报 SingleSelectFieldConvFail，多选传字符串会报 MultiSelectFieldConvFail
+        site_is_multi = False
+        try:
+            fresp = await client.get(
+                f"{base}/fields", params={"page_size": 100}, headers=auth,
+            )
+            if fresp.status_code == 200:
+                for fitem in ((fresp.json().get("data") or {}).get("items") or []):
+                    if fitem.get("field_name") == "站点":
+                        ui = str(fitem.get("ui_type") or "").lower()
+                        site_is_multi = ("multi" in ui) or (fitem.get("type") == 4)
+                        break
+        except Exception:
+            site_is_multi = False
         # 逐张下载并上传为飞书附件（附件名 = MAIN.jpg / PT01.jpg…，所有 SKU 记录复用同一批 file_token）
         attachments = await _prepare_image_attachments(client, auth, images, s.FEISHU_IMAGE_BASE_TOKEN)
 
@@ -219,8 +234,8 @@ async def create_final_images_sku_records(
             label = f"单据 {request_id or '-'} → {e.get('asin') or e.get('sku') or f'第{idx}条'}（{e.get('site') or '-'}）"
             site = (e.get("site") or "").strip()
             fields = {
-                # 「SKU」字段写平台 SKU（platform_products.sku），不是 ASIN
-                "SKU": e.get("sku") or "",
+                # 「SKU」字段优先写平台 SKU；未绑定产品（无 SKU）时回退写 ASIN
+                "SKU": e.get("sku") or e.get("asin") or "",
                 "紫鸟账号": e.get("ziniao_account") or "",
                 # 与视频上传逻辑一致：「店铺」写紫鸟启动名（公司主体名），而非平台店铺编码
                 "店铺": e.get("ziniao_start_name") or e.get("store_name") or "",
@@ -228,9 +243,8 @@ async def create_final_images_sku_records(
                 "单据ID": str(request_id) if request_id is not None else "",
                 "图片": attachments,
             }
-            # 「站点」是飞书多选字段：必须传数组，传字符串会报 MultiSelectFieldConvFail
             if site:
-                fields["站点"] = [site]
+                fields["站点"] = [site] if site_is_multi else site
             fields = {k: v for k, v in fields.items() if v not in ("", None)}
             try:
                 cres = await client.post(

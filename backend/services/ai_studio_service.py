@@ -1571,9 +1571,12 @@ IMPORT_MAX_BYTES = 20 * 1024 * 1024
 
 
 def _import_host_allowed(host: str) -> bool:
-    """只允许抓取配置白名单内的图床（后缀匹配），避免接口变成任意 URL 代理。"""
+    """只允许抓取配置白名单内的图床（后缀匹配），避免接口变成任意 URL 代理。
+    自有 TOS/CDN 域名始终放行（不依赖 AI_STUDIO_IMPORT_HOSTS 配置）。"""
     from config import get_settings
     host = (host or "").lower()
+    if _is_our_cdn(host):
+        return True
     raw = (get_settings().AI_STUDIO_IMPORT_HOSTS or "").strip()
     hosts = [h.strip().lower().lstrip(".") for h in raw.split(",") if h.strip()]
     return any(host == h or host.endswith("." + h) for h in hosts)

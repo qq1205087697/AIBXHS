@@ -14,17 +14,19 @@ class StoreCreate(BaseModel):
     inventory_name: str
     name: Optional[str] = None
     ziniao_account: Optional[str] = None
+    ziniao_start_name: str
     platform: str = "amazon"
     site: Optional[str] = None
     ozon_client_id: Optional[str] = None
     ozon_api_key: Optional[str] = None
-    shop_abbr: str
+    shop_abbr: Optional[str] = None
     group_id: Optional[int] = None
 
 
 class StoreUpdate(BaseModel):
     name: Optional[str] = None
     ziniao_account: Optional[str] = None
+    ziniao_start_name: Optional[str] = None
     platform: Optional[str] = None
     site: Optional[str] = None
     inventory_name: Optional[str] = None
@@ -96,7 +98,7 @@ async def get_all_stores(
                    s.department_id, d.name as department_name, s.created_at,
                    s.group_id, sg.name as group_name,
                    s.inventory_name, s.shop_abbr,
-                   s.ozon_client_id, s.ozon_api_key
+                   s.ozon_client_id, s.ozon_api_key, s.ziniao_start_name
             FROM stores s
             LEFT JOIN departments d ON s.department_id = d.id
             LEFT JOIN store_groups sg ON s.group_id = sg.id AND sg.deleted_at IS NULL
@@ -121,6 +123,7 @@ async def get_all_stores(
                 "inventory_name": row[11] or "",
                 "shop_abbr": row[12] or "",
                 **_ozon_credential_fields(13, row),
+                "ziniao_start_name": row[15] or "",
             })
         return {"success": True, "data": stores}
     except Exception as e:
@@ -290,7 +293,7 @@ async def get_stores(
             SELECT s.id, s.name, s.ziniao_account, s.platform, s.site, s.status,
                    s.department_id, d.name as department_name, s.inventory_name, s.shop_abbr, s.created_at,
                    s.group_id, sg.name as group_name,
-                   s.ozon_client_id, s.ozon_api_key
+                   s.ozon_client_id, s.ozon_api_key, s.ziniao_start_name
             FROM stores s
             LEFT JOIN departments d ON s.department_id = d.id
             LEFT JOIN store_groups sg ON s.group_id = sg.id AND sg.deleted_at IS NULL
@@ -316,6 +319,7 @@ async def get_stores(
                 "group_id": row[11],
                 "group_name": row[12] or "",
                 **_ozon_credential_fields(13, row),
+                "ziniao_start_name": row[15] or "",
             })
         return {"success": True, "data": stores, "total": total}
     except Exception as e:
@@ -329,22 +333,26 @@ async def create_store(
     current_user: User = Depends(get_current_admin_user)
 ):
     try:
+        ziniao_start_name = (store_data.ziniao_start_name or "").strip()
+        if not ziniao_start_name:
+            raise HTTPException(status_code=400, detail="请输入紫鸟启动名")
         insert_sql = text("""
-            INSERT INTO stores (tenant_id, name, ziniao_account, platform, site, ozon_client_id, ozon_api_key,
-                                inventory_name, shop_abbr, group_id)
-            VALUES (:tenant_id, :name, :ziniao_account, :platform, :site, :ozon_client_id, :ozon_api_key,
-                    :inventory_name, :shop_abbr, :group_id)
+            INSERT INTO stores (tenant_id, name, ziniao_account, ziniao_start_name, platform, site,
+                                ozon_client_id, ozon_api_key, inventory_name, shop_abbr, group_id)
+            VALUES (:tenant_id, :name, :ziniao_account, :ziniao_start_name, :platform, :site,
+                    :ozon_client_id, :ozon_api_key, :inventory_name, :shop_abbr, :group_id)
         """)
         result = db.execute(insert_sql, {
             "tenant_id": current_user.tenant_id,
             "name": store_data.name or store_data.inventory_name,
-            "ziniao_account": store_data.ziniao_account,
+            "ziniao_account": (store_data.ziniao_account or "").strip() or None,
+            "ziniao_start_name": ziniao_start_name,
             "platform": store_data.platform,
             "site": store_data.site,
             "ozon_client_id": (store_data.ozon_client_id or "").strip() or None,
             "ozon_api_key": (store_data.ozon_api_key or "").strip() or None,
             "inventory_name": store_data.inventory_name,
-            "shop_abbr": store_data.shop_abbr,
+            "shop_abbr": (store_data.shop_abbr or "").strip() or None,
             "group_id": store_data.group_id,
         })
         db.commit()
@@ -378,7 +386,13 @@ async def update_store(
             params["name"] = store_data.name
         if store_data.ziniao_account is not None:
             updates.append("ziniao_account = :ziniao_account")
-            params["ziniao_account"] = store_data.ziniao_account
+            params["ziniao_account"] = (store_data.ziniao_account or "").strip() or None
+        if store_data.ziniao_start_name is not None:
+            ziniao_start_name = (store_data.ziniao_start_name or "").strip()
+            if not ziniao_start_name:
+                raise HTTPException(status_code=400, detail="请输入紫鸟启动名")
+            updates.append("ziniao_start_name = :ziniao_start_name")
+            params["ziniao_start_name"] = ziniao_start_name
         if store_data.inventory_name is not None:
             updates.append("inventory_name = :inventory_name")
             params["inventory_name"] = store_data.inventory_name
@@ -390,7 +404,7 @@ async def update_store(
             params["site"] = store_data.site
         if store_data.shop_abbr is not None:
             updates.append("shop_abbr = :shop_abbr")
-            params["shop_abbr"] = store_data.shop_abbr
+            params["shop_abbr"] = (store_data.shop_abbr or "").strip() or None
         # 仅在显式传入分组时更新（清空分组请使用 /batch-update-group 接口传 null）
         if store_data.group_id is not None:
             updates.append("group_id = :group_id")

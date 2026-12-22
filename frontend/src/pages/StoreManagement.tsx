@@ -23,6 +23,8 @@ interface Store {
   status: string
   inventory_name: string | null
   ziniao_account: string | null
+  ziniao_start_name: string | null
+  shop_abbr?: string | null
   group_id: number | null
   group_name: string
   created_at: string
@@ -389,6 +391,7 @@ const StoreManagement: React.FC = () => {
       name: store.name,
       inventory_name: store.inventory_name,
       ziniao_account: store.ziniao_account,
+      ziniao_start_name: store.ziniao_start_name,
       platform: (store.platform || '').trim().toLowerCase() === 'ozon' ? 'ozon' : store.platform,
       site: store.site,
       shop_abbr: (store as any).shop_abbr,
@@ -804,6 +807,7 @@ const StoreManagement: React.FC = () => {
       render: (v: string) => <Tag color="blue">{platformLabelMap[v] || v}</Tag>,
     },
     { title: '紫鸟账号', dataIndex: 'ziniao_account', key: 'ziniao_account' },
+    { title: '紫鸟启动名', dataIndex: 'ziniao_start_name', key: 'ziniao_start_name' },
     { title: '站点', dataIndex: 'site', key: 'site' },
     {
       title: '所属分组',
@@ -1108,6 +1112,7 @@ const StoreManagement: React.FC = () => {
                               render: (v: string) => <Tag color="blue">{platformLabelMap[v] || v}</Tag>,
                             },
                             { title: '紫鸟账号', dataIndex: 'ziniao_account', key: 'ziniao_account', width: 180 },
+                            { title: '紫鸟启动名', dataIndex: 'ziniao_start_name', key: 'ziniao_start_name', width: 150 },
                             { title: '站点', dataIndex: 'site', key: 'site', width: 100 },
                           ]}
                         />
@@ -1196,7 +1201,18 @@ const StoreManagement: React.FC = () => {
           <Form.Item name="ziniao_account" label="紫鸟账号">
             <Input placeholder="请输入紫鸟账号" />
           </Form.Item>
-          <Form.Item name="name" label="店铺名称">
+          <Form.Item
+            name="ziniao_start_name"
+            label="紫鸟启动名"
+            rules={[{ required: true, message: '请输入紫鸟启动名' }]}
+          >
+            <Input placeholder="请输入紫鸟启动名" />
+          </Form.Item>
+          <Form.Item
+            name="name"
+            label="店铺名称"
+            extra="备用名称，不填时自动等于店铺名；系统列表/选择优先展示「店铺名」"
+          >
             <Input placeholder="可选，不填则自动使用店铺名" />
           </Form.Item>
           <Form.Item name="platform" label="平台" rules={[{ required: true, message: '请选择平台' }]} initialValue="amazon">
@@ -1241,8 +1257,8 @@ const StoreManagement: React.FC = () => {
               )}
             </>
           )}
-          <Form.Item name="shop_abbr" label="店铺简称" rules={[{ required: true, message: '请输入店铺简称' }]}>
-            <Input placeholder="请输入店铺简称" />
+          <Form.Item name="shop_abbr" label="店铺简称">
+            <Input placeholder="可选，用于数据驾驶舱/看板展示" />
           </Form.Item>
           <Form.Item name="group_id" label="所属分组">
             <Select
@@ -1323,6 +1339,7 @@ const StoreManagement: React.FC = () => {
               render: (v: string) => <Tag color="blue">{platformLabelMap[v] || v}</Tag>,
             },
             { title: '紫鸟账号', dataIndex: 'ziniao_account', key: 'ziniao_account' },
+            { title: '紫鸟启动名', dataIndex: 'ziniao_start_name', key: 'ziniao_start_name' },
             { title: '站点', dataIndex: 'site', key: 'site' },
             {
               title: '操作',

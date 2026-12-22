@@ -31,6 +31,7 @@ class Store(BaseModel):
     tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False, index=True, comment="租户ID")
     name = Column(String(100), nullable=False, comment="店铺名称")
     ziniao_account = Column(String(100), nullable=True, comment="紫鸟账号")
+    ziniao_start_name = Column(String(100), nullable=True, comment="紫鸟启动名（飞书上传表店铺列优先使用）")
     platform = Column(String(20), nullable=False, index=True, comment="平台")
     site = Column(String(50), nullable=True, comment="站点")
     ozon_client_id = Column(String(64), nullable=True, comment="Ozon Seller API Client-Id")
