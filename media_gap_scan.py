@@ -12,6 +12,7 @@
   pip install playwright && playwright install chromium
 """
 import argparse
+import glob
 import json
 import os
 import random
@@ -24,6 +25,11 @@ from datetime import datetime
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 浏览器配置/断点缓存放系统临时目录，避免污染仓库
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "bxhs_media_gap")
+# 若项目目录下放置了 .ms-playwright（避免后端进程非 root 无权限访问 /root/.cache），
+# 优先从项目内读取浏览器内核
+_LOCAL_BROWSERS = os.path.join(OUT_DIR, ".ms-playwright")
+if os.path.isdir(_LOCAL_BROWSERS):
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", _LOCAL_BROWSERS)
 
 # 检测站点 → Amazon 域名
 CHECK_DOMAIN = {
@@ -296,8 +302,50 @@ def _insert_results(rows):
         db.close()
 
 
+def _chromium_executable():
+    """返回可用的 Chromium 可执行文件路径。
+
+    优先使用环境变量指定；否则自动探测 Playwright 缓存目录：
+    优先完整版 chromium（新版 Playwright headless=True 默认找 headless shell，
+    若只装了完整 chromium 也能通过 executable_path 正常跑无头模式），
+    再回退 chromium_headless_shell。
+    """
+    env_exe = (os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or "").strip()
+    if env_exe and os.path.exists(env_exe):
+        return env_exe
+    roots = [
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "",
+        _LOCAL_BROWSERS,
+        os.path.expanduser("~/.cache/ms-playwright"),
+    ]
+    patterns = [
+        "chromium-*/chrome-linux*/chrome",
+        "chromium-*/chrome-linux/chrome",
+        "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+    ]
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for pat in patterns:
+            hits = sorted(glob.glob(os.path.join(root, pat)), reverse=True)
+            if hits:
+                return hits[0]
+    return None
+
+
 def worker_main(args):
     run_id, tenant_id, chunk, shard_dir, worker_no = args
+
+    # 后端进程常以 www 等非 root 用户运行但继承了 HOME=/root，Chromium 的
+    # crashpad/配置目录无法访问 /root 会直接 SIGTRAP 退出；这里给每个 worker
+    # 指定独立可写的 HOME/XDG 目录（由当前进程用户创建，避免权限问题）。
+    worker_home = os.path.join(shard_dir, f"home_{run_id}_{worker_no}")
+    os.makedirs(os.path.join(worker_home, ".config"), exist_ok=True)
+    os.makedirs(os.path.join(worker_home, ".cache"), exist_ok=True)
+    os.environ["HOME"] = worker_home
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(worker_home, ".config")
+    os.environ["XDG_CACHE_HOME"] = os.path.join(worker_home, ".cache")
+
     from playwright.sync_api import sync_playwright
 
     profile_dir = os.path.join(shard_dir, f"profile_{run_id}_{worker_no}")
@@ -306,10 +354,15 @@ def worker_main(args):
     done = 0
 
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            profile_dir, headless=True, viewport={"width": 1366, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        launch_kwargs = {
+            "headless": True,
+            "viewport": {"width": 1366, "height": 900},
+            "args": ["--disable-blink-features=AutomationControlled"],
+        }
+        exe = _chromium_executable()
+        if exe:
+            launch_kwargs["executable_path"] = exe
+        ctx = p.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
         ctx.route("**/*", lambda route: route.abort()
                   if route.request.resource_type in ("image", "media", "font", "stylesheet")
                   else route.continue_())

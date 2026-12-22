@@ -4,6 +4,50 @@
 
 ---
 
+## 2026-12-15
+
+### [前端+后端] 海外仓同步改为每天 21:00 定时任务；库存机器人左上角同步信息随同步自动更新
+- **背景**：海外仓每日同步原默认 8:00；库存机器人左上角「海外仓: N 个 · MM-DD HH:mm」仅在手动同步/切回页签时刷新，每天 21:00 定时任务在后台跑完时已打开的页面看不到新同步时间和 SKU 数
+- **操作**：
+  1. `backend/config.py`：`OVERSEAS_SYNC_HOUR` 默认 8 → **21**（晚上 9 点，仍可在「系统设置 → 定时任务设置」修改，任务 id `overseas_inventory_sync`）；`scheduler_config_service.py` 注册表默认/兜底同步改为 21；`scheduler.py`、`overseas_inventory_service.py` 相关 8:00 注释更新为 21:00（启动补跑边界随配置动态取 21:00）
+  2. `frontend/src/pages/InventoryBot.tsx`：新增海外仓同步状态监听 effect（页签激活时每 5s 查一次 `sync-overseas-status`，隐藏时暂停）——发现运行中则接入现有进度轮询（按钮显示进度，完成后刷新列表与左上角同步信息）；发现外部（定时任务/其他页面）已完成（`finished_at` 变化）则静默刷新 `overseas-summary` 与列表海外仓列
+  3. `pollOverseasStatus` 记录已见 `finished_at` 避免与监听重复刷新，并支持静默刷新（定时任务触发时不出现表格 loading 遮罩、不清空勾选）；刷新回调改用 ref 读取最新筛选/分页闭包
+- **涉及文件**：`backend/config.py`、`backend/services/scheduler_config_service.py`、`backend/services/scheduler.py`、`backend/services/overseas_inventory_service.py`、`frontend/src/pages/InventoryBot.tsx`
+- **验证**：`py_compile` 通过；`get_registry()['overseas_inventory_sync'].trigger == {'type':'cron','hour':21,'minute':0}`、`OVERSEAS_SYNC_HOUR == 21`（库内 `scheduler_tasks` 无该任务覆盖配置，默认即时生效）；`pytest tests/test_product_lib_coverage.py` 13 passed；`tsc --noEmit` 改动文件无新增报错；`npm run build` 通过（12.38s）；Playwright mock 实测：初始角标 `10 / 12-14 21:00` → 模拟定时任务运行中（30%→80%，同步按钮显示进度）→ 完成后角标自动更新为 `25 / 12-15 21:00` 且无 Spin 遮罩 → 外部快速完成（仅 finished_at 变化）角标自动更新为 `30 / 12-15 21:10`，期间均触发 `overseas-summary` 刷新；无运行时报错
+
+### [前端] 媒体任务中心页签常驻缓存（keep-alive）：切回保留状态、静默刷新最新数据、隐藏暂停轮询
+- **背景**：媒体任务中心（`/video-upload`）原先经 `<Outlet/>` 渲染，每次切走即卸载，切回重挂后阶段页签回到「待提交」第 1 页、筛选/勾选/滚动全部重置且整表重新 loading 拉取，既浪费请求也影响使用
+- **操作**：
+  1. `KeepAliveHost.tsx`：`KEEP_ALIVE_PATHS` 加入 `/video-upload` → `<VideoUploadCenter active={active} />`；`App.tsx` 的 `/video-upload` 路由改为 `element={null}`（`/video-binding-review` 仍直挂组件，不受影响）
+  2. `VideoUploadCenter.tsx`：新增可选 `active` prop。首次进入（首次挂载）仍走原初始化逻辑显示默认「待提交」第 1 页；`active` 由 false→true（从其他页签返回）时保留阶段页签/分页/筛选/关键词/勾选等全部状态，仅调用现有 `load(true)` 静默拉取最新列表与计数（不置 `loading` 表格遮罩、失败不弹错，旧数据保持展示直到新数据无缝替换）
+  3. 表格滚动位置：`.media-task-table` 的 `.ant-table-body` 滚动时记录 `scrollTop`（scroll 不冒泡，用 `onScrollCapture` 捕获；`display:none` 隐藏期间可能丢失），返回时在 rAF 中恢复
+  4. 资源优化：忙碌状态（排队中/生成中/高清中/上传中）的 10s 轮询在页签隐藏时暂停（`active=false` 不建定时器），返回时由激活刷新立即拉取最新状态后自动恢复轮询
+- **涉及文件**：`frontend/src/components/KeepAliveHost.tsx`、`frontend/src/App.tsx`、`frontend/src/pages/VideoUploadCenter.tsx`
+- **验证**：`tsc --noEmit` 改动文件无新增报错；`npm run build` 通过（11.95s）；Playwright 实测（路由拦截 mock 鉴权与 `/api/media-requests`，挂起刷新请求模拟慢网络）：首次打开默认「待提交」第 1 页/空关键词/共 45 条 → 关键词 `MR` + 翻第 2 页 + 表格滚动 899px + 勾选首行 → 切「首页」页签 → 后端更新数据（共 99 条 + 行内容更新并带「生成中」触发轮询）并挂起返回请求 → 切回「媒体任务中心」：在途期间无 Spin 遮罩、旧数据与页签/页码/关键词/滚动/勾选全部保留；放行后无缝更新为最新数据且状态不变；隐藏 10.8s 内 0 次列表轮询请求（轮询已暂停），返回后立即发出 `GET /api/media-requests?stage=待提交&page=2&page_size=20&keyword=MR` 刷新请求；无运行时报错
+
+### [前端] 库存机器人页签常驻缓存（keep-alive）：切回保留页面状态，返回时静默刷新最新数据
+- **背景**：库存机器人经 `<Outlet/>` 渲染，切换页签即卸载重挂，筛选/搜索/分页/排序/滚动位置全部重置为默认页
+- **操作**：
+  1. `KeepAliveHost.tsx`：`KEEP_ALIVE_PATHS` 加入 `/inventory`；渲染函数签名扩展为 `(active: boolean) => ReactNode`，向缓存页透传是否激活（既有两页无需改动）；`App.tsx` 的 `/inventory` 路由改为 `element={null}`（由 KeepAliveHost 常驻渲染），移除 `InventoryBot` 直接导入
+  2. `InventoryBot.tsx`：新增可选 `active` prop。首次进入（首次挂载）仍走原初始化 effect 显示默认第 1 页；`active` 由 false→true（从其他页签返回）时保留全部 UI 状态，仅按当前搜索/筛选/排序/分页静默刷新：概览、列表（当前页）、本地仓汇总、海外仓汇总、筛选选项（店铺/国家联动）、已展开父行的子行明细（`fetchChildrenForParent` 抽取复用，静默失败保留旧明细）
+  3. 滚动位置：根容器 `.inv-page-scroll` 滚动时记录 `scrollTop`（隐藏期间可能丢失），返回时在 rAF 中恢复；同时保持 `display:none` 隐藏不卸载（筛选、分页、展开行、列设置等 React 状态天然保留）
+  4. 返回刷新「无感」：`fetchOverview` / `fetchInventoryList` 新增 `silent` 参数（返回页签传 `true`）——不置 `overviewLoading`（KPI 区 Spin 遮罩）/`tableLoading`（表格遮罩 + 刷新按钮转圈）、不清空勾选（仅剔除已不在当前列表的 id）、失败/覆盖度降级不弹错且保留旧数据；新数据返回后无缝替换，全程无遮挡无闪烁
+  5. 副作用兼容：海外仓/飞书同步/补货计算轮询在页面隐藏期间继续运行（任务本就在服务端跑，进度更实时），无新增定时器泄漏
+- **涉及文件**：`frontend/src/components/KeepAliveHost.tsx`、`frontend/src/App.tsx`、`frontend/src/pages/InventoryBot.tsx`
+- **验证**：`tsc --noEmit` 改动文件无新增报错（仅存量 `UploadProps` 未使用）；`npm run build` 通过（12.26s）；Playwright 实测（路由拦截 mock 鉴权与库存接口，避免影响真实数据）：首次打开默认第 1 页/空搜索 → 搜索 `US` + 翻第 2 页 + 滚动 276px + 勾选首行 → 切「首页」页签 → 后端概览数量改为 99 并挂起刷新请求（模拟慢网络） → 切回「库存机器人」：在途期间无 Spin 遮罩/表格遮罩/按钮 loading、旧数据与勾选/滚动/搜索/页码全部保留；放行响应后概览无缝更新为 99、勾选仍在、滚动不变，返回即触发 `overview`、`search?page=2&keyword=US`、`filter-options` 等刷新请求；无运行时报错
+
+### [前端+后端] 产品库收录统计纳入共享库存子行：父行整体口径、子行独立判定且可筛选
+- **口径变更**（原口径：`summary_flag='共享库存'` 子行在覆盖度 SQL 阶段直接排除、永不判定）：
+  1. 覆盖度服务扫描范围改为主行 ∪ 共享库存子行 ∪ 汇总行：父行（`summary_flag='是'`，拼接 SKU 任一段命中即已收录）展示产品**整体**收录情况，不变；子行按自身单店 SKU/ASIN **独立**判定（可能出现父行整体已收录、个别子行未收录的部分映射场景）
+  2. 「仅未收录」视图放开共享子行可见性（复用等级池的 `include_shared_children` 参数；`missing_ids` 已限定集合，不会混入已收录子行）→ 未收录子行可被筛选出来；全部视图仍保持「子行仅孤儿可见」的主列表口径
+  3. 概览「产品库未收录」计数与列表同口径（改用放开子行可见性的独立子查询求交，原 `joined` 会漏计非孤儿未收录子行）
+  4. `GET /restock/summary-children` 逐子行返回 `product_lib_status/issue/action` 三态（复用覆盖度 60s 结果缓存，失败降级不阻塞展开），并新增 `sales_window/min_sales` Query 参数，前端展开父行时透传当前口径
+  5. 前端子行列包装对「产品库状态」列复用主列渲染（Tag + 问题类型/建议 Tooltip），子行展开明细中真实展示收录状态（原非白名单列一律显示 `-`）
+  6. 连带影响：领星「同步产品/信息」的未收录候选集自然纳入子行（子行单店 SKU 比父行拼接值更利于精确建档），无需改动
+- **涉及文件**：`backend/services/product_lib_coverage_service.py`、`backend/services/inventory_service.py`、`backend/routers/restock.py`、`frontend/src/api.ts`、`frontend/src/pages/InventoryBot.tsx`、`backend/tests/test_product_lib_coverage.py`
+- **验证**：`pytest tests/test_product_lib_coverage.py` 13 passed（含新增 `test_shared_children_judged_individually`、`test_missing_view_includes_shared_children`，并按新口径更新 `test_exclude_summary`）；`pytest -k "coverage or inventory or restock or lingxing or replenish"` 32 passed；`tsc --noEmit` 本次改动文件无新增报错（仅存量错误）
+
+
 ## 2026-12-10
 
 ### [前端+后端] 出库附件列表拆分：发票/箱唛独立两列，发票支持多张

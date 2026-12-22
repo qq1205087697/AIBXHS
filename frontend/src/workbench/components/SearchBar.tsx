@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { loadTasks, removeMultipleTasks, switchTaskScope, updateTaskFilters, useStore } from '../store'
 import type { HistoryAspectFilter, HistoryWorkflowFilter } from '../types'
-import { ALL_PRODUCT_FILTER, UNCATEGORIZED_PRODUCT_FILTER } from '../lib/taskHistory'
+import { ALL_PRODUCT_FILTER, UNCATEGORIZED_PRODUCT_FILTER, getTaskHistoryCategory } from '../lib/taskHistory'
 import Select from './Select'
 import { TrashIcon } from './icons'
 import { useStudioAdmin, useStudioCanDelete } from '../lib/studioUser'
@@ -15,25 +15,54 @@ export default function SearchBar() {
   const setSearchQuery = useStore((s) => s.setSearchQuery)
   const filterStatus = useStore((s) => s.filterStatus)
   const filterFavorite = useStore((s) => s.filterFavorite)
-  const filterProductTitle = useStore((s) => s.filterProductTitle)
+  const filterProductName = useStore((s) => s.filterProductName)
+  const filterBound = useStore((s) => s.filterBound)
   const filterWorkflow = useStore((s) => s.filterWorkflow)
   const filterAspect = useStore((s) => s.filterAspect)
   const filterRange = useStore((s) => s.filterRange)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
 
-  // 商品候选来自服务端 facets（全量统计），不能拿当前页推导。
-  // 维度是**商品标题**（product_title 物化列），不是 product_code —— 后者历史全 NULL。
+  // 产品候选来自服务端 facets（全量统计），不能拿当前页推导。
+  // 维度是**产品名称**（旧数据回退商品标题），不是 product_code —— 后者历史全 NULL。
+  // facets 尚未返回/为空时兜底用当前页任务的产品名称去重，避免下拉只有「全部产品」。
   const productOptions = useMemo(() => {
-    const list = facets?.product_titles ?? []
-    const uncategorized = facets?.uncategorized_count ?? 0
+    const facetList = facets?.product_names ?? facets?.product_titles ?? []
+    let options = facetList.map((o) => ({
+      label: `${o.value} (${o.count})`,
+      value: o.value as string,
+    }))
+    let uncategorized = facets?.uncategorized_count ?? 0
+    if (!options.length) {
+      const counts = new Map<string, number>()
+      let localUncategorized = 0
+      for (const task of tasks) {
+        const name = getTaskHistoryCategory(task).productName.trim()
+        if (name) counts.set(name, (counts.get(name) || 0) + 1)
+        else localUncategorized += 1
+      }
+      options = Array.from(counts.entries()).map(([name, count]) => ({
+        label: `${name} (${count})`,
+        value: name,
+      }))
+      if (!uncategorized) uncategorized = localUncategorized
+    }
+    // 已选产品不在候选里（例如筛选后当前页为空、facets 未返回）时保留选项，避免下拉显示原始值
+    if (
+      filterProductName &&
+      filterProductName !== ALL_PRODUCT_FILTER &&
+      filterProductName !== UNCATEGORIZED_PRODUCT_FILTER &&
+      !options.some((o) => o.value === filterProductName)
+    ) {
+      options = [{ label: filterProductName, value: filterProductName }, ...options]
+    }
     return [
-      { label: '全部商品', value: ALL_PRODUCT_FILTER },
-      ...list.map((o) => ({ label: `${o.value} (${o.count})`, value: o.value })),
+      { label: '全部产品', value: ALL_PRODUCT_FILTER },
+      ...options,
       ...(uncategorized > 0
-        ? [{ label: `未识别商品 (${uncategorized})`, value: UNCATEGORIZED_PRODUCT_FILTER }]
+        ? [{ label: `未识别产品 (${uncategorized})`, value: UNCATEGORIZED_PRODUCT_FILTER }]
         : []),
     ]
-  }, [facets])
+  }, [facets, tasks, filterProductName])
 
   // 搜索防抖：输入立即回显，350ms 后才请求（避免每个字符打一次库）
   const searchTimer = useRef<number | null>(null)
@@ -44,6 +73,8 @@ export default function SearchBar() {
     setSearchQuery(value)
     if (searchTimer.current) window.clearTimeout(searchTimer.current)
     searchTimer.current = window.setTimeout(() => {
+      // 搜索后当前页任务会替换：清空旧多选，避免不可见选中残留与绑定状态混选
+      useStore.getState().clearSelection()
       void loadTasks(1)
     }, 350)
   }, [setSearchQuery])
@@ -55,15 +86,16 @@ export default function SearchBar() {
     searchQuery.trim() ||
     filterFavorite ||
     filterStatus !== 'all' ||
-    filterProductTitle ||
+    filterProductName ||
+    filterBound !== 'all' ||
     filterWorkflow !== 'all' ||
     filterAspect !== 'all' ||
     filterRange !== 'all',
   )
-  const productFilterActive = Boolean(filterProductTitle)
+  const productFilterActive = Boolean(filterProductName)
   const canDelete = useStudioCanDelete()
   const clearLabel = productFilterActive
-    ? '清空该商品'
+    ? '清空该产品'
     : hasActiveFilters ? '清空筛选结果' : '清空历史'
 
   const handleClearHistory = useCallback(() => {
@@ -133,11 +165,26 @@ export default function SearchBar() {
             className="ios-select-trigger px-3 py-2.5 text-sm"
           />
         </div>
-        <div className="relative w-36 sm:w-40">
+        <div className="relative w-40 sm:w-48">
           <Select
-            value={filterProductTitle}
-            onChange={(val) => void updateTaskFilters({ filterProductTitle: String(val) })}
+            value={filterProductName}
+            onChange={(val) => void updateTaskFilters({ filterProductName: String(val) })}
             options={productOptions}
+            searchable
+            searchKeepFirst
+            searchPlaceholder="输入产品名称搜索"
+            className="ios-select-trigger px-3 py-2.5 text-sm"
+          />
+        </div>
+        <div className="relative w-32">
+          <Select
+            value={filterBound}
+            onChange={(val) => void updateTaskFilters({ filterBound: val as any })}
+            options={[
+              { label: '全部绑定状态', value: 'all' },
+              { label: '已绑定产品', value: 'bound' },
+              { label: '未绑定产品', value: 'unbound' },
+            ]}
             className="ios-select-trigger px-3 py-2.5 text-sm"
           />
         </div>

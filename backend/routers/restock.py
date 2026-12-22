@@ -710,13 +710,17 @@ async def update_inspection_quantity(
 async def get_summary_children(
     asin: str = Query(..., description="汇总行的ASIN"),
     account: Optional[str] = Query(None, description="汇总行的account字段（店铺列表，用于过滤子行，避免同ASIN多汇总行时子行串扰）"),
+    sales_window: int = Query(30, description="产品库收录判定的销量窗口（天），与列表「未收录」视图口径一致"),
+    min_sales: float = Query(0, description="产品库收录判定的销量阈值，与列表「未收录」视图口径一致"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """获取汇总行的子行（共享库存）数据"""
     try:
         from services.inventory_service import get_summary_children as get_children
-        children = get_children(db, tenant_id=current_user.tenant_id, asin=asin, parent_account=account)
+        children = get_children(
+            db, tenant_id=current_user.tenant_id, asin=asin, parent_account=account,
+            sales_window=sales_window, min_sales=min_sales)
         return {"success": True, "data": children}
     except Exception as e:
         logger.error(f"获取汇总行子行数据失败: {e}", exc_info=True)

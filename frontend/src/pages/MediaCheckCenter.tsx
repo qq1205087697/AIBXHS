@@ -22,7 +22,6 @@ const STATE_COLOR: Record<string, string> = {
   申请中: 'orange',
   未检测: 'default',
   验证码拦截: 'orange',
-  详情页不存在: 'default',
   检测异常: 'gold',
 }
 
@@ -33,7 +32,6 @@ const STATE_LABELS: { key: string; label: string }[] = [
   { key: '正常', label: '正常' },
   { key: '未检测', label: '未检测' },
   { key: '验证码拦截', label: '验证码拦截' },
-  { key: '详情页不存在', label: '详情页不存在' },
   { key: '检测异常', label: '检测异常' },
 ]
 
@@ -270,6 +268,19 @@ const MediaCheckCenter: React.FC = () => {
     }
   }
 
+  // 补测未检测：对所有存在「未检测」列的记录重新检测并覆盖原结果
+  const rescanUndetected = async () => {
+    setScanning(true)
+    try {
+      const res = await mediaCheckApi.scan({ mode: 'undetected' })
+      message.success(`已启动补测，目标 ${res.data.data.count} 条`)
+      setPollRunId(res.data.data.run_id)
+    } catch (e: any) {
+      setScanning(false)
+      message.error(e?.response?.data?.detail || '启动补测失败')
+    }
+  }
+
   const handleUpload = async (file: File) => {
     setScanning(true)
     try {
@@ -412,6 +423,7 @@ const MediaCheckCenter: React.FC = () => {
     items: [
       { key: 'all', label: '全量检测' },
       { key: 'selected', label: '勾选行检测' },
+      { key: 'undetected', label: '补测未检测' },
       { type: 'divider' as const },
       { key: 'upload', label: <span><UploadOutlined /> 上传文件检测</span> },
       { key: 'template', label: <span><DownloadOutlined /> 上传文件模板</span> },
@@ -419,6 +431,7 @@ const MediaCheckCenter: React.FC = () => {
     onClick: ({ key }) => {
       if (key === 'all') openScanModal()
       else if (key === 'selected') startScan('selected')
+      else if (key === 'undetected') rescanUndetected()
       else if (key === 'upload') setUploadOpen(true)
       else if (key === 'template') downloadTemplate()
     },
@@ -641,6 +654,11 @@ const MediaCheckCenter: React.FC = () => {
             <Typography.Paragraph type="secondary">
               已自动勾选该行所有缺失项，确认后将在「媒体任务中心 → 待提交」生成任务。
             </Typography.Paragraph>
+            {!applyRow.product_code && (
+              <Typography.Paragraph type="warning">
+                该 ASIN 未在产品管理中绑定，申请后将生成未绑定产品任务（产品编码/品名置空），可在任务中心「待生成」上传参考图后生图。
+              </Typography.Paragraph>
+            )}
             <Checkbox.Group
               value={applyKinds}
               onChange={(v) => setApplyKinds(v as string[])}

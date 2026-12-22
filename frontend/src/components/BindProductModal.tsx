@@ -10,7 +10,7 @@ interface ProductOption {
 
 const PAGE_SIZE = 50
 
-/** 绑定媒体（视频/图片）至产品详情，选择产品后提交绑定申请，审核通过才真正写入产品 */
+/** 绑定媒体（视频/图片）至产品详情：选择产品后直接写入产品，无需审核（绑定审核页已取消） */
 const BindProductModal: React.FC<{
   open: boolean
   /** 兼容旧调用：视频地址 */
@@ -102,10 +102,10 @@ const BindProductModal: React.FC<{
         source,
         task_title: taskTitle,
       })
-      message.success('绑定申请已提交，审核通过后生效')
+      message.success('已绑定至产品详情')
       onClose()
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || '提交绑定申请失败')
+      message.error(e?.response?.data?.detail || '绑定至产品失败')
     } finally {
       setSubmitting(false)
     }

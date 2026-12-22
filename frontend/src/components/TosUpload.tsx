@@ -210,6 +210,142 @@ const TosUpload: React.FC<TosUploadProps> = ({
 
 export default TosUpload
 
+const MAX_IMAGES = 30
+
+/** 多图上传（可多选本地图片）：值为 URL 数组，缩略图预览 + 删除，单张失败不影响其余 */
+export const ImagesUpload: React.FC<{
+  value?: string[]
+  onChange?: (value: string[]) => void
+  disabled?: boolean
+  placeholder?: string
+}> = ({ value, onChange, disabled, placeholder }) => {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [uploading, setUploading] = useState(false)
+  const [progress, setProgress] = useState({ done: 0, total: 0, percent: 0 })
+  const images = value || []
+  const allowedExt = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']
+  const maxBytes = 10 * 1024 * 1024
+
+  const handleClick = () => {
+    if (disabled || uploading || images.length >= MAX_IMAGES) return
+    inputRef.current?.click()
+  }
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (!files.length) return
+    const remaining = MAX_IMAGES - images.length
+    if (remaining <= 0) {
+      message.error(`最多上传 ${MAX_IMAGES} 张图片`)
+      return
+    }
+    const valid: File[] = []
+    for (const file of files) {
+      if (file.size > maxBytes) {
+        message.error(`${file.name} 超过 10MB`)
+        continue
+      }
+      const lower = file.name.toLowerCase()
+      if (!allowedExt.some((ext) => lower.endsWith(ext))) {
+        message.error(`${file.name} 格式不支持，允许：${allowedExt.join(', ')}`)
+        continue
+      }
+      valid.push(file)
+    }
+    if (!valid.length) return
+    const toUpload = valid.slice(0, remaining)
+    if (valid.length > remaining) {
+      message.warning(`最多上传 ${MAX_IMAGES} 张图片，本次仅上传前 ${remaining} 张`)
+    }
+
+    setUploading(true)
+    setProgress({ done: 0, total: toUpload.length, percent: 0 })
+    const uploaded: string[] = []
+    let lastErr = ''
+    for (let i = 0; i < toUpload.length; i += 1) {
+      setProgress({ done: i, total: toUpload.length, percent: 0 })
+      try {
+        const res = await uploadApi.uploadImage(toUpload[i], undefined, undefined, (p) => {
+          setProgress({ done: i, total: toUpload.length, percent: p })
+        })
+        const payload = res?.data
+        const url = payload?.data?.url || payload?.url
+        if (url) uploaded.push(url)
+        else lastErr = '上传失败：未获取到URL'
+      } catch (err: any) {
+        lastErr = err?.response?.data?.detail || err?.message || '上传失败'
+      }
+    }
+    setUploading(false)
+    if (uploaded.length) {
+      onChange?.([...images, ...uploaded])
+      if (lastErr) message.warning(`已上传 ${uploaded.length} 张，部分失败：${lastErr}`)
+      else message.success(`已上传 ${uploaded.length} 张图片`)
+    } else if (lastErr) {
+      message.error(lastErr)
+    }
+  }
+
+  const handleRemove = (index: number) => {
+    onChange?.(images.filter((_, i) => i !== index))
+  }
+
+  return (
+    <div>
+      {images.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          {images.map((url, index) => (
+            <div key={`${url}-${index}`} style={{ position: 'relative', display: 'inline-block' }}>
+              <Image
+                src={url}
+                width={100}
+                height={100}
+                style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #f0f0f0' }}
+              />
+              {!disabled && (
+                <Button
+                  size="small"
+                  danger
+                  disabled={uploading}
+                  icon={<DeleteOutlined />}
+                  onClick={() => handleRemove(index)}
+                  style={{ position: 'absolute', top: -8, right: -8, borderRadius: '50%' }}
+                />
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ marginTop: images.length ? 8 : 0 }}>
+        <Button
+          icon={uploading ? <LoadingOutlined /> : <UploadOutlined />}
+          loading={uploading}
+          disabled={disabled || uploading || images.length >= MAX_IMAGES}
+          onClick={handleClick}
+        >
+          {uploading
+            ? progress.percent >= 100
+              ? `转存中 ${progress.done + 1}/${progress.total}...`
+              : `上传中 ${progress.done + 1}/${progress.total}（${progress.percent}%）`
+            : placeholder || (images.length ? '继续添加图片' : '上传图片（可多选）')}
+        </Button>
+        {images.length > 0 && (
+          <span style={{ marginLeft: 8, fontSize: 12, color: '#8c8c8c' }}>已选 {images.length} 张</span>
+        )}
+      </div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".jpg,.jpeg,.png,.gif,.webp,.bmp"
+        multiple
+        style={{ display: 'none' }}
+        onChange={handleFileChange}
+      />
+    </div>
+  )
+}
+
 const MAX_VIDEOS = 6
 
 /** 多视频上传（最多 6 个）：值为 URL 数组，预览样式与 TosUpload 视频一致 */

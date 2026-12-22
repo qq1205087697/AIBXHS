@@ -7,12 +7,10 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import Home from "./pages/Home";
 import ChatBot from "./pages/ChatBot";
 import Dashboard from "./pages/Dashboard";
-import InventoryBot from "./pages/InventoryBot";
 import BusinessSettings from "./pages/BusinessSettings";
 import ReviewBot from "./pages/ReviewBot";
 import EmailBot from "./pages/EmailBot";
 import ForbiddenWords from "./pages/ForbiddenWords";
-import AdBotPage from "./pages/AdBot";
 import DataAlertBot from "./pages/DataAlertBot";
 import FinanceBot from "./pages/FinanceBot";
 import OrgManagement from "./pages/OrgManagement";
@@ -51,6 +49,7 @@ import GradePool from './pages/GradePool';
 import PublishTask from './pages/PublishTask';
 import Login from "./pages/Login";
 import Register from "./pages/Register";
+import OaLogin from "./pages/OaLogin";
 import { AI_IMAGE_STUDIO_ENABLED } from "./config/featureFlags";
 import PermissionRoute from "./components/PermissionRoute";
 
@@ -59,359 +58,8 @@ function AppRoutes() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/register" element={<Register />} />
-      <Route
-        path="/"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <Dashboard />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/todo"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <Home />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/chat"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ChatBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/dashboard"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <Dashboard />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/inventory"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <InventoryBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      {/* 标签管理页已下线（后端 /api/tags/* 逻辑保留）；旧链接回落到库存机器人 */}
-      <Route path="/tags" element={<Navigate to="/inventory" replace />} />
-      <Route
-        path="/grade-pool"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <GradePool />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/business-settings"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <BusinessSettings />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/review"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ReviewBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/email"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <EmailBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/rating-optimization"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              {/* 页面优化机器人由 KeepAliveHost 常驻缓存渲染，切换路由不卸载 */}
-              {null}
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/data-alert"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <DataAlertBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/finance"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <FinanceBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/org"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <OrgManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/stores"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <StoreManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/knowledge/forbidden-words"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ForbiddenWords />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/products"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ProductManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/inbound"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <InboundManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/outbound"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <OutboundManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/purchase"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <PurchaseManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/replenishment"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ReplenishmentManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/operation-logs"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <OperationLogs />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/stock-transfer"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <StockTransferManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/dead-stock"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <DeadStockManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/shipment"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ShipmentManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/suppliers"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <SupplierManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/warehouses"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <WarehouseManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/base-table"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <BaseTableManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/tenants"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <TenantManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/product-selection"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ProductSelection />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/development/new"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ProductDevelopmentCreate />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/development"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <ProductDevelopmentBot />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/permissions"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <PermissionManagement />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/inventory/allocate-test"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <AllocateShipmentTest />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/ai-creation"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <AICreationCenter />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/upscale-center"
-        element={
-          <ProtectedRoute>
-            <MainLayout>
-              <UpscaleCenter />
-            </MainLayout>
-          </ProtectedRoute>
-        }
-      />
+      {/* OA 独立登录页：同账号体系，登录后停留 /oa，不经过总系统登录页 */}
+      <Route path="/oa/login" element={<OaLogin />} />
       {/* AI生图两页共用同一个布局实例：切换 A+套图 ↔ 主副图 时侧边栏/通知不重挂载，
           只换页面内容，配合页面进场动效避免生硬跳变 */}
 
@@ -434,7 +82,9 @@ function AppRoutes() {
         <Route path="/todo" element={<Home />} />
         <Route path="/chat" element={<ChatBot />} />
         <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/inventory" element={<InventoryBot />} />
+        {/* 库存机器人由 KeepAliveHost 常驻渲染：切换页签不卸载，保留筛选/分页/滚动状态，
+            返回时仅静默刷新最新数据；首次进入（首次挂载）才显示默认页面 */}
+        <Route path="/inventory" element={null} />
         <Route path="/grade-pool" element={<GradePool />} />
         <Route path="/business-settings" element={<BusinessSettings />} />
         <Route path="/review" element={<ReviewBot />} />
@@ -475,6 +125,7 @@ function AppRoutes() {
         <Route path="/finance" element={<FinanceBot />} />
         <Route path="/org" element={<OrgManagement />} />
         <Route path="/stores" element={<StoreManagement />} />
+        <Route path="/knowledge/forbidden-words" element={<ForbiddenWords />} />
         <Route path="/products" element={<ProductManagement />} />
         <Route path="/inbound" element={<InboundManagement />} />
         <Route path="/outbound" element={<OutboundManagement />} />
@@ -513,7 +164,9 @@ function AppRoutes() {
           </>
         )}
         <Route path="/video-binding-review" element={<VideoUploadCenter />} />
-        <Route path="/video-upload" element={<VideoUploadCenter />} />
+        {/* 媒体任务中心由 KeepAliveHost 常驻渲染：切换页签不卸载，保留阶段页签/分页/筛选/勾选/滚动状态，
+            返回时静默刷新最新数据（不置 loading）；首次进入（首次挂载）才显示默认页面 */}
+        <Route path="/video-upload" element={null} />
         <Route path="/media-check" element={<MediaCheckCenter />} />
         <Route path="/scheduled-tasks" element={<ScheduledTasks />} />
         <Route path="/publish-task" element={<PublishTask />} />
@@ -525,7 +178,7 @@ function AppRoutes() {
       <Route
         path="/oa"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute loginPath="/oa/login">
             <OASystem />
           </ProtectedRoute>
         }

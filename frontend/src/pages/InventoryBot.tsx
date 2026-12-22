@@ -560,7 +560,7 @@ const CascadingFilter: React.FC<CascadingFilterProps> = ({
 
 // ==================== Component ====================
 
-const InventoryBot: React.FC = () => {
+const InventoryBot: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const { currentTheme } = useTheme();
   const res = useResponsive();
   const [messageApi, contextHolder] = message.useMessage();
@@ -578,6 +578,11 @@ const InventoryBot: React.FC = () => {
   const [overseasProgress, setOverseasProgress] = useState(0);
   const overseasPollingRef = useRef(false); // 是否已有一条轮询链在跑，避免并发轮询
   const overseasMountedRef = useRef(true); // 组件是否仍然挂载，卸载后停止轮询
+  // 海外仓同步状态监听（定时任务/其他页面触发的同步）：首次查询只建基线，
+  // 之后 finished_at 变化即静默刷新左上角同步信息与列表海外仓列
+  const overseasWatcherInitRef = useRef(false);
+  const overseasSeenFinishedAtRef = useRef<string | null>(null);
+  const refreshOverseasAfterSyncRef = useRef<(silent?: boolean) => void>(() => {});
 
   // --- 补货计算状态（跨页面持久化） ---
   const [calculating, setCalculating] = useState(false);
@@ -825,9 +830,11 @@ const InventoryBot: React.FC = () => {
     holiday?: string;
     account?: string[];
     country?: string[];
-  }) => {
+  }, silent = false) => {
     try {
-      setOverviewLoading(true);
+      // silent：返回页签时的后台静默刷新——不切 Spin 加载态、失败不弹错，
+      // 旧数据保持展示，新数据回来无缝替换（用户无感）
+      if (!silent) setOverviewLoading(true);
       // 概览与列表同口径：带上当前筛选，使面板「总SKU数」= 表格该筛选下的条数。
       // handler 里状态更新是异步的，故支持传 over 显式覆盖（用新值而非旧 state）。
       const kw = over?.keyword !== undefined ? over.keyword : searchText;
@@ -851,9 +858,9 @@ const InventoryBot: React.FC = () => {
       }
     } catch (error) {
       console.error("获取概览数据失败:", error);
-      messageApi.error("获取概览数据失败");
+      if (!silent) messageApi.error("获取概览数据失败");
     } finally {
-      setOverviewLoading(false);
+      if (!silent) setOverviewLoading(false);
     }
   }, [messageApi, searchText, holidayFilter, accountFilter, countryFilter]);
 
@@ -895,11 +902,14 @@ const InventoryBot: React.FC = () => {
       sortF?: string,
       sortOrd?: string,
       holiday?: string,
+      silent = false,
     ) => {
       try {
-        setTableLoading(true);
-        // 列表刷新后旧勾选可能已不在当前视图 → 清空，避免批量操作作用到不可见行
-        setSelectedRowKeys([]);
+        if (!silent) {
+          setTableLoading(true);
+          // 列表刷新后旧勾选可能已不在当前视图 → 清空，避免批量操作作用到不可见行
+          setSelectedRowKeys([]);
+        }
         const params: any = {
           page,
           page_size: pageSize,
@@ -934,20 +944,36 @@ const InventoryBot: React.FC = () => {
         if (data) {
           // 覆盖度计算失败时后端降级为「空视图 + 错误提示」，不让整页 500
           if (data.product_lib_error) {
+            if (silent) {
+              // 静默刷新遇到降级结果：保留当前展示（不闪空表、不弹提示）
+              console.warn(
+                "静默刷新遇到降级结果，保留旧数据:",
+                data.product_lib_error,
+              );
+              return;
+            }
             messageApi.warning(data.product_lib_error);
           }
           // 使用后端返回的数据和总数（后端已处理共享库存过滤和分页）
           const items = data.items || data.list || [];
-          setInventoryList(Array.isArray(items) ? items : []);
+          const nextItems = Array.isArray(items) ? items : [];
+          setInventoryList(nextItems);
           setTotal(data.total || 0);
+          if (silent) {
+            // 静默刷新保留勾选：仅剔除已不在当前列表的 id，避免批量操作作用到不可见行
+            const visibleIds = new Set(nextItems.map((it: any) => it.id));
+            setSelectedRowKeys((prev) =>
+              prev.length ? prev.filter((k) => visibleIds.has(k)) : prev,
+            );
+          }
           console.log("设置总数:", data.total);
           // 注意：筛选选项从 /filter-options API 获取，不从列表数据提取
         }
       } catch (error) {
         console.error("获取库存列表失败:", error);
-        messageApi.error("获取库存列表失败");
+        if (!silent) messageApi.error("获取库存列表失败");
       } finally {
-        setTableLoading(false);
+        if (!silent) setTableLoading(false);
       }
     },
     [messageApi],
@@ -1466,6 +1492,40 @@ const InventoryBot: React.FC = () => {
 
   // ==================== Summary Expandable ====================
 
+  /** 拉取某个汇总行的共享库存子行明细（展开父行 / 返回页签刷新共用；silent 时失败不弹错） */
+  const fetchChildrenForParent = useCallback(
+    async (
+      parentId: number,
+      asin: string,
+      account?: string,
+      silent = false,
+    ): Promise<boolean> => {
+      try {
+        const response = await inventoryApi.getSummaryChildren(
+          asin,
+          account,
+          // 产品库收录判定口径与列表一致：子行收录状态按当前销量窗口/阈值返回
+          {
+            sales_window: productLibRef.current.window,
+            min_sales: productLibRef.current.minSales,
+          },
+        );
+        const data = response.data?.data || [];
+        const children = (Array.isArray(data) ? data : []).map((c) => ({
+          ...c,
+          _isChild: true,
+        }));
+        setChildrenMap((prev) => ({ ...prev, [parentId]: children }));
+        return true;
+      } catch (error) {
+        console.error("获取子行数据失败:", error);
+        if (!silent) messageApi.error("获取子行数据失败");
+        return false;
+      }
+    },
+    [messageApi],
+  );
+
   const handleToggleExpand = async (record: InventoryItem) => {
     const parentId = record.id;
     if (!parentId) return;
@@ -1477,26 +1537,17 @@ const InventoryBot: React.FC = () => {
       });
       return;
     }
-    try {
-      const response = await inventoryApi.getSummaryChildren(
-        record.asin,
-        record.account,
-      );
-      const data = response.data?.data || [];
-      const children = (Array.isArray(data) ? data : []).map((c) => ({
-        ...c,
-        _isChild: true,
-      }));
-      setChildrenMap((prev) => ({ ...prev, [parentId]: children }));
-      setExpandedParentIds((prev) => {
-        const next = new Set(prev);
-        next.add(parentId);
-        return next;
-      });
-    } catch (error) {
-      console.error("获取子行数据失败:", error);
-      messageApi.error("获取子行数据失败");
-    }
+    const ok = await fetchChildrenForParent(
+      parentId,
+      record.asin,
+      record.account,
+    );
+    if (!ok) return;
+    setExpandedParentIds((prev) => {
+      const next = new Set(prev);
+      next.add(parentId);
+      return next;
+    });
   };
 
   const displayList = useMemo(() => {
@@ -1807,6 +1858,76 @@ const InventoryBot: React.FC = () => {
     holidayFilter,
   ]);
 
+  // ==================== 页签缓存（keep-alive）返回刷新 ====================
+  // 库存机器人由 KeepAliveHost 常驻：首次进入挂载走上面的初始化 effect（默认第 1 页）；
+  // 从其他页签返回（active false→true）时保留筛选/搜索/分页/排序/展开行状态，
+  // 仅按当前状态静默刷新最新数据；滚动位置在 display:none 隐藏期间可能丢失，
+  // 滚动时记录、回来时恢复。
+  const pageScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    const prev = wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!active || prev) return; // 首次挂载 / 持续激活：不重复请求
+    // 静默刷新（无感）：不置加载态（概览 Spin / 表格遮罩 / 刷新按钮转圈）、
+    // 不清空勾选、失败不弹错；旧数据保持展示，新数据返回后无缝替换
+    fetchOverview(undefined, true);
+    fetchLocalSummary();
+    fetchOverseasSummary();
+    fetchInventoryList(
+      pagination.current || 1,
+      pagination.pageSize || 20,
+      searchText,
+      tableRiskFilter,
+      accountFilter,
+      countryFilter,
+      sortField,
+      sortOrder,
+      holidayFilter,
+      true,
+    );
+    // 筛选选项（店铺/国家）也刷新，避免店铺配置变更后选项过期
+    inventoryApi
+      .getFilterOptions()
+      .then((res) => {
+        const data = res.data?.data || res.data;
+        if (data) {
+          setAllAccountOptions(data.stores || []);
+          setCountryOptions(data.countries || []);
+          if (countryFilter.length > 0) {
+            const filteredStores = (data.stores || []).filter((store: any) =>
+              countryFilter.some((country) => {
+                const code = COUNTRY_TO_CODE[country] || country;
+                return (
+                  store.value.includes(`-${code}`) ||
+                  store.value.includes(`-${country}`)
+                );
+              }),
+            );
+            setAccountOptions(filteredStores);
+          } else {
+            setAccountOptions(data.stores || []);
+          }
+        }
+      })
+      .catch((err) => console.error("获取筛选选项失败:", err));
+    // 已展开的父行：子行明细也同步刷新（静默，失败保留旧明细）
+    if (expandedParentIds.size > 0) {
+      for (const item of inventoryList) {
+        if (item.id && expandedParentIds.has(item.id)) {
+          void fetchChildrenForParent(item.id, item.asin, item.account, true);
+        }
+      }
+    }
+    // 恢复滚动位置（等待隐藏→显示的布局完成）
+    const top = savedScrollTopRef.current;
+    requestAnimationFrame(() => {
+      if (pageScrollRef.current) pageScrollRef.current.scrollTop = top;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
   const handleExport = async () => {
     setExportModalVisible(true);
   };
@@ -1966,7 +2087,7 @@ const InventoryBot: React.FC = () => {
     return null;
   };
 
-  const refreshAfterOverseasSync = () => {
+  const refreshAfterOverseasSync = (silent = false) => {
     fetchInventoryList(
       pagination.current || 1,
       pagination.pageSize,
@@ -1977,9 +2098,12 @@ const InventoryBot: React.FC = () => {
       sortField,
       sortOrder,
       holidayFilter,
+      silent,
     );
     fetchOverseasSummary();
   };
+  // 供轮询链/状态监听等异步回调读取最新闭包（避免长时间等待后仍用旧的筛选/分页）
+  refreshOverseasAfterSyncRef.current = refreshAfterOverseasSync;
 
   const stopOverseasPolling = () => {
     overseasPollingRef.current = false;
@@ -1988,7 +2112,7 @@ const InventoryBot: React.FC = () => {
     localStorage.removeItem(OVERSEAS_SYNC_STATUS_KEY);
   };
 
-  const pollOverseasStatus = async (attempt = 0) => {
+  const pollOverseasStatus = async (attempt = 0, silentRefresh = false) => {
     // 组件已卸载（切走页面）就停掉本条轮询链，回来时靠 localStorage 恢复，
     // 避免离开页面后仍持续请求后端
     if (!overseasMountedRef.current) {
@@ -2009,10 +2133,14 @@ const InventoryBot: React.FC = () => {
         saveOverseasStatusToStorage(status);
         setSyncingOverseas(true);
         setOverseasProgress(status.progress || 0);
-        setTimeout(() => pollOverseasStatus(attempt + 1), 1500);
+        setTimeout(() => pollOverseasStatus(attempt + 1, silentRefresh), 1500);
         return;
       }
       stopOverseasPolling();
+      if (status?.finished_at) {
+        // 记录已见完成时间，避免状态监听把本次完成误判为「外部新完成」再刷一次
+        overseasSeenFinishedAtRef.current = status.finished_at;
+      }
       if (status?.error) {
         messageApi.error(`海外仓同步失败: ${status.error}`);
       } else if (status?.skipped) {
@@ -2022,7 +2150,7 @@ const InventoryBot: React.FC = () => {
         messageApi.success(
           status.step || `海外仓同步完成，写入 ${status.updated || 0} 个 SKU`,
         );
-        refreshAfterOverseasSync();
+        refreshOverseasAfterSyncRef.current(silentRefresh);
       }
     } catch (error) {
       stopOverseasPolling();
@@ -2031,10 +2159,10 @@ const InventoryBot: React.FC = () => {
   };
 
   /** 启动一条轮询链（同一时刻只允许一条，避免手动触发与恢复触发并发轮询） */
-  const startOverseasPolling = () => {
+  const startOverseasPolling = (silentRefresh = false) => {
     if (overseasPollingRef.current) return;
     overseasPollingRef.current = true;
-    pollOverseasStatus(0);
+    pollOverseasStatus(0, silentRefresh);
   };
 
   const handleSyncOverseas = async () => {
@@ -2047,7 +2175,7 @@ const InventoryBot: React.FC = () => {
         messageApi.success("海外仓同步任务已启动，请稍候...");
         startOverseasPolling();
       } else if (data?.reason === "running") {
-        // 已在运行（如 8:00 定时任务 / 其他标签页触发的任务）→ 接入轮询，不重复启动
+        // 已在运行（如 21:00 定时任务 / 其他标签页触发的任务）→ 接入轮询，不重复启动
         messageApi.info("海外仓同步任务正在运行中，已接入进度显示");
         startOverseasPolling();
       } else {
@@ -2060,7 +2188,7 @@ const InventoryBot: React.FC = () => {
     }
   };
 
-  // 进入页面时：恢复「进行中」的海外仓任务（含 8:00 定时任务）+ 拉取上次同步结果
+  // 进入页面时：恢复「进行中」的海外仓任务（含每天 21:00 定时任务）+ 拉取上次同步结果
   useEffect(() => {
     overseasMountedRef.current = true;
     const saved = loadOverseasStatusFromStorage();
@@ -2077,6 +2205,55 @@ const InventoryBot: React.FC = () => {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 海外仓同步随动（定时任务每天 21:00 / 其他页面或终端触发的同步）：
+  // 页签激活期间每 5 秒查一次同步状态（后端内存状态，开销极小），隐藏时自动暂停。
+  // - 发现运行中 → 接入现有进度轮询（按钮显示进度，完成后刷新列表与左上角同步信息）；
+  // - 发现已完成（未经历本页轮询，如快速同步）→ 静默刷新左上角同步信息与列表海外仓列。
+  useEffect(() => {
+    if (!active) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const check = async () => {
+      if (stopped) return;
+      try {
+        const res = await inventoryApi.getSyncOverseasStatus();
+        if (stopped) return;
+        const status = res.data?.data || {};
+        if (status.is_running) {
+          overseasWatcherInitRef.current = true;
+          setSyncingOverseas(true);
+          setOverseasProgress(status.progress || 0);
+          startOverseasPolling(true);
+          return;
+        }
+        const finishedAt = status.finished_at || null;
+        if (!overseasWatcherInitRef.current) {
+          // 首次查询只建基线（挂载/激活时已拉过 summary），不触发刷新
+          overseasWatcherInitRef.current = true;
+          overseasSeenFinishedAtRef.current = finishedAt;
+          return;
+        }
+        if (finishedAt && finishedAt !== overseasSeenFinishedAtRef.current) {
+          overseasSeenFinishedAtRef.current = finishedAt;
+          refreshOverseasAfterSyncRef.current(true);
+        }
+      } catch {
+        // 状态查询失败忽略，下一轮再查
+      }
+    };
+
+    check().then(() => {
+      if (stopped) return;
+      timer = setInterval(check, 5000);
+    });
+    return () => {
+      stopped = true;
+      if (timer) clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
 
   // 页面加载时检查是否有保存的同步状态
   useEffect(() => {
@@ -3544,6 +3721,14 @@ const InventoryBot: React.FC = () => {
               ? originalRender(val, record, index)
               : (val ?? "-");
           }
+          if (dataKey === "product_lib_status") {
+            // 子行产品库收录状态（2026-12-15）：同样复用主列渲染（Tag + 问题类型/建议
+            // Tooltip）——状态由后端 summary-children 逐行返回（子行按自身 SKU 独立判定，
+            // 父行保持拼接 SKU 整体口径），落到默认分支会永远显示 "-"。
+            return originalRender
+              ? originalRender(val, record, index)
+              : (val ?? "-");
+          }
           if (dataKey === "force_replenish") {
             return val === 1 ? (
               <Tag color="gold">强制补货</Tag>
@@ -3755,6 +3940,11 @@ const InventoryBot: React.FC = () => {
   return (
     <div
       className="inv-page-scroll"
+      ref={pageScrollRef}
+      onScroll={(e) => {
+        // 记录纵向滚动位置：切走页签（display:none）后返回时恢复
+        savedScrollTopRef.current = e.currentTarget.scrollTop;
+      }}
       style={{
         height: "100%",
         overflowY: "auto",
@@ -3799,7 +3989,7 @@ const InventoryBot: React.FC = () => {
               数据日期: <b>{snapshotDate}{importedTime ? ` ${importedTime}` : ""}</b>
             </span>
           )}
-          {/* 海外仓上次同步结果：来自数据库，切页/重启后依然可见（每日 8:00 自动同步） */}
+          {/* 海外仓上次同步结果：来自数据库，切页/重启后依然可见（每日 21:00 自动同步） */}
           {overseasSummary && overseasSummary.total_sku > 0 && (
             <Tooltip
               title={

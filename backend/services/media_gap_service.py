@@ -167,6 +167,28 @@ def _mark_failed_run(db: Session, run_id: int, error: str) -> None:
         print(f"[媒体检测] 标记批次失败出错: {e}", flush=True)
 
 
+def scan_lock_key(tenant_id: int) -> str:
+    """媒体检测全局互斥锁 key（同一租户同时只允许一个扫描批次，含定时/手动/补测）。"""
+    return f"media_gap_scan:{tenant_id}"
+
+
+def acquire_scan_lock(db: Session, tenant_id: int, timeout_minutes: int = 150) -> bool:
+    """抢占检测锁；拿不到说明已有检测批次在执行。超时 150 分钟兜底进程异常退出。"""
+    from services.scheduler import acquire_distributed_lock
+
+    return acquire_distributed_lock(db, scan_lock_key(tenant_id),
+                                    timeout_minutes=timeout_minutes)
+
+
+def release_scan_lock(db: Session, tenant_id: int) -> None:
+    try:
+        from services.scheduler import release_distributed_lock
+
+        release_distributed_lock(db, scan_lock_key(tenant_id))
+    except Exception as e:
+        print(f"[媒体检测] 释放检测锁失败: {e}", flush=True)
+
+
 def get_or_create_patch_run(db: Session, tenant_id: int) -> int:
     """增量补测（单条/勾选行）专用批次：每租户复用同一条 run，结论完成后覆盖原数据。"""
     row = db.execute(text("""
@@ -372,27 +394,45 @@ def kind_missing(result) -> Dict[str, bool]:
     }
 
 
-def task_exists(db: Session, tenant_id: int, product_id: int,
-                demand_type: str, lang: Optional[str] = None) -> bool:
-    params: Dict[str, Any] = {"tid": tenant_id, "pid": product_id,
+def task_exists(db: Session, tenant_id: int, product_id: Optional[int],
+                demand_type: str, lang: Optional[str] = None,
+                asin: Optional[str] = None, site: Optional[str] = None) -> bool:
+    params: Dict[str, Any] = {"tid": tenant_id,
                               "dt": demand_type, "like": f"%{demand_type}%"}
+    if product_id is None:
+        # 未绑定产品的任务：按 platform_items 中的 ASIN(+站点) 判重
+        asin_val = (asin or "").strip().upper()
+        if not asin_val:
+            return False
+        pid_where = "product_id IS NULL"
+        extra_where = " AND platform_items LIKE :asin_like"
+        params["asin_like"] = f'%"asin": "{asin_val}"%'
+        if site:
+            extra_where += " AND platform_items LIKE :site_like"
+            params["site_like"] = f'%"site": "{normalize_site(site)}"%'
+    else:
+        pid_where = "product_id = :pid"
+        extra_where = ""
+        params["pid"] = product_id
     lang_where = ""
     if lang:
         lang_where = " AND description LIKE :lang_like"
         params["lang_like"] = f"%目标语言：{lang}%"
     row = db.execute(text(f"""
         SELECT id FROM media_requests
-        WHERE tenant_id = :tid AND product_id = :pid AND deleted_at IS NULL
+        WHERE tenant_id = :tid AND {pid_where} AND deleted_at IS NULL
           AND stage <> '已上传'
-          AND (demand_type = :dt OR demand_types LIKE :like){lang_where}
+          AND (demand_type = :dt OR demand_types LIKE :like)
+          {extra_where}{lang_where}
         LIMIT 1
     """), params).fetchone()
     return row is not None
 
 
-def apply_state(db: Session, tenant_id: int, product_id: int, kind: str,
-                lang: Optional[str] = None) -> str:
-    return "申请中" if task_exists(db, tenant_id, product_id, KIND_DEMAND[kind], lang) else "缺失"
+def apply_state(db: Session, tenant_id: int, product_id: Optional[int], kind: str,
+                lang: Optional[str] = None, asin: Optional[str] = None,
+                site: Optional[str] = None) -> str:
+    return "申请中" if task_exists(db, tenant_id, product_id, KIND_DEMAND[kind], lang, asin, site) else "缺失"
 
 
 # ==================== 建单 ====================
@@ -404,11 +444,13 @@ def _insert_pending(db: Session, tenant_id: int, product, entries: List[Dict[str
         "SELECT COALESCE(MAX(no), 0) + 1 FROM media_requests WHERE tenant_id = :tid"
     ), {"tid": tenant_id}).scalar() or 1
     safe_items = [{
-        "pp_id": e["pp_id"], "store_id": e["store_id"], "platform": e["platform"],
+        "pp_id": e.get("pp_id") or 0, "store_id": e.get("store_id") or 0,
+        "platform": e.get("platform") or "amazon",
         "sku": e.get("sku") or "", "store_name": e.get("store_name") or "",
         "site": e.get("site") or "", "asin": e.get("asin") or "",
         "offer_id": e.get("offer_id") or e.get("sku") or "",
         "has_asin": bool(e.get("has_asin")), "has_credentials": bool(e.get("has_credentials")),
+        "unbound": bool(e.get("unbound")),
     } for e in entries]
     result = db.execute(text("""
         INSERT INTO media_requests
@@ -423,19 +465,26 @@ def _insert_pending(db: Session, tenant_id: int, product, entries: List[Dict[str
              NULL, '系统自动检测', NOW(), NOW())
     """), {
         "tid": tenant_id, "no": int(next_no), "seq": str(next_no),
-        "pid": product.id, "pcode": product.product_code or "", "pname": product.name or "",
-        "pimg": product.main_image, "platform": (safe_items[0]["platform"] or "amazon").lower(),
+        "pid": product.id if product is not None else None,
+        "pcode": (product.product_code or "") if product is not None else "",
+        "pname": (product.name or "") if product is not None else "",
+        "pimg": product.main_image if product is not None else None,
+        "platform": (safe_items[0]["platform"] or "amazon").lower(),
         "items": _dumps(safe_items), "types": _dumps([demand_type]),
         "desc": description, "refs": _dumps(ref_images[:MAX_REF_IMAGES]),
         "vtype": VIDEO_TYPE_MAP.get(demand_type, ""),
         "gen_options": _dumps(gen_options) if gen_options else None,
     })
     request_id = int(result.lastrowid)
+    if product is not None:
+        target_note = f"目标 SKU {len(safe_items)} 个"
+    else:
+        target_note = f"目标 ASIN {safe_items[0].get('asin') or '-'}（未绑定产品）"
     db.execute(text("""
         INSERT INTO media_request_logs (tenant_id, request_id, actor_id, actor_name, action, note)
         VALUES (:tid, :rid, NULL, '系统自动检测', '自动检测建单', :note)
     """), {"tid": tenant_id, "rid": request_id,
-           "note": f"媒体检测自动建单：{demand_type}；目标 SKU {len(safe_items)} 个"})
+           "note": f"媒体检测自动建单：{demand_type}；{target_note}"})
     return request_id
 
 
@@ -459,21 +508,58 @@ def _ref_images_from_product(product, entries: List[Dict[str, Any]]) -> List[str
     return imgs[:MAX_REF_IMAGES]
 
 
-def create_task_for(db: Session, tenant_id: int, product_id: int, asin: str,
+def create_task_for(db: Session, tenant_id: int, product_id: Optional[int], asin: str,
                     site: str, kind: str, dry_run: bool = False) -> Dict[str, Any]:
-    """为单个 (ASIN, 站点) 创建一条指定类型的待提交任务。"""
+    """为单个 (ASIN, 站点) 创建一条指定类型的待提交任务。
+
+    product_id 为空时表示该 ASIN 尚未在产品管理绑定：仍可建单，
+    任务的产品编码/品名置空，参考图留待美工在任务中心「待生成」阶段上传。
+    """
+    asin = (asin or "").strip().upper()
+    site_norm = normalize_site(site)
+    demand_type = KIND_DEMAND[kind]
+    lang = lang_of_site(site_norm) if kind == "aplus" else None
+
+    if product_id is None:
+        if not asin:
+            return {"ok": False, "reason": "缺少 ASIN"}
+        if task_exists(db, tenant_id, None, demand_type, lang, asin=asin, site=site_norm):
+            return {"ok": False, "reason": "已存在未完成任务（申请中）", "state": "申请中"}
+        product = None
+        entries = [{
+            "pp_id": 0, "store_id": 0, "platform": "amazon", "sku": "",
+            "asin": asin, "store_name": "", "site": site_norm,
+            "offer_id": "", "has_asin": True, "has_credentials": False,
+            "unbound": True,
+        }]
+        if kind == "video":
+            refs = []
+            desc = "媒体检测申请补视频（未绑定产品，请上传参考图后生成）"
+            gen_options = None
+        elif kind == "image":
+            refs = []
+            desc = "媒体检测申请补主图（未绑定产品，请上传参考图后生图）"
+            gen_options = None
+        else:  # aplus
+            refs = []
+            desc = f"媒体检测申请补A+（目标语言：{lang}）（未绑定产品，请上传参考图后生图）"
+            gen_options = {"aplus_text_mode": "with_text"}
+        if dry_run:
+            return {"ok": True, "dry_run": True, "demand_type": demand_type,
+                    "description": desc, "ref_count": len(refs), "unbound": True}
+        rid = _insert_pending(db, tenant_id, None, entries, demand_type, desc, refs, gen_options)
+        return {"ok": True, "request_id": rid, "demand_type": demand_type, "unbound": True}
+
     product = _product_row(db, tenant_id, product_id)
     if not product:
         return {"ok": False, "reason": "产品不存在或已删除"}
     entries = resolve_entries(db, tenant_id, product_id, asin)
     # 优先只取该站点的条目
-    site_entries = [e for e in entries if e["site"] == normalize_site(site)]
+    site_entries = [e for e in entries if e["site"] == site_norm]
     entries = site_entries or entries
     if not entries:
         return {"ok": False, "reason": "未找到可上传的 Amazon SKU 条目"}
 
-    demand_type = KIND_DEMAND[kind]
-    lang = lang_of_site(site) if kind == "aplus" else None
     if task_exists(db, tenant_id, product_id, demand_type, lang):
         return {"ok": False, "reason": "已存在未完成任务（申请中）", "state": "申请中"}
 
@@ -518,17 +604,15 @@ def create_tasks(db: Session, tenant_id: int, items: List[Dict[str, Any]],
               AND LOWER(pp.platform) = 'amazon' AND pp.asin = :asin
             LIMIT 1
         """), {"tid": tenant_id, "asin": asin}).fetchone()
-        if not prow:
-            skipped.append({"asin": asin, "site": site, "reason": "未匹配到产品"})
-            messages.append(f"{asin}: 未匹配到产品")
-            continue
+        product_id = prow[0] if prow else None
         for kind in types:
             if kind not in KIND_DEMAND:
                 continue
-            r = create_task_for(db, tenant_id, prow[0], asin, site, kind, dry_run=dry_run)
+            r = create_task_for(db, tenant_id, product_id, asin, site, kind, dry_run=dry_run)
             if r.get("ok"):
                 created.append({"asin": asin, "site": site, "kind": kind,
-                                "request_id": r.get("request_id")})
+                                "request_id": r.get("request_id"),
+                                "unbound": bool(r.get("unbound"))})
             else:
                 skipped.append({"asin": asin, "site": site, "kind": kind,
                                 "reason": r.get("reason")})
@@ -717,7 +801,7 @@ def _kill_process_tree(pid: int) -> None:
 
 def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any]]],
                workers: int = 6, auto_create: bool = True, wait: bool = False,
-               patch: bool = False) -> Dict[str, Any]:
+               patch: bool = False, lock_key: Optional[str] = None) -> Dict[str, Any]:
     """启动扫描：写目标文件 → 子进程 → 补测合并 / 可选自动建单 + 通知。"""
     os.makedirs(CACHE_DIR, exist_ok=True)
     targets_path = ""
@@ -754,6 +838,13 @@ def start_scan(tenant_id: int, run_id: int, targets: Optional[List[Dict[str, Any
             print(f"[媒体检测] 批次 {run_id} 后台任务异常: {type(e).__name__}: {e}", flush=True)
             _mark_failed_run(db, run_id, f"后台任务异常: {type(e).__name__}: {str(e)[:300]}")
         finally:
+            if lock_key:
+                try:
+                    from services.scheduler import release_distributed_lock
+
+                    release_distributed_lock(db, lock_key)
+                except Exception as e:
+                    print(f"[媒体检测] 释放检测锁失败: {e}", flush=True)
             db.close()
 
     if wait:

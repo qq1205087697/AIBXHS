@@ -24,6 +24,8 @@ Thumbs.db
 
 # Logs
 *.log
+*.log.*
+backend/logs/
 npm-debug.log*
 __pycache__/
 
@@ -44,6 +46,8 @@ backup_*.csv
 docs/
 .trae/documents/
 .trae/specs/
+# Trae 编辑器自动生成的附件/MCP schema 缓存，不入库
+.trae/attachments/
 
 # Python
 *.pyc
@@ -52,6 +56,8 @@ docs/
 
 # AI 工作目录（本地会话与记忆数据，不入仓）
 .workbuddy/
+# Trae AI 编辑器会话状态与代码快照（本地运行时数据，不入库）
+.mimosa/
 
 # 前端构建产物（backend/static 是 frontend/dist 的部署拷贝，由 npm run build 生成，
 # 不入库；部署时执行：cd frontend && npm run build && cp -r dist/* ../backend/static/）

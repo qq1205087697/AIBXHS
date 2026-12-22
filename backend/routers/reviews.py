@@ -5,9 +5,6 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text, or_
 import json
 import logging
-import os
-import tempfile
-from pathlib import Path
 from database.database import SessionLocal, get_db
 from config import get_settings
 from services.translate_service import translate_review
@@ -225,7 +222,7 @@ async def get_reviews(
                         r.translated_title, r.content, r.translated_content,
                         r.review_date, r.status, r.return_rate,
                         COALESCE(p.name, r.asin, '未知商品') as product_name,
-                        rc.review_count, r.importance_level, r.vine
+                        rc.review_count, r.importance_level, r.vine, r.asin_rating, r.asin_review_num
                     FROM reviews r
                     LEFT JOIN (
             SELECT pp.asin, MAX(p.name) AS name, MAX(p.product_code) AS product_code, MAX(pp.sku) AS sku
@@ -250,7 +247,7 @@ async def get_reviews(
                         r.translated_title, r.content, r.translated_content,
                         r.review_date, r.status, r.return_rate,
                         COALESCE(p.name, r.asin, '未知商品') as product_name,
-                        rc.review_count, r.vine
+                        rc.review_count, r.vine, r.asin_rating, r.asin_review_num
                     FROM reviews r
                     LEFT JOIN (
             SELECT pp.asin, MAX(p.name) AS name, MAX(p.product_code) AS product_code, MAX(pp.sku) AS sku
@@ -276,7 +273,7 @@ async def get_reviews(
                         r.translated_title, r.content, r.translated_content,
                         r.review_date, r.status, r.return_rate,
                         COALESCE(p.name, r.asin, '未知商品') as product_name,
-                        r.importance_level, r.vine
+                        r.importance_level, r.vine, r.asin_rating, r.asin_review_num
                     FROM reviews r
                     LEFT JOIN (
             SELECT pp.asin, MAX(p.name) AS name, MAX(p.product_code) AS product_code, MAX(pp.sku) AS sku
@@ -296,7 +293,7 @@ async def get_reviews(
                         r.id, r.asin, r.reviewer_name, r.rating, r.title,
                         r.translated_title, r.content, r.translated_content,
                         r.review_date, r.status, r.return_rate,
-                        COALESCE(p.name, r.asin, '未知商品') as product_name, r.vine
+                        COALESCE(p.name, r.asin, '未知商品') as product_name, r.vine, r.asin_rating, r.asin_review_num
                     LEFT JOIN (
             SELECT pp.asin, MAX(p.name) AS name, MAX(p.product_code) AS product_code, MAX(pp.sku) AS sku
             FROM platform_products pp
@@ -418,13 +415,9 @@ async def get_reviews(
                 print(f"[DEBUG] 索引10处的退货率值: {row[10] if len(row) > 10 else 'N/A'}")
                 print(f"[DEBUG] 最终 return_rate: {return_rate}")
 
-            # ASIN 当前总评分：按差评所属店铺匹配站点（避免跨市场错配），无数据为 None
-            row_store_name = store_name_map.get(store_meta_map.get(review_id), "")
-            asin_meta = _match_asin_meta(row[1], row_store_name)
-            asin_rating = asin_meta["star"] if asin_meta else None
-            asin_review_num = asin_meta["review_num"] if asin_meta else None
-            asin_store = asin_meta["store"] if asin_meta else ""
-            asin_synced = bool(asin_meta and asin_meta.get("star"))
+            # ASIN 当前总评分：直接取 reviews 行上的字段（RPA 抓取差评时一并写入）
+            asin_rating = _normalize_asin_rating(row[-2])
+            asin_review_num = row[-1]
 
             # 店铺名：直接按 store_id 查店铺表
             review_data.append({
@@ -450,11 +443,9 @@ async def get_reviews(
                 "author": row[2] or "Anonymous",
                 "importanceLevel": importance_level,
                 "returnRate": return_rate,
-                "vine": "" if row[-1] is None else str(row[-1]).strip(),
+                "vine": "" if row[-3] is None else str(row[-3]).strip(),
                 "asinRating": asin_rating,
                 "asinReviewNum": asin_review_num,
-                "asinRatingStore": asin_store,
-                "asinRatingSynced": asin_synced
             })
 
         return {
@@ -693,56 +684,13 @@ def _is_demo_account(db: Session, user: User) -> bool:
     return username.startswith("demo") or "demo" in str(tenant_name).lower()
 
 
-# ASIN→总评分映射缓存（asin_ratings.json 由 lingxing_low_star_stats.py 每天生成，
-# 同一 ASIN 跨店铺取评论数最多的那条；mtime 变化自动重载）
-_asin_ratings_cache: dict = {"path": None, "mtime": 0.0, "data": {}}
-
-
-def _iter_asin_rating_files():
-    """ASIN 评分映射候选文件：LOW_STAR_DATA_DIR > 项目各级目录 > 系统临时目录。
-
-    统计脚本在生产环境可能因项目目录不可写而退到临时目录写入，这里保持同样的查找顺序。
-    """
-    env_dir = (os.getenv("LOW_STAR_DATA_DIR") or "").strip()
-    if env_dir:
-        yield Path(env_dir) / "asin_ratings.json"
-    for ancestor in Path(__file__).resolve().parents[:5]:
-        yield ancestor / "asin_ratings.json"
-    yield Path(tempfile.gettempdir()) / "bxhs_low_star" / "asin_ratings.json"
-
-
-def _get_asin_ratings() -> dict:
-    """读取全量 ASIN→评分映射文件，形如 {"B0XXXX": {"star": 4.3, "review_num": 123, ...}}"""
-    for p in _iter_asin_rating_files():
-        try:
-            if not p.exists() or p.stat().st_size == 0:
-                continue
-            mtime = p.stat().st_mtime
-            if _asin_ratings_cache["path"] != str(p) or _asin_ratings_cache["mtime"] != mtime:
-                with open(p, "r", encoding="utf-8") as f:
-                    _asin_ratings_cache["data"] = json.load(f)
-                _asin_ratings_cache["path"] = str(p)
-                _asin_ratings_cache["mtime"] = mtime
-        except (OSError, json.JSONDecodeError):
-            continue  # 该位置不可用，尝试下一个
-        break
-    return _asin_ratings_cache["data"]
-
-
-def _match_asin_meta(asin: str, store_name: str) -> Optional[dict]:
-    """按差评所属店铺匹配 ASIN 评分条目（asin_ratings.json 中每 ASIN 存全站点条目列表）。
-
-    匹配优先级：
-      1. 店铺名与差评所属店铺精确一致（同一店铺多 MSKU 时映射已取评论最多）
-      2. 店铺名匹配不到（如 ASIN 未在该店铺同步）→ 取全局评论最多的条目（列表已按评论数降序）
-    返回条目 {"star": float|None, "review_num": int, "store": str, "marketplace": str}，无数据返回 None
-    """
-    entries = _get_asin_ratings().get((asin or "").strip()) or []
-    if not entries:
+def _normalize_asin_rating(star) -> Optional[float]:
+    """ASIN 当前总评分：<=0 视为未抓到有效评分，返回 None。"""
+    try:
+        num = float(star)
+    except (TypeError, ValueError):
         return None
-    same_store = [e for e in entries if e.get("store") == (store_name or "").strip()]
-    pool = same_store or entries
-    return max(pool, key=lambda e: e.get("review_num") or 0)
+    return num if num > 0 else None
 
 
 # 手动触发统计的运行状态（内存态；前端轮询 GET /low-star-stats/status）
@@ -801,12 +749,13 @@ async def get_low_star_listings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """低分产品统计：从数据库按租户读取，过滤无评分(0星)后取 0 < last_star <= star_max。"""
+    """低分产品统计：从数据库按租户读取，仅取在售（排除停售）、过滤无评分(0星)后取 0 < last_star <= star_max。"""
     try:
         tenant_id = current_user.tenant_id
         query = db.query(LowStarListing).filter(
             LowStarListing.tenant_id == tenant_id,
             LowStarListing.deleted_at.is_(None),
+            LowStarListing.status == 1,  # 仅显示在售，排除停售（status=0）
             LowStarListing.last_star.isnot(None),
             LowStarListing.last_star > 0,
             LowStarListing.last_star <= star_max,
@@ -972,7 +921,9 @@ async def get_review_detail(review_id: str, db: Session = Depends(get_db), curre
                 r.review_date,
                 r.status,
                 COALESCE(p.name, r.asin, '未知商品') as product_name,
-                r.store_id
+                r.store_id,
+                r.asin_rating,
+                r.asin_review_num
             FROM reviews r
             LEFT JOIN (
             SELECT pp.asin, MAX(p.name) AS name, MAX(p.product_code) AS product_code, MAX(pp.sku) AS sku
@@ -1037,12 +988,9 @@ async def get_review_detail(review_id: str, db: Session = Depends(get_db), curre
             "departments": [d for d in detail_departments_str.split(",") if d]
         }
 
-        # ASIN 当前总评分：按差评所属店铺匹配站点（asin_ratings.json；无数据则为 null）
-        asin_meta = _match_asin_meta(row[1], detail_store_name)
-        review_detail["asinRating"] = asin_meta["star"] if asin_meta else None
-        review_detail["asinReviewNum"] = asin_meta["review_num"] if asin_meta else None
-        review_detail["asinRatingStore"] = asin_meta["store"] if asin_meta else ""
-        review_detail["asinRatingSynced"] = bool(asin_meta and asin_meta.get("star"))
+        # ASIN 当前总评分：直接取 reviews 行上的字段（RPA 抓取差评时一并写入），无数据则为 null
+        review_detail["asinRating"] = _normalize_asin_rating(row[12])
+        review_detail["asinReviewNum"] = row[13]
         
         if isinstance(review_detail["keyPoints"], str):
             try:

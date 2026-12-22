@@ -1,0 +1,214 @@
+﻿src/App.tsx(15,1): error TS6133: 'AdBotPage' is declared but its value is never read.
+src/pages/AdBot/AdImport.tsx(118,45): error TS2554: Expected 1 arguments, but got 2.
+src/pages/AdBot/AdRetention.tsx(84,32): error TS2339: Property 'getRetentionStatus' does not exist on type '{ import: (file: File) => Promise<AxiosResponse<any, any, {}>>; getImportStatus: () => Promise<AxiosResponse<any, any, {}>>; ... 9 more ...; syncRpa: (data: { ...; }) => Promise<...>; }'.
+src/pages/AdBot/AdRetention.tsx(113,36): error TS2339: Property 'updateRetentionConfig' does not exist on type '{ import: (file: File) => Promise<AxiosResponse<any, any, {}>>; getImportStatus: () => Promise<AxiosResponse<any, any, {}>>; ... 9 more ...; syncRpa: (data: { ...; }) => Promise<...>; }'.
+src/pages/AdBot/AdRetention.tsx(138,36): error TS2339: Property 'triggerRetentionCleanup' does not exist on type '{ import: (file: File) => Promise<AxiosResponse<any, any, {}>>; getImportStatus: () => Promise<AxiosResponse<any, any, {}>>; ... 9 more ...; syncRpa: (data: { ...; }) => Promise<...>; }'.
+src/pages/AdBot/RuleConfig.tsx(129,36): error TS2339: Property 'updatePredefined' does not exist on type '{ getList: () => Promise<AxiosResponse<any, any, {}>>; create: (data: { name: string; rule_type: string; conditions: any; actions: any; }) => Promise<AxiosResponse<any, any, {}>>; update: (id: number, data: any) => Promise<...>; delete: (id: number) => Promise<...>; execute: (ruleIds?: number[] | undefined) => Promi...'.
+src/pages/AdBot/RuleConfig.tsx(186,40): error TS2339: Property 'updatePredefined' does not exist on type '{ getList: () => Promise<AxiosResponse<any, any, {}>>; create: (data: { name: string; rule_type: string; conditions: any; actions: any; }) => Promise<AxiosResponse<any, any, {}>>; update: (id: number, data: any) => Promise<...>; delete: (id: number) => Promise<...>; execute: (ruleIds?: number[] | undefined) => Promi...'.
+src/pages/AICreationCenter.tsx(542,13): error TS2322: Type '{ uid: string; name: string; status: "done"; thumbUrl: string; originFileObj: File; }[]' is not assignable to type 'UploadFile<any>[]'.
+  Type '{ uid: string; name: string; status: "done"; thumbUrl: string; originFileObj: File; }' is not assignable to type 'UploadFile<any>'.
+    Types of property 'originFileObj' are incompatible.
+      Type 'File' is missing the following properties from type 'RcFile': lastModifiedDate, uid
+src/pages/AICreationCenter.tsx(1975,38): error TS2339: Property 'queue_ahead' does not exist on type 'AIVideoTask'.
+src/pages/AICreationCenter.tsx(1975,73): error TS2339: Property 'queue_ahead' does not exist on type 'AIVideoTask'.
+src/pages/AIImageStudio.tsx(817,28): error TS2339: Property 'text' does not exist on type '{ success: boolean; data: AmazonProductAnalysisResult; }'.
+src/pages/BusinessSettings.tsx(71,25): error TS2339: Property 'recalculate_triggered' does not exist on type 'BusinessSetting'.
+src/pages/BusinessSettings.tsx(95,16): error TS2339: Property 'recalculate_triggered' does not exist on type 'BusinessSetting'.
+src/pages/ChatBot.tsx(124,59): error TS6133: 'assistantColor' is declared but its value is never read.
+src/pages/ChatBot.tsx(220,3): error TS6133: 'config' is declared but its value is never read.
+src/pages/ChatBot.tsx(287,32): error TS7053: Element implicitly has an 'any' type because expression of type '"review" | "inventory" | "unified" | "ad"' can't be used to index type '{ unified: { title: string; desc: string; icon: LucideIcon; }[]; review: { title: string; desc: string; icon: LucideIcon; }[]; inventory: { title: string; desc: string; icon: LucideIcon; }[]; }'.
+  Property 'ad' does not exist on type '{ unified: { title: string; desc: string; icon: LucideIcon; }[]; review: { title: string; desc: string; icon: LucideIcon; }[]; inventory: { title: string; desc: string; icon: LucideIcon; }[]; }'.
+src/pages/ChatBot.tsx(721,50): error TS7006: Parameter 'q' implicitly has an 'any' type.
+src/pages/ChatBot.tsx(721,53): error TS7006: Parameter 'index' implicitly has an 'any' type.
+src/pages/Dashboard.tsx(3,10): error TS6133: 'Card' is declared but its value is never read.
+src/pages/Dashboard.tsx(3,26): error TS6133: 'Statistic' is declared but its value is never read.
+src/pages/Dashboard.tsx(3,37): error TS6133: 'Table' is declared but its value is never read.
+src/pages/Dashboard.tsx(23,1): error TS6192: All imports in import declaration are unused.
+src/pages/Dashboard.tsx(29,21): error TS7016: Could not find a declaration file for module 'lunar-javascript'. 'E:/bxhs/frontend/node_modules/lunar-javascript/index.js' implicitly has an 'any' type.
+  Try `npm i --save-dev @types/lunar-javascript` if it exists or add a new declaration (.d.ts) file containing `declare module 'lunar-javascript';`
+src/pages/Dashboard.tsx(876,9): error TS6133: 'inventoryColumns' is declared but its value is never read.
+src/pages/Dashboard.tsx(899,9): error TS6133: 'reviewColumns' is declared but its value is never read.
+src/pages/Dashboard.tsx(911,9): error TS6133: 'totalAlerts' is declared but its value is never read.
+src/pages/DataAlertBot.tsx(319,9): error TS2322: Type '(number | null)[]' is not assignable to type 'number[]'.
+  Type 'number | null' is not assignable to type 'number'.
+    Type 'null' is not assignable to type 'number'.
+src/pages/DataAlertBot.tsx(366,22): error TS2345: Argument of type 'number | null' is not assignable to parameter of type 'number'.
+  Type 'null' is not assignable to type 'number'.
+src/pages/DataAlertBot.tsx(366,72): error TS2345: Argument of type 'number | null' is not assignable to parameter of type 'number'.
+  Type 'null' is not assignable to type 'number'.
+src/pages/DataAlertBot.tsx(1840,37): error TS2531: Object is possibly 'null'.
+src/pages/DataAlertBot.tsx(1841,35): error TS2531: Object is possibly 'null'.
+src/pages/DataAlertBot.tsx(1844,34): error TS2531: Object is possibly 'null'.
+src/pages/DataAlertBot.tsx(1849,18): error TS18047: 'd' is possibly 'null'.
+src/pages/DataAlertBot.tsx(1850,18): error TS18047: 'd' is possibly 'null'.
+src/pages/DataAlertBot.tsx(1856,19): error TS18047: 'baseEnd' is possibly 'null'.
+src/pages/DataAlertBot.tsx(1857,24): error TS18047: 'baseEnd' is possibly 'null'.
+src/pages/DataAlertBot.tsx(1859,13): error TS18047: 'baseEnd' is possibly 'null'.
+src/pages/DataAlertBot.tsx(1859,66): error TS18047: 'baseEnd' is possibly 'null'.
+src/pages/DataAlertBot.tsx(1917,88): error TS2339: Property 'date' does not exist on type 'TopSkuRecord'.
+src/pages/DataAlertBot.tsx(2885,13): error TS2353: Object literal may only specify known properties, and 'orders' does not exist in type 'DataWarningRecord'.
+src/pages/DataAlertBot.tsx(4416,35): error TS2531: Object is possibly 'null'.
+src/pages/DataAlertBot.tsx(4416,70): error TS2531: Object is possibly 'null'.
+src/pages/DataAlertBot.tsx(4692,13): error TS2322: Type '{ loading: boolean; columns: ({ title: string; dataIndex: string; key: string; width: number; } | { title: string; dataIndex: string; key: string; width: number; defaultSortOrder: "ascend"; sorter: (a: any, b: any) => any; } | { ...; } | { ...; } | { ...; } | { ...; })[]; ... 4 more ...; size: "small"; }' is not assignable to type 'IntrinsicAttributes & TableProps<any> & { children?: ReactNode; } & RefAttributes<Reference>'.
+  Property 'rowStyle' does not exist on type 'IntrinsicAttributes & TableProps<any> & { children?: ReactNode; } & RefAttributes<Reference>'.
+src/pages/DataAlertBot.tsx(6765,15): error TS2322: Type '(keys: string[]) => void' is not assignable to type '(selectedRowKeys: Key[], selectedRows: SkuSalesRecord[], info: { type: RowSelectMethod; }) => void'.
+  Types of parameters 'keys' and 'selectedRowKeys' are incompatible.
+    Type 'Key[]' is not assignable to type 'string[]'.
+      Type 'Key' is not assignable to type 'string'.
+        Type 'number' is not assignable to type 'string'.
+src/pages/EmailBot.tsx(3,1): error TS6133: 'MenuProps' is declared but its value is never read.
+src/pages/InboundManagement.tsx(278,9): error TS2353: Object literal may only specify known properties, and 'exclude_finished_with_accessories' does not exist in type '{ page?: number | undefined; page_size?: number | undefined; search?: string | undefined; product_type?: string | undefined; status?: string | undefined; hide_zero_stock?: boolean | undefined; around_product_id?: number | undefined; }'.
+src/pages/InboundManagement.tsx(1302,11): error TS2322: Type '{ id: any; name: any; product_code: any; product_type: string; }[]' is not assignable to type 'Product[]'.
+  Property 'purchase_price' is missing in type '{ id: any; name: any; product_code: any; product_type: string; }' but required in type 'Product'.
+src/pages/InboundManagement.tsx(1871,56): error TS2345: Argument of type '{ current: number; pageSize: number; total: number; }' is not assignable to parameter of type 'SetStateAction<{ current: number; pageSize: number; total: number; hasMore: boolean; }>'.
+  Property 'hasMore' is missing in type '{ current: number; pageSize: number; total: number; }' but required in type '{ current: number; pageSize: number; total: number; hasMore: boolean; }'.
+src/pages/InboundManagement.tsx(2145,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/InventoryBot.tsx(36,1): error TS6133: 'UploadProps' is declared but its value is never read.
+src/pages/OperationLogs.tsx(498,39): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string | null'.
+  Type 'undefined' is not assignable to type 'string | null'.
+src/pages/OrgManagement.tsx(644,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/OutboundManagement.tsx(3,139): error TS6133: 'MoreOutlined' is declared but its value is never read.
+src/pages/OutboundManagement.tsx(408,18): error TS2790: The operand of a 'delete' operator must be optional.
+src/pages/OutboundManagement.tsx(687,40): error TS2345: Argument of type 'Record<string, any>' is not assignable to parameter of type '{ order_number: string; outbound_type: string; warehouse?: string | undefined; handler?: string | undefined; outbound_date?: string | undefined; notes?: string | undefined; logistics_company?: string | undefined; ... 4 more ...; items: { ...; }[]; }'.
+  Type 'Record<string, any>' is missing the following properties from type '{ order_number: string; outbound_type: string; warehouse?: string | undefined; handler?: string | undefined; outbound_date?: string | undefined; notes?: string | undefined; logistics_company?: string | undefined; ... 4 more ...; items: { ...; }[]; }': order_number, outbound_type, items
+src/pages/OutboundManagement.tsx(1840,17): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1848,17): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1879,50): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1886,51): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1899,17): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1909,17): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1917,58): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(1924,15): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(2031,25): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(2062,56): error TS2345: Argument of type '{ current: number; pageSize: number; total: number; }' is not assignable to parameter of type 'SetStateAction<{ current: number; pageSize: number; total: number; hasMore: boolean; }>'.
+  Property 'hasMore' is missing in type '{ current: number; pageSize: number; total: number; }' but required in type '{ current: number; pageSize: number; total: number; hasMore: boolean; }'.
+src/pages/OutboundManagement.tsx(2094,29): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(2140,27): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(2153,27): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(2164,25): error TS2322: Type 'boolean | OutboundOrder' is not assignable to type 'boolean | undefined'.
+  Type 'OutboundOrder' is not assignable to type 'boolean | undefined'.
+src/pages/OutboundManagement.tsx(2260,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/OutboundManagement.tsx(2283,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/ProductDevelopmentCreate.tsx(317,15): error TS2353: Object literal may only specify known properties, and 'images' does not exist in type '{ link?: string | undefined; info?: string | undefined; }'.
+src/pages/ProductDevelopmentCreate.tsx(359,57): error TS2339: Property 'selection_id' does not exist on type 'ProductDevelopmentPayload'.
+src/pages/ProductManagement.tsx(339,9): error TS6133: 'currentTheme' is declared but its value is never read.
+src/pages/ProductManagement.tsx(357,73): error TS2345: Argument of type 'string' is not assignable to parameter of type '"all" | "any" | (() => "all" | "any")'.
+src/pages/ProductManagement.tsx(371,10): error TS6133: 'selectedFinishedProduct' is declared but its value is never read.
+src/pages/ProductManagement.tsx(371,35): error TS6133: 'setSelectedFinishedProduct' is declared but its value is never read.
+src/pages/ProductManagement.tsx(452,10): error TS6133: 'dataFixEditingId' is declared but its value is never read.
+src/pages/ProductManagement.tsx(463,10): error TS6133: 'shipmentCreating' is declared but its value is never read.
+src/pages/ProductManagement.tsx(497,38): error TS2503: Cannot find namespace 'NodeJS'.
+src/pages/ProductManagement.tsx(498,43): error TS2503: Cannot find namespace 'NodeJS'.
+src/pages/ProductManagement.tsx(1986,9): error TS2353: Object literal may only specify known properties, and 'sort_by' does not exist in type '{ page?: number | undefined; page_size?: number | undefined; search?: string | undefined; product_type?: string | undefined; status?: string | undefined; hide_zero_stock?: boolean | undefined; around_product_id?: number | undefined; }'.
+src/pages/ProductManagement.tsx(2130,9): error TS2353: Object literal may only specify known properties, and 'sort_by' does not exist in type '{ page?: number | undefined; page_size?: number | undefined; search?: string | undefined; product_type?: string | undefined; status?: string | undefined; hide_zero_stock?: boolean | undefined; around_product_id?: number | undefined; }'.
+src/pages/ProductManagement.tsx(2323,23): error TS6133: 'targetIndex' is declared but its value is never read.
+src/pages/ProductManagement.tsx(2371,18): error TS6133: 'index' is declared but its value is never read.
+src/pages/ProductManagement.tsx(3472,26): error TS6133: 'index' is declared but its value is never read.
+src/pages/ProductManagement.tsx(3853,27): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/ProductManagement.tsx(4711,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/ProductManagement.tsx(4775,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/ProductManagement.tsx(4882,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/ProductSelection.tsx(696,13): error TS2353: Object literal may only specify known properties, and 'infringement_conclusion' does not exist in type 'ProductSelectionItem | ((prevState: ProductSelectionItem | null) => ProductSelectionItem | null)'.
+src/pages/ProductSelection.tsx(1662,9): error TS2322: Type '({ sortDirections: ("descend" | "ascend")[] | undefined; sortOrder: any; title: string; dataIndex: string; key: string; width: number; fixed: string; render: (text: string, record: ProductSelectionItem) => Element; ellipsis?: undefined; sorter?: undefined; align?: undefined; } | ... 12 more ... | { ...; })[]' is not assignable to type 'ColumnsType<ProductSelectionItem>'.
+  Type '{ sortDirections: ("descend" | "ascend")[] | undefined; sortOrder: any; title: string; dataIndex: string; key: string; width: number; fixed: string; render: (text: string, record: ProductSelectionItem) => Element; ellipsis?: undefined; sorter?: undefined; align?: undefined; } | ... 12 more ... | { ...; }' is not assignable to type 'ColumnGroupType<ProductSelectionItem> | ColumnType<ProductSelectionItem>'.
+    Type '{ sortDirections: ("descend" | "ascend")[] | undefined; sortOrder: any; title: string; dataIndex: string; key: string; width: number; fixed: string; render: (text: string, record: ProductSelectionItem) => JSX.Element; ellipsis?: undefined; sorter?: undefined; align?: undefined; }' is not assignable to type 'ColumnGroupType<ProductSelectionItem> | ColumnType<ProductSelectionItem>'.
+      Type '{ sortDirections: ("descend" | "ascend")[] | undefined; sortOrder: any; title: string; dataIndex: string; key: string; width: number; fixed: string; render: (text: string, record: ProductSelectionItem) => JSX.Element; ellipsis?: undefined; sorter?: undefined; align?: undefined; }' is not assignable to type 'ColumnType<ProductSelectionItem>'.
+        Types of property 'fixed' are incompatible.
+          Type 'string' is not assignable to type 'FixedType | undefined'.
+src/pages/ProductSelection.tsx(2312,82): error TS2551: Property 'sortOrder' does not exist on type '{ title: string; dataIndex: string; key: string; width: number; fixed: string; render: (text: string, record: ProductSelectionItem) => Element; ellipsis?: undefined; sorter?: undefined; align?: undefined; } | ... 12 more ... | { ...; }'. Did you mean 'sorter'?
+  Property 'sortOrder' does not exist on type '{ title: string; dataIndex: string; key: string; width: number; fixed: string; render: (text: string, record: ProductSelectionItem) => Element; ellipsis?: undefined; sorter?: undefined; align?: undefined; }'.
+src/pages/ProductSelection.tsx(2636,29): error TS2345: Argument of type '(prev: { current: number; pageSize: number; total: number; }) => { current: number | undefined; pageSize: number; total: number; }' is not assignable to parameter of type 'SetStateAction<{ current: number; pageSize: number; total: number; }>'.
+  Type '(prev: { current: number; pageSize: number; total: number; }) => { current: number | undefined; pageSize: number; total: number; }' is not assignable to type '(prevState: { current: number; pageSize: number; total: number; }) => { current: number; pageSize: number; total: number; }'.
+    Call signature return types '{ current: number | undefined; pageSize: number; total: number; }' and '{ current: number; pageSize: number; total: number; }' are incompatible.
+      The types of 'current' are incompatible between these types.
+        Type 'number | undefined' is not assignable to type 'number'.
+          Type 'undefined' is not assignable to type 'number'.
+src/pages/ProductSelection.tsx(2647,45): error TS2339: Property 'columnKey' does not exist on type 'SorterResult<ProductSelectionItem> | SorterResult<ProductSelectionItem>[]'.
+  Property 'columnKey' does not exist on type 'SorterResult<ProductSelectionItem>[]'.
+src/pages/PurchaseManagement.tsx(1566,25): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/PurchaseManagement.tsx(1628,19): error TS2322: Type '(_: any, record: MergedViewItem) => JSX.Element | "-"' is not assignable to type '(value: any, record: FormItemState, index: number) => ReactNode | RenderedCell<FormItemState>'.
+  Types of parameters 'record' and 'record' are incompatible.
+    Property 'storeGroups' is missing in type 'FormItemState' but required in type 'MergedViewItem'.
+src/pages/PurchaseManagement.tsx(1874,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/PurchaseManagement.tsx(1897,65): error TS2322: Type '{ children: any; size: string; color: "orange"; }' is not assignable to type 'IntrinsicAttributes & TagProps & RefAttributes<HTMLSpanElement>'.
+  Property 'size' does not exist on type 'IntrinsicAttributes & TagProps & RefAttributes<HTMLSpanElement>'.
+src/pages/PurchaseManagement.tsx(1968,51): error TS2322: Type '{ children: string; colSpan: number; style: { textAlign: string; fontWeight: number; paddingTop: number; }; }' is not assignable to type 'IntrinsicAttributes & SummaryCellProps'.
+  Property 'style' does not exist on type 'IntrinsicAttributes & SummaryCellProps'.
+src/pages/PurchaseManagement.tsx(1971,39): error TS2322: Type '{ children: any[]; style: { fontWeight: number; color: string; paddingTop: number; }; }' is not assignable to type 'IntrinsicAttributes & SummaryCellProps'.
+  Property 'style' does not exist on type 'IntrinsicAttributes & SummaryCellProps'.
+src/pages/ReplenishmentManagement.tsx(108,7): error TS6133: 'platformLabelMap' is declared but its value is never read.
+src/pages/ReplenishmentManagement.tsx(128,7): error TS6133: 'platformColorMap' is declared but its value is never read.
+src/pages/ReplenishmentManagement.tsx(306,60): error TS7006: Parameter 'p' implicitly has an 'any' type.
+src/pages/ReplenishmentManagement.tsx(1823,54): error TS2345: Argument of type '{ current: number; pageSize: number; total: number; }' is not assignable to parameter of type 'SetStateAction<{ current: number; pageSize: number; total: number; hasMore: boolean; }>'.
+  Property 'hasMore' is missing in type '{ current: number; pageSize: number; total: number; }' but required in type '{ current: number; pageSize: number; total: number; hasMore: boolean; }'.
+src/pages/ReplenishmentManagement.tsx(1972,25): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/ReviewBot.tsx(651,53): error TS2345: Argument of type 'NoUndefinedRangeValueType<Dayjs> | null' is not assignable to parameter of type 'SetStateAction<[Dayjs | null, Dayjs | null]>'.
+  Type 'null' is not assignable to type 'SetStateAction<[Dayjs | null, Dayjs | null]>'.
+src/pages/StockTransferManagement.tsx(6,28): error TS2614: Module '"antd/es/table"' has no exported member 'MenuProps'. Did you mean to use 'import MenuProps from "antd/es/table"' instead?
+src/pages/StockTransferManagement.tsx(133,9): error TS6133: 'navigate' is declared but its value is never read.
+src/pages/StockTransferManagement.tsx(564,40): error TS2345: Argument of type '{ order_number: any; source_store_group_id: any; target_store_group_id: any; source_warehouse: any; target_warehouse: any; notes: any; items: { product_id: number; batch_id: number | null; ... 5 more ...; notes: string; }[]; }' is not assignable to parameter of type '{ order_number: string; source_warehouse: string; target_warehouse: string; notes?: string | undefined; items: { product_id: number; batch_id?: number | undefined; batch_number?: string | undefined; ... 4 more ...; notes?: string | undefined; }[]; }'.
+  Types of property 'items' are incompatible.
+    Type '{ product_id: number; batch_id: number | null; batch_number: string; shelf_number: string; target_shelf_number: string | null; quantity: number; unit_price: number; notes: string; }[]' is not assignable to type '{ product_id: number; batch_id?: number | undefined; batch_number?: string | undefined; shelf_number?: string | undefined; target_shelf_number?: string | undefined; quantity: number; unit_price?: number | undefined; notes?: string | undefined; }[]'.
+      Type '{ product_id: number; batch_id: number | null; batch_number: string; shelf_number: string; target_shelf_number: string | null; quantity: number; unit_price: number; notes: string; }' is not assignable to type '{ product_id: number; batch_id?: number | undefined; batch_number?: string | undefined; shelf_number?: string | undefined; target_shelf_number?: string | undefined; quantity: number; unit_price?: number | undefined; notes?: string | undefined; }'.
+        Types of property 'batch_id' are incompatible.
+          Type 'number | null' is not assignable to type 'number | undefined'.
+            Type 'null' is not assignable to type 'number | undefined'.
+src/pages/StockTransferManagement.tsx(692,58): error TS7031: Binding element 'key' implicitly has an 'any' type.
+src/pages/StockTransferManagement.tsx(924,17): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(939,17): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(953,17): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(968,17): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(973,58): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(981,19): error TS6133: 'currentWp' is declared but its value is never read.
+src/pages/StockTransferManagement.tsx(1004,23): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(1024,23): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StockTransferManagement.tsx(1033,23): error TS2322: Type 'boolean | StockTransferOrder' is not assignable to type 'boolean | undefined'.
+  Type 'StockTransferOrder' is not assignable to type 'boolean | undefined'.
+src/pages/StoreManagement.tsx(1316,21): error TS2322: Type 'boolean' is not assignable to type 'string | number | true | undefined'.
+src/pages/StoreManagement.tsx(1363,11): error TS2322: Type '(inputValue: string, item: { key: string; title: string; description: string; }) => boolean | ""' is not assignable to type '(inputValue: string, item: { key: string; title: string; description: string; }, direction: TransferDirection) => boolean'.
+  Type 'string | boolean' is not assignable to type 'boolean'.
+    Type 'string' is not assignable to type 'boolean'.
+src/pages/SupplierDocuments.tsx(5,40): error TS6133: 'UploadOutlined' is declared but its value is never read.
+src/pages/VideoBindingReview.tsx(207,33): error TS2339: Property 'data' does not exist on type '{ success: boolean; message: string; }'.
+src/pages/VideoBindingReview.tsx(208,22): error TS2339: Property 'data' does not exist on type '{ success: boolean; message: string; }'.
+src/workbench/components/AgentWorkspace.tsx(341,10): error TS6133: 'selectedRoundId' is declared but its value is never read.
+src/workbench/components/AmazonPlanner.tsx(69,3): error TS6133: 'getCustomStyleReferenceDescription' is declared but its value is never read.
+src/workbench/components/DetailModal.tsx(292,9): error TS6133: 'handleMaskEditCurrentOutput' is declared but its value is never read.
+src/workbench/components/DetailModal.tsx(667,31): error TS6133: 'e' is declared but its value is never read.
+src/workbench/components/DetailModal.tsx(685,33): error TS6133: 'e' is declared but its value is never read.
+src/workbench/components/DetailModal.tsx(704,39): error TS6133: 'e' is declared but its value is never read.
+src/workbench/components/DetailModal.tsx(733,33): error TS6133: 'e' is declared but its value is never read.
+src/workbench/components/DetailModal.tsx(751,31): error TS6133: 'e' is declared but its value is never read.
+src/workbench/components/InputBar.tsx(487,9): error TS6133: 'clearMaskDraft' is declared but its value is never read.
+src/workbench/components/InputBar.tsx(647,9): error TS6133: 'effectiveNValue' is declared but its value is never read.
+src/workbench/components/ProductLibraryPicker.tsx(15,3): error TS6133: 'importAssetsFromUrls' is declared but its value is never read.
+src/workbench/components/Select.tsx(3,39): error TS6133: 'getDropdownMaxHeight' is declared but its value is never read.
+src/workbench/components/SettingsModal.tsx(43,1): error TS6133: 'authorizedFetch' is declared but its value is never read.
+src/workbench/components/SettingsModal.tsx(549,9): error TS6133: 'activeCustomProvider' is declared but its value is never read.
+src/workbench/components/SyntheticPerformerTaggerPage.tsx(6,3): error TS6133: 'getSyntheticPerformerMediaMimeType' is declared but its value is never read.
+src/workbench/hooks/useDragSelect.ts(117,59): error TS6133: 'suppressClick' is declared but its value is never read.
+src/workbench/lib/agentApi.ts(387,10): error TS6133: 'createInput' is declared but its value is never read.
+src/workbench/lib/openaiCompatibleImageApi.ts(52,38): error TS6133: 'customProvider' is declared but its value is never read.
+src/workbench/lib/openaiCompatibleImageApi.ts(95,10): error TS6133: 'normalizeImageApiPayload' is declared but its value is never read.
+src/workbench/lib/seedreamEditor.ts(24,3): error TS6133: 'profile' is declared but its value is never read.
+src/workbench/store.ts(63,147): error TS6133: 'BatchImageCallResult' is declared but its value is never read.
+src/workbench/store.ts(3258,10): error TS6133: 'countResponseImageCalls' is declared but its value is never read.

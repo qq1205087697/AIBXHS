@@ -21,6 +21,8 @@ export default function Pagination() {
   const go = (target: number) => {
     const next = Math.min(Math.max(1, target), totalPages)
     if (next === page) return
+    // 翻页后当前页任务替换，清空旧多选（避免不可见选中残留与已绑定/未绑定混选判断失效）
+    useStore.getState().clearSelection()
     void loadTasks(next)
   }
 

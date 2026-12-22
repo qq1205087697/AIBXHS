@@ -11,6 +11,7 @@ import threading
 from database.database import get_db
 from dependencies import get_current_user, PermissionChecker
 from models.user import User
+from models.product_bound_image import ProductBoundImage
 from services.excel_helper import create_product_excel_template, parse_product_excel, get_custom_platforms
 from services import excel_helper
 from services import lingxing_service
@@ -2408,6 +2409,51 @@ async def get_product(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取商品详情失败: {str(e)}")
+
+
+@router.get("/{product_id}/bound-images")
+async def get_product_bound_images(
+    product_id: int,
+    limit: int = Query(200, ge=1, le=500, description="最多返回的绑定图片数"),
+    offset: int = Query(0, ge=0, description="分页偏移"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """产品详情「图片资产」：图片工作台绑定到该产品的生成图，按 Listing / A+ 分组。
+
+    独立于 products.images / products.aplus_images（领星同步的产品图片），互不影响。
+    默认最多返回 200 张（limit 可调、单次上限 500），返回 total / has_more 便于后续分页。
+    """
+    hit = db.execute(text(
+        "SELECT id FROM products WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL"
+    ), {"pid": product_id, "tid": current_user.tenant_id}).first()
+    if not hit:
+        raise HTTPException(status_code=404, detail="产品不存在")
+    base_q = db.query(ProductBoundImage).filter(
+        ProductBoundImage.tenant_id == current_user.tenant_id,
+        ProductBoundImage.product_id == product_id,
+        ProductBoundImage.deleted_at.is_(None),
+    )
+    total = int(base_q.count() or 0)
+    rows = base_q.order_by(ProductBoundImage.id.desc()).offset(offset).limit(limit).all()
+    items = [{
+        "id": r.id,
+        "image_type": r.image_type,
+        "url": r.url,
+        "thumb_url": r.thumb_url,
+        "source_slot": r.source_slot,
+        "task_client_id": r.task_client_id,
+        "created_at": r.bound_at.strftime("%Y-%m-%d %H:%M:%S") if r.bound_at else "",
+    } for r in rows]
+    return {
+        "success": True,
+        "data": {
+            "listing": [i for i in items if i["image_type"] == "listing"],
+            "aplus": [i for i in items if i["image_type"] == "aplus"],
+            "total": total,
+            "has_more": offset + len(items) < total,
+        },
+    }
 
 
 @router.post("/")

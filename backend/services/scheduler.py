@@ -2,6 +2,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from datetime import datetime, timedelta
 import logging
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -13,7 +14,6 @@ def acquire_distributed_lock(db, lock_key: str, timeout_minutes: int = 30) -> bo
     返回 True 表示成功获取锁，可以执行任务
     """
     from sqlalchemy import text
-    lock_expires_at = datetime.utcnow() + timedelta(minutes=timeout_minutes)
     
     try:
         # 先检查锁表是否存在，不存在直接返回 True（允许执行）
@@ -23,16 +23,17 @@ def acquire_distributed_lock(db, lock_key: str, timeout_minutes: int = 30) -> bo
             logger.warning(f"scheduler_locks 表不存在，不使用锁: {lock_key}")
             return True
         
-        # 尝试获取锁：插入记录
+        # 尝试获取锁：插入记录（过期时间统一用数据库 NOW() 计算，避免应用与数据库时区不一致）
         insert_sql = text("""
             INSERT INTO scheduler_locks (lock_key, acquired_at, expires_at, is_active)
-            VALUES (:key, NOW(), :expires, TRUE)
+            VALUES (:key, NOW(), DATE_ADD(NOW(), INTERVAL :minutes MINUTE), TRUE)
             ON DUPLICATE KEY UPDATE
                 acquired_at = IF(is_active = FALSE OR expires_at < NOW(), NOW(), acquired_at),
-                expires_at = IF(is_active = FALSE OR expires_at < NOW(), :expires, expires_at),
+                expires_at = IF(is_active = FALSE OR expires_at < NOW(),
+                                DATE_ADD(NOW(), INTERVAL :minutes MINUTE), expires_at),
                 is_active = IF(is_active = FALSE OR expires_at < NOW(), TRUE, is_active)
         """)
-        result = db.execute(insert_sql, {"key": lock_key, "expires": lock_expires_at})
+        result = db.execute(insert_sql, {"key": lock_key, "minutes": timeout_minutes})
         
         # 检查是否真的获取到了锁（影响行数 > 0 说明是第一个）
         if result.rowcount > 0:
@@ -54,10 +55,10 @@ def acquire_distributed_lock(db, lock_key: str, timeout_minutes: int = 30) -> bo
                 UPDATE scheduler_locks
                 SET is_active = TRUE,
                     acquired_at = NOW(),
-                    expires_at = :expires
+                    expires_at = DATE_ADD(NOW(), INTERVAL :minutes MINUTE)
                 WHERE lock_key = :key
             """)
-            db.execute(update_sql, {"key": lock_key, "expires": lock_expires_at})
+            db.execute(update_sql, {"key": lock_key, "minutes": timeout_minutes})
             db.commit()
             logger.info(f"🔄 锁已过期，重新获取: {lock_key}")
             return True
@@ -263,7 +264,7 @@ def init_scheduler():
         replace_existing=True
     )
 
-    # 海外仓库存每日自动同步（默认 8:00，可配置）。与 FBA 同步共用同一套后台线程 + 内存状态机，
+    # 海外仓库存每日自动同步（默认 21:00 = 晚上 9 点，可配置）。与 FBA 同步共用同一套后台线程 + 内存状态机，
     # 因此定时触发与手动点击产生的是同一种任务，前端可实时看到同一份进度与结果。
     _overseas_hour = get_settings().OVERSEAS_SYNC_HOUR
     scheduler.add_job(
@@ -279,7 +280,7 @@ def init_scheduler():
     )
 
     # 海外仓快照补写：库存快照按天新建行（新行海外仓默认为 0），
-    # 若当天导入发生在 8:00 同步之后，白天页面会显示全 0。
+    # 若当天导入发生在 21:00 同步之后，白天页面会显示全 0。
     # 每小时做一次廉价自查（快照日期未变时只有 2 条 COUNT 查询），必要时按明细表回写主行。
     scheduler.add_job(
         overseas_backfill_job,
@@ -308,6 +309,22 @@ def init_scheduler():
         minute=0,
         id="e_grade_page_info_push",
         name="每月E等级推送待评分队列",
+        replace_existing=True
+    )
+    # 页面优化机器人全量评分流水线：每周日 04:30 跑一次（非每日）。
+    # 时段选择依据：3:30 低分统计结束后、6:30 评论翻译前；凌晨亚马逊前台风控宽松、
+    # 领星接口空闲；周日避开每日任务高峰，也不与每月3号0点的E等级推送冲突。
+    # 英德站前台检查走 --include-slow-sites 错峰限速（60~120s/条）。
+    scheduler.add_job(
+        pending_queue_pipeline_job,
+        trigger="cron",
+        day_of_week="sun",
+        hour=4,
+        minute=30,
+        id="pending_queue_pipeline_weekly",
+        name="页面优化机器人全量评分流水线（每周日4:30）",
+        coalesce=True,
+        misfire_grace_time=3600,
         replace_existing=True
     )
     # 选品收藏夹定时提醒：每分钟的第 0 秒检查一次到期提醒，确保按设定时间准点推送
@@ -363,7 +380,7 @@ def init_scheduler():
     except Exception as e:
         logger.warning(f"应用定时任务配置失败（沿用默认配置）: {e}")
 
-    # 启动补跑：服务在 8:00 之后才启动（或当天重启过）时，最近一次同步若早于「最近一个 8:00」，
+    # 启动补跑：服务在 21:00 之后才启动（或当天重启过）时，最近一次同步若早于「最近一个 21:00」，
     # 延迟 60 秒补跑一次，避免用户上午打开页面看到的是昨天的海外仓数据。
     try:
         _schedule_overseas_catch_up()
@@ -383,7 +400,7 @@ def _schedule_overseas_catch_up():
         hour=get_settings().OVERSEAS_SYNC_HOUR, minute=0, second=0, microsecond=0
     )
     if now < boundary:
-        # 今天 8:00 还没到 → 以昨天的 8:00 为基准
+        # 今天 21:00 还没到 → 以昨天的 21:00 为基准
         boundary = boundary - timedelta(days=1)
 
     db = SessionLocal()
@@ -568,6 +585,58 @@ def low_star_stats_job():
             logger.error(f"低分产品统计执行异常: {e}")
     finally:
         release_distributed_lock(db, LOCK_KEY)
+
+
+def pending_queue_pipeline_job():
+    """页面优化机器人全量评分流水线（每周日 04:30）
+
+    子进程执行 pending_queue_pipeline.py：前台检查（视频/A+，英德站错峰限速）→
+    星级/图片数 → 广告数 → 反查流量词+评分 → 评分收官（竞品价格已填的记录
+    rating_status=1、pending_rating=0、全量评分次数+1）。
+    锁 TTL 覆盖子进程最长 60 分钟 + 余量；进度逐行透传日志。
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+    from database.database import SessionLocal
+    LOCK_KEY = "pending_queue_pipeline"
+    db = SessionLocal()
+    try:
+        if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=90):
+            db.close()
+            return
+        db.close()
+        script = Path(__file__).resolve().parents[2] / "pending_queue_pipeline.py"
+        if not script.exists():
+            logger.error(f"全量评分流水线脚本不存在: {script}")
+            return
+        logger.info("执行页面优化机器人全量评分流水线（英德站错峰限速，60分钟上限）...")
+        deadline = time.time() + 60 * 60
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(script), "--include-slow-sites"],
+                cwd=str(script.parent), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+            )
+            for line in proc.stdout or []:
+                line = line.strip()
+                if line:
+                    logger.info(f"[全量评分] {line}")
+                if time.time() > deadline:
+                    proc.kill()
+                    logger.error("全量评分流水线超时（>60分钟），已终止；缓存已保留，下次自动续传")
+                    return
+            proc.wait(timeout=120)
+            if proc.returncode == 0:
+                logger.info("全量评分流水线完成")
+            else:
+                logger.error(f"全量评分流水线失败(退出码{proc.returncode})，详见上方 [全量评分] 日志")
+        except Exception as e:
+            logger.error(f"全量评分流水线执行异常: {e}")
+    finally:
+        release_distributed_lock(db, LOCK_KEY)
+
+
 def overseas_inventory_sync_job():
     """每日定时：飞书海外仓多维表 → overseas_inventories + 库存快照主行
 
@@ -1518,6 +1587,51 @@ WEIGHT_UNIT_TO_KG = {
     "pounds": 0.45359237,
     "ounces": 0.0283495231,
 }
+# 假数据检测阈值：接口按出口IP风控时，不同ASIN会返回同一产品的同一组费用（曾致全库被假值覆盖）
+FAKE_FEE_SIG_ASIN_LIMIT = 20   # 同站点同一费用组合(佣金/尾程/重量)出现在 >=N 个不同ASIN上 → 判假
+FAKE_FEE_SIG_STREAK_LIMIT = 6  # 连续N个不同ASIN返回完全相同费用组合 → 判假
+
+
+# ========== FBA利润重抓实时进度（内存态） ==========
+# 定时补缺与手动全量共用同一进度；前端通过 GET /rescrape-fba-fees/progress 每2秒轮询展示。
+# 仅反映本进程最近一次执行；多进程部署时进度各自维护，任务正确性由分布式锁保证。
+_FBA_RESCRAPE_PROGRESS: dict = {
+    "running": False, "full": False, "ids_count": 0,
+    "total": 0, "done": 0, "updated": 0, "restored": 0,
+    "hidden": 0, "nodata": 0, "failed": 0,
+    "note": "", "started_at": None, "finished_at": None,
+}
+_fba_progress_lock = threading.Lock()
+
+
+def reset_fba_rescrape_progress(full: bool = False, ids_count: int = 0):
+    """任务启动时重置进度（running=True、计数清零），避免前端读到上一次的旧进度"""
+    with _fba_progress_lock:
+        _FBA_RESCRAPE_PROGRESS.update({
+            "running": True, "full": full, "ids_count": ids_count,
+            "total": 0, "done": 0, "updated": 0, "restored": 0,
+            "hidden": 0, "nodata": 0, "failed": 0,
+            "note": "", "started_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": None,
+        })
+
+
+def _fba_rescrape_progress_set(**kw):
+    with _fba_progress_lock:
+        _FBA_RESCRAPE_PROGRESS.update(kw)
+
+
+def _fba_rescrape_progress_add(**kw):
+    """原子累加计数（done=已处理含失败，updated/hidden等为其细分）"""
+    with _fba_progress_lock:
+        for k, v in kw.items():
+            _FBA_RESCRAPE_PROGRESS[k] = _FBA_RESCRAPE_PROGRESS.get(k, 0) + v
+
+
+def get_fba_rescrape_progress() -> dict:
+    """读取当前进度快照（供路由端进度接口返回）"""
+    with _fba_progress_lock:
+        return dict(_FBA_RESCRAPE_PROGRESS)
 
 
 def _sel_site_key(site) -> str:
@@ -1540,7 +1654,75 @@ def _fetch_fx_to_cny_rates_safe() -> dict:
         return {}
 
 
-def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, ids: list = None):
+def _notify_fba_fake_data_abort(tenant_ids, detail: dict, trigger_user_id: int = None):
+    """FBA费用重抓检测到假数据自动中止 -> 写站内通知（小铃铛）给受影响租户管理员及触发人
+
+    同一用户当天同名告警只发一次（定时任务每2小时触发，避免反复失败时刷屏）。
+    自带 SessionLocal，异常内部消化，不影响主流程。
+    """
+    from database.database import SessionLocal
+    from sqlalchemy import text as _text
+    db = SessionLocal()
+    try:
+        recipients = {}
+        for tid in sorted({int(t) for t in (tenant_ids or []) if t is not None}):
+            admins = db.execute(_text("""
+                SELECT DISTINCT u.id
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id AND r.deleted_at IS NULL
+                WHERE u.tenant_id = :tid AND u.deleted_at IS NULL AND u.status = 'active'
+                  AND (r.code IN ('admin', 'administrator') OR u.role IN ('admin', 'administrator'))
+            """), {"tid": tid}).fetchall()
+            for (uid,) in admins:
+                recipients[int(uid)] = tid
+        if trigger_user_id:
+            row = db.execute(_text(
+                "SELECT id, tenant_id FROM users "
+                "WHERE id = :uid AND deleted_at IS NULL AND status = 'active'"
+            ), {"uid": int(trigger_user_id)}).fetchone()
+            if row:
+                recipients.setdefault(int(row[0]), int(row[1]))
+
+        title = "【告警】FBA利润重抓已自动中止：检测到接口返回假数据"
+        content = (
+            f"检测到卖家精灵FBA费用接口返回假数据（疑似出口IP被风控），本次重抓已自动报错中止：\n"
+            f"· 异常特征：站点「{detail.get('site') or '-'}」有 {detail.get('count')} 个不同ASIN返回完全相同的费用组合"
+            f"（佣金 {detail.get('commission')} / 尾程 {detail.get('last_mile_cost')} / 重量 {detail.get('weight_kg')}kg）\n"
+            f"· 示例ASIN：{', '.join(detail.get('asins') or []) or '-'}\n"
+            f"· 执行范围：{detail.get('scope') or '-'}，已处理 {detail.get('done')}/{detail.get('total')} 条\n"
+            f"· 已回滚本次未提交的写入，选品数据未被假数据污染\n"
+            f"· 触发时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"建议检查服务器出口IP是否被风控（或更换网络）后再重新触发「重新计算FBA利润」。"
+        )
+        today = datetime.now().strftime("%Y-%m-%d")
+        rows = []
+        for uid, tid in recipients.items():
+            exists = db.execute(_text("""
+                SELECT COUNT(*) FROM notifications
+                WHERE tenant_id = :tid AND user_id = :uid AND title = :title AND DATE(created_at) = :today
+            """), {"tid": tid, "uid": uid, "title": title, "today": today}).scalar()
+            if exists:
+                continue
+            rows.append({"tid": tid, "uid": uid, "type": "warning", "title": title,
+                         "content": content, "link": "/product-selection", "now": datetime.now()})
+        if rows:
+            db.execute(_text("""
+                INSERT INTO notifications (tenant_id, user_id, type, title, content, link, created_at, updated_at)
+                VALUES (:tid, :uid, :type, :title, :content, :link, :now, :now)
+            """), rows)
+            db.commit()
+            logger.info(f"FBA假数据告警已写入小铃铛通知：{len(rows)} 人（user_ids={[r['uid'] for r in rows]}）")
+        else:
+            logger.info("FBA假数据告警：无新增通知对象（可能均已收到/无管理员）")
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"FBA假数据告警通知写入失败: {e}")
+    finally:
+        db.close()
+
+
+def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, ids: list = None,
+                                        trigger_user_id: int = None):
     """重抓选品FBA利润字段（佣金/头程/尾程/重量）：
     - ids 指定时：仅重算指定记录（批量勾选触发，强制重算可见记录）
     - 否则：费用为空或为0的记录
@@ -1552,16 +1734,27 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
     - 补齐数据的记录：deleted_at 置空恢复显示
     - 3次重试均为0.0且记录费用不完整：写入 deleted_at 软删除隐藏，待后续重抓有数据时恢复
     - 已有完整数据的记录：只刷新，绝不清零或误删
-    full=True（手动"重新计算FBA利润"按钮触发）：刷新全部记录，而不只是缺失记录"""
+    full=True（手动"重新计算FBA利润"按钮触发）：刷新全部记录，而不只是缺失记录
+
+    假数据自动熔断：接口按出口IP风控时会对不同ASIN返回同一产品的相同费用，
+    检测到同一费用组合出现在多个不同ASIN（或连续命中）即自动报错中止本次抓取，
+    回滚未提交写入，并写站内小铃铛告警通知管理员与触发人。"""
     import requests
     from database.database import SessionLocal
     from sqlalchemy import text
 
     LOCK_KEY = "product_selection_fees_rescrape"
+    # 重置实时进度（前端进度接口轮询展示；定时补缺与手动全量共用）
+    reset_fba_rescrape_progress(full=full, ids_count=len(ids) if ids else 0)
     db = SessionLocal()
     locked = False
     try:
         if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=240):
+            _fba_rescrape_progress_set(
+                running=False,
+                note="其他进程正在执行FBA利润重抓，本次触发已跳过",
+                finished_at=datetime.now().isoformat(timespec="seconds"),
+            )
             return
         locked = True
 
@@ -1587,21 +1780,34 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
         limit_sql = " LIMIT :limit" if limit else ""
         rows = db.execute(text(f"""
             SELECT id, site, asin, commission, first_leg_cost, last_mile_cost,
-                   weight_kg, scrape_rate, realtime_rate, deleted_at, price
+                   weight_kg, scrape_rate, realtime_rate, deleted_at, price, tenant_id
             FROM product_selections
             WHERE asin IS NOT NULL AND asin != '' AND {where_sql}{limit_sql}
         """), {**extra_params, **({"limit": limit} if limit else {})}).fetchall()
 
         if not rows:
+            _fba_rescrape_progress_set(
+                running=False, note="没有需要重抓的记录",
+                finished_at=datetime.now().isoformat(timespec="seconds"),
+            )
             logger.info("选品FBA利润重抓：没有需要处理的记录")
             return
 
         logger.info(f"========== 开始选品FBA利润重抓（full={full}）：共 {len(rows)} 条 ==========")
+        _fba_rescrape_progress_set(total=len(rows))
+        tenant_ids = sorted({int(r[11]) for r in rows if r[11] is not None})
         fresh_rates = None  # 懒加载：仅当记录缺有效汇率时才抓一次实时汇率
         updated = hidden = restored = failed = nodata = 0
+        # 假数据检测状态：同一(站点,佣金,尾程,重量)组合命中的不同ASIN集合 / 连续命中序列
+        fake_sig_asins = {}
+        streak_sig = None
+        streak_asins = set()
+        aborted_fake = None  # 命中假数据时记录详情，任务中止并告警
 
-        # 并行抓取接口数据（网络IO密集，8线程），DB写入仍在主线程串行执行（Session非线程安全）
-        MAX_WORKERS = 8
+        # 并行抓取接口数据（网络IO密集），DB写入仍在主线程串行执行（Session非线程安全）
+        # 接口按公网IP风控：高并发会触发降级，对所有ASIN返回同一产品的假数据
+        # （2026-12-18曾致5530条佣金/头程/尾程/重量/售价被同一组假值覆盖），必须保持低并发
+        MAX_WORKERS = 2
 
         def _fetch_fees(marketplace_id: str, asin: str) -> tuple:
             """调用接口：任一字段为0则重试，最多3次，字段级取重试结果最大值
@@ -1663,10 +1869,49 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
                     except Exception as e:
                         logger.warning(f"选品 {row[0]}（{row[2]}）抓取线程异常: {e}")
                         failed += 1
+                        _fba_rescrape_progress_add(done=1, failed=1)
                         continue
                     if not has_valid_response:
                         failed += 1  # 网络异常无法确认数据，不写不改
+                        _fba_rescrape_progress_add(done=1, failed=1)
                         continue
+
+                    # 假数据检测：接口被风控时会针对不同ASIN返回同一产品的相同费用
+                    # （2026-12-18曾致全库被同一组假值覆盖）。一旦命中立即中止整个任务，
+                    # 不再继续抓取/写入，回滚未提交写入并发小铃铛告警（见下方 aborted_fake 处理）
+                    site_k = _sel_site_key(row[1])
+                    if best_referral > 0 and best_fba > 0 and best_weight_kg > 0:
+                        sig = (site_k, round(best_referral, 2), round(best_fba, 2),
+                               round(best_weight_kg, 3))
+                        sig_asins = fake_sig_asins.setdefault(sig, set())
+                        sig_asins.add(row[2])
+                        if sig == streak_sig:
+                            streak_asins.add(row[2])
+                        else:
+                            streak_sig, streak_asins = sig, {row[2]}
+                        if (len(sig_asins) >= FAKE_FEE_SIG_ASIN_LIMIT
+                                or len(streak_asins) >= FAKE_FEE_SIG_STREAK_LIMIT):
+                            aborted_fake = {
+                                "site": row[1],
+                                "commission": round(best_referral, 2),
+                                "last_mile_cost": round(best_fba, 2),
+                                "weight_kg": round(best_weight_kg, 3),
+                                "count": max(len(sig_asins), len(streak_asins)),
+                                "asins": sorted(sig_asins)[:5],
+                                "done": done,
+                                "total": len(rows),
+                                "scope": (f"勾选的 {len(ids)} 条" if ids else
+                                          ("全部选品" if full else "费用缺失记录（定时补缺）")),
+                            }
+                            logger.error(
+                                f"检测到FBA接口返回假数据，自动中止本次重抓：站点「{row[1]}」"
+                                f"{aborted_fake['count']} 个不同ASIN返回同一费用组合"
+                                f"（佣金{aborted_fake['commission']}/尾程{aborted_fake['last_mile_cost']}/"
+                                f"重量{aborted_fake['weight_kg']}kg），已处理 {done}/{len(rows)}"
+                            )
+                            for f in futures:
+                                f.cancel()  # 取消队列中尚未执行的请求，尽快停止抓取
+                            break
 
                     key = _sel_site_key(row[1])
                     currency = SEL_FEE_MARKETPLACE_MAP[key][1]
@@ -1721,35 +1966,69 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
                         set_parts.append("deleted_at = NULL")  # 恢复显示（对未删除记录无影响）
                         if row[9] is not None:
                             restored += 1
+                            _fba_rescrape_progress_add(restored=1)
                     else:
                         if best_referral <= 0 and best_fba <= 0 and best_weight_kg <= 0:
                             nodata += 1  # 3次有效响应均为0.0，确认无数据
+                            _fba_rescrape_progress_add(nodata=1)
                         set_parts.append("deleted_at = NOW()")  # 软删除隐藏，后续重抓有数据会恢复
                         if row[9] is None:
                             hidden += 1
+                            _fba_rescrape_progress_add(hidden=1)
                     set_parts.append("updated_at = NOW()")
 
                     write_db.execute(text(
                         f"UPDATE product_selections SET {', '.join(set_parts)} WHERE id = :id"
                     ), {**updates, "id": row[0]})
                     updated += 1
+                    _fba_rescrape_progress_add(done=1, updated=1)
                     if updated % 200 == 0:
                         write_db.commit()  # 分批提交，中途失败已提交的不丢
-                    if done % 200 == 0 or done == len(rows):
+                    if done % 50 == 0 or done == len(rows):
                         logger.info(f"FBA利润重抓进度: 已处理 {done}/{len(rows)}，已写入 {updated}")
-            write_db.commit()
+            if aborted_fake is None:
+                write_db.commit()
+            else:
+                write_db.rollback()  # 回滚未提交批次：假数据结果不落库
         finally:
             write_db.close()
+
+        if aborted_fake is not None:
+            # 检测到假数据 -> 自动报错中止，并发站内小铃铛通知（受影响租户管理员 + 触发人）
+            note = (
+                f"检测到接口返回假数据（疑似IP被风控）：{aborted_fake['count']} 个不同ASIN返回同一组费用"
+                f"（佣金{aborted_fake['commission']}/尾程{aborted_fake['last_mile_cost']}/"
+                f"重量{aborted_fake['weight_kg']}kg），已自动中止本次重抓并回滚未提交数据"
+            )
+            logger.error(f"========== 选品FBA利润重抓已自动中止：{note} ==========")
+            _fba_rescrape_progress_set(
+                running=False, note=note,
+                finished_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            try:
+                _notify_fba_fake_data_abort(
+                    tenant_ids, aborted_fake, trigger_user_id=trigger_user_id,
+                )
+            except Exception as notify_err:
+                logger.warning(f"FBA假数据告警小铃铛通知写入失败: {notify_err}")
+            return
 
         logger.info(
             f"========== 选品FBA利润重抓完成：更新 {updated}"
             f"（恢复显示 {restored}，隐藏 {hidden}），确认无数据 {nodata}，请求失败 {failed} =========="
+        )
+        _fba_rescrape_progress_set(
+            running=False, finished_at=datetime.now().isoformat(timespec="seconds"),
         )
     except Exception as e:
         db.rollback()
         logger.error(f"选品FBA利润重抓任务失败: {e}")
         import traceback
         logger.error(traceback.format_exc())
+        _fba_rescrape_progress_set(
+            running=False, note=f"重抓任务异常: {e}",
+            finished_at=datetime.now().isoformat(timespec="seconds"),
+        )
     finally:
         if locked:
             release_distributed_lock(db, LOCK_KEY)
@@ -2074,8 +2353,8 @@ def media_gap_scan_job():
     from config import get_settings
     from sqlalchemy import text
 
-    LOCK_KEY = "media_gap_scan"
     tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
+    LOCK_KEY = f"media_gap_scan:{tenant_id}"
     db = SessionLocal()
     try:
         cfg = gap.get_config(db, tenant_id)
@@ -2210,10 +2489,11 @@ def push_e_grade_page_info_job():
                     except Exception as send_err:
                         logger.error(f"E等级推送异常 id={m['id']}: {send_err}")
 
-            # 只标记发送成功的记录为待评分，避免下月重复推送
+            # 只标记发送成功的记录为待评分，避免下月重复推送；
+            # feishu_pushed=1 防止全量评分流水线 notify_feishu 阶段重复推送
             if sent_ids:
                 db.execute(
-                    _text("UPDATE product_page_info SET pending_rating = 1 WHERE id IN :ids")
+                    _text("UPDATE product_page_info SET pending_rating = 1, feishu_pushed = 1 WHERE id IN :ids")
                     .bindparams(bindparam("ids", expanding=True)),
                     {"ids": sent_ids},
                 )
@@ -2224,6 +2504,144 @@ def push_e_grade_page_info_job():
         logger.error(f"E等级推送任务失败: {e}", exc_info=True)
     finally:
         db.close()
+
+
+def social_security_monthly_job():
+    """每月10号自动生成当月社保公积金缴纳明细（沿用上月明细）并生成普通报销单走报销审批流程"""
+    db = None
+    lock_key = "social_security_monthly"
+    try:
+        from datetime import datetime as _dt
+        from database.database import SessionLocal
+        from sqlalchemy import text
+        from routers import oa_ext
+
+        db = SessionLocal()
+        if not acquire_distributed_lock(db, lock_key, timeout_minutes=30):
+            return
+        month = _dt.now().strftime("%Y-%m")
+        tenants = [r[0] for r in db.execute(text(
+            "SELECT DISTINCT tenant_id FROM users WHERE tenant_id IS NOT NULL "
+            "AND deleted_at IS NULL AND status = 'active'"
+        )).fetchall()]
+        for tenant_id in tenants:
+            try:
+                res = generate_social_security_month(db, oa_ext, tenant_id, month)
+                db.commit()
+                if res:
+                    logger.info(
+                        f"[社保月度自动生成] 租户 {tenant_id} {month} 生成明细 {res['inserted']} 条，"
+                        f"报销单 #{res['reimbursement_id']}，审批实例 #{res['instance_id']}，"
+                        f"共 {res['total_count']} 人 / 合计 {res['total_amount']:.2f} 元"
+                    )
+            except Exception as e:
+                db.rollback()
+                logger.error(f"[社保月度自动生成] 租户 {tenant_id} 失败: {e}", exc_info=True)
+    except Exception as e:
+        logger.error(f"[社保月度自动生成] 任务执行失败: {e}", exc_info=True)
+    finally:
+        try:
+            if db is not None:
+                release_distributed_lock(db, lock_key)
+                db.close()
+        except Exception:
+            pass
+
+
+def generate_social_security_month(db, oa_ext, tenant_id: int, month: str):
+    """为单个租户生成当月社保公积金缴纳明细并提交确认单审批（不 commit，由调用方提交）。
+
+    规则：在职员工全员生成；已有当月记录的不覆盖；缺失人员沿用其最近月份明细（无历史则默认未缴纳）。
+    若当月确认单已处于「待审批/已通过」，跳过避免重复发起。
+    """
+    from types import SimpleNamespace
+    from sqlalchemy import text
+    from services.approval_service import ensure_default_flows
+
+    ensure_default_flows(db, tenant_id)
+    rb = db.execute(text(
+        "SELECT id, status FROM oa_reimbursements WHERE tenant_id=:t AND type='社保公积金' "
+        "AND reason LIKE :pat ORDER BY id DESC LIMIT 1"
+    ), {"t": tenant_id, "pat": f"{month} 社保公积金缴纳%"}).mappings().first()
+    if rb and (rb["status"] or "") in ("待审批", "已通过"):
+        logger.info(f"[社保月度自动生成] 租户 {tenant_id} {month} 已存在社保公积金报销单（{rb['status']}），跳过")
+        return None
+
+    users = db.execute(text("""
+        SELECT u.id, u.username, COALESCE(NULLIF(u.nickname, ''), u.username) AS name,
+               COALESCE(GROUP_CONCAT(DISTINCT d.name ORDER BY d.name SEPARATOR ', '), '') AS department
+        FROM users u
+        LEFT JOIN user_departments ud ON ud.user_id = u.id AND ud.tenant_id = u.tenant_id AND ud.deleted_at IS NULL
+        LEFT JOIN departments d ON d.id = ud.department_id AND d.deleted_at IS NULL
+        WHERE u.tenant_id=:t AND u.deleted_at IS NULL AND u.status='active'
+        GROUP BY u.id, u.username, u.nickname
+        ORDER BY u.id
+    """), {"t": tenant_id}).mappings().all()
+    if not users:
+        logger.info(f"[社保月度自动生成] 租户 {tenant_id} 无在职用户，跳过")
+        return None
+
+    existing_names = {r[0] for r in db.execute(text(
+        "SELECT username FROM oa_social_security_records WHERE tenant_id=:t AND `year_month`=:m"
+    ), {"t": tenant_id, "m": month}).fetchall()}
+    prev_rows = db.execute(text(
+        "SELECT r.* FROM oa_social_security_records r "
+        "JOIN (SELECT username, MAX(`year_month`) AS ym FROM oa_social_security_records "
+        "      WHERE tenant_id=:t AND `year_month` < :m GROUP BY username) p "
+        "ON p.username = r.username AND p.ym = r.`year_month` "
+        "WHERE r.tenant_id=:t"
+    ), {"t": tenant_id, "m": month}).mappings().all()
+    prev_map = {r["username"]: r for r in prev_rows}
+
+    inserted = 0
+    for u in users:
+        uname = u["username"]
+        if not uname or uname in existing_names:
+            continue
+        p = prev_map.get(uname)
+        db.execute(text(
+            "INSERT IGNORE INTO oa_social_security_records (tenant_id, `year_month`, username, name, "
+            "department, company, social_tier, social_amount, social_unit_amount, social_person_amount, "
+            "social_status, fund_amount, fund_unit_amount, fund_person_amount, fund_status, note, operator) "
+            "VALUES (:t, :m, :u, :n, :d, :co, :st, :sa, :sua, :spa, :ss, :fa, :fua, :fpa, :fs, :no, :op)"
+        ), {
+            "t": tenant_id, "m": month, "u": uname, "n": u["name"] or uname,
+            "d": (p["department"] if p and p["department"] else (u["department"] or "未分配")),
+            "co": p["company"] if p else None,
+            "st": p["social_tier"] if p else None,
+            "sa": float(p["social_amount"] or 0) if p else 0,
+            "sua": float(p["social_unit_amount"] or 0) if p else 0,
+            "spa": float(p["social_person_amount"] or 0) if p else 0,
+            "ss": (p["social_status"] if p else "未缴纳") or "未缴纳",
+            "fa": float(p["fund_amount"] or 0) if p else 0,
+            "fua": float(p["fund_unit_amount"] or 0) if p else 0,
+            "fpa": float(p["fund_person_amount"] or 0) if p else 0,
+            "fs": (p["fund_status"] if p else "未缴纳") or "未缴纳",
+            "no": p["note"] if p else None,
+            "op": "系统自动生成",
+        })
+        inserted += 1
+
+    actor_row = db.execute(text("""
+        SELECT u.id, u.tenant_id, u.username, COALESCE(NULLIF(u.nickname, ''), u.username) AS nickname
+        FROM users u LEFT JOIN roles r ON r.id = u.role_id AND r.deleted_at IS NULL
+        WHERE u.tenant_id=:t AND u.deleted_at IS NULL AND u.status='active'
+        ORDER BY CASE WHEN LOWER(COALESCE(r.code, '')) IN ('admin', 'administrator', 'hr') THEN 0 ELSE 1 END, u.id
+        LIMIT 1
+    """), {"t": tenant_id}).mappings().first()
+    if not actor_row:
+        logger.warning(f"[社保月度自动生成] 租户 {tenant_id} 未找到可用发起人，跳过")
+        return None
+    actor = SimpleNamespace(
+        id=actor_row["id"], tenant_id=actor_row["tenant_id"],
+        username=actor_row["username"], nickname=actor_row["nickname"],
+    )
+    totals = oa_ext._ss_month_totals(db, tenant_id, month)
+    if totals["total_count"] <= 0:
+        logger.warning(f"[社保月度自动生成] 租户 {tenant_id} {month} 无缴纳明细，跳过")
+        return None
+    res = oa_ext._submit_ss_reimbursement(db, actor, month)
+    return {**res, "inserted": inserted}
 
 
 _JOB_FUNCS = {
@@ -2249,6 +2667,7 @@ _JOB_FUNCS = {
     "product_selection_favorite_notify": product_selection_favorite_notify_job,
     "media_gap_scan": media_gap_scan_job,
     "e_grade_page_info_push": push_e_grade_page_info_job,
+    "oa_social_security_monthly": social_security_monthly_job,
 }
 
 
