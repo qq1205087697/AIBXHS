@@ -41,6 +41,7 @@ interface RatingItem {
   competitor_price_score: number
   rating_status?: number
   pending_rating?: number
+  full_rating_count?: number
   total_score: number
   traffic_keywords?: string | null
   updated_at?: string | null
@@ -82,6 +83,8 @@ const RatingOptimizationBot: React.FC = () => {
   const [storeFilter, setStoreFilter] = useState<string | undefined>(undefined)
   // 月销量等级筛选（S/A/B/C/D/E 多选，与库存机器人等级池同源）
   const [gradeFilter, setGradeFilter] = useState<string[]>([])
+  // 总分排序：desc=从高到低（默认），asc=从低到高，update=最近更新（后端默认）
+  const [scoreSort, setScoreSort] = useState<string>('desc')
   const [ratingStatusFilter, setRatingStatusFilter] = useState<string>('all') // 'all', 'rated', 'unrated'
   const [storeList, setStoreList] = useState<{ label: string; value: string }[]>([])
 
@@ -103,10 +106,10 @@ const RatingOptimizationBot: React.FC = () => {
   const [aiTransData, setAiTransData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
   const [aiTransDrawerOpen, setAiTransDrawerOpen] = useState(false)
   const [aiCheckedFields, setAiCheckedFields] = useState<string[]>([])
-  // 旧AI建议内容（从最近一次AI建议操作日志读取；null=日志中无旧建议，不显示导入按钮）
-  const [aiOldSuggestData, setAiOldSuggestData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
-  // 旧AI建议对应的中文翻译（从日志恢复）
-  const [aiOldTransData, setAiOldTransData] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null>(null)
+  // AI生成内容实测得分（本地评分器，与待评分队列评分口径一致；字段→得分预览）
+  const [aiScorePreview, setAiScorePreview] = useState<Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', { field_score: number; coverage_pct: number; covered_count: number; total_count: number; missing: string[] } | null>> | null>(null)
+  // AI生成内容的生成时间（来自数据表 ai_listing_content.generated_at）
+  const [aiGeneratedAt, setAiGeneratedAt] = useState<string | null>(null)
   const [aiCheckAd, setAiCheckAd] = useState(true)
   // 已提交应用的基础信息字段和广告区（应用后从视图中隐藏，页面不关闭）
   const [submittedFields, setSubmittedFields] = useState<string[]>([])
@@ -171,14 +174,14 @@ const RatingOptimizationBot: React.FC = () => {
 
   useEffect(() => {
     fetchData(true)
-  }, [currentPage, pageSize, ratingStatusFilter, gradeFilter])
+  }, [currentPage, pageSize, ratingStatusFilter, gradeFilter, scoreSort])
 
   useEffect(() => {
     fetchStoreList()
   }, [])
 
   const fetchData = async (forceRefresh = false) => {
-    const cacheKey = `${ratingStatusFilter}-${asinSearch}-${skuSearch}-${storeFilter}-${gradeFilter.join(',')}-${currentPage}-${pageSize}`
+    const cacheKey = `${ratingStatusFilter}-${asinSearch}-${skuSearch}-${storeFilter}-${gradeFilter.join(',')}-${scoreSort}-${currentPage}-${pageSize}`
 
     if (!forceRefresh && dataCache.current.has(cacheKey)) {
       const cached = dataCache.current.get(cacheKey)!
@@ -201,6 +204,7 @@ const RatingOptimizationBot: React.FC = () => {
         sku_search: skuSearch || undefined,
         store_filter: storeFilter || undefined,
         grade: gradeFilter.length > 0 ? gradeFilter.join(',') : undefined,
+        score_sort: scoreSort === 'update' ? undefined : scoreSort,
         rating_status: ratingStatusValue,
         low_score: ratingStatusFilter === 'low_score' ? true : undefined,
         rated_no_video: ratingStatusFilter === 'rated_no_video' ? true : undefined,
@@ -485,11 +489,15 @@ const RatingOptimizationBot: React.FC = () => {
             content: res.data?.success ? (res.data.data?.content || '') : '',
             hits: (res.data?.data?.forbidden_hits || []) as string[],
             translation: res.data?.success ? (res.data.data?.translation || '') : '',
+            score: res.data?.data?.score_preview as { field_score: number; coverage_pct: number; covered_count: number; total_count: number; missing: string[] } | null,
           }] as const)
       ))
       const data = Object.fromEntries(results.map(([k, v]) => [k, v.content])) as Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>>
       // 收集各字段中文翻译，展示在侧拉窗口并随日志保存
       const transData = Object.fromEntries(results.map(([k, v]) => [k, v.translation])) as Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>>
+      // 收集各字段实测得分（本地评分器，与待评分队列评分口径一致）
+      const scoreData = Object.fromEntries(results.map(([k, v]) => [k, v.score])) as Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', { field_score: number; coverage_pct: number; covered_count: number; total_count: number; missing: string[] } | null>>
+      setAiScorePreview(scoreData)
       setAiSuggestData(data)
       setAiTransData(transData)
       // 生成完成后默认全选所有字段
@@ -501,6 +509,10 @@ const RatingOptimizationBot: React.FC = () => {
         console.error('记录AI建议日志失败:', e)
       }
       message.success('AI建议生成完成')
+      // 更新生成时间显示（与数据表 ai_listing_content.generated_at 同步写入）
+      const now = new Date()
+      const pad = (n: number) => String(n).padStart(2, '0')
+      setAiGeneratedAt(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`)
       // 禁用词命中提示（代码层校验结果）
       const hitMap = results.filter(([, v]) => v.hits.length > 0)
       if (hitMap.length > 0) {
@@ -528,7 +540,8 @@ const RatingOptimizationBot: React.FC = () => {
     setAiSuggestData(null)
     setAiTransData(null)
     setAiCheckedFields([])
-    setAiOldSuggestData(null)
+    setAiScorePreview(null)
+    setAiGeneratedAt(null)
     // 广告区表单不做预填，仅SKU预填当前产品
     setAdForm({
       ad_type: [],
@@ -557,72 +570,29 @@ const RatingOptimizationBot: React.FC = () => {
     } catch (error) {
       console.error('获取产品详情失败:', error)
     }
-    // 读取最近一次AI建议日志，提取旧建议内容：点击"生成新Listing内容"时若有记录会提示沿用
-    let oldData: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null = null
-    let oldTrans: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> | null = null
-    try {
-      const res = await operationLogsApi.getList({
-        page: 1,
-        page_size: 1,
-        module: 'page_optimization',
-        target_id: selectedRecord.id,
-        target_type: 'ai_suggest',
-      })
-      if (res.data.success) {
-        const logs = Array.isArray(res.data.data) ? res.data.data : []
-        let after = logs.length > 0 ? logs[0]?.after_data : null
-        if (typeof after === 'string') {
-          try { after = JSON.parse(after) } catch { after = null }
-        }
-        if (after && typeof after === 'object') {
-          const restored: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> = {}
-          AI_BASIC_FIELDS.forEach(f => {
-            const v = (after as any)[f.key]
-            if (typeof v === 'string' && v) restored[f.key] = v
-          })
-          if (Object.keys(restored).length > 0) oldData = restored
-          // 恢复日志中保存的中文翻译
-          const rawTrans = (after as any).translations
-          if (rawTrans && typeof rawTrans === 'object') {
-            const restoredTrans: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> = {}
-            AI_BASIC_FIELDS.forEach(f => {
-              const v = (rawTrans as any)[f.key]
-              if (typeof v === 'string' && v) restoredTrans[f.key] = v
-            })
-            if (Object.keys(restoredTrans).length > 0) oldTrans = restoredTrans
-          }
-        }
+    // 数据表 ai_listing_content 存有上次生成内容：直接覆盖到输入框并恢复得分与生成时间
+    const saved = (record as any)?.ai_listing_content
+    if (saved?.fields && Object.keys(saved.fields).length > 0) {
+      const savedData: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', string>> = {}
+      const savedScores: Partial<Record<'title' | 'product_description' | 'keywords' | 'bullet_points', { field_score: number; coverage_pct: number; covered_count: number; total_count: number; missing: string[] } | null>> = {}
+      for (const [k, v] of Object.entries(saved.fields as Record<string, any>)) {
+        savedData[k as 'title'] = v?.content || ''
+        savedScores[k as 'title'] = v?.score != null
+          ? { field_score: v.score, coverage_pct: v.coverage_pct ?? 0, covered_count: 0, total_count: 0, missing: v.missing || [] }
+          : null
       }
-    } catch (error) {
-      console.error('读取AI建议日志失败:', error)
+      setAiSuggestData(savedData)
+      setAiScorePreview(savedScores)
+      setAiCheckedFields(AI_BASIC_FIELDS.filter(f => !!savedData[f.key]).map(f => f.key))
+      setAiGeneratedAt(saved.generated_at || null)
+    } else {
+      setAiGeneratedAt(null)
     }
-    setAiOldSuggestData(oldData)
-    setAiOldTransData(oldTrans)
   }
 
-  // 导入旧建议：把最近一次AI建议日志中的旧建议内容载入AI生成内容区（翻译一并恢复）
-  const handleImportOldSuggest = () => {
-    if (!aiOldSuggestData || aiSuggestLoading) return
-    setAiSuggestData(aiOldSuggestData)
-    setAiTransData(aiOldTransData)
-    setAiCheckedFields(AI_BASIC_FIELDS.filter(f => !!aiOldSuggestData[f.key]).map(f => f.key))
-    message.success('已载入上次生成的内容')
-  }
-
-  // 生成新Listing内容：操作日志中有生成记录时先询问是否沿用，否则直接生成新内容
+  // 生成新Listing内容：直接生成（上次生成内容已从数据表 ai_listing_content 覆盖到输入框，可编辑后再生成）
   const handleGenerateNewSuggest = () => {
     if (!selectedRecord || aiSuggestLoading) return
-    if (aiOldSuggestData) {
-      Modal.confirm({
-        title: '检测到上次生成的内容',
-        content: '操作日志中已有生成记录，是否沿用上次生成内容？',
-        okText: '是，沿用上次内容',
-        cancelText: '否，重新生成',
-        onOk: handleImportOldSuggest,
-        onCancel: () => { runAiSuggest(selectedRecord) },
-      })
-      return
-    }
     runAiSuggest(selectedRecord)
   }
 
@@ -736,6 +706,38 @@ const RatingOptimizationBot: React.FC = () => {
       message.error(error?.response?.data?.message || '提交评分失败')
       setLoading(false)
     }
+  }
+
+  const handleRemoveFromQueue = async () => {
+    if (selectedIds.length === 0) {
+      message.warning('请先选择数据')
+      return
+    }
+
+    Modal.confirm({
+      title: '确认移出待评分队列',
+      content: `确定将选中的 ${selectedIds.length} 条记录移出待评分队列吗？（取消待评分状态，不再参与全量评分流水线）`,
+      okText: '确认移出',
+      onOk: async () => {
+        setLoading(true)
+        try {
+          const res = await productPageInfoApi.removeFromRating(selectedIds)
+          if (res.data.success) {
+            message.success(`已移出待评分队列 ${res.data.data.count} 条`)
+            setSelectedIds([])
+            dataCache.current.clear()
+            fetchData(true)
+          } else {
+            message.error(res.data.message || '移出失败')
+          }
+          setLoading(false)
+        } catch (error: any) {
+          console.error('移出待评分队列失败:', error)
+          message.error(error?.response?.data?.message || '移出待评分队列失败')
+          setLoading(false)
+        }
+      },
+    })
   }
 
   const handleDeleteRecords = async () => {
@@ -1028,6 +1030,7 @@ const RatingOptimizationBot: React.FC = () => {
                 placeholder="筛选等级"
                 style={{ minWidth: 150 }}
                 value={gradeFilter}
+                disabled={loading}
                 options={GRADE_ORDER.map((g) => ({
                   value: g,
                   label: `${g} · ${GRADE_LABEL[g]}`,
@@ -1039,8 +1042,27 @@ const RatingOptimizationBot: React.FC = () => {
                 }}
               />
             </Tooltip>
+            <Tooltip title="按总分排序。默认从高到低（未评分的排最后）；后端按需全量计算后排序，与低分筛选同机制，不影响加载速度">
+              <Select
+                placeholder="排序方式"
+                style={{ width: 150 }}
+                value={scoreSort}
+                disabled={loading}
+                options={[
+                  { value: 'desc', label: '总分从高到低' },
+                  { value: 'asc', label: '总分从低到高' },
+                  { value: 'update', label: '最近更新' },
+                ]}
+                onChange={(v) => {
+                  dataCache.current.clear()
+                  setScoreSort(v)
+                  setCurrentPage(1)
+                }}
+              />
+            </Tooltip>
             <Radio.Group
               value={ratingStatusFilter}
+              disabled={loading}
               onChange={(e) => {
                 // 切换筛选时不清空选中状态，保留跨页选择
                 dataCache.current.clear()
@@ -1092,20 +1114,33 @@ const RatingOptimizationBot: React.FC = () => {
             </span>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <Button
-              type="primary"
-              disabled={selectedIds.length === 0}
-              onClick={handleSubmitRating}
-            >
-              提交待评分队列
-            </Button>
-            <Button
-              danger
-              disabled={selectedIds.length === 0}
-              onClick={handleDeleteRecords}
-            >
-              删除产品卡片
-            </Button>
+            {ratingStatusFilter === 'pending' ? (
+              /* 待评分筛选下：提交/删除按钮替换为移出待评分队列 */
+              <Button
+                danger
+                disabled={selectedIds.length === 0}
+                onClick={handleRemoveFromQueue}
+              >
+                移出待评分队列
+              </Button>
+            ) : (
+              <>
+                <Button
+                  type="primary"
+                  disabled={selectedIds.length === 0}
+                  onClick={handleSubmitRating}
+                >
+                  提交待评分队列
+                </Button>
+                <Button
+                  danger
+                  disabled={selectedIds.length === 0}
+                  onClick={handleDeleteRecords}
+                >
+                  删除产品卡片
+                </Button>
+              </>
+            )}
           </div>
         </div>
       </Card>
@@ -1303,39 +1338,46 @@ const RatingOptimizationBot: React.FC = () => {
         <>
         {selectedRecord && (
           <>
-            {/* 切换按钮：四个视图平级切换（无返回键） */}
-            <Space style={{ marginBottom: 16 }}>
-              <Button
-                type={detailView === 'detail' && detailTab === 'product' ? 'primary' : 'default'}
-                onClick={() => { setDetailView('detail'); setDetailTab('product') }}
-              >
-                产品信息详情
-              </Button>
-              <Button
-                type={detailView === 'detail' && detailTab === 'score' ? 'primary' : 'default'}
-                onClick={() => { setDetailView('detail'); setDetailTab('score') }}
-              >
-                评分详情
-              </Button>
-              <Button
-                type={detailView === 'log' ? 'primary' : 'default'}
-                onClick={handleOpenLog}
-              >
-                操作日志
-              </Button>
-              <Tooltip title={selectedRecord?.rating_status === 1 ? undefined : '请先给产品提交评分'}>
-                <span style={{ display: 'inline-flex' }}>
-                  <Button
-                    type={detailView === 'ai' ? 'primary' : 'default'}
-                    icon={<Sparkles size={14} />}
-                    disabled={aiSuggestLoading || selectedRecord?.rating_status !== 1}
-                    onClick={handleOpenAiSuggest}
-                  >
-                    {aiSuggestLoading ? 'AI建议生成中...' : '查看AI建议'}
-                  </Button>
+            {/* 切换按钮：四个视图平级切换（无返回键）；右侧对齐显示全量评分次数 */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <Space>
+                <Button
+                  type={detailView === 'detail' && detailTab === 'product' ? 'primary' : 'default'}
+                  onClick={() => { setDetailView('detail'); setDetailTab('product') }}
+                >
+                  产品信息详情
+                </Button>
+                <Button
+                  type={detailView === 'detail' && detailTab === 'score' ? 'primary' : 'default'}
+                  onClick={() => { setDetailView('detail'); setDetailTab('score') }}
+                >
+                  评分详情
+                </Button>
+                <Button
+                  type={detailView === 'log' ? 'primary' : 'default'}
+                  onClick={handleOpenLog}
+                >
+                  操作日志
+                </Button>
+                <Tooltip title={selectedRecord?.rating_status === 1 ? undefined : '请先给产品提交评分'}>
+                  <span style={{ display: 'inline-flex' }}>
+                    <Button
+                      type={detailView === 'ai' ? 'primary' : 'default'}
+                      icon={<Sparkles size={14} />}
+                      disabled={aiSuggestLoading || selectedRecord?.rating_status !== 1}
+                      onClick={handleOpenAiSuggest}
+                    >
+                      {aiSuggestLoading ? 'AI建议生成中...' : '查看AI建议'}
+                    </Button>
+                  </span>
+                </Tooltip>
+              </Space>
+              <Tooltip title="该产品经过多少次评分（评分状态从未评分变为已评分时累计）">
+                <span style={{ fontSize: 13, color: '#6b7280', whiteSpace: 'nowrap' }}>
+                  全量评分次数：<span style={{ fontWeight: 600, color: '#374151' }}>{selectedRecord.full_rating_count ?? 0}</span> 次
                 </span>
               </Tooltip>
-            </Space>
+            </div>
           </>
         )}
         {selectedRecord && detailView === 'detail' && (
@@ -1700,6 +1742,10 @@ const RatingOptimizationBot: React.FC = () => {
                       <div style={{ fontSize: 13, color: '#1f2937', marginBottom: 4 }}>{log.summary || ''}</div>
                       <div style={{ fontSize: 12, color: '#9ca3af' }}>操作人：{log.username || '-'}</div>
                       {(() => {
+                        // AI建议类型日志不展开各字段内容，只显示固定文案（内容与得分存于数据表 ai_listing_content）
+                        if (log.target_type === 'ai_suggest') {
+                          return <div style={{ fontSize: 12, color: '#4b5563' }}>生成了Listing内容</div>
+                        }
                         let afterData = log.after_data
                         if (typeof afterData === 'string') {
                           try { afterData = JSON.parse(afterData) } catch { /* keep */ }
@@ -1785,7 +1831,12 @@ const RatingOptimizationBot: React.FC = () => {
                   <div className="product-block-body">
                   <Row gutter={16}>
                     <Col span={12}>
-                      <div className="ai-column-title">AI生成内容（可勾选可编辑）</div>
+                      <div className="ai-column-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span>AI生成内容（可勾选可编辑）</span>
+                        {aiGeneratedAt && (
+                          <span style={{ fontSize: 12, fontWeight: 400, color: '#9ca3af' }}>生成时间：{aiGeneratedAt}</span>
+                        )}
+                      </div>
                       {aiSuggestLoading ? (
                         <div style={{ textAlign: 'center', padding: 32 }}>
                           <Spin />
@@ -1795,7 +1846,7 @@ const RatingOptimizationBot: React.FC = () => {
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                           {visibleBasicFields.map(f => (
                             <div key={f.key}>
-                              <div style={{ marginBottom: 2 }}>
+                              <div style={{ marginBottom: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                                 <Checkbox
                                   checked={aiCheckedFields.includes(f.key)}
                                   onChange={(e) => {
@@ -1808,6 +1859,20 @@ const RatingOptimizationBot: React.FC = () => {
                                 >
                                   <span style={{ fontSize: 12, color: '#666' }}>{f.label}</span>
                                 </Checkbox>
+                                {(() => {
+                                  const sp = aiScorePreview?.[f.key]
+                                  if (!sp) return null
+                                  const color = sp.field_score >= 9 ? '#059669' : sp.field_score >= 6 ? '#d97706' : '#e5484d'
+                                  return (
+                                    <Tooltip title={sp.missing.length > 0
+                                      ? `已覆盖 ${sp.covered_count}/${sp.total_count} 个流量词，未覆盖：${sp.missing.join('、')}`
+                                      : `已覆盖全部 ${sp.total_count} 个流量词`}>
+                                      <span style={{ fontSize: 12, fontWeight: 600, color, whiteSpace: 'nowrap' }}>
+                                        预估得分 {sp.field_score}/10 · 覆盖 {sp.coverage_pct}%
+                                      </span>
+                                    </Tooltip>
+                                  )
+                                })()}
                               </div>
                               <Input.TextArea
                                 value={aiSuggestData[f.key] || ''}

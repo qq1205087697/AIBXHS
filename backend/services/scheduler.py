@@ -310,6 +310,22 @@ def init_scheduler():
         name="每月E等级推送待评分队列",
         replace_existing=True
     )
+    # 页面优化机器人全量评分流水线：每周日 04:30 跑一次（非每日）。
+    # 时段选择依据：3:30 低分统计结束后、6:30 评论翻译前；凌晨亚马逊前台风控宽松、
+    # 领星接口空闲；周日避开每日任务高峰，也不与每月3号0点的E等级推送冲突。
+    # 英德站前台检查走 --include-slow-sites 错峰限速（60~120s/条）。
+    scheduler.add_job(
+        pending_queue_pipeline_job,
+        trigger="cron",
+        day_of_week="sun",
+        hour=4,
+        minute=30,
+        id="pending_queue_pipeline_weekly",
+        name="页面优化机器人全量评分流水线（每周日4:30）",
+        coalesce=True,
+        misfire_grace_time=3600,
+        replace_existing=True
+    )
     # 选品收藏夹定时提醒：每分钟的第 0 秒检查一次到期提醒，确保按设定时间准点推送
     from apscheduler.triggers.cron import CronTrigger
     scheduler.add_job(
@@ -568,6 +584,58 @@ def low_star_stats_job():
             logger.error(f"低分产品统计执行异常: {e}")
     finally:
         release_distributed_lock(db, LOCK_KEY)
+
+
+def pending_queue_pipeline_job():
+    """页面优化机器人全量评分流水线（每周日 04:30）
+
+    子进程执行 pending_queue_pipeline.py：前台检查（视频/A+，英德站错峰限速）→
+    星级/图片数 → 广告数 → 反查流量词+评分 → 评分收官（竞品价格已填的记录
+    rating_status=1、pending_rating=0、全量评分次数+1）。
+    锁 TTL 覆盖子进程最长 60 分钟 + 余量；进度逐行透传日志。
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+    from database.database import SessionLocal
+    LOCK_KEY = "pending_queue_pipeline"
+    db = SessionLocal()
+    try:
+        if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=90):
+            db.close()
+            return
+        db.close()
+        script = Path(__file__).resolve().parents[2] / "pending_queue_pipeline.py"
+        if not script.exists():
+            logger.error(f"全量评分流水线脚本不存在: {script}")
+            return
+        logger.info("执行页面优化机器人全量评分流水线（英德站错峰限速，60分钟上限）...")
+        deadline = time.time() + 60 * 60
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(script), "--include-slow-sites"],
+                cwd=str(script.parent), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+            )
+            for line in proc.stdout or []:
+                line = line.strip()
+                if line:
+                    logger.info(f"[全量评分] {line}")
+                if time.time() > deadline:
+                    proc.kill()
+                    logger.error("全量评分流水线超时（>60分钟），已终止；缓存已保留，下次自动续传")
+                    return
+            proc.wait(timeout=120)
+            if proc.returncode == 0:
+                logger.info("全量评分流水线完成")
+            else:
+                logger.error(f"全量评分流水线失败(退出码{proc.returncode})，详见上方 [全量评分] 日志")
+        except Exception as e:
+            logger.error(f"全量评分流水线执行异常: {e}")
+    finally:
+        release_distributed_lock(db, LOCK_KEY)
+
+
 def overseas_inventory_sync_job():
     """每日定时：飞书海外仓多维表 → overseas_inventories + 库存快照主行
 
@@ -2210,10 +2278,11 @@ def push_e_grade_page_info_job():
                     except Exception as send_err:
                         logger.error(f"E等级推送异常 id={m['id']}: {send_err}")
 
-            # 只标记发送成功的记录为待评分，避免下月重复推送
+            # 只标记发送成功的记录为待评分，避免下月重复推送；
+            # feishu_pushed=1 防止全量评分流水线 notify_feishu 阶段重复推送
             if sent_ids:
                 db.execute(
-                    _text("UPDATE product_page_info SET pending_rating = 1 WHERE id IN :ids")
+                    _text("UPDATE product_page_info SET pending_rating = 1, feishu_pushed = 1 WHERE id IN :ids")
                     .bindparams(bindparam("ids", expanding=True)),
                     {"ids": sent_ids},
                 )

@@ -525,6 +525,8 @@ export const productPageInfoApi = {
     }),
   submitRating: (ids: number[]) =>
     apiClient.post("/product-page-info/submit-rating", { ids }),
+  removeFromRating: (ids: number[]) =>
+    apiClient.post("/product-page-info/remove-from-rating", { ids }),
   deleteRecords: (ids: number[]) =>
     apiClient.post("/product-page-info/delete-records", { ids }),
   getRanking: () => apiClient.get("/product-page-info/ranking"),
