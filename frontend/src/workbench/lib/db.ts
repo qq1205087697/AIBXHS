@@ -277,6 +277,29 @@ export async function getImage(id: string): Promise<StoredImage | undefined> {
   return image
 }
 
+/**
+ * 强制取最新图片字节（导入参考图等必须用当前内容的场景专用）。
+ *
+ * getImage 会命中两级旧数据：内存 imageCache（本次会话以前导入过同 key 的图）
+ * 和浏览器 HTTP 缓存（/media 响应带 max-age=86400）。而自有 CDN 引用型资产的
+ * client_key 是 sha256(url)——TOS/CDN 同 URL 覆盖更新参考图时 key 不变，
+ * 直接 getImage 会拿到覆盖前的旧图，生图就用错了参考图。
+ * 这里跳过内存命中、fetch 用 cache:'reload' 强制回源，成功后覆盖内存缓存。
+ */
+export async function getImageFresh(id: string): Promise<StoredImage | undefined> {
+  const rows = await fetchMeta([id])
+  const meta = rows.find((r) => r.client_key === id)
+  if (!meta) return undefined
+  const resp = await authorizedFetch(`${API}/media/${encodeURIComponent(id)}`, { cache: 'reload' })
+  await ensureOk(resp, '读取图片')
+  const mime = resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png'
+  const buf = await resp.arrayBuffer()
+  const dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`
+  const image = metaToStoredImage(meta, dataUrl)
+  cachePut(imageCache, id, image, IMAGE_CACHE_MAX)
+  return image
+}
+
 /** 同步查内存里的图片地址（零网络）。
  *  渲染时判断能否直接走 CDN：命中就返回 thumbUrl/url，未缓存返回 undefined，
  *  调用方回退到 dataUrl（老数据或还没拉元数据）。 */
@@ -431,13 +454,17 @@ export interface TaskQuery {
   scope: TaskScope
   status?: string
   workflow?: string
-  /** 商品标题（精确匹配；来自 facets.product_titles，不是 product_code） */
+  /** 产品名称（精确匹配；来自 facets.product_names，旧数据回退 product_title） */
+  productName?: string
+  /** 兼容旧调用：按商品标题筛选（服务端做 product_name -> product_title 回退匹配） */
   productTitle?: string
   favorite?: boolean
   aspect?: string
   keyword?: string
   createdFrom?: string
   createdTo?: string
+  /** 是否已绑定产品：true=已绑定 / false=未绑定 */
+  bound?: boolean
 }
 
 export interface TaskPage {
@@ -452,12 +479,14 @@ function buildTaskSearch(q: TaskQuery): string {
   p.set('scope', q.scope)
   if (q.status && q.status !== 'all') p.set('status', q.status)
   if (q.workflow && q.workflow !== 'all') p.set('workflow', q.workflow)
+  if (q.productName) p.set('product_name', q.productName)
   if (q.productTitle) p.set('product_title', q.productTitle)
   if (q.favorite !== undefined) p.set('favorite', q.favorite ? 'true' : 'false')
   if (q.aspect && q.aspect !== 'all') p.set('aspect', q.aspect)
   if (q.keyword) p.set('keyword', q.keyword)
   if (q.createdFrom) p.set('created_from', q.createdFrom)
   if (q.createdTo) p.set('created_to', q.createdTo)
+  if (q.bound !== undefined) p.set('bound', q.bound ? 'true' : 'false')
   return p.toString()
 }
 
@@ -477,11 +506,14 @@ export interface TaskFacets {
   status: { value: string; count: number }[]
   workflow: { value: string; count: number }[]
   aspect: { value: string; count: number }[]
-  /** 商品标题候选（product_code 列历史全 NULL，不能用作筛选维度） */
-  product_titles: { value: string; count: number }[]
-  /** 没有商品标题的记录数（前端「未识别商品」选项） */
+  /** 产品名称候选（旧数据回退 product_title） */
+  product_names?: { value: string; count: number }[]
+  /** 兼容旧服务端：商品标题候选 */
+  product_titles?: { value: string; count: number }[]
+  /** 没有产品名称/商品标题的记录数（前端「未识别产品」选项） */
   uncategorized_count: number
   favorite: Record<string, number>
+  bound?: Record<string, number>
   owners: { id: number; name: string; count: number }[]
   total: number
 }
@@ -690,6 +722,7 @@ export async function clearAmazonPlannerSessions(): Promise<void> {
 // ===== 产品库联动（参考图来源） =====
 
 export type StudioProduct = {
+  id?: number
   product_code: string
   name: string
   category?: string | null
@@ -703,10 +736,113 @@ export async function searchProducts(
   keyword = '',
   limit = 24,
   offset = 0,
+  includeNoImage = false,
 ): Promise<{ items: StudioProduct[]; total: number }> {
-  const query = `?keyword=${encodeURIComponent(keyword)}&limit=${limit}&offset=${offset}`
+  const query = `?keyword=${encodeURIComponent(keyword)}&limit=${limit}&offset=${offset}${includeNoImage ? '&include_no_image=true' : ''}`
   const resp = await getJson<{ items: StudioProduct[]; total: number }>(`/products${query}`)
   return { items: resp.items || [], total: resp.total || 0 }
+}
+
+/** 把工作台已完成任务的全部生成图绑定到产品（imageType 缺省按任务来源推断） */
+export async function bindTaskToProduct(
+  taskClientId: string,
+  productId: number,
+  imageType?: 'listing' | 'aplus',
+): Promise<{
+  task_id: string
+  product: { id: number; product_code: string; name: string }
+  image_type: 'listing' | 'aplus'
+  image_count: number
+  boundProduct: {
+    id: number
+    productCode: string
+    name: string
+    imageType: 'listing' | 'aplus'
+    imageCount: number
+  }
+}> {
+  const resp = await authorizedFetch(`${API}/tasks/${encodeURIComponent(taskClientId)}/bind-product`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ product_id: productId, image_type: imageType }),
+  })
+  await ensureOk(resp, '绑定产品')
+  const data = (await resp.json()) as { data?: any }
+  return data.data
+}
+
+export type BoundProductBrief = {
+  id: number
+  product_code: string
+  name: string
+  image_type: 'listing' | 'aplus'
+  image_count: number
+}
+
+/** 批量绑定：多选任务绑定到同一产品，每条任务按自身记录自动区分 Listing/A+。
+ *  boundMode：skip=跳过已绑定任务（保留原绑定，默认）/ rebind=已绑定任务也换绑到所选产品 */
+export async function bindTasksToProduct(
+  taskClientIds: string[],
+  productId: number,
+  boundMode: 'skip' | 'rebind' = 'skip',
+): Promise<{
+  product: { id: number; product_code: string; name: string }
+  mode: 'skip' | 'rebind'
+  total: number
+  success: number
+  skipped: number
+  failed: number
+  items: {
+    task_id: string
+    ok: boolean
+    status: 'bound' | 'rebound' | 'skipped_bound' | 'failed'
+    image_type?: 'listing' | 'aplus'
+    image_count?: number
+    from_product?: BoundProductBrief
+    bound_product?: BoundProductBrief
+    error?: string
+  }[]
+}> {
+  const resp = await authorizedFetch(`${API}/tasks/batch-bind-product`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      task_client_ids: taskClientIds,
+      product_id: productId,
+      bound_mode: boundMode,
+    }),
+  })
+  await ensureOk(resp, '批量绑定产品')
+  const data = (await resp.json()) as { data?: any }
+  return data.data
+}
+
+/** 批量解除：多选任务解除产品绑定（逐条结果返回） */
+export async function unbindTasksFromProduct(taskClientIds: string[]): Promise<{
+  total: number
+  success: number
+  failed: number
+  unbound: number
+  items: { task_id: string; ok: boolean; unbound?: number; error?: string }[]
+}> {
+  const resp = await authorizedFetch(`${API}/tasks/batch-unbind-product`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ task_client_ids: taskClientIds }),
+  })
+  await ensureOk(resp, '批量解除绑定')
+  const data = (await resp.json()) as { data?: any }
+  return data.data
+}
+
+/** 解除任务图片与产品的绑定 */
+export async function unbindTaskFromProduct(taskClientId: string): Promise<{ unbound: number }> {
+  const resp = await authorizedFetch(`${API}/tasks/${encodeURIComponent(taskClientId)}/bind-product`, {
+    method: 'DELETE',
+  })
+  await ensureOk(resp, '解除绑定')
+  const data = (await resp.json()) as { data?: any }
+  return data.data || { unbound: 0 }
 }
 
 /** 产品在各店铺的在线 Listing（标题按店铺本地化） */

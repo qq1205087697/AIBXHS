@@ -20,6 +20,8 @@ import json
 import logging
 import random
 import string
+import time
+import uuid
 from datetime import date, datetime
 from typing import List, Optional
 
@@ -211,9 +213,10 @@ def _apply_visibility_filter(query, db: Session, user: User):
 def _next_product_code(db: Session, tenant_id: int) -> str:
     """生成下一个成品产品编码 BXHS-CP-#####"""
     prefix = "BXHS-CP-"
+    # 不过滤 deleted_at：products.product_code 唯一键包含历史已删除行，否则会生成重复编码
     row = db.execute(text("""
         SELECT product_code FROM products
-        WHERE tenant_id = :tid AND product_code LIKE :pat AND deleted_at IS NULL
+        WHERE tenant_id = :tid AND product_code LIKE :pat
         ORDER BY CAST(SUBSTRING(product_code, :pl) AS UNSIGNED) DESC
         LIMIT 1
     """), {"tid": tenant_id, "pat": f"{prefix}%", "pl": len(prefix) + 1}).fetchone()
@@ -250,8 +253,8 @@ def _match_or_create_product_code(db: Session, tenant_id: int, item: AdProductIn
                         :category, :price, 'active', 1, 0, 0)
             """), {
                 "tid": tenant_id, "code": code, "name": name,
-                "name_en": (item.title_en or "").strip() or None,
-                "category": (item.category or "").strip() or None,
+                "name_en": (item.title_en or "").strip()[:255] or None,
+                "category": (item.category or "").strip()[:100] or None,
                 "price": item.purchase_cost,
             })
             logger.info(f"新品「{name}」未匹配到产品库，已自动创建成品商品 {code}")
@@ -477,7 +480,10 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "purchase_items": _parse_purchase_items(item.purchase_items_json),
         "store_quantities": _parse_purchase_items(item.store_quantity_json),
         "warehouse_note": item.warehouse_note,
+        "feishu_record_id": item.feishu_record_id,
         "six_face_images": _blob_to_images(item.six_face_image),
+        "size_images": _blob_to_images(item.size_image),
+        "flat_images": _blob_to_images(item.flat_image),
         "designer_images": _blob_to_images(item.designer_image),
         "designer_complete_date": item.designer_complete_date,
         "image_review": item.image_review,
@@ -1171,9 +1177,10 @@ async def import_projects_parse(
 
 def _approve_selection_from_development(db: Session, tenant_id: int, operator: User,
                                         selection_id: int, product_name: str,
-                                        purchase_price, main_image) -> bool:
+                                        purchase_price, main_image,
+                                        existing_product_code: Optional[str] = None) -> bool:
     """开发机器人保存新品后联动选品审批：
-    创建成品（BXHS-CP-#####）+ 按拼团成员分组汇总数量生成补货单（与选品审批端点同口径），
+    复用新品已匹配/创建的产品（无则创建成品 BXHS-CP-#####）+ 按拼团成员分组汇总数量生成补货单，
     并将选品标记为已审批。整体在同一事务中，失败随新品一起回滚。
     返回是否执行了联动审批：选品已审批/不存在时跳过（防止重复建品），新品本身正常保存"""
     from routers.product_selection import _resolve_group_quantities
@@ -1199,45 +1206,73 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
         raise HTTPException(status_code=400, detail="请填写产品中文名称（联动审批时用于创建成品）")
 
     now = datetime.now()
-    prefix = "BXHS-CP-"
-    code_row = db.execute(text("""
-        SELECT product_code FROM products
-        WHERE tenant_id = :tid AND product_code LIKE :pat
-        ORDER BY CAST(SUBSTRING(product_code, :pl) AS UNSIGNED) DESC
-        LIMIT 1
-    """), {"tid": tenant_id, "pat": f"{prefix}%", "pl": len(prefix) + 1}).fetchone()
-    next_num = 1
-    if code_row and code_row[0]:
-        digits = "".join(ch for ch in str(code_row[0])[len(prefix):] if ch.isdigit())
-        if digits:
-            next_num = int(digits) + 1
-    product_code = f"{prefix}{next_num:05d}"
+    product_id = None
+    product_code = None
 
-    result = db.execute(text("""
-        INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
-            purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
-            created_at, updated_at)
-        VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
-            :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
-            :created_at, :updated_at)
-    """), {
-        "tenant_id": tenant_id,
-        "product_code": product_code,
-        "name": name,
-        "purchase_price": purchase_price if purchase_price is not None else sel_price,
-        "main_image": main_image or sel_image,
-        "asin": asin,
-        "created_at": now,
-        "updated_at": now,
-    })
-    product_id = result.lastrowid
-    log_product_create(
-        db, tenant_id, operator.id, operator.nickname or operator.username,
-        product_id, product_code, name,
-        {"product_code": product_code, "name": name, "product_type": "finished",
-         "purchase_price": float(purchase_price) if purchase_price is not None else None,
-         "来源": "开发机器人选品审批"}
-    )
+    # 优先复用新品创建时已匹配/自动创建的产品，避免重复创建同名产品档案
+    existing_code = (existing_product_code or "").strip()
+    if existing_code:
+        prow = db.execute(text(
+            "SELECT id, product_code FROM products WHERE tenant_id = :tid AND product_code = :code "
+            "AND deleted_at IS NULL ORDER BY id LIMIT 1"
+        ), {"tid": tenant_id, "code": existing_code}).fetchone()
+        if prow:
+            product_id, product_code = prow[0], prow[1]
+            corp_price = purchase_price if purchase_price is not None else sel_price
+            db.execute(text("""
+                UPDATE products
+                SET main_image = COALESCE(main_image, :main_image),
+                    asin = COALESCE(asin, :asin),
+                    purchase_price = COALESCE(purchase_price, :price),
+                    updated_at = NOW()
+                WHERE id = :pid
+            """), {
+                "main_image": main_image or sel_image,
+                "asin": asin,
+                "price": corp_price,
+                "pid": product_id,
+            })
+
+    if not product_id:
+        prefix = "BXHS-CP-"
+        code_row = db.execute(text("""
+            SELECT product_code FROM products
+            WHERE tenant_id = :tid AND product_code LIKE :pat
+            ORDER BY CAST(SUBSTRING(product_code, :pl) AS UNSIGNED) DESC
+            LIMIT 1
+        """), {"tid": tenant_id, "pat": f"{prefix}%", "pl": len(prefix) + 1}).fetchone()
+        next_num = 1
+        if code_row and code_row[0]:
+            digits = "".join(ch for ch in str(code_row[0])[len(prefix):] if ch.isdigit())
+            if digits:
+                next_num = int(digits) + 1
+        product_code = f"{prefix}{next_num:05d}"
+
+        result = db.execute(text("""
+            INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
+                purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
+                created_at, updated_at)
+            VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
+                :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
+                :created_at, :updated_at)
+        """), {
+            "tenant_id": tenant_id,
+            "product_code": product_code,
+            "name": name,
+            "purchase_price": purchase_price if purchase_price is not None else sel_price,
+            "main_image": main_image or sel_image,
+            "asin": asin,
+            "created_at": now,
+            "updated_at": now,
+        })
+        product_id = result.lastrowid
+        log_product_create(
+            db, tenant_id, operator.id, operator.nickname or operator.username,
+            product_id, product_code, name,
+            {"product_code": product_code, "name": name, "product_type": "finished",
+             "purchase_price": float(purchase_price) if purchase_price is not None else None,
+             "来源": "开发机器人选品审批"}
+        )
 
     group_qty_list = _resolve_group_quantities(members_raw, sg_ids_raw, purchase_quantity, sg_qty_raw)
     for gid, qty, creator_id in group_qty_list:
@@ -1305,6 +1340,7 @@ async def create_project(
         item = _create_one(db, current_user.tenant_id, payload)
         db.flush()
         selection_approved = False
+        auto_replenishment_orders: List[dict] = []
         if payload.selection_id:
             # 选品审批联动：保存新品后自动创建产品与补货单，选品置为已审批
             # 选品已审批过时跳过联动（防止重复建品），新品本身正常保存
@@ -1312,14 +1348,21 @@ async def create_project(
                 db, current_user.tenant_id, current_user, payload.selection_id,
                 payload.product_name_zh or "", payload.purchase_price,
                 (payload.reference_images or [None])[0] if payload.reference_images else None,
+                existing_product_code=item.product_code,
             )
             logger.info(f"[选品联动] 联动结果 selection_approved={selection_approved}")
+        else:
+            # 手动添加新品：按新品的店铺采购数量自动生成待审批补货单
+            auto_replenishment_orders = _auto_create_replenishment_for_item(
+                db, current_user.tenant_id, current_user, item,
+            )
         db.commit()
         db.refresh(item)
         _notify_new_product(db, current_user.tenant_id, item)
         db.commit()
         data = _serialize(item)
         data["selection_approved"] = selection_approved
+        data["auto_replenishment_orders"] = auto_replenishment_orders
         return {"success": True, "data": data}
     except HTTPException:
         raise
@@ -1338,11 +1381,34 @@ async def create_projects_batch(
     """批量新增开发新品记录"""
     try:
         items = [_create_one(db, current_user.tenant_id, p) for p in payload.projects]
+        db.flush()
+        auto_orders_map: dict = {}
+        selection_approved = False
+        for p, item in zip(payload.projects, items):
+            if p.selection_id:
+                # 选品审批联动（批量时只挂在第一条）：复用已创建产品并生成补货单
+                selection_approved = _approve_selection_from_development(
+                    db, current_user.tenant_id, current_user, p.selection_id,
+                    p.product_name_zh or "", p.purchase_price,
+                    (p.reference_images or [None])[0] if p.reference_images else None,
+                    existing_product_code=item.product_code,
+                ) or selection_approved
+            else:
+                auto_orders_map[item.record_id] = _auto_create_replenishment_for_item(
+                    db, current_user.tenant_id, current_user, item,
+                )
         db.commit()
         for i in items:
             _notify_new_product(db, current_user.tenant_id, i)
         db.commit()
-        return {"success": True, "data": [_serialize(i) for i in items]}
+        result = []
+        for p, i in zip(payload.projects, items):
+            data = _serialize(i)
+            data["auto_replenishment_orders"] = auto_orders_map.get(i.record_id, [])
+            if p.selection_id:
+                data["selection_approved"] = selection_approved
+            result.append(data)
+        return {"success": True, "data": result}
     except Exception as e:
         db.rollback()
         logger.error(f"批量新增开发新品失败: {e}")
@@ -1464,6 +1530,7 @@ async def get_my_roles(
             "can_design": is_admin or view_all or "美工部" in departments,
             "can_review": is_admin or "管理层" in departments or "TSA部门" in departments,
             "can_replenish": is_admin or view_all,
+            "can_sync": is_admin or "管理层" in departments or "TSA部门" in departments,
         },
     }
 
@@ -1534,6 +1601,8 @@ async def update_purchase(
 
 class WarehousePayload(BaseModel):
     six_face_images: Optional[List[str]] = None
+    size_images: Optional[List[str]] = None
+    flat_images: Optional[List[str]] = None
     warehouse_note: Optional[str] = None
 
 
@@ -1544,12 +1613,39 @@ async def update_warehouse(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """仓库部门上传六面图并填写仓库备注"""
+    """仓库部门上传六面图（必传6张）、尺寸图、平铺图并填写仓库备注"""
     item = _get_by_record_id(db, record_id, current_user.tenant_id)
     if not item:
         raise HTTPException(status_code=404, detail="记录不存在")
-    if payload.six_face_images is not None:
-        item.six_face_image = _images_to_blob(payload.six_face_images)
+
+    six_face = (payload.six_face_images if payload.six_face_images is not None
+                else _blob_to_images(item.six_face_image))
+    size = (payload.size_images if payload.size_images is not None
+            else _blob_to_images(item.size_image))
+    flat = (payload.flat_images if payload.flat_images is not None
+            else _blob_to_images(item.flat_image))
+    six_face = [i.strip() for i in six_face if i and i.strip()]
+    size = [i.strip() for i in size if i and i.strip()]
+    flat = [i.strip() for i in flat if i and i.strip()]
+
+    if len(six_face) > 6:
+        raise HTTPException(status_code=400, detail="六面图最多上传6张，请重新上传")
+    missing = []
+    if len(six_face) < 6:
+        missing.append(f"六面图上传（需6张，当前{len(six_face)}张）")
+    if not size:
+        missing.append("尺寸图上传")
+    if not flat:
+        missing.append("平铺图上传")
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail="缺少" + "、".join(missing) + "，请重新上传",
+        )
+
+    item.six_face_image = _images_to_blob(six_face)
+    item.size_image = _images_to_blob(size)
+    item.flat_image = _images_to_blob(flat)
     if payload.warehouse_note is not None:
         item.warehouse_note = payload.warehouse_note
     db.commit()
@@ -1629,15 +1725,43 @@ class DevReplenishmentPayload(BaseModel):
 
 
 def _resolve_product_id(db: Session, tenant_id: int, item: AdProductInfo) -> int:
-    """按产品编码找 products 记录；没有则自动建一条基础商品档案"""
-    if not item.product_code:
+    """按产品编码找 products 记录；没有则自动建一条基础商品档案。
+
+    若原产品编码对应的产品已在产品管理被删除（软删），重新按名称匹配或生成新编码，
+    避免与已删除行的唯一键 uk_product_code 冲突。
+    """
+    if item.product_code:
+        row = db.execute(text(
+            "SELECT id FROM products WHERE tenant_id = :tid AND product_code = :code AND deleted_at IS NULL ORDER BY id LIMIT 1"
+        ), {"tid": tenant_id, "code": item.product_code}).fetchone()
+        if row:
+            return row[0]
+        deleted = db.execute(text(
+            "SELECT id FROM products WHERE tenant_id = :tid AND product_code = :code AND deleted_at IS NOT NULL LIMIT 1"
+        ), {"tid": tenant_id, "code": item.product_code}).fetchone()
+        if deleted:
+            new_code = _match_or_create_product_code(db, tenant_id, item)
+            if new_code and new_code != item.product_code:
+                item.product_code = new_code
+                db.flush()
+                row = db.execute(text(
+                    "SELECT id FROM products WHERE tenant_id = :tid AND product_code = :code AND deleted_at IS NULL ORDER BY id LIMIT 1"
+                ), {"tid": tenant_id, "code": new_code}).fetchone()
+                if row:
+                    return row[0]
+            raise HTTPException(
+                status_code=400,
+                detail=f"新品「{item.product_name_zh or item.title_en or item.record_id}」对应的产品在产品管理中已删除，"
+                       f"且无法自动重新匹配产品（编码 {item.product_code}），请先在商品管理恢复或重新维护产品",
+            )
+    else:
         item.product_code = _match_or_create_product_code(db, tenant_id, item) or _next_product_code(db, tenant_id)
         db.flush()
-    row = db.execute(text(
-        "SELECT id FROM products WHERE tenant_id = :tid AND product_code = :code AND deleted_at IS NULL ORDER BY id LIMIT 1"
-    ), {"tid": tenant_id, "code": item.product_code}).fetchone()
-    if row:
-        return row[0]
+        row = db.execute(text(
+            "SELECT id FROM products WHERE tenant_id = :tid AND product_code = :code AND deleted_at IS NULL ORDER BY id LIMIT 1"
+        ), {"tid": tenant_id, "code": item.product_code}).fetchone()
+        if row:
+            return row[0]
     db.execute(text("""
         INSERT INTO products (tenant_id, product_code, name, name_en, category, purchase_price, status,
             is_robot_monitored, no_accessory, product_attribute, created_at, updated_at)
@@ -1653,53 +1777,226 @@ def _resolve_product_id(db: Session, tenant_id: int, item: AdProductInfo) -> int
     return db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
 
 
+def _resolve_store_group_id_by_name(db: Session, tenant_id: int, store_name: str) -> Optional[int]:
+    """把新品店铺采购数量里的店铺分组名解析为 store_groups.id；找不到时尝试按具体店铺名反查分组"""
+    name = (store_name or "").strip()
+    if not name:
+        return None
+    row = db.execute(text(
+        "SELECT id FROM store_groups WHERE tenant_id = :tid AND name = :name AND deleted_at IS NULL ORDER BY id LIMIT 1"
+    ), {"tid": tenant_id, "name": name}).fetchone()
+    if row:
+        return row[0]
+    row = db.execute(text("""
+        SELECT sg.id FROM stores s
+        JOIN store_groups sg ON sg.id = s.group_id AND sg.tenant_id = s.tenant_id
+        WHERE s.tenant_id = :tid AND s.name = :name AND s.deleted_at IS NULL AND sg.deleted_at IS NULL
+        ORDER BY sg.id LIMIT 1
+    """), {"tid": tenant_id, "name": name}).fetchone()
+    return row[0] if row else None
+
+
+def _auto_create_replenishment_for_item(
+    db: Session, tenant_id: int, operator: User, item: AdProductInfo,
+    source: str = "开发机器人新品自动生成",
+) -> List[dict]:
+    """新品保存后按其「店铺采购数量」自动生成补货单（best-effort，不阻塞新品保存）。
+
+    每个店铺分组生成一张 pending 补货单，明细为对应产品 + 该店铺采购数量。
+    未填写店铺采购数量则不生成；店铺分组不存在时记录告警并跳过。
+    """
+    created_orders: List[dict] = []
+    if not item.store_quantity_json:
+        return created_orders
+    entries = []
+    for q in _parse_purchase_items(item.store_quantity_json):
+        if not isinstance(q, dict):
+            continue
+        store = str(q.get("store") or "").strip()
+        try:
+            qty = int(q.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        if store and qty > 0:
+            entries.append((store, qty))
+    if not entries:
+        return created_orders
+
+    display_name = item.product_name_zh or item.title_en or item.record_id
+    try:
+        product_id = _resolve_product_id(db, tenant_id, item)
+    except Exception as e:
+        logger.warning(f"新品「{display_name}」自动生成补货单失败（产品解析）: {e}")
+        return created_orders
+
+    grouped: dict = {}
+    for store, qty in entries:
+        gid = _resolve_store_group_id_by_name(db, tenant_id, store)
+        if not gid:
+            logger.warning(f"新品「{display_name}」店铺分组「{store}」不存在，跳过生成补货单")
+            continue
+        bucket = grouped.setdefault(gid, {"name": store, "qty": 0})
+        bucket["qty"] += qty
+
+    for gid, group in grouped.items():
+        try:
+            order_number = generate_replenishment_order_number()
+            db.execute(text("""
+                INSERT INTO replenishment_orders (tenant_id, order_number, store_group_id, status, notes,
+                    created_by, created_at, updated_at)
+                VALUES (:tid, :num, :gid, 'pending', :notes, :uid, NOW(), NOW())
+            """), {
+                "tid": tenant_id, "num": order_number, "gid": gid,
+                "notes": f"{source}（{display_name}）", "uid": operator.id,
+            })
+            order_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            db.execute(text("""
+                INSERT INTO replenishment_items (tenant_id, replenishment_order_id, product_id, quantity,
+                    notes, created_at, updated_at)
+                VALUES (:tid, :oid, :pid, :qty, :notes, NOW(), NOW())
+            """), {
+                "tid": tenant_id, "oid": order_id, "pid": product_id,
+                "qty": group["qty"], "notes": f"来源新品：{display_name}",
+            })
+            log_order_create(
+                db, tenant_id, operator.id, operator.nickname or operator.username,
+                "replenishment", order_id, order_number,
+                {"操作": "新品创建自动生成", "店铺分组": group["name"], "产品": display_name,
+                 "数量": group["qty"]},
+            )
+            created_orders.append({
+                "id": order_id,
+                "order_number": order_number,
+                "store_group_id": gid,
+                "store_group_name": group["name"],
+                "product_id": product_id,
+                "quantity": group["qty"],
+            })
+        except Exception as e:
+            logger.warning(f"新品「{display_name}」店铺分组 {group['name']} 自动生成补货单失败: {e}")
+    return created_orders
+
+
 @router.post("/projects/replenishment")
 async def create_replenishment_from_dev(
     payload: DevReplenishmentPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """开发机器人勾选商品批量生成进销存补货单（状态 pending，等待审批）"""
+    """开发机器人勾选商品，按新品的「店铺采购数量」生成进销存补货单（状态 pending，等待审批）。
+
+    规则：每个店铺分组生成一张补货单（order.store_group_id = 该店铺分组），
+    明细为对应产品 + 该店铺的采购数量（如 A美 × 70 → 补货单店铺=A美，明细产品×70）。
+    """
     if not payload.items:
         raise HTTPException(status_code=400, detail="请至少勾选一条新品")
     try:
-        store_group_name = ""
-        if payload.store_group_id:
-            group = db.execute(text(
-                "SELECT name FROM store_groups WHERE id = :gid AND deleted_at IS NULL"
-            ), {"gid": payload.store_group_id}).fetchone()
-            if not group:
-                raise HTTPException(status_code=400, detail=f"店铺分组 {payload.store_group_id} 不存在")
-            store_group_name = group[0]
+        # 按店铺分组聚合：{store_group_id: {"name": str, "items": {product_id: {"qty": int, "name": str}}}}
+        grouped: dict = {}
+        missing_quantity: List[str] = []
+        missing_stores: List[str] = []
+        found_any = False
 
-        order_number = f"RO{datetime.now().strftime('%Y%m%d%H%M%S')}{random.randint(100, 999)}"
-        db.execute(text("""
-            INSERT INTO replenishment_orders (tenant_id, order_number, store_group_id, status, notes,
-                created_by, created_at, updated_at)
-            VALUES (:tid, :num, :gid, 'pending', :notes, :uid, NOW(), NOW())
-        """), {"tid": current_user.tenant_id, "num": order_number, "gid": payload.store_group_id,
-               "notes": payload.notes, "uid": current_user.id})
-        order_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
-
-        count = 0
         for it in payload.items:
             product = _get_by_record_id(db, it.record_id, current_user.tenant_id)
             if not product:
                 continue
+            found_any = True
+            display_name = product.product_name_zh or product.title_en or product.record_id
+            quantities = _parse_purchase_items(product.store_quantity_json)
+            valid_entries = []
+            for q in quantities:
+                if not isinstance(q, dict):
+                    continue
+                store = str(q.get("store") or "").strip()
+                try:
+                    qty = int(q.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    qty = 0
+                if store and qty > 0:
+                    valid_entries.append((store, qty))
+            if not valid_entries:
+                missing_quantity.append(display_name)
+                continue
+
             product_id = _resolve_product_id(db, current_user.tenant_id, product)
-            db.execute(text("""
-                INSERT INTO replenishment_items (tenant_id, replenishment_order_id, product_id, quantity,
-                    notes, created_at, updated_at)
-                VALUES (:tid, :oid, :pid, :qty, :notes, NOW(), NOW())
-            """), {"tid": current_user.tenant_id, "oid": order_id, "pid": product_id,
-                   "qty": max(1, it.quantity), "notes": it.notes})
-            count += 1
-        if count == 0:
+            for store, qty in valid_entries:
+                gid = _resolve_store_group_id_by_name(db, current_user.tenant_id, store)
+                if not gid:
+                    if store not in missing_stores:
+                        missing_stores.append(store)
+                    continue
+                if gid not in grouped:
+                    grouped[gid] = {"name": store, "items": {}}
+                bucket = grouped[gid]["items"]
+                if product_id in bucket:
+                    bucket[product_id]["qty"] += qty
+                else:
+                    bucket[product_id] = {"qty": qty, "name": display_name}
+
+        if not found_any:
             db.rollback()
             raise HTTPException(status_code=400, detail="勾选的新品记录均不存在")
+        errors = []
+        if missing_quantity:
+            errors.append("以下新品未填写店铺采购数量（店铺分组 / 数量）：" + "、".join(missing_quantity))
+        if missing_stores:
+            errors.append("以下店铺分组不存在：" + "、".join(missing_stores))
+        if errors:
+            db.rollback()
+            raise HTTPException(status_code=400, detail="；".join(errors))
+        if not grouped:
+            db.rollback()
+            raise HTTPException(status_code=400, detail="所选新品没有有效的店铺采购数量，无法生成补货单")
+
+        created_orders = []
+        total_items = 0
+        for gid, group in grouped.items():
+            order_number = generate_replenishment_order_number()
+            db.execute(text("""
+                INSERT INTO replenishment_orders (tenant_id, order_number, store_group_id, status, notes,
+                    created_by, created_at, updated_at)
+                VALUES (:tid, :num, :gid, 'pending', :notes, :uid, NOW(), NOW())
+            """), {"tid": current_user.tenant_id, "num": order_number, "gid": gid,
+                   "notes": payload.notes, "uid": current_user.id})
+            order_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+
+            item_count = 0
+            for product_id, info in group["items"].items():
+                db.execute(text("""
+                    INSERT INTO replenishment_items (tenant_id, replenishment_order_id, product_id, quantity,
+                        notes, created_at, updated_at)
+                    VALUES (:tid, :oid, :pid, :qty, :notes, NOW(), NOW())
+                """), {"tid": current_user.tenant_id, "oid": order_id, "pid": product_id,
+                       "qty": info["qty"], "notes": None})
+                item_count += 1
+                total_items += 1
+            log_order_create(
+                db, current_user.tenant_id, current_user.id, current_user.nickname or current_user.username,
+                "replenishment", order_id, order_number,
+                {"操作": "开发机器人生成", "店铺分组": group["name"], "明细数量": item_count},
+            )
+            created_orders.append({
+                "id": order_id,
+                "order_number": order_number,
+                "store_group_id": gid,
+                "store_group_name": group["name"],
+                "item_count": item_count,
+            })
+
         db.commit()
-        return {"success": True, "data": {"id": order_id, "order_number": order_number, "item_count": count,
-                                          "store_group_name": store_group_name}}
+        return {
+            "success": True,
+            "data": {
+                "orders": created_orders,
+                "order_count": len(created_orders),
+                "item_count": total_items,
+                # 兼容原单张补货单返回字段
+                "id": created_orders[0]["id"] if len(created_orders) == 1 else None,
+                "order_number": created_orders[0]["order_number"] if len(created_orders) == 1 else None,
+                "store_group_name": created_orders[0]["store_group_name"] if len(created_orders) == 1 else "",
+            },
+        }
     except HTTPException:
         db.rollback()
         raise
@@ -1987,14 +2284,29 @@ async def get_doc_image(file_token: str):
         raise HTTPException(status_code=500, detail=f"下载文档图片失败: {str(e)}")
 
 
+# 飞书附件代理的 HEIC→JPEG 转换结果小缓存（避免同一张图每次翻页重复转码）
+_FEISHU_IMG_CONVERT_CACHE: dict = {}
+_FEISHU_IMG_CACHE_MAX = 16
+
+
 @router.get("/attachment-image/{table_id}/{file_token}")
 async def get_attachment_image(table_id: str, file_token: str):
     """飞书多维表附件图片代理：附件下载需带 extra(bitablePerm) 参数，后端持 token 下载转发
-    （file_token 不可枚举，与 doc-image 同安全级别，供 <img> 标签直接引用）"""
+    （file_token 不可枚举，与 doc-image 同安全级别，供 <img> 标签直接引用）。
+    HEIC/HEIF 原件会自动转成 JPEG 返回，解决浏览器无法解码的问题。"""
     import json as _json
+    from services.image_utils import is_heic, heic_to_jpeg
     if not re.match(r"^tbl[a-zA-Z0-9]+$", table_id) or not re.match(r"^[a-zA-Z0-9]+$", file_token):
         raise HTTPException(status_code=400, detail="参数格式非法")
+    cache_key = f"{table_id}:{file_token}"
     try:
+        cached = _FEISHU_IMG_CONVERT_CACHE.get(cache_key)
+        if cached is not None:
+            return Response(
+                content=cached,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
         headers = {"Authorization": f"Bearer {await get_access_token()}"}
         extra = _json.dumps({"bitablePerm": {"tableId": table_id}})
         async with httpx.AsyncClient(timeout=60) as client:
@@ -2009,10 +2321,25 @@ async def get_attachment_image(table_id: str, file_token: str):
             except Exception:
                 detail = f"HTTP {resp.status_code}"
             raise HTTPException(status_code=502, detail=f"下载附件图片失败: {detail}")
+        content = resp.content
         media_type = (resp.headers.get("content-type") or "image/jpeg").split(";")[0]
+        if is_heic(content):
+            try:
+                content = await asyncio.to_thread(heic_to_jpeg, content)
+                media_type = "image/jpeg"
+                if len(_FEISHU_IMG_CONVERT_CACHE) >= _FEISHU_IMG_CACHE_MAX:
+                    _FEISHU_IMG_CONVERT_CACHE.pop(next(iter(_FEISHU_IMG_CONVERT_CACHE)))
+                _FEISHU_IMG_CONVERT_CACHE[cache_key] = content
+            except Exception as conv_err:
+                logger.error(f"飞书附件 HEIC 转换失败({file_token}): {conv_err}")
+                raise HTTPException(status_code=502, detail=f"附件为 HEIC 格式且转换失败: {conv_err}")
         if not media_type.startswith("image/"):
             media_type = "image/jpeg"
-        return Response(content=resp.content, media_type=media_type)
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -2020,95 +2347,96 @@ async def get_attachment_image(table_id: str, file_token: str):
         raise HTTPException(status_code=500, detail=f"下载附件图片失败: {str(e)}")
 
 
-# ==================== 飞书多维表回传 ====================
+# ==================== 飞书多维表回传 / 双向同步 ====================
 
-# 开发新品多维表（配置从 .env 读取，避免在业务代码中暴露）
-from config import get_settings as _get_settings
-
-_settings_dev = _get_settings()
-FEISHU_BASE_TOKEN = _settings_dev.FEISHU_DESIGN_BASE_TOKEN
-FEISHU_DESIGN_TABLE_ID = _settings_dev.FEISHU_DESIGN_TABLE_ID
-
-# 回传时跳过的数据库列（主键/系统列/二进制列单独处理）
-_PUSH_SKIP_COLUMNS = {
-    "id", "tenant_id", "record_id", "created_at", "updated_at", "created_by", "updated_by",
-    "purchase_images", "six_face_image", "designer_image", "purchase_items_json", "store_quantity_json",
-}
+from services import feishu_product_sync as _fs_sync
 
 
-def _norm_field_name(name: str) -> str:
-    """字段名归一化：去掉尾部的（...）/(...) 补充说明"""
-    return re.sub(r"[（(].*?[）)]\s*$", "", (name or "").strip()).strip()
+def _can_sync_feishu(db: Session, user: User) -> bool:
+    """整表同步权限：管理员 / 管理层 / TSA 部门"""
+    if _is_admin_user(db, user):
+        return True
+    depts = set(get_user_department_names(db, user))
+    return bool(depts & {"管理层", "TSA部门"})
 
 
-def _coerce_field_value(col_type, value, field_type):
-    """按飞书字段类型把数据库值转成可写入的载荷；不支持时返回 None"""
-    if isinstance(value, bytes):
-        value = value.decode("utf-8", errors="ignore")
-    if value is None or str(value).strip() == "":
-        return None
+def _require_sync_permission(db: Session, user: User) -> None:
+    if not _can_sync_feishu(db, user):
+        raise HTTPException(status_code=403, detail="仅管理员、管理层或 TSA 部门可执行飞书同步")
+
+
+async def _sync_access_token() -> str:
     try:
-        if field_type == 1:      # 多行文本
-            return str(value)
-        if field_type == 2:      # 数字
-            return float(value)
-        if field_type == 3:      # 单选
-            return str(value)
-        if field_type == 4:      # 多选
-            return [p for p in re.split(r"[,，、\n]", str(value)) if p.strip()]
-        if field_type == 5:      # 日期（毫秒时间戳）
-            return int(datetime.strptime(str(value)[:10], "%Y-%m-%d").timestamp() * 1000)
-    except Exception:
-        return None
-    return None
+        return await get_access_token()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"获取飞书凭证失败: {e}")
 
 
-async def _upload_designer_images_to_record(
-    client: "httpx.AsyncClient", headers: dict, base_url: str,
-    record_id: str, field_name: str, images: List[str], name_hint: str,
-) -> int:
-    """把美工图片（TOS/代理 URL）下载后作为附件上传到多维表记录，返回成功张数"""
-    uploaded, file_tokens = 0, []
-    for i, raw in enumerate(images[:9]):
-        url = raw.strip()
-        if not url:
-            continue
-        if not url.startswith("http"):
-            url = f"http://127.0.0.1:8002{url}"
-        try:
-            img_resp = await client.get(url, headers=headers, timeout=60)
-            img_resp.raise_for_status()
-            content = img_resp.content
-            ext = ".png" if "image/png" in (img_resp.headers.get("content-type") or "") else ".jpg"
-            safe_name = re.sub(r"[\\/:*?\"<>|\s,，;；]", "", name_hint)[:40] or record_id
-            file_name = f"{safe_name}_{i + 1}{ext}"
-            media = await client.post(
-                f"{base_url}/records/{record_id}/files/upload",
-                headers={"Authorization": headers["Authorization"]},
-                data={"file_name": file_name, "parent_type": "bitable_image", "size": str(len(content))},
-                files={"file": (file_name, content, "image/jpeg")},
-                timeout=120,
-            )
-            mdata = media.json()
-            ft = (mdata.get("data", {}) or {}).get("file_token")
-            if mdata.get("code") == 0 and ft:
-                file_tokens.append(ft)
-                uploaded += 1
-            else:
-                logger.warning(f"附件上传失败({name_hint}#{i + 1}): {mdata.get('msg')}")
-        except Exception as e:
-            logger.warning(f"美工图片下载/上传失败({name_hint}#{i + 1}): {e}")
-    if file_tokens:
-        try:
-            await client.patch(
-                f"{base_url}/records/{record_id}",
-                headers=headers,
-                json={"fields": {field_name: [{"file_token": t} for t in file_tokens]}},
-            )
-        except Exception as e:
-            logger.warning(f"绑定附件字段失败: {e}")
-            uploaded = 0
-    return uploaded
+# 飞书整表拉取耗时较长（飞书分页响应约 3MB/页 × 11 页），改为后台任务 + 轮询，
+# 避免被 nginx 默认 60s proxy_read_timeout 截断成 504。
+_PULL_JOBS: dict = {}
+_PULL_TASKS: dict = {}  # 持有后台任务强引用，避免事件循环提前回收 task
+
+
+def _pull_job_worker(job_id: str, tenant_id: int, token: str) -> None:
+    """在独立线程里执行整个拉取任务。
+
+    原因：拉取末段有批量写库/提交（首次同步会补齐 4000+ 条 feishu_record_id 并新建 900+ 条），
+    同步 SQLAlchemy 调用如果在主事件循环里执行会阻塞轮询接口 60s+，前端 30s 轮询超时误报“同步失败”。
+    放到工作线程后，主事件循环可持续响应 GET /pull/jobs/{id} 状态查询。
+    """
+    import asyncio as _aio
+    from database.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        result = _aio.run(_fs_sync.feishu_pull(db, tenant_id, token))
+        _PULL_JOBS[job_id] = {"status": "running", "stage": "writing", "created_at": _PULL_JOBS.get(job_id, {}).get("created_at", time.time())}
+        db.commit()
+        result.pop("resolved", None)
+        _PULL_JOBS[job_id] = {"status": "done", "result": result, "finished_at": time.time()}
+    except Exception as e:
+        db.rollback()
+        logger.error(f"飞书后台拉取任务失败({job_id}): {e}")
+        _PULL_JOBS[job_id] = {"status": "error", "error": str(e), "finished_at": time.time()}
+    finally:
+        db.close()
+
+
+async def _run_pull_job(job_id: str, tenant_id: int, token: str) -> None:
+    await asyncio.to_thread(_pull_job_worker, job_id, tenant_id, token)
+
+
+@router.post("/projects/feishu-sync/pull/async")
+async def feishu_sync_pull_start(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """启动飞书 -> 本地后台拉取任务，返回 job_id 供轮询。"""
+    _require_sync_permission(db, current_user)
+    token = await _sync_access_token()
+    # 清理 30 分钟前的任务记录
+    now = time.time()
+    for jid in [k for k, v in list(_PULL_JOBS.items()) if now - (v.get("finished_at") or now) > 1800]:
+        _PULL_JOBS.pop(jid, None)
+        _PULL_TASKS.pop(jid, None)
+    job_id = uuid.uuid4().hex
+    _PULL_JOBS[job_id] = {"status": "running", "created_at": now}
+    _PULL_TASKS[job_id] = asyncio.create_task(_run_pull_job(job_id, current_user.tenant_id, token))
+    return {"success": True, "data": {"job_id": job_id}}
+
+
+@router.get("/projects/feishu-sync/pull/jobs/{job_id}")
+async def feishu_sync_pull_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sync_permission(db, current_user)
+    job = _PULL_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="同步任务不存在或已过期，请重新点击同步飞书")
+    return {"success": True, "data": job}
 
 
 @router.post("/projects/{record_id}/push-to-feishu")
@@ -2117,117 +2445,140 @@ async def push_project_to_feishu(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """回传飞书：把开发新品记录写入对应多维表。
-    - 数据库记录 ID 在多维表中存在 → 按原记录修改
-    - 不存在 → 新增一条记录，并把多维表返回的记录 ID 回传到数据库
-    - 字段按数据库列备注与多维表字段名（去掉括号补充后）精确匹配填写
-    - 美工图片作为附件写入「美工图片/产品图片」附件字段"""
-    from sqlalchemy.exc import IntegrityError
-
+    """单条回传飞书：已有飞书记录则更新，没有则新建并记录 feishu_record_id。"""
     item = _get_by_record_id(db, record_id, current_user.tenant_id)
     if not item:
         raise HTTPException(status_code=404, detail="记录不存在")
+    token = await _sync_access_token()
     try:
-        token = await get_access_token()
+        stats = await _fs_sync.feishu_push(db, current_user.tenant_id, token, [item.record_id])
+        db.commit()
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"获取飞书凭证失败: {e}")
-    auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    base = f"{FEISHU_API_BASE}/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_DESIGN_TABLE_ID}"
+        db.rollback()
+        logger.error(f"回传飞书失败: {e}")
+        raise HTTPException(status_code=502, detail=f"回传飞书失败: {e}")
+    res = stats.get("results", {}).get(item.record_id)
+    if not res:
+        reason = (stats.get("failed") or ["未知原因"])[0]
+        raise HTTPException(status_code=502, detail=f"回传飞书失败: {reason}")
+    return {
+        "success": True,
+        "data": {
+            "mode": res.get("mode"),
+            "record_id": res.get("feishu_record_id") or item.feishu_record_id or item.record_id,
+            "fields_filled": res.get("fields", 0),
+            "images_attached": res.get("attachments", 0),
+            "warnings": stats.get("warnings", []),
+        },
+    }
 
-    async with httpx.AsyncClient(timeout=60) as client:
-        # 1. 拉取多维表字段定义
-        fresp = await client.get(f"{base}/fields?page_size=100", headers=auth)
-        fdata = fresp.json()
-        if fdata.get("code") != 0:
-            raise HTTPException(status_code=502, detail=f"获取多维表字段失败: {fdata.get('msg')}")
-        fields = fdata.get("data", {}).get("items", [])
 
-        # 2. 数据库列备注 -> 字段名 匹配
-        col_by_name = {}
-        for col in AdProductInfo.__table__.columns:
-            if col.name in _PUSH_SKIP_COLUMNS:
-                continue
-            norm = _norm_field_name(col.comment or "")
-            if norm:
-                col_by_name[norm] = col
-        fields_payload: dict = {}
-        field_meta = {}
-        for f in fields:
-            fname = f.get("field_name") or ""
-            col = col_by_name.get(_norm_field_name(fname))
-            if col is None:
-                continue
-            value = _coerce_field_value(col.type, getattr(item, col.name), f.get("type"))
-            if value is None:
-                continue
-            fields_payload[fname] = value
-            field_meta[fname] = f
+@router.post("/projects/feishu-sync/pull")
+async def feishu_sync_pull(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """飞书 -> 机器人拉取（双向同步第一步）：更新本地并返回待回传清单。"""
+    _require_sync_permission(db, current_user)
+    token = await _sync_access_token()
+    try:
+        result = await _fs_sync.feishu_pull(db, current_user.tenant_id, token)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        logger.error(f"飞书同步拉取失败: {e}")
+        raise HTTPException(status_code=502, detail=f"飞书同步拉取失败: {e}")
+    result.pop("resolved", None)
+    return {"success": True, "data": result}
 
-        # 3. 按记录 ID 判断新增/修改
-        rresp = await client.get(f"{base}/records/{item.record_id}", headers=auth)
-        exists = rresp.status_code == 200 and (rresp.json().get("data", {}) or {}).get("record")
-        if exists:
-            uresp = await client.patch(f"{base}/records/{item.record_id}", headers=auth, json={"fields": fields_payload})
-            udata = uresp.json()
-            if udata.get("code") != 0:
-                raise HTTPException(status_code=502, detail=f"更新飞书记录失败: {udata.get('msg')}")
-            feishu_rid = item.record_id
-            mode = "updated"
+
+class FeishuSyncPushBody(BaseModel):
+    record_ids: List[str]
+
+
+@router.post("/projects/feishu-sync/push")
+async def feishu_sync_push(
+    body: FeishuSyncPushBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """机器人 -> 飞书回传（双向同步第二步）：分批推送指定记录。"""
+    _require_sync_permission(db, current_user)
+    if not body.record_ids:
+        return {"success": True, "data": {"pushed": 0, "created": 0, "updated": 0, "failed": [], "warnings": []}}
+    token = await _sync_access_token()
+    try:
+        stats = await _fs_sync.feishu_push(db, current_user.tenant_id, token, body.record_ids)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        logger.error(f"飞书同步回传失败: {e}")
+        raise HTTPException(status_code=502, detail=f"飞书同步回传失败: {e}")
+    return {
+        "success": True,
+        "data": {
+            "pushed": stats.get("pushed", 0),
+            "created": stats.get("created", 0),
+            "updated": stats.get("updated", 0),
+            "failed": stats.get("failed", []),
+            "warnings": stats.get("warnings", []),
+        },
+    }
+
+
+@router.post("/projects/feishu-sync")
+async def sync_feishu_bidirectional(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """飞书多维表双向同步（一键版）：先拉取合并，再把待回传记录推送/更新到飞书。"""
+    _require_sync_permission(db, current_user)
+    token = await _sync_access_token()
+    try:
+        pull = await _fs_sync.feishu_pull(db, current_user.tenant_id, token)
+        pending_ids = [p["record_id"] for p in pull.get("pending", [])]
+        if pending_ids:
+            stats = await _fs_sync.feishu_push(
+                db,
+                current_user.tenant_id,
+                token,
+                pending_ids,
+                resolved=pull.get("resolved"),
+                warnings=pull.get("warnings", []),
+            )
         else:
-            cres = await client.post(f"{base}/records", headers=auth, json={"fields": fields_payload})
-            cdata = cres.json()
-            if cdata.get("code") != 0:
-                raise HTTPException(status_code=502, detail=f"创建飞书记录失败: {cdata.get('msg')}")
-            feishu_rid = (cdata.get("data", {}).get("record", {}) or {}).get("record_id") or item.record_id
-            mode = "created"
-
-        # 4. 「记录 ID」字段回写多维表记录 ID
-        rid_field = next(
-            (f.get("field_name") for f in fields if _norm_field_name(f.get("field_name") or "").lower() == "记录id"),
-            None,
-        )
-        if rid_field:
-            try:
-                await client.patch(f"{base}/records/{feishu_rid}", headers=auth,
-                                   json={"fields": {rid_field: feishu_rid}})
-            except Exception as e:
-                logger.warning(f"回写记录ID字段失败: {e}")
-
-        # 5. 美工图片附件写入
-        att_field = next(
-            (f for f in fields if f.get("type") == 17 and ("美工" in (f.get("field_name") or "") or "产品图片" in (f.get("field_name") or ""))),
-            None,
-        )
-        attached = 0
-        if att_field:
-            images = _blob_to_images(item.designer_image)
-            if images:
-                attached = await _upload_designer_images_to_record(
-                    client, auth, base, feishu_rid, att_field["field_name"], images,
-                    item.product_name_zh or item.record_id,
-                )
-
-    # 6. 多维表记录 ID 回传数据库
-    rid_changed = feishu_rid != item.record_id
-    if rid_changed:
-        old_rid = item.record_id
-        item.record_id = feishu_rid
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            item.record_id = old_rid
-            db.commit()
-            logger.warning(f"记录ID {feishu_rid} 已存在，保留原ID {old_rid}")
-            rid_changed = False
+            stats = {
+                "pushed": 0, "created": 0, "updated": 0, "failed": [],
+                "attachments_uploaded": 0, "warnings": pull.get("warnings", []),
+            }
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        logger.error(f"飞书双向同步失败: {e}")
+        raise HTTPException(status_code=502, detail=f"飞书双向同步失败: {e}")
 
     return {
         "success": True,
         "data": {
-            "mode": mode,
-            "record_id": feishu_rid,
-            "record_id_changed": rid_changed,
-            "fields_filled": len(fields_payload),
-            "images_attached": attached,
+            "feishu_total": pull.get("feishu_total", 0),
+            "local_total": pull.get("local_total", 0),
+            "feishu_updated": pull.get("feishu_updated", 0),
+            "feishu_created": pull.get("feishu_created", 0),
+            "pushed": stats.get("pushed", 0),
+            "created": stats.get("created", 0),
+            "updated": stats.get("updated", 0),
+            "push_failed": stats.get("failed", [])[:10],
+            "warnings": stats.get("warnings", []),
         },
     }

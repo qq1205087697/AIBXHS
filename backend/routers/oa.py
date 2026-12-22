@@ -4,6 +4,7 @@
 所有数据按租户隔离；公告发布、请假审批、验证码记录删除仅管理员可操作。
 """
 import logging
+import os
 import re
 import secrets
 from urllib.parse import parse_qs
@@ -12,7 +13,7 @@ from datetime import date, datetime
 from typing import List, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -22,11 +23,13 @@ from dependencies import get_current_user, get_current_admin_user
 from models.oa import (
     OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaSmsForwarder,
     OaMeetingRoom, OaMeetingBooking,
-    OaGuestVisit, OaGuestTask,
+    OaGuestVisit, OaGuestTask, OaAdminDoc, OaAdminDocCategory,
     OaRecruitPosition, OaInterview, OaRecruitCandidate, OaBackgroundCheck, OaOnboarding,
 )
 from models.user import User
 from models.admin_robot_item import AdminRobotItem
+from services.oa_audit import log_oa_action
+from services.approval_service import create_instance, review_via_approval, cancel_open_instance
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,7 @@ try:
     with _eng.connect() as _conn:
         for _ddl in (
             "ALTER TABLE oa_interviews ADD COLUMN start_time VARCHAR(30) NULL COMMENT '面试开启时间 YYYY-MM-DD HH:MM'",
+            "ALTER TABLE oa_interviews ADD COLUMN round_started_at VARCHAR(30) NULL COMMENT '开启本轮面试的批次时间（分组用）'",
             "ALTER TABLE oa_interviews ADD COLUMN interview_time VARCHAR(30) NULL COMMENT '面试时间 YYYY-MM-DD HH:MM'",
             "ALTER TABLE oa_interviews ADD COLUMN interviewer VARCHAR(64) NULL COMMENT '面试人'",
             "ALTER TABLE oa_onboardings ADD COLUMN commission VARCHAR(30) NULL COMMENT '提成'",
@@ -114,28 +118,155 @@ def get_summary(db: Session = Depends(get_db), current_user: User = Depends(get_
 
 # ==================== 公告通知 ====================
 
+def _ensure_announcement_schema():
+    """幂等升级：公告置顶/撤回/定时发布 + 阅读记录表"""
+    from sqlalchemy import text as _t
+    for ddl in (
+        "ALTER TABLE oa_announcements ADD COLUMN pinned TINYINT DEFAULT 0 COMMENT '是否置顶'",
+        "ALTER TABLE oa_announcements ADD COLUMN status VARCHAR(20) DEFAULT '已发布' COMMENT '状态：已发布/待发布/已撤回'",
+        "ALTER TABLE oa_announcements ADD COLUMN publish_at DATETIME NULL COMMENT '定时发布时间'",
+        "ALTER TABLE oa_announcements ADD COLUMN withdrawn_at DATETIME NULL COMMENT '撤回时间'",
+        "ALTER TABLE oa_announcements ADD COLUMN updated_at DATETIME NULL COMMENT '更新时间'",
+    ):
+        try:
+            with engine.connect() as conn:
+                conn.execute(_t(ddl))
+                conn.commit()
+        except Exception:
+            pass
+    try:
+        with engine.connect() as conn:
+            conn.execute(_t(
+                "CREATE TABLE IF NOT EXISTS oa_announcement_reads ("
+                "id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, announcement_id INT NOT NULL, "
+                "user_id INT NOT NULL, username VARCHAR(100) NULL, read_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+                "UNIQUE KEY uk_ann_read (announcement_id, user_id), KEY idx_ann_read_user (tenant_id, user_id)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='公告阅读记录'"
+            ))
+            conn.commit()
+    except Exception as _e:
+        print("创建公告阅读表失败: ", _e)
+
+
+_ensure_announcement_schema()
+
+
 class AnnouncementCreate(BaseModel):
     title: str
     content: str = ""
     level: str = "普通"
+    pinned: bool = False
+    publish_at: Optional[str] = None  # 定时发布 YYYY-MM-DD HH:mm（不传立即发布）
+
+
+class AnnouncementUpdate(BaseModel):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    level: Optional[str] = None
+    pinned: Optional[bool] = None
+    publish_at: Optional[str] = None
+    status: Optional[str] = None
+
+
+def _ann_attr(r, key, default=None):
+    try:
+        if isinstance(r, dict) or hasattr(r, "get"):
+            v = r.get(key, default)
+            return default if v is None else v
+    except Exception:
+        pass
+    v = getattr(r, key, default)
+    return default if v is None else v
+
+
+def _ann_row_dict(db: Session, r, user=None) -> dict:
+    from sqlalchemy import text as _t
+    rid = _ann_attr(r, "id")
+    tid = _ann_attr(r, "tenant_id")
+    status = _ann_attr(r, "status", "已发布") or "已发布"
+    publish_at = _ann_attr(r, "publish_at")
+    # 定时发布到点后自动视为已发布
+    if status == "待发布" and publish_at and str(publish_at) <= str(datetime.now()):
+        status = "已发布"
+    read_count = 0
+    is_read = False
+    try:
+        read_count = db.execute(_t(
+            "SELECT COUNT(*) FROM oa_announcement_reads WHERE tenant_id=:t AND announcement_id=:i"
+        ), {"t": tid, "i": rid}).scalar() or 0
+        if user is not None:
+            is_read = bool(db.execute(_t(
+                "SELECT 1 FROM oa_announcement_reads WHERE tenant_id=:t AND announcement_id=:i AND user_id=:u"
+            ), {"t": tid, "i": rid, "u": user.id}).first())
+    except Exception:
+        pass
+    return {
+        "id": rid, "title": _ann_attr(r, "title"), "content": _ann_attr(r, "content"),
+        "level": _ann_attr(r, "level"), "publisher": _ann_attr(r, "publisher"),
+        "created_at": str(_ann_attr(r, "created_at")) if _ann_attr(r, "created_at") else None,
+        "pinned": bool(_ann_attr(r, "pinned", 0)),
+        "status": status,
+        "publish_at": str(publish_at)[:19] if publish_at else "",
+        "withdrawn_at": str(_ann_attr(r, "withdrawn_at"))[:19] if _ann_attr(r, "withdrawn_at") else "",
+        "read_count": read_count,
+        "is_read": is_read,
+    }
+
+
+def _ann_visible_to_user(r) -> bool:
+    """普通员工可见：已发布且到点，未撤回"""
+    status = _ann_attr(r, "status", "已发布") or "已发布"
+    if status == "已撤回":
+        return False
+    publish_at = _ann_attr(r, "publish_at")
+    if status == "待发布":
+        if not publish_at or str(publish_at) > str(datetime.now()):
+            return False
+    if publish_at and str(publish_at) > str(datetime.now()):
+        return False
+    return True
 
 
 @router.get("/announcements")
 def list_announcements(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    rows = db.query(OaAnnouncement).filter(
-        OaAnnouncement.tenant_id == current_user.tenant_id,
-    ).order_by(OaAnnouncement.id.desc()).all()
-    return {"success": True, "data": [{
-        "id": r.id, "title": r.title, "content": r.content, "level": r.level,
-        "publisher": r.publisher, "created_at": str(r.created_at) if r.created_at else None,
-    } for r in rows]}
+    from sqlalchemy import text as _t
+    try:
+        rows = db.execute(_t(
+            "SELECT * FROM oa_announcements WHERE tenant_id=:t ORDER BY pinned DESC, id DESC"
+        ), {"t": current_user.tenant_id}).mappings().all()
+    except Exception:
+        rows = [dict(
+            id=r.id, tenant_id=r.tenant_id, title=r.title, content=r.content, level=r.level,
+            publisher=r.publisher, created_at=r.created_at, pinned=0, status="已发布",
+            publish_at=None, withdrawn_at=None,
+        ) for r in db.query(OaAnnouncement).filter(
+            OaAnnouncement.tenant_id == current_user.tenant_id).order_by(OaAnnouncement.id.desc()).all()]
+    admin = _is_admin_like(current_user)
+    visible = list(rows) if admin else [r for r in rows if _ann_visible_to_user(r)]
+    visible.sort(key=lambda r: (0 if bool(_ann_attr(r, "pinned", 0)) else 1, -(_ann_attr(r, "id", 0) or 0)))
+    return {"success": True, "data": [_ann_row_dict(db, r, current_user) for r in visible]}
 
 
 @router.post("/announcements")
 def create_announcement(payload: AnnouncementCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可发布公告")
     if not (payload.title or "").strip():
         raise HTTPException(status_code=400, detail="公告标题不能为空")
+    from sqlalchemy import text as _t
     level = payload.level if payload.level in frozenset({"普通", "重要", "紧急"}) else "普通"
+    publish_dt = None
+    status = "已发布"
+    pa = (payload.publish_at or "").strip().replace("T", " ")
+    if pa:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                publish_dt = datetime.strptime(pa[:19] if "%S" in fmt else pa[:16], fmt)
+                break
+            except ValueError:
+                continue
+        if publish_dt and publish_dt > datetime.now():
+            status = "待发布"
     row = OaAnnouncement(
         tenant_id=current_user.tenant_id,
         title=payload.title.strip(),
@@ -144,19 +275,162 @@ def create_announcement(payload: AnnouncementCreate, db: Session = Depends(get_d
         publisher=current_user.nickname or current_user.username,
     )
     db.add(row)
+    db.flush()
+    try:
+        db.execute(_t(
+            "UPDATE oa_announcements SET pinned=:p, status=:s, publish_at=:pa WHERE id=:i AND tenant_id=:t"
+        ), {"p": 1 if payload.pinned else 0, "s": status, "pa": publish_dt, "i": row.id, "t": current_user.tenant_id})
+    except Exception as _e:
+        logger.warning("公告扩展字段写入失败: %s", _e)
+    log_oa_action(db, current_user, "发布公告", target_type="announcement", target_id=row.id,
+                  target_name=row.title, summary=f"发布公告《{row.title}》（{level}）")
     db.commit()
     db.refresh(row)
-    return {"success": True, "data": {"id": row.id}}
+    return {"success": True, "data": {"id": row.id, "status": status}}
 
 
-@router.delete("/announcements/{announcement_id}")
-def delete_announcement(announcement_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+@router.patch("/announcements/{announcement_id}")
+def update_announcement(announcement_id: int, payload: AnnouncementUpdate, db: Session = Depends(get_db),
+                        current_user: User = Depends(get_current_user)):
+    """公告编辑 / 置顶 / 撤回 / 定时发布（管理员）"""
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可修改公告")
+    from sqlalchemy import text as _t
     row = db.query(OaAnnouncement).filter(
         OaAnnouncement.id == announcement_id,
         OaAnnouncement.tenant_id == current_user.tenant_id,
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="公告不存在")
+    sets = []
+    params = {"i": row.id, "t": current_user.tenant_id}
+    if payload.title is not None and payload.title.strip():
+        sets.append("title = :title"); params["title"] = payload.title.strip()
+    if payload.content is not None:
+        sets.append("content = :content"); params["content"] = payload.content
+    if payload.level is not None and payload.level in ("普通", "重要", "紧急"):
+        sets.append("level = :level"); params["level"] = payload.level
+    if payload.pinned is not None:
+        sets.append("pinned = :pinned"); params["pinned"] = 1 if payload.pinned else 0
+    if payload.publish_at is not None:
+        pa = payload.publish_at.strip().replace("T", " ")
+        if pa:
+            try:
+                dt = datetime.strptime(pa[:16], "%Y-%m-%d %H:%M")
+                sets.append("publish_at = :pa"); params["pa"] = dt
+                if dt > datetime.now():
+                    sets.append("status = '待发布'")
+            except ValueError:
+                raise HTTPException(400, "定时发布时间格式不正确")
+        else:
+            sets.append("publish_at = NULL")
+    if payload.status is not None:
+        st = payload.status.strip()
+        if st not in ("已发布", "待发布", "已撤回"):
+            raise HTTPException(400, "状态不合法")
+        sets.append("status = :status"); params["status"] = st
+        if st == "已撤回":
+            sets.append("withdrawn_at = NOW()")
+    if sets:
+        db.execute(_t(f"UPDATE oa_announcements SET {', '.join(sets)} WHERE id=:i AND tenant_id=:t"), params)
+        log_oa_action(db, current_user, "修改公告", target_type="announcement", target_id=row.id,
+                      target_name=row.title, after_data=payload.model_dump() if hasattr(payload, "model_dump") else payload.dict(),
+                      summary=f"修改公告《{row.title}》")
+        db.commit()
+    return {"success": True}
+
+
+@router.post("/announcements/{announcement_id}/withdraw")
+def withdraw_announcement(announcement_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可撤回公告")
+    from sqlalchemy import text as _t
+    row = db.query(OaAnnouncement).filter(
+        OaAnnouncement.id == announcement_id,
+        OaAnnouncement.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="公告不存在")
+    db.execute(_t("UPDATE oa_announcements SET status='已撤回', withdrawn_at=NOW() WHERE id=:i AND tenant_id=:t"),
+               {"i": row.id, "t": current_user.tenant_id})
+    log_oa_action(db, current_user, "撤回公告", target_type="announcement", target_id=row.id,
+                  target_name=row.title, summary=f"撤回公告《{row.title}》")
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/announcements/{announcement_id}/read")
+def read_announcement(announcement_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """标记公告已读（按用户记录）"""
+    from sqlalchemy import text as _t
+    try:
+        row = db.execute(_t(
+            "SELECT * FROM oa_announcements WHERE id=:i AND tenant_id=:t"
+        ), {"i": announcement_id, "t": current_user.tenant_id}).mappings().first()
+    except Exception:
+        row = None
+    if not row:
+        raise HTTPException(status_code=404, detail="公告不存在")
+    if not _is_admin_like(current_user) and not _ann_visible_to_user(row):
+        raise HTTPException(status_code=404, detail="公告不存在或已撤回")
+    try:
+        db.execute(_t(
+            "INSERT IGNORE INTO oa_announcement_reads (tenant_id, announcement_id, user_id, username) "
+            "VALUES (:t, :a, :u, :un)"
+        ), {"t": current_user.tenant_id, "a": announcement_id, "u": current_user.id, "un": current_user.username})
+        db.commit()
+    except Exception:
+        db.rollback()
+    return {"success": True}
+
+
+@router.get("/announcements/{announcement_id}/reads")
+def announcement_read_stats(announcement_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """公告阅读统计：已读人数/未读名单（管理员）"""
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可查看阅读统计")
+    from sqlalchemy import text as _t
+    row = db.query(OaAnnouncement).filter(
+        OaAnnouncement.id == announcement_id,
+        OaAnnouncement.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="公告不存在")
+    users = db.execute(_t(
+        "SELECT id, username, nickname FROM users WHERE tenant_id=:t AND deleted_at IS NULL AND status='active'"
+    ), {"t": current_user.tenant_id}).mappings().all()
+    reads = db.execute(_t(
+        "SELECT user_id, username, read_at FROM oa_announcement_reads WHERE tenant_id=:t AND announcement_id=:a"
+    ), {"t": current_user.tenant_id, "a": announcement_id}).mappings().all()
+    read_map = {r["user_id"]: r for r in reads}
+    read_list = []
+    unread_list = []
+    for u in users:
+        rr = read_map.get(u["id"])
+        if rr:
+            read_list.append({"username": u["username"], "nickname": u["nickname"] or u["username"],
+                              "read_at": str(rr["read_at"])[:19] if rr.get("read_at") else ""})
+        else:
+            unread_list.append({"username": u["username"], "nickname": u["nickname"] or u["username"]})
+    return {"success": True, "data": {
+        "total": len(users), "read_count": len(read_list), "unread_count": len(unread_list),
+        "read_list": read_list, "unread_list": unread_list,
+    }}
+
+
+@router.delete("/announcements/{announcement_id}")
+def delete_announcement(announcement_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可删除公告")
+    row = db.query(OaAnnouncement).filter(
+        OaAnnouncement.id == announcement_id,
+        OaAnnouncement.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="公告不存在")
+    title = row.title
+    log_oa_action(db, current_user, "删除公告", target_type="announcement", target_id=row.id,
+                  target_name=title, before_data={"title": title, "level": row.level}, summary=f"删除公告《{title}》")
     db.delete(row)
     db.commit()
     return {"success": True}
@@ -198,6 +472,16 @@ def create_leave(payload: LeaveCreate, db: Session = Depends(get_db), current_us
     leave_type = payload.leave_type if payload.leave_type in LEAVE_TYPES else "其他"
     if payload.end_date < payload.start_date:
         raise HTTPException(status_code=400, detail="结束日期不能早于开始日期")
+    if leave_type == "事假" and len((payload.reason or "").strip()) < 10:
+        raise HTTPException(status_code=400, detail="事假请假事由不少于 10 个字")
+    try:
+        from routers.leave_extra import validate_leave_application
+        validate_leave_application(db, current_user.username, leave_type,
+                                   payload.start_date, payload.end_date, current_user.tenant_id)
+    except HTTPException:
+        raise
+    except Exception as _e:
+        logger.warning("请假校验跳过: %s", _e)
     row = OaLeaveRequest(
         tenant_id=current_user.tenant_id,
         username=current_user.username,
@@ -208,6 +492,10 @@ def create_leave(payload: LeaveCreate, db: Session = Depends(get_db), current_us
         reason=payload.reason,
     )
     db.add(row)
+    db.flush()
+    create_instance(db, current_user, "leave", row.id,
+                    title=f"{leave_type}申请（{row.start_date}~{row.end_date}）",
+                    summary=(row.reason or "")[:200])
     db.commit()
     db.refresh(row)
     return {"success": True, "data": {"id": row.id}}
@@ -223,10 +511,8 @@ def review_leave(leave_id: int, payload: LeaveReview, db: Session = Depends(get_
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="请假单不存在")
-    row.status = payload.status
-    row.approver = current_user.nickname or current_user.username
-    row.approve_note = payload.approve_note
-    db.commit()
+    # 统一审批引擎：权限、状态、多级节点、会签/或签、通知、审计与审批副作用均在服务内完成
+    review_via_approval(db, "leave", leave_id, current_user, payload.status, payload.approve_note or "")
     return {"success": True}
 
 
@@ -243,6 +529,15 @@ def delete_leave(leave_id: int, db: Session = Depends(get_db), current_user: Use
         raise HTTPException(status_code=403, detail="仅可撤销自己的请假单")
     if not is_admin and (row.status or "") != "待审批":
         raise HTTPException(status_code=400, detail="已审批的请假单不可撤销")
+    before = {"status": row.status, "username": row.username, "leave_type": row.leave_type,
+              "start_date": str(row.start_date), "end_date": str(row.end_date)}
+    cancel_open_instance(db, current_user.tenant_id, "leave", leave_id, current_user, "请假单已删除")
+    if (row.status or "") == "已通过":
+        from routers.leave_extra import apply_leave_decision_effects
+        apply_leave_decision_effects(db, row, "已删除")
+    log_oa_action(db, current_user, "删除请假单", target_type="leave", target_id=row.id,
+                  target_name=f"{row.nickname or row.username} {row.leave_type}",
+                  before_data=before, summary=f"删除 {row.nickname or row.username} 的请假单（{row.start_date}~{row.end_date}）")
     db.delete(row)
     db.commit()
     return {"success": True}
@@ -254,19 +549,217 @@ class SupplyCreate(BaseModel):
     item_name: str
     quantity: int = 1
     note: Optional[str] = None
+    is_borrow: bool = False
+    expected_return_date: Optional[str] = None
+
+
+def _ensure_supply_schema():
+    """幂等升级：oa_supply_records 增加审批字段与借还登记字段（不做库存扣减）"""
+    from sqlalchemy import text
+    for ddl in (
+        "ALTER TABLE oa_supply_records ADD COLUMN status VARCHAR(20) NULL DEFAULT '待审批' COMMENT '状态：待审批/已通过/已驳回'",
+        "ALTER TABLE oa_supply_records ADD COLUMN reviewer_name VARCHAR(64) NULL COMMENT '审批人姓名'",
+        "ALTER TABLE oa_supply_records ADD COLUMN review_note VARCHAR(255) NULL COMMENT '审批意见'",
+        "ALTER TABLE oa_supply_records ADD COLUMN reviewed_at DATETIME NULL COMMENT '审批时间'",
+        "ALTER TABLE oa_supply_records ADD COLUMN is_borrow TINYINT DEFAULT 0 COMMENT '是否借用需归还'",
+        "ALTER TABLE oa_supply_records ADD COLUMN expected_return_date VARCHAR(20) NULL COMMENT '预计归还日期'",
+        "ALTER TABLE oa_supply_records ADD COLUMN borrow_status VARCHAR(20) NULL COMMENT '借还状态：借出中/已归还'",
+        "ALTER TABLE oa_supply_records ADD COLUMN returned_at DATETIME NULL COMMENT '归还登记时间'",
+        "ALTER TABLE oa_supply_records ADD COLUMN return_note VARCHAR(255) NULL COMMENT '归还备注'",
+        "ALTER TABLE oa_supply_records ADD COLUMN return_operator VARCHAR(100) NULL COMMENT '归还登记人'",
+    ):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text(ddl))
+                conn.commit()
+        except Exception:
+            pass
+
+
+_ensure_supply_schema()
+
+
+def ensure_supply_schema():
+    _ensure_supply_schema()
+
+
+def _supply_row_dict(r) -> dict:
+    def _g(key, default=None):
+        try:
+            if isinstance(r, dict) or hasattr(r, "get"):
+                v = r.get(key, default)
+            else:
+                v = getattr(r, key, default)
+            return default if v is None else v
+        except Exception:
+            return default
+    is_borrow = bool(_g("is_borrow", 0))
+    status = _g("status", "待审批") or "待审批"
+    borrow_status = _g("borrow_status", "") or ("借出中" if (is_borrow and status == "已通过") else "")
+    returned_at = _g("returned_at", None)
+    reviewed_at = _g("reviewed_at", None)
+    created_at = _g("created_at", None)
+    return {
+        "id": _g("id"), "username": _g("username", ""), "nickname": _g("nickname", ""),
+        "item_name": _g("item_name", ""), "quantity": _g("quantity", 0), "note": _g("note", ""),
+        "status": status,
+        "reviewer_name": _g("reviewer_name", ""),
+        "review_note": _g("review_note", ""),
+        "reviewed_at": str(reviewed_at)[:19] if reviewed_at else "",
+        "is_borrow": is_borrow,
+        "expected_return_date": _g("expected_return_date", ""),
+        "borrow_status": borrow_status,
+        "returned_at": str(returned_at)[:19] if returned_at else "",
+        "return_note": _g("return_note", ""),
+        "return_operator": _g("return_operator", ""),
+        "created_at": str(created_at) if created_at else None,
+    }
 
 
 @router.get("/supplies")
 def list_supplies(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    q = db.query(OaSupplyRecord).filter(OaSupplyRecord.tenant_id == current_user.tenant_id)
+    where = ["tenant_id = :t"]
+    params = {"t": current_user.tenant_id}
     if not _is_admin_like(current_user):
-        q = q.filter(OaSupplyRecord.username == current_user.username)
-    rows = q.order_by(OaSupplyRecord.id.desc()).limit(200).all()
-    return {"success": True, "data": [{
-        "id": r.id, "username": r.username, "nickname": r.nickname,
-        "item_name": r.item_name, "quantity": r.quantity, "note": r.note,
-        "created_at": str(r.created_at) if r.created_at else None,
-    } for r in rows]}
+        where.append("username = :u")
+        params["u"] = current_user.username
+    rows = db.execute(text(
+        "SELECT id, tenant_id, username, nickname, item_name, quantity, note, status, "
+        "reviewer_name, review_note, reviewed_at, created_at, is_borrow, expected_return_date, "
+        "borrow_status, returned_at, return_note, return_operator "
+        "FROM oa_supply_records WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT 200"
+    ), params).mappings().all()
+    return {"success": True, "data": [_supply_row_dict(dict(r)) for r in rows]}
+
+
+@router.get("/supplies/borrowings")
+def list_supply_borrowings(scope: str = "mine", db: Session = Depends(get_db),
+                           current_user: User = Depends(get_current_user)):
+    """借还登记列表：管理员可查看全部，普通员工仅本人；只返回需归还的借用记录"""
+    from sqlalchemy import text
+    where = ["tenant_id = :t", "COALESCE(is_borrow, 0) = 1"]
+    params = {"t": current_user.tenant_id}
+    if not (scope == "all" and _is_admin_like(current_user)):
+        where.append("username = :u")
+        params["u"] = current_user.username
+    rows = db.execute(text(
+        "SELECT id, username, nickname, item_name, quantity, note, status, is_borrow, "
+        "expected_return_date, borrow_status, returned_at, return_note, return_operator, created_at "
+        "FROM oa_supply_records WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT 300"
+    ), params).mappings().all()
+    data = []
+    for r in rows:
+        d = dict(r)
+        d["is_borrow"] = bool(d.get("is_borrow"))
+        d["reviewed_at"] = ""
+        d["reviewer_name"] = ""
+        d["review_note"] = ""
+        d["borrow_status"] = d.get("borrow_status") or ("借出中" if d.get("status") == "已通过" else "")
+        d["returned_at"] = str(d["returned_at"])[:19] if d.get("returned_at") else ""
+        d["created_at"] = str(d["created_at"]) if d.get("created_at") else None
+        d["expected_return_date"] = d.get("expected_return_date") or ""
+        d["return_note"] = d.get("return_note") or ""
+        d["return_operator"] = d.get("return_operator") or ""
+        data.append(d)
+    return {"success": True, "data": data}
+
+
+class SupplyBorrowCreate(BaseModel):
+    """管理员手工借出登记（不扣库存）"""
+    item_name: str
+    quantity: int = 1
+    borrower_username: str
+    note: Optional[str] = None
+    expected_return_date: Optional[str] = None
+
+
+@router.post("/supplies/borrowings")
+def create_supply_borrowing(payload: SupplyBorrowCreate, db: Session = Depends(get_db),
+                            current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可登记借出")
+    if not (payload.item_name or "").strip():
+        raise HTTPException(status_code=400, detail="设备名称不能为空")
+    target = db.query(User).filter(
+        User.tenant_id == current_user.tenant_id,
+        User.username == payload.borrower_username,
+        User.deleted_at.is_(None),
+    ).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="借用人不存在")
+    row = OaSupplyRecord(
+        tenant_id=current_user.tenant_id,
+        username=target.username,
+        nickname=target.nickname or target.username,
+        item_name=payload.item_name.strip(),
+        quantity=max(1, int(payload.quantity or 1)),
+        note=payload.note,
+        status="已通过",
+        reviewer_name=current_user.nickname or current_user.username,
+        reviewed_at=datetime.now(),
+    )
+    db.add(row)
+    db.flush()
+    db.execute(text(
+        "UPDATE oa_supply_records SET is_borrow=1, borrow_status='借出中', expected_return_date=:ed "
+        "WHERE id=:i AND tenant_id=:t"
+    ), {"ed": (payload.expected_return_date or "")[:20] or None, "i": row.id, "t": current_user.tenant_id})
+    log_oa_action(db, current_user, "设备借出登记", target_type="supply", target_id=row.id,
+                  target_name=f"{row.nickname} {row.item_name}×{row.quantity}",
+                  after_data={"borrower": row.username, "item_name": row.item_name,
+                              "quantity": row.quantity, "expected_return_date": payload.expected_return_date},
+                  summary=f"登记借出「{row.item_name} ×{row.quantity}」给 {row.nickname or row.username}")
+    db.commit()
+    return {"success": True, "data": {"id": row.id}}
+
+
+class SupplyReturnIn(BaseModel):
+    return_note: Optional[str] = None
+
+
+@router.post("/supplies/{record_id}/return")
+def return_supply(record_id: int, payload: Optional[SupplyReturnIn] = None, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_user)):
+    """归还登记：管理员或借用人本人登记归还（仅状态流转，不做库存计算）"""
+    from sqlalchemy import text
+    row = db.query(OaSupplyRecord).filter(
+        OaSupplyRecord.id == record_id,
+        OaSupplyRecord.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="领用记录不存在")
+    if not _is_admin_like(current_user) and row.username != current_user.username:
+        raise HTTPException(status_code=403, detail="仅管理员或借用人本人可登记归还")
+    cur = db.execute(text(
+        "SELECT is_borrow, borrow_status, status FROM oa_supply_records WHERE id=:i AND tenant_id=:t"
+    ), {"i": record_id, "t": current_user.tenant_id}).mappings().first()
+    if not cur or not cur.get("is_borrow"):
+        raise HTTPException(status_code=400, detail="该记录不是借用记录")
+    if cur.get("status") != "已通过":
+        raise HTTPException(status_code=400, detail="申请尚未通过，无法登记归还")
+    if (cur.get("borrow_status") or "借出中") == "已归还":
+        raise HTTPException(status_code=400, detail="该借用记录已归还")
+    note = ((payload.return_note if payload else "") or "").strip()[:255]
+    operator = current_user.nickname or current_user.username
+    db.execute(text(
+        "UPDATE oa_supply_records SET borrow_status='已归还', returned_at=NOW(), return_note=:n, return_operator=:op "
+        "WHERE id=:i AND tenant_id=:t"
+    ), {"n": note or None, "op": operator, "i": record_id, "t": current_user.tenant_id})
+    log_oa_action(db, current_user, "设备归还登记", target_type="supply", target_id=record_id,
+                  target_name=f"{row.nickname or row.username} {row.item_name}×{row.quantity}",
+                  before_data={"borrow_status": cur.get("borrow_status") or "借出中"},
+                  after_data={"borrow_status": "已归还", "return_note": note, "operator": operator},
+                  summary=f"登记归还「{row.item_name} ×{row.quantity}」")
+    try:
+        from services.approval_service import _notify_users
+        if row.username != current_user.username:
+            _notify_users(db, current_user.tenant_id, [row.username], "设备归还已登记",
+                          f"您借用的「{row.item_name} ×{row.quantity}」已登记归还。"
+                          + (f"备注：{note}" if note else ""), link="cat:公司耗材申请", ntype="supply")
+    except Exception:
+        pass
+    db.commit()
+    return {"success": True, "data": {"id": record_id, "borrow_status": "已归还"}}
 
 
 @router.post("/supplies")
@@ -282,9 +775,259 @@ def create_supply(payload: SupplyCreate, db: Session = Depends(get_db), current_
         note=payload.note,
     )
     db.add(row)
+    db.flush()
+    if payload.is_borrow:
+        db.execute(text(
+            "UPDATE oa_supply_records SET is_borrow=1, expected_return_date=:ed WHERE id=:i AND tenant_id=:t"
+        ), {"ed": (payload.expected_return_date or "")[:20] or None, "i": row.id, "t": current_user.tenant_id})
+    title = (f"设备借用：{row.item_name} ×{row.quantity}" if payload.is_borrow
+             else f"设备领用：{row.item_name} ×{row.quantity}")
+    create_instance(db, current_user, "supply", row.id,
+                    title=title,
+                    summary=(row.note or "")[:200])
     db.commit()
     db.refresh(row)
     return {"success": True, "data": {"id": row.id}}
+
+
+# ==================== 行政资料库（文件打印留存/合同/发票 + 打印需求） ====================
+
+DOC_CATEGORIES = ("打印留存", "合同留存", "发票留存", "其他留存", "打印需求")
+
+
+def _ensure_admin_docs_schema():
+    """幂等建表：oa_admin_docs / oa_admin_doc_categories（并放宽分类字段长度）"""
+    try:
+        OaAdminDoc.__table__.create(engine, checkfirst=True)
+    except Exception:
+        pass
+    try:
+        OaAdminDocCategory.__table__.create(engine, checkfirst=True)
+    except Exception:
+        pass
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("ALTER TABLE oa_admin_docs MODIFY COLUMN category VARCHAR(50) NOT NULL"))
+            conn.commit()
+    except Exception:
+        pass
+
+
+_ensure_admin_docs_schema()
+
+
+def ensure_admin_docs_schema():
+    _ensure_admin_docs_schema()
+
+
+def _notify_admin_staff(db: Session, tenant_id: int, title: str, content: str, link: str = ""):
+    """给租户内管理/人事/行政角色用户发站内通知"""
+    try:
+        staff = db.query(User).filter(
+            User.tenant_id == tenant_id,
+            User.deleted_at.is_(None),
+        ).all()
+        for u in staff:
+            role_name = (u.role_ref.name if u.role_ref else "") or ""
+            if role_name and re.search(r"管理|人事|行政|HR|admin", role_name, re.IGNORECASE):
+                _push_notification(db, u, title, content, link, ntype="admin_doc")
+    except Exception as e:
+        logger.warning("行政通知失败: %s", e)
+
+
+@router.get("/admin/docs/categories")
+def list_admin_doc_categories(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """留存分类：固定四类 + 管理员自建分类"""
+    rows = db.query(OaAdminDocCategory).filter(
+        OaAdminDocCategory.tenant_id == current_user.tenant_id,
+        OaAdminDocCategory.deleted_at.is_(None),
+    ).order_by(OaAdminDocCategory.id.asc()).all()
+    return {"success": True, "data": [{"id": r.id, "name": r.name, "creator": r.creator or ""} for r in rows]}
+
+
+@router.post("/admin/docs/categories")
+def create_admin_doc_category(payload: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    name = ((payload or {}).get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写分类名称")
+    if len(name) > 20:
+        raise HTTPException(status_code=400, detail="分类名称不能超过 20 个字")
+    if name in DOC_CATEGORIES:
+        raise HTTPException(status_code=400, detail="与内置分类重名")
+    exists = db.query(OaAdminDocCategory).filter(
+        OaAdminDocCategory.tenant_id == current_user.tenant_id,
+        OaAdminDocCategory.name == name,
+        OaAdminDocCategory.deleted_at.is_(None),
+    ).first()
+    if exists:
+        raise HTTPException(status_code=400, detail="该分类已存在")
+    row = OaAdminDocCategory(tenant_id=current_user.tenant_id, name=name, creator=current_user.nickname or current_user.username)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.delete("/admin/docs/categories/{cat_id}")
+def delete_admin_doc_category(cat_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaAdminDocCategory).filter(
+        OaAdminDocCategory.id == cat_id,
+        OaAdminDocCategory.tenant_id == current_user.tenant_id,
+        OaAdminDocCategory.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="分类不存在")
+    used = db.query(OaAdminDoc).filter(
+        OaAdminDoc.tenant_id == current_user.tenant_id,
+        OaAdminDoc.category == row.name,
+        OaAdminDoc.deleted_at.is_(None),
+    ).first()
+    if used:
+        raise HTTPException(status_code=400, detail="该分类下已有资料，不能删除")
+    row.deleted_at = datetime.now()
+    db.commit()
+    return {"success": True}
+
+
+@router.get("/admin/docs")
+def list_admin_docs(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(OaAdminDoc).filter(
+        OaAdminDoc.tenant_id == current_user.tenant_id,
+        OaAdminDoc.deleted_at.is_(None),
+    ).order_by(OaAdminDoc.id.desc()).limit(300).all()
+    return {"success": True, "data": [{
+        "id": r.id,
+        "category": r.category,
+        "title": r.title,
+        "note": r.note or "",
+        "file_url": r.file_url or "",
+        "file_name": r.file_name or "",
+        "requester": r.requester or "",
+        "requester_name": r.requester_name or "",
+        "status": r.status or "已归档",
+        "created_at": str(r.created_at)[:19] if r.created_at else "",
+    } for r in rows]}
+
+
+@router.post("/admin/docs")
+async def create_admin_doc(
+    file: Optional[UploadFile] = File(None),
+    category: str = Form("其他留存"),
+    title: str = Form(""),
+    note: str = Form(""),
+    source_doc_id: Optional[int] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """上传资料留存或打印需求（打印需求自动通知人事行政）"""
+    if category not in DOC_CATEGORIES:
+        # 允许管理员自建的留存分类
+        custom = db.query(OaAdminDocCategory).filter(
+            OaAdminDocCategory.tenant_id == current_user.tenant_id,
+            OaAdminDocCategory.name == category,
+            OaAdminDocCategory.deleted_at.is_(None),
+        ).first()
+        if not custom:
+            raise HTTPException(status_code=400, detail="分类不合法")
+    title = (title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="请填写标题")
+    file_url, file_name = "", ""
+    if file is not None:
+        content = await file.read()
+        if len(content) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="附件大小不能超过 20MB")
+        from services.tos_service import upload_file
+        try:
+            file_url = upload_file(content, file.filename or "attachment", content_type=file.content_type or "", subdir="admin_docs")
+            file_name = file.filename or ""
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"附件上传失败: {e}")
+    elif source_doc_id:
+        # 打印需求可从留存库选择已归档文件：直接引用其附件
+        src = db.query(OaAdminDoc).filter(
+            OaAdminDoc.id == source_doc_id,
+            OaAdminDoc.tenant_id == current_user.tenant_id,
+            OaAdminDoc.deleted_at.is_(None),
+        ).first()
+        if not src or not src.file_url:
+            raise HTTPException(status_code=400, detail="所选留存资料不存在或无附件")
+        file_url, file_name = src.file_url, src.file_name
+    row = OaAdminDoc(
+        tenant_id=current_user.tenant_id,
+        category=category,
+        title=title,
+        note=(note or "").strip(),
+        file_url=file_url,
+        file_name=file_name,
+        requester=current_user.username,
+        requester_name=current_user.nickname or current_user.username,
+        status="待打印" if category == "打印需求" else "已归档",
+    )
+    db.add(row)
+    if category == "打印需求":
+        _notify_admin_staff(
+            db, current_user.tenant_id,
+            "新打印需求",
+            f"{row.requester_name} 提交了打印需求「{title}」" + (f"（备注：{row.note}）" if row.note else ""),
+            link="cat:行政资料库",
+        )
+    db.commit()
+    db.refresh(row)
+    return {"success": True, "data": {"id": row.id}}
+
+
+@router.patch("/admin/docs/{doc_id}/status")
+def update_admin_doc_status(doc_id: int, payload: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
+    row = db.query(OaAdminDoc).filter(
+        OaAdminDoc.id == doc_id,
+        OaAdminDoc.tenant_id == current_user.tenant_id,
+        OaAdminDoc.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="资料不存在")
+    status = (payload or {}).get("status", "")
+    if status not in ("已归档", "待打印", "已打印"):
+        raise HTTPException(status_code=400, detail="状态不合法")
+    row.status = status
+    db.commit()
+    return {"success": True}
+
+
+@router.delete("/admin/docs/{doc_id}")
+def delete_admin_doc(doc_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(OaAdminDoc).filter(
+        OaAdminDoc.id == doc_id,
+        OaAdminDoc.tenant_id == current_user.tenant_id,
+        OaAdminDoc.deleted_at.is_(None),
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="资料不存在")
+    if not (_is_admin_like(current_user) or row.requester == current_user.username):
+        raise HTTPException(status_code=403, detail="只能删除自己提交的资料")
+    row.deleted_at = datetime.now()
+    db.commit()
+    return {"success": True}
+
+
+class SupplyReviewPayload(BaseModel):
+    """设备领用审批（管理员）"""
+    status: str
+    note: Optional[str] = None
+
+
+@router.patch("/supplies/{record_id}/review")
+def review_supply(record_id: int, payload: SupplyReviewPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if payload.status not in ("已通过", "已驳回"):
+        raise HTTPException(status_code=400, detail="状态不合法")
+    row = db.query(OaSupplyRecord).filter(
+        OaSupplyRecord.id == record_id,
+        OaSupplyRecord.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="领用申请不存在")
+    review_via_approval(db, "supply", record_id, current_user, payload.status, (payload.note or "").strip())
+    return {"success": True}
 
 
 @router.delete("/supplies/{record_id}")
@@ -295,6 +1038,12 @@ def delete_supply(record_id: int, db: Session = Depends(get_db), current_user: U
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="领用记录不存在")
+    if not _is_admin_like(current_user):
+        if row.username != current_user.username:
+            raise HTTPException(status_code=403, detail="只能撤回自己的申请")
+        if (row.status or "待审批") != "待审批":
+            raise HTTPException(status_code=400, detail="已审批的申请不能撤回")
+    cancel_open_instance(db, current_user.tenant_id, "supply", record_id, current_user, "领用申请已删除")
     db.delete(row)
     db.commit()
     return {"success": True}
@@ -435,6 +1184,10 @@ async def sms_webhook(payload: Optional[SmsWebhookPayload] = None, request: Requ
         or pick("phone", "from") or pick("sender")
     phone = phone[:50]
     sender = pick("sender", "from") or None
+    # 展示口径：phone 只存「对应手机号」（转发器配置里归属的手机号）；
+    # 报文中的 from/sender 是短信发送方号码（如 106 平台号），只存入 sender，绝不混入 phone
+    if forwarder:
+        phone = (forwarder.phone or "").strip()[:50]
     platform, code = _extract_platform_code(content)
     tenant_id = forwarder.tenant_id if forwarder else 1
     row = OaSmsCode(
@@ -448,10 +1201,11 @@ async def sms_webhook(payload: Optional[SmsWebhookPayload] = None, request: Requ
     db.add(row)
     db.commit()
     db.refresh(row)
-    # 飞书推送提醒（可选）
+    # 飞书推送提醒（可选）：提示信息中带上对应手机号（脱敏）
     owner = forwarder.name if forwarder else "转发短信"
+    owner_phone = _mask_phone(phone) if phone else "未配置"
     text = (
-        f"🔐 验证码提醒（{owner}）\n平台：{platform or '未知'}\n"
+        f"🔐 验证码提醒（{owner}）\n对应手机号：{owner_phone}\n平台：{platform or '未知'}\n"
         f"验证码：{code or '未识别'}\n内容：{content[:120]}"
     )
     feishu_url = getattr(settings, "OA_SMS_FEISHU_WEBHOOK_URL", "")
@@ -914,13 +1668,16 @@ def list_meeting_bookings(date: str = "", db: Session = Depends(get_db), current
 
 @router.post("/meeting/bookings")
 def create_meeting_booking(payload: BookingPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    # 行锁串行化同一会议室的并发预订请求，避免并发抢订导致重复预约
     room = db.query(OaMeetingRoom).filter(
         OaMeetingRoom.id == payload.room_id,
         OaMeetingRoom.tenant_id == current_user.tenant_id,
         OaMeetingRoom.deleted_at.is_(None),
-    ).first()
+    ).with_for_update().first()
     if not room or not room.enabled:
         raise HTTPException(status_code=404, detail="会议室不存在或已停用")
+    if payload.force and not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可强制占用会议室")
     title = (payload.title or "").strip()
     if not title:
         raise HTTPException(status_code=400, detail="请填写会议主题")
@@ -983,6 +1740,10 @@ def create_meeting_booking(payload: BookingPayload, db: Session = Depends(get_db
             f"{booker_name} 预约了您负责的会议室「{room.name}」：{start.strftime('%m-%d %H:%M')}~{end.strftime('%H:%M')}（{title}）{ '，含强制占用调整' if payload.force and clash else '' }。",
             link="sub:meeting", ntype="meeting",
         )
+    if payload.force and clash:
+        log_oa_action(db, current_user, "强制占用会议室", target_type="meeting_booking", target_id=row.id,
+                      target_name=f"{room.name} {start:%m-%d %H:%M}",
+                      summary=f"强制占用「{room.name}」{start:%Y-%m-%d %H:%M}~{end:%H:%M}（{title}），取消 {cancelled_count} 条冲突预约")
     db.commit()
     db.refresh(row)
     return {"success": True, "data": {"id": row.id, "forced": bool(payload.force and clash), "cancelled": cancelled_count}}
@@ -1050,6 +1811,8 @@ class ForwarderPayload(BaseModel):
 
 @router.get("/sms/forwarders")
 def list_forwarders(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可查看短信转发器配置")
     rows = db.query(OaSmsForwarder).filter(
         OaSmsForwarder.tenant_id == current_user.tenant_id,
         OaSmsForwarder.deleted_at.is_(None),
@@ -1185,7 +1948,7 @@ def unbind_phone(binding_id: int, db: Session = Depends(get_db), current_user: U
 
 @router.get("/sms")
 def list_sms(keyword: str = "", only_unread: bool = False, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """验证码列表：租户级共享，所有人可见；验证码/号码脱敏（管理员可看全文）"""
+    """验证码列表：租户级共享，所有人可见；接口返回完整手机号与完整验证码，号码脱敏由前端展示层处理"""
     q = db.query(OaSmsCode).filter(OaSmsCode.tenant_id == current_user.tenant_id)
     if only_unread:
         q = q.filter(OaSmsCode.is_read == 0)
@@ -1195,16 +1958,30 @@ def list_sms(keyword: str = "", only_unread: bool = False, db: Session = Depends
         q = q.filter(OaSmsCode.content.like(like) | OaSmsCode.platform.like(like) | OaSmsCode.sender.like(like) | OaSmsCode.phone.like(like))
     rows = q.order_by(OaSmsCode.received_at.desc(), OaSmsCode.id.desc()).limit(200).all()
     is_admin = _is_admin_like(current_user)
+    # 读取兜底：phone 只允许是转发器配置的「对应手机号」，
+    # 历史旧数据（后端未重启期间入库的发送方号码）不外显，避免页面出现 106****xxxx
+    fwd_rows = db.query(OaSmsForwarder.phone, OaSmsForwarder.name).filter(
+        OaSmsForwarder.tenant_id == current_user.tenant_id,
+        OaSmsForwarder.enabled == 1,
+        OaSmsForwarder.deleted_at.is_(None),
+    ).all()
+    phone_to_name = {(p or "").strip(): (n or "").strip() for p, n in fwd_rows if (p or "").strip()}
+    valid_phones = set(phone_to_name.keys())
     now = date.today()
     data = []
     for r in rows:
         expired = bool(r.received_at and r.received_at.date() < now)
+        phone_out = (r.phone or "").strip()
+        if phone_out and phone_out not in valid_phones:
+            phone_out = ""
         data.append({
             "id": r.id,
-            "phone": _mask_phone(r.phone or ""),
+            "phone": phone_out,
+            # 通道名称：按对应手机号反查转发器名称（如 F账号），无匹配则为空
+            "channel": phone_to_name.get(phone_out, ""),
             "sender": r.sender,
             "platform": r.platform,
-            "code": _mask_code(r.code or ""),
+            "code": r.code or "",
             "content": r.content,
             "is_read": bool(r.is_read),
             "confirmed_by": r.confirmed_by,
@@ -1256,6 +2033,8 @@ def mark_all_read(db: Session = Depends(get_db), current_user: User = Depends(ge
 
 @router.delete("/sms/{sms_id}")
 def delete_sms(sms_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可删除验证码记录")
     row = db.query(OaSmsCode).filter(
         OaSmsCode.id == sms_id,
         OaSmsCode.tenant_id == current_user.tenant_id,
@@ -1271,20 +2050,35 @@ def delete_sms(sms_id: int, db: Session = Depends(get_db), current_user: User = 
 
 def _serialize_position(p, interviews, candidates):
     cand_map = {c.id: (c.name or "") for c in (candidates or [])}
+    # 已生成面试记录的候选人视为「已转移到面试栏」，岗位卡候选人列表不再展示
+    moved_ids = {i.candidate_id for i in (interviews or []) if i.candidate_id}
+    card_candidates = [c for c in (candidates or []) if c.id not in moved_ids]
+    department = ""
+    try:
+        from sqlalchemy.orm import object_session
+        sess = object_session(p)
+        if sess is not None:
+            val = sess.execute(text(
+                "SELECT department FROM oa_recruit_positions WHERE id = :i"), {"i": p.id}).scalar()
+            department = val or ""
+    except Exception:
+        department = ""
     return {
         "id": p.id,
         "position_name": p.position_name,
         "requirement": p.requirement,
         "salary": p.salary,
+        "department": department,
         "status": p.status,
         "creator": str(p.creator or ""),
         "created_at": str(p.created_at) if p.created_at else None,
-        "candidates": [{"id": c.id, "name": c.name, "resume_url": c.resume_url} for c in (candidates or [])],
+        "candidates": [{"id": c.id, "name": c.name, "resume_url": c.resume_url} for c in card_candidates],
         "interviews": [{
             "id": i.id, "round": i.round, "result": i.result, "situation": i.situation,
             "candidate_id": i.candidate_id,
             "candidate_name": cand_map.get(i.candidate_id, ""),
             "start_time": getattr(i, "start_time", None),
+            "round_started_at": getattr(i, "round_started_at", None),
             "interview_time": getattr(i, "interview_time", None),
             "interviewer": getattr(i, "interviewer", None),
             "created_at": str(i.created_at)[:16] if getattr(i, "created_at", None) else None,
@@ -1327,6 +2121,7 @@ class PositionPayload(BaseModel):
     position_name: str
     requirement: Optional[str] = None
     salary: Optional[str] = None
+    department: Optional[str] = None
     candidates: list[CandidateItem] = []
     status: Optional[str] = None
 
@@ -1357,18 +2152,56 @@ def _replace_candidates(db: Session, position_id: int, tenant_id: int, items):
 
 @router.post("/recruit")
 def create_position(payload: PositionPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可发布或修改招聘岗位")
     if not (payload.position_name or "").strip():
         raise HTTPException(status_code=400, detail="岗位名称不能为空")
+    pos_name = payload.position_name.strip()
+    creator_name = current_user.nickname or current_user.username
+    # 防重复提交：5 秒内同一创建人提交的同名岗位直接返回已有记录
+    try:
+        from datetime import timedelta
+        dup = db.query(OaRecruitPosition).filter(
+            OaRecruitPosition.tenant_id == current_user.tenant_id,
+            OaRecruitPosition.position_name == pos_name,
+            OaRecruitPosition.creator == creator_name,
+            OaRecruitPosition.created_at >= datetime.now() - timedelta(seconds=5),
+        ).order_by(OaRecruitPosition.id.desc()).first()
+        if dup:
+            if payload.candidates:
+                _replace_candidates(db, dup.id, current_user.tenant_id, payload.candidates)
+                db.commit()
+            return {"success": True, "data": {"id": dup.id, "deduplicated": True}}
+    except HTTPException:
+        raise
+    except Exception as _e:
+        logger.warning("招聘岗位重复提交检测跳过: %s", _e)
     row = OaRecruitPosition(
         tenant_id=current_user.tenant_id,
-        position_name=payload.position_name.strip(),
+        position_name=pos_name,
         requirement=payload.requirement,
         salary=payload.salary,
-        creator=current_user.nickname or current_user.username,
+        creator=creator_name,
     )
     db.add(row)
     db.flush()
+    if payload.department is not None:
+        try:
+            db.execute(text(
+                "UPDATE oa_recruit_positions SET department = :d WHERE id = :i AND tenant_id = :t"
+            ), {"d": (payload.department or "").strip() or None, "i": row.id, "t": current_user.tenant_id})
+        except Exception as _e:
+            logger.warning("写入岗位部门失败: %s", _e)
+    if payload.status:
+        try:
+            db.execute(text(
+                "UPDATE oa_recruit_positions SET status = :s WHERE id = :i AND tenant_id = :t"
+            ), {"s": payload.status, "i": row.id, "t": current_user.tenant_id})
+        except Exception:
+            pass
     _replace_candidates(db, row.id, current_user.tenant_id, payload.candidates)
+    log_oa_action(db, current_user, "发布招聘岗位", target_type="recruit_position", target_id=row.id,
+                  target_name=row.position_name, summary=f"发布招聘岗位「{row.position_name}」")
     db.commit()
     db.refresh(row)
     return {"success": True, "data": {"id": row.id}}
@@ -1380,6 +2213,8 @@ class CandidatesReplacePayload(BaseModel):
 
 @router.put("/recruit/{position_id}/candidates")
 def replace_candidates(position_id: int, payload: CandidatesReplacePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可修改候选人员")
     pos = db.query(OaRecruitPosition).filter(
         OaRecruitPosition.id == position_id,
         OaRecruitPosition.tenant_id == current_user.tenant_id,
@@ -1395,11 +2230,14 @@ class PositionUpdatePayload(BaseModel):
     position_name: Optional[str] = None
     requirement: Optional[str] = None
     salary: Optional[str] = None
+    department: Optional[str] = None
     status: Optional[str] = None
 
 
 @router.patch("/recruit/{position_id}")
 def update_position(position_id: int, payload: PositionUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可修改招聘岗位")
     row = db.query(OaRecruitPosition).filter(
         OaRecruitPosition.id == position_id,
         OaRecruitPosition.tenant_id == current_user.tenant_id,
@@ -1410,21 +2248,33 @@ def update_position(position_id: int, payload: PositionUpdatePayload, db: Sessio
         val = getattr(payload, field, None)
         if val is not None:
             setattr(row, field, val)
+    if payload.department is not None:
+        try:
+            db.execute(text(
+                "UPDATE oa_recruit_positions SET department = :d WHERE id = :i AND tenant_id = :t"
+            ), {"d": (payload.department or "").strip() or None, "i": position_id, "t": current_user.tenant_id})
+        except Exception as _e:
+            logger.warning("更新岗位部门失败: %s", _e)
     db.commit()
     return {"success": True}
 
 
 @router.delete("/recruit/{position_id}")
 def delete_position(position_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可删除招聘岗位")
     row = db.query(OaRecruitPosition).filter(
         OaRecruitPosition.id == position_id,
         OaRecruitPosition.tenant_id == current_user.tenant_id,
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="岗位不存在")
+    position_name = row.position_name
     db.query(OaInterview).filter(OaInterview.position_id == position_id).delete()
     db.query(OaRecruitCandidate).filter(OaRecruitCandidate.position_id == position_id).delete()
     db.delete(row)
+    log_oa_action(db, current_user, "删除招聘岗位", target_type="recruit_position", target_id=position_id,
+                  target_name=position_name, before_data={"position_name": position_name}, summary=f"删除招聘岗位「{position_name}」")
     db.commit()
     return {"success": True}
 
@@ -1449,6 +2299,8 @@ def _auto_create_background_check(db: Session, tenant_id: int, position_id: int,
 @router.post("/recruit/{position_id}/interviews")
 def create_interview(position_id: int, payload: InterviewPayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """新增面试记录：按岗位下每个候选人各生成一条；结果为「通过」时自动生成下一轮（最多三轮）"""
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可开启面试")
     pos = db.query(OaRecruitPosition).filter(
         OaRecruitPosition.id == position_id,
         OaRecruitPosition.tenant_id == current_user.tenant_id,
@@ -1464,6 +2316,8 @@ def create_interview(position_id: int, payload: InterviewPayload, db: Session = 
         raise HTTPException(status_code=400, detail="该岗位暂无候选人，请先在「招聘岗位」中填写待面试人员")
     creator = current_user.nickname or current_user.username
     created = 0
+    # 批次时间：本次点击「开启一轮面试」的时间；同批候选人同值，面试栏按此分组
+    batch_time = datetime.now().strftime("%Y-%m-%d %H:%M")
     for cand in candidates:
         exists = db.query(OaInterview).filter(
             OaInterview.position_id == position_id,
@@ -1475,7 +2329,7 @@ def create_interview(position_id: int, payload: InterviewPayload, db: Session = 
         db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=position_id,
                            candidate_id=cand.id, round=payload.round, result=payload.result,
                            situation=payload.situation, creator=creator,
-                           start_time=datetime.now().strftime("%Y-%m-%d %H:%M")))
+                           start_time=batch_time, round_started_at=batch_time))
         created += 1
         if payload.result == "通过" and payload.round < 3:
             next_exists = db.query(OaInterview).filter(
@@ -1486,13 +2340,15 @@ def create_interview(position_id: int, payload: InterviewPayload, db: Session = 
             if not next_exists:
                 db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=position_id,
                                    candidate_id=cand.id, round=payload.round + 1, result="待面试",
-                                   creator=creator))
+                                   creator=creator, round_started_at=batch_time))
         if payload.round == 3 and payload.result == "通过":
             pos.status = "已招满"
             _auto_create_background_check(db, current_user.tenant_id, position_id, cand.id, creator)
     if not created:
         raise HTTPException(status_code=400, detail="该岗位暂无候选人，请先在「招聘岗位」中填写待面试人员")
     db.commit()
+    # 开启面试后：岗位下候选人「清空转移」到面试栏
+    # （候选人行保留用于姓名/简历关联，岗位卡通过「已有面试记录」过滤不再展示）
     return {"success": True, "data": {"created": created}}
 
 
@@ -1542,6 +2398,8 @@ class InterviewUpdatePayload(BaseModel):
 @router.patch("/recruit/interviews/{interview_id}")
 def update_interview(interview_id: int, payload: InterviewUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """更新面试结果/情况；「通过」时自动生成下一轮（最多三轮）"""
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可修改面试结果")
     row = db.query(OaInterview).filter(
         OaInterview.id == interview_id,
         OaInterview.tenant_id == current_user.tenant_id,
@@ -1566,7 +2424,8 @@ def update_interview(interview_id: int, payload: InterviewUpdatePayload, db: Ses
             if not next_row:
                 db.add(OaInterview(tenant_id=current_user.tenant_id, position_id=row.position_id,
                                    candidate_id=row.candidate_id, round=(row.round or 0) + 1,
-                                   result="待面试", creator=creator))
+                                   result="待面试", creator=creator,
+                                   round_started_at=getattr(row, "round_started_at", None) or row.start_time))
         if payload.result == "通过" and (row.round or 0) == 3:
             pos = db.query(OaRecruitPosition).filter(OaRecruitPosition.id == row.position_id).first()
             if pos:
@@ -1578,6 +2437,8 @@ def update_interview(interview_id: int, payload: InterviewUpdatePayload, db: Ses
 
 @router.delete("/recruit/interviews/{interview_id}")
 def delete_interview(interview_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可删除面试记录")
     row = db.query(OaInterview).filter(
         OaInterview.id == interview_id,
         OaInterview.tenant_id == current_user.tenant_id,
@@ -1591,23 +2452,42 @@ def delete_interview(interview_id: int, db: Session = Depends(get_db), current_u
 
 @router.post("/recruit/resume")
 async def upload_resume(file: UploadFile, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """上传待面试人员简历附件到 TOS，返回访问 URL"""
+    """上传简历附件到 TOS，返回访问 URL（上传放到线程池，避免阻塞事件循环）"""
+    from starlette.concurrency import run_in_threadpool
+    file_name = (file.filename or "简历.pdf").strip() or "简历.pdf"
     content = await file.read()
+    try:
+        await file.close()
+    except Exception:
+        pass
     if not content:
         raise HTTPException(status_code=400, detail="文件为空")
     if len(content) > 20 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="附件大小不能超过 20MB")
+    content_type = (file.content_type or "").strip()
+    if not content_type or content_type == "application/octet-stream":
+        ext = os.path.splitext(file_name)[1].lower()
+        content_type = {
+            ".pdf": "application/pdf",
+            ".doc": "application/msword",
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        }.get(ext, "application/octet-stream")
     from services.tos_service import upload_file
     try:
-        url = upload_file(content, file.filename or "简历.pdf",
-                          content_type=file.content_type or "", subdir="resumes")
+        url = await run_in_threadpool(
+            upload_file, content, file_name, content_type=content_type, subdir="resumes"
+        )
     except Exception as e:
+        logger.exception("简历上传失败 user=%s file=%s", current_user.username, file_name)
         raise HTTPException(status_code=500, detail=f"简历上传失败: {e}")
-    return {"success": True, "data": {"url": url}}
+    return {"success": True, "data": {"url": url, "resume_url": url}}
 
 
 @router.get("/background-checks")
 def list_background_checks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可查看背景调查信息")
     rows = db.query(OaBackgroundCheck).filter(
         OaBackgroundCheck.tenant_id == current_user.tenant_id,
     ).order_by(OaBackgroundCheck.id.desc()).all()
@@ -1646,6 +2526,8 @@ class BackgroundCheckUpdatePayload(BaseModel):
 
 @router.patch("/background-checks/{check_id}")
 def update_background_check(check_id: int, payload: BackgroundCheckUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可修改背景调查信息")
     row = db.query(OaBackgroundCheck).filter(
         OaBackgroundCheck.id == check_id,
         OaBackgroundCheck.tenant_id == current_user.tenant_id,
@@ -1662,7 +2544,10 @@ def update_background_check(check_id: int, payload: BackgroundCheckUpdatePayload
 
 @router.post("/background-checks/{check_id}/pass")
 def pass_background_check(check_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """背调通过：标记通过并自动生成入职记录（一人一条，已存在则跳过）"""
+    """背调通过：仅标记通过并进入候选池（final_result=待定），由 HR 在候选池中
+    主动选择「入职」并确认后才生成入职记录，不再自动生成。"""
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可通过背景调查")
     row = db.query(OaBackgroundCheck).filter(
         OaBackgroundCheck.id == check_id,
         OaBackgroundCheck.tenant_id == current_user.tenant_id,
@@ -1670,27 +2555,21 @@ def pass_background_check(check_id: int, db: Session = Depends(get_db), current_
     if not row:
         raise HTTPException(status_code=404, detail="背景调查记录不存在")
     row.passed = True
-    cand = db.query(OaRecruitCandidate).filter(OaRecruitCandidate.id == row.candidate_id).first() if row.candidate_id else None
-    pos = db.query(OaRecruitPosition).filter(OaRecruitPosition.id == row.position_id).first() if row.position_id else None
-    created_onboarding = False
-    if cand:
-        exists = db.query(OaOnboarding).filter(
-            OaOnboarding.tenant_id == row.tenant_id,
-            OaOnboarding.candidate_id == cand.id,
-        ).first()
-        if not exists:
-            db.add(OaOnboarding(
-                tenant_id=row.tenant_id, position_id=row.position_id, candidate_id=cand.id,
-                name=cand.name or "", position_name=pos.position_name if pos else "",
-                salary=pos.salary if pos else "", creator=current_user.nickname or current_user.username,
-            ))
-            created_onboarding = True
+    db.execute(text(
+        "INSERT INTO oa_candidate_results (tenant_id, position_id, candidate_id, final_result, operator) "
+        "VALUES (:t, :p, :c, '待定', :op) ON DUPLICATE KEY UPDATE operator=VALUES(operator)"
+    ), {"t": row.tenant_id, "p": row.position_id, "c": row.candidate_id,
+        "op": current_user.nickname or current_user.username})
+    log_oa_action(db, current_user, "通过背景调查", target_type="background_check", target_id=row.id,
+                  summary=f"通过背景调查（岗位 {row.position_id} 候选人 {row.candidate_id}）")
     db.commit()
-    return {"success": True, "data": {"onboarding_created": created_onboarding}}
+    return {"success": True, "data": {"onboarding_created": False}}
 
 
 @router.delete("/background-checks/{check_id}")
 def delete_background_check(check_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可删除背景调查记录")
     row = db.query(OaBackgroundCheck).filter(
         OaBackgroundCheck.id == check_id,
         OaBackgroundCheck.tenant_id == current_user.tenant_id,
@@ -1704,6 +2583,8 @@ def delete_background_check(check_id: int, db: Session = Depends(get_db), curren
 
 @router.get("/onboardings")
 def list_onboardings(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可查看入职资料")
     rows = db.query(OaOnboarding).filter(
         OaOnboarding.tenant_id == current_user.tenant_id,
     ).order_by(OaOnboarding.id.desc()).all()
@@ -1751,6 +2632,8 @@ class OnboardingUpdatePayload(BaseModel):
 
 @router.patch("/onboardings/{onboarding_id}")
 def update_onboarding(onboarding_id: int, payload: OnboardingUpdatePayload, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可修改入职资料")
     row = db.query(OaOnboarding).filter(
         OaOnboarding.id == onboarding_id,
         OaOnboarding.tenant_id == current_user.tenant_id,
@@ -1776,6 +2659,8 @@ def update_onboarding(onboarding_id: int, payload: OnboardingUpdatePayload, db: 
 
 @router.delete("/onboardings/{onboarding_id}")
 def delete_onboarding(onboarding_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if not _is_admin_like(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员/HR 可删除入职记录")
     row = db.query(OaOnboarding).filter(
         OaOnboarding.id == onboarding_id,
         OaOnboarding.tenant_id == current_user.tenant_id,

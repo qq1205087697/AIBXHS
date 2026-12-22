@@ -3,7 +3,7 @@ import { Card, Row, Col, Typography, Select, Empty, Modal, Table, Button, Radio,
 import { MessageSquare, Package, Bot, ChevronRight, Mail, Clock, AlertTriangle, Ship, ClipboardList, Rocket, ClipboardCheck } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
-import { reviewsApi, inventoryApi, emailsApi, dashboardApi, inboundOrdersApi, shipmentsApi, developmentBotApi, videoBindingApi } from '../api'
+import { reviewsApi, inventoryApi, emailsApi, dashboardApi, inboundOrdersApi, shipmentsApi, developmentBotApi, mediaRequestApi } from '../api'
 import { useResponsive } from '../hooks/useResponsive'
 
 const { Title, Text } = Typography
@@ -35,6 +35,14 @@ interface ReviewSectionStats {
 
 const DEFAULT_SECTION_STATS: ReviewSectionStats = { sectionStats: {}, mySections: [] }
 
+// 媒体任务中心 KPI 展示流程（不含已完成；待上传中已点上传等待 RPA 执行的由后端排除）
+const MEDIA_PENDING_STAGES: { key: string; label: string; color: string }[] = [
+  { key: '待提交', label: '待提交', color: '#1677ff' },
+  { key: '待生成', label: '待生成', color: '#722ed1' },
+  { key: '待确认', label: '待确认', color: '#eb2f96' },
+  { key: '待上传', label: '待上传', color: '#13c2c2' },
+]
+
 const Home: React.FC = () => {
   const navigate = useNavigate()
   const { user, hasPermission } = useAuth()
@@ -51,7 +59,7 @@ const Home: React.FC = () => {
   const [cancelledShipmentCount, setCancelledShipmentCount] = useState(0) // 已取消发货单数
   const [pendingReplenishmentCount, setPendingReplenishmentCount] = useState(0) // 补货单待审批数量
   const [devCounts, setDevCounts] = useState<{ purchase: number; six_face: number; designer: number; review: number }>({ purchase: 0, six_face: 0, designer: 0, review: 0 })
-  const [pendingVideoBindingCount, setPendingVideoBindingCount] = useState(0) // 视频绑定待审核数量
+  const [mediaPendingCounts, setMediaPendingCounts] = useState<Record<string, number>>({}) // 媒体任务中心各流程待处理数
   const [diffModalOpen, setDiffModalOpen] = useState(false)
   const [diffItems, setDiffItems] = useState<any[]>([])
   const [diffLoading, setDiffLoading] = useState(false)
@@ -155,7 +163,7 @@ const Home: React.FC = () => {
       loadInboundDiffCount(),
       loadPendingShipmentCount(),
       loadDevCounts(),
-      loadPendingVideoBindingCount(),
+      loadMediaPendingCounts(),
     ]).finally(() => {
       setLoading(false)
     })
@@ -195,14 +203,14 @@ const Home: React.FC = () => {
     }
   }
 
-  const loadPendingVideoBindingCount = async () => {
+  const loadMediaPendingCounts = async () => {
     try {
-      const res = await videoBindingApi.getPendingCount()
-      if (res.data.success) {
-        setPendingVideoBindingCount(res.data.pending_count || 0)
+      const res = await mediaRequestApi.pendingCounts()
+      if (res.data?.success) {
+        setMediaPendingCounts(res.data.data || {})
       }
     } catch (e) {
-      console.error('加载视频绑定待审核数量失败:', e)
+      console.error('加载媒体任务中心待处理统计失败:', e)
     }
   }
 
@@ -359,18 +367,27 @@ const Home: React.FC = () => {
       priority: 0,
     },
     {
-      id: 'video_binding',
-      title: '视频机器人',
-      requiredPermission: 'media_task:approve',
+      id: 'media_task',
+      title: '媒体任务中心',
+      requiredPermission: 'media_task:center',
+      anyPermissions: [
+        'media_task:center',
+        'media_task:report',
+        'media_task:generate',
+        'media_task:approve',
+        'media_task:upload',
+        'media_task:delete',
+        'product:edit',
+      ],
       icon: <ClipboardCheck size={32} />,
       color: '#eb2f96',
-      description: 'AI视频/高清处理绑定至产品的待审核申请',
-      path: '/video-binding-review',
-      stats: pendingVideoBindingCount,
-      hasPending: pendingVideoBindingCount > 0,
+      description: '媒体任务中心各流程待处理数',
+      path: '/video-upload',
+      stats: mediaPendingCounts,
+      hasPending: MEDIA_PENDING_STAGES.some(s => (mediaPendingCounts[s.key] || 0) > 0),
       priority: 1,
     },
-  ], [reviewStats, inventoryStats, emailStats, overduePurchaseCount, realPendingDiffCount, purchaseOrderStatusCounts, pendingShipmentCount, confirmedShipmentCount, cancelledShipmentCount, pendingReplenishmentCount, devCounts, pendingVideoBindingCount])
+  ], [reviewStats, inventoryStats, emailStats, overduePurchaseCount, realPendingDiffCount, purchaseOrderStatusCounts, pendingShipmentCount, confirmedShipmentCount, cancelledShipmentCount, pendingReplenishmentCount, devCounts, mediaPendingCounts])
 
   const permittedBots = useMemo(() =>
     allBots.filter(bot => {
@@ -614,7 +631,7 @@ const Home: React.FC = () => {
   const renderDevelopmentStats = () => {
     const items = [
       { label: '采购填写', count: devCounts.purchase, color: '#fa541c', tab: 'purchase' },
-      { label: '六面图上传', count: devCounts.six_face, color: '#1890ff', tab: 'six_face' },
+      { label: '仓库图片上传', count: devCounts.six_face, color: '#1890ff', tab: 'six_face' },
       { label: '美工传图', count: devCounts.designer, color: '#eb2f96', tab: 'designer' },
       { label: '图片审核', count: devCounts.review, color: '#52c41a', tab: 'review' },
     ]
@@ -653,27 +670,40 @@ const Home: React.FC = () => {
     )
   }
 
-  const renderVideoBindingStats = () => {
-    const hasPending = pendingVideoBindingCount > 0
+  const renderMediaPendingStats = () => {
     return (
       <div style={{ marginTop: 16 }}>
         <Row gutter={[8, 8]}>
-          <Col span={24}>
-            <div style={{
-              textAlign: 'center',
-              padding: '12px 0',
-              background: hasPending ? '#fff0f6' : '#f6ffed',
-              borderRadius: 8
-            }}>
-              <div style={{ fontSize: 12, color: '#999', marginBottom: 4 }}>绑定至产品待审核</div>
-              <div style={{ fontSize: 28, fontWeight: 'bold', color: hasPending ? '#eb2f96' : '#52c41a' }}>
-                {pendingVideoBindingCount} 条
-              </div>
-              {hasPending && (
-                <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>点击前往审核</div>
-              )}
-            </div>
-          </Col>
+          {MEDIA_PENDING_STAGES.map(item => {
+            const count = mediaPendingCounts[item.key] || 0
+            return (
+              <Col span={8} key={item.key}>
+                <div
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    navigate(`/video-upload?stage=${encodeURIComponent(item.key)}`)
+                  }}
+                  style={{
+                    textAlign: 'center',
+                    padding: '10px 0',
+                    background: count > 0 ? `${item.color}15` : '#fafafa',
+                    borderRadius: 8,
+                    border: count > 0 ? `1px solid ${item.color}40` : '1px solid #f0f0f0',
+                    cursor: 'pointer',
+                    transition: 'box-shadow 0.2s',
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.boxShadow = `0 2px 8px ${item.color}30` }}
+                  onMouseLeave={(e) => { e.currentTarget.style.boxShadow = 'none' }}
+                  title={`查看${item.label}待处理`}
+                >
+                  <div style={{ fontSize: 20, fontWeight: 'bold', color: count > 0 ? item.color : '#bbb' }}>
+                    {count}
+                  </div>
+                  <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>{item.label}</div>
+                </div>
+              </Col>
+            )
+          })}
         </Row>
       </div>
     )
@@ -979,7 +1009,7 @@ const Home: React.FC = () => {
                 {module.id === 'pending_shipment' && renderPendingShipmentStats()}
                 {module.id === 'pending_replenishment' && renderPendingReplenishmentStats()}
                 {module.id === 'development' && renderDevelopmentStats()}
-                {module.id === 'video_binding' && renderVideoBindingStats()}
+                {module.id === 'media_task' && renderMediaPendingStats()}
               </Card>
             </Col>
             ))

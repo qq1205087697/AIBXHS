@@ -12,7 +12,7 @@ import json
 import logging
 import re
 
-import jwt
+from jose import jwt
 from typing import List, Optional
 
 import httpx
@@ -34,10 +34,11 @@ logger = logging.getLogger(__name__)
 # 业务接口统一要求 image_workbench:use（2026-12-09 从 AI生图 拆出的独立权限码）。
 # 代理端点不能挂这个依赖：它的 Authorization 已被上游占位 Key 占用，
 # 身份走 X-ERP-Token，因此单独用 proxy_router 挂载并在函数内手动校验。
+USE_PERM = PermissionChecker("image_workbench:use")
 router = APIRouter(
     prefix="/api/ai-studio",
     tags=["图片工作台"],
-    dependencies=[Depends(PermissionChecker("image_workbench:use"))],
+    dependencies=[Depends(USE_PERM)],
 )
 proxy_router = APIRouter(prefix="/api/ai-studio", tags=["图片工作台"])
 
@@ -168,11 +169,15 @@ def search_products(
     keyword: str = Query("", description="产品编码或名称模糊搜索"),
     limit: int = Query(24, ge=1, le=60),
     offset: int = Query(0, ge=0),
+    include_no_image: bool = Query(False, description="绑定产品场景：包含无图产品"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """产品库选图：只返回带图的产品（工作台参考图来源）。"""
-    return S.search_products(db, current_user, keyword=keyword, limit=limit, offset=offset)
+    """产品库搜索：默认只返回带图的产品（工作台参考图来源）；绑定产品可含无图产品。"""
+    return S.search_products(
+        db, current_user, keyword=keyword, limit=limit, offset=offset,
+        include_no_image=include_no_image,
+    )
 
 
 @router.get("/products/{product_code}/listings")
@@ -328,7 +333,8 @@ def list_tasks(
     project_id: Optional[int] = Query(None),
     status: Optional[str] = Query(None, description="running/done/error"),
     product_code: Optional[str] = Query(None),
-    product_title: Optional[str] = Query(None, description="商品标题（精确匹配，来自 facets.product_titles）"),
+    product_name: Optional[str] = Query(None, description="产品名称（精确匹配，来自 facets.product_names，旧数据回退 product_title）"),
+    product_title: Optional[str] = Query(None, description="兼容旧参数：商品标题（服务端按 product_name -> product_title 回退匹配）"),
     favorite: Optional[bool] = Query(None),
     aspect: Optional[str] = Query(None, description="square/landscape/portrait"),
     keyword: Optional[str] = Query(None, description="提示词模糊搜索"),
@@ -336,15 +342,17 @@ def list_tasks(
     created_to: Optional[str] = Query(None, description="结束日期 YYYY-MM-DD"),
     scope: str = Query("mine", pattern="^(mine|tenant)$",
                        description="mine=只看本人（默认，管理员同样适用）；tenant=管理员看整租户"),
+    bound: Optional[bool] = Query(None, description="是否已绑定产品：true=已绑定 / false=未绑定"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """任务分页列表（传统 offset 分页，稳定排序 created_at DESC, id DESC）。"""
     kw = dict(
         scope=scope, workflow=workflow, project_id=project_id, status=status,
-        product_code=product_code, product_title=product_title,
+        product_code=product_code, product_name=product_name, product_title=product_title,
         favorite=favorite, aspect=aspect,
         keyword=keyword, created_from=created_from, created_to=created_to,
+        bound=bound,
     )
     items = S.list_tasks(db, current_user, limit=limit, offset=offset, **kw)
     return {
@@ -386,6 +394,106 @@ async def clear_tasks(
     db: Session = Depends(get_db),
 ):
     return {"deleted": S.clear_tasks(db, current_user)}
+
+
+@router.get("/tasks/{task_client_id}")
+async def get_task(
+    task_client_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """单任务详情（payload 原文 + 输入/输出资产元信息）。
+
+    媒体任务中心「复用配置」用：拉原任务 prompt/params/参考图 URL 填入首页输入。
+    权限与任务列表一致：本人或同租户管理员；跨租户 404。
+    """
+    try:
+        return {"data": S.get_task_detail(db, current_user, task_client_id)}
+    except S.AIStudioError as e:
+        raise _err(e)
+
+
+class BindProductBody(BaseModel):
+    product_id: int
+    image_type: Optional[str] = None  # 兼容旧调用保留；实际始终按任务记录自动区分 Listing/A+
+
+
+class BatchBindProductBody(BaseModel):
+    task_client_ids: List[str]
+    product_id: int
+    # 已绑定任务处理方式：skip=跳过保留原绑定（默认）/ rebind=换绑到所选产品
+    bound_mode: Optional[str] = None
+
+
+@router.post("/tasks/batch-bind-product")
+def batch_bind_task_product(
+    body: BatchBindProductBody,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """多选任务批量绑定同一产品：每条任务按自身记录自动区分 Listing/A+；已绑定任务按 bound_mode 处理。
+
+    首条任务不存在/不可见返回 404；其余任务逐条返回结果（不可见任务记 failed，不泄露其绑定信息）。
+    """
+    try:
+        data = S.bind_tasks_to_product(
+            db, current_user, body.task_client_ids, body.product_id, body.bound_mode,
+        )
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
+
+
+class BatchUnbindBody(BaseModel):
+    task_client_ids: List[str]
+
+
+@router.post("/tasks/batch-unbind-product")
+def batch_unbind_task_product(
+    body: BatchUnbindBody,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """多选任务批量解除产品绑定（已绑定任务选中时使用）。
+
+    首条任务不存在/不可见返回 404；其余任务逐条返回结果（不存在任务记 failed）。
+    """
+    try:
+        data = S.unbind_tasks_from_product(db, current_user, body.task_client_ids)
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
+
+
+@router.post("/tasks/{task_client_id}/bind-product")
+def bind_task_product(
+    task_client_id: str,
+    body: BindProductBody,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """把已生成任务的图片绑定到指定产品（产品详情「图片资产」展示）。"""
+    try:
+        data = S.bind_task_to_product(
+            db, current_user, task_client_id, body.product_id, body.image_type,
+        )
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
+
+
+@router.delete("/tasks/{task_client_id}/bind-product")
+def unbind_task_product(
+    task_client_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """解除任务图片与产品的绑定。"""
+    try:
+        data = S.unbind_task_from_product(db, current_user, task_client_id)
+    except S.AIStudioError as e:
+        raise _err(e)
+    return {"success": True, "data": data}
 
 
 @router.delete("/tasks/{client_id}", dependencies=[Depends(PermissionChecker("image_workbench:delete"))])

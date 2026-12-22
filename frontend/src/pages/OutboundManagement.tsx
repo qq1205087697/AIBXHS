@@ -57,6 +57,7 @@ interface OutboundOrder {
   logistics_company?: string
   shipping_channel?: string
   weight_kg?: number | null
+  box_count?: number | null
   goods_location?: string
   goods_images?: string[]
   invoice_urls?: string[]
@@ -487,6 +488,7 @@ const OutboundManagement: React.FC = () => {
       logistics_company: '',
       shipping_channel: '',
       weight_kg: undefined,
+      box_count: undefined,
       goods_location: '',
     })
     setGoodsImageUrls([])
@@ -516,6 +518,7 @@ const OutboundManagement: React.FC = () => {
       logistics_company: order.logistics_company || '',
       shipping_channel: order.shipping_channel || '',
       weight_kg: order.weight_kg ?? undefined,
+      box_count: order.box_count ?? undefined,
       goods_location: order.goods_location || '',
     })
     setGoodsImageUrls(order.goods_images || [])
@@ -559,6 +562,7 @@ const OutboundManagement: React.FC = () => {
       logistics_company: order.logistics_company || '',
       shipping_channel: order.shipping_channel || '',
       weight_kg: order.weight_kg ?? undefined,
+      box_count: order.box_count ?? undefined,
       goods_location: order.goods_location || '',
     })
     setGoodsImageUrls(order.goods_images || [])
@@ -632,6 +636,7 @@ const OutboundManagement: React.FC = () => {
           logistics_company: values.logistics_company || '',
           shipping_channel: values.shipping_channel || '',
           weight_kg: values.weight_kg ?? null,
+          box_count: values.box_count ?? null,
           goods_location: values.goods_location || '',
           goods_images: goodsImageUrls,
           items,
@@ -677,6 +682,7 @@ const OutboundManagement: React.FC = () => {
           logistics_company: values.logistics_company || '',
           shipping_channel: values.shipping_channel || '',
           weight_kg: values.weight_kg ?? null,
+          box_count: values.box_count ?? null,
           goods_location: values.goods_location || '',
           goods_images: goodsImageUrls,
           items,
@@ -1349,6 +1355,14 @@ const OutboundManagement: React.FC = () => {
       render: (v: number | null) => (v != null ? `${v} kg` : <span style={{ color: '#999' }}>-</span>),
     },
     {
+      title: '箱数',
+      dataIndex: 'box_count',
+      key: 'box_count',
+      responsive: ['md'],
+      width: 80,
+      render: (v: number | null) => (v != null ? v : <span style={{ color: '#999' }}>-</span>),
+    },
+    {
       title: '发票',
       key: 'invoices',
       responsive: ['md'],
@@ -1896,6 +1910,19 @@ const OutboundManagement: React.FC = () => {
                 style={{ width: '100%' }}
                 placeholder="整票重量（kg）"
                 addonAfter="kg"
+                disabled={viewingOrder || (editingOrder?.status === 'confirmed')}
+              />
+            </Form.Item>
+            <Form.Item
+              name="box_count"
+              label="箱数"
+            >
+              <InputNumber
+                min={0}
+                precision={0}
+                style={{ width: '100%' }}
+                placeholder="请输入箱数"
+                addonAfter="箱"
                 disabled={viewingOrder || (editingOrder?.status === 'confirmed')}
               />
             </Form.Item>

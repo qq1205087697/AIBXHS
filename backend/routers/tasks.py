@@ -245,15 +245,13 @@ def _fetch_published(db: Session, current_user: User, scope: Optional[str] = Non
     ]
 
 
-@router.get("/oa/published")
-async def list_oa_published_tasks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """人事行政版：我派发的任务列表（通知中心/工作台发布任务板块用）"""
-    return {"success": True, "data": _fetch_published(db, current_user, scope="oa")}
+def _is_admin_like(user: User) -> bool:
+    """管理级角色：admin/administrator/hr 同权（与 OA 其他模块口径一致）"""
+    return (getattr(user, "role", "") or "").lower() in ("admin", "administrator", "hr")
 
 
-@router.get("/oa/mine")
-async def list_oa_my_tasks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """人事行政版：与我相关的任务（我接收的 + 我派发的，工作台任务栏用）"""
+def _fetch_oa_mine(db: Session, current_user: User) -> list:
+    """人事行政版：与我相关的任务（我接收的 + 我派发的）"""
     my_rows = (
         db.query(TaskAssignee)
         .filter(
@@ -306,12 +304,72 @@ async def list_oa_my_tasks(db: Session = Depends(get_db), current_user: User = D
     reply_map: dict = {}
     for r in replies:
         reply_map.setdefault(r.task_id, []).append(r)
-    data = [
+    return [
         _serialize(t, assignee_map.get(t.id, []), reply_map.get(t.id, []),
                    current_user, t.publisher_id == current_user.id)
         for t in tasks
     ]
-    return {"success": True, "data": data}
+
+
+def _fetch_oa_tenant_all(db: Session, current_user: User) -> list:
+    """人事行政版：租户内全部 oa 任务（管理层可见）"""
+    tasks = (
+        db.query(Task)
+        .filter(
+            Task.tenant_id == current_user.tenant_id,
+            Task.deleted_at.is_(None),
+            Task.scope == "oa",
+        )
+        .order_by(Task.id.desc())
+        .all()
+    )
+    ids = [t.id for t in tasks]
+    assignees = (
+        db.query(TaskAssignee)
+        .filter(
+            TaskAssignee.tenant_id == current_user.tenant_id,
+            TaskAssignee.task_id.in_(ids),
+            TaskAssignee.deleted_at.is_(None),
+        )
+        .all()
+        if ids else []
+    )
+    replies = (
+        db.query(TaskReply)
+        .filter(
+            TaskReply.tenant_id == current_user.tenant_id,
+            TaskReply.task_id.in_(ids),
+            TaskReply.deleted_at.is_(None),
+        )
+        .order_by(TaskReply.id.asc())
+        .all()
+        if ids else []
+    )
+    assignee_map: dict = {}
+    for a in assignees:
+        assignee_map.setdefault(a.task_id, []).append(a)
+    reply_map: dict = {}
+    for r in replies:
+        reply_map.setdefault(r.task_id, []).append(r)
+    return [
+        _serialize(t, assignee_map.get(t.id, []), reply_map.get(t.id, []),
+                   current_user, t.publisher_id == current_user.id)
+        for t in tasks
+    ]
+
+
+@router.get("/oa/published")
+async def list_oa_published_tasks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """人事行政版任务中心：管理层可见全部任务，其他人只可见与我相关的（我接收的 + 我派发的）"""
+    if _is_admin_like(current_user):
+        return {"success": True, "data": _fetch_oa_tenant_all(db, current_user)}
+    return {"success": True, "data": _fetch_oa_mine(db, current_user)}
+
+
+@router.get("/oa/mine")
+async def list_oa_my_tasks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """人事行政版：与我相关的任务（我接收的 + 我派发的，工作台任务栏用）"""
+    return {"success": True, "data": _fetch_oa_mine(db, current_user)}
 
 
 @router.get("/published")

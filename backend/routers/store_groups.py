@@ -359,13 +359,13 @@ async def get_group_stores(
             raise HTTPException(status_code=404, detail="分组不存在")
 
         query = text("""
-            SELECT s.id, s.name, s.ziniao_account, s.inventory_name, s.platform, s.site, s.status
+            SELECT s.id, s.name, s.ziniao_account, s.inventory_name, s.platform, s.site, s.status, s.ziniao_start_name
             FROM stores s
             WHERE s.group_id = :group_id AND s.tenant_id = :tenant_id AND s.deleted_at IS NULL
             ORDER BY s.name ASC, s.site ASC
         """)
         rows = db.execute(query, {"group_id": group_id, "tenant_id": current_user.tenant_id}).fetchall()
-        stores = [{"id": r[0], "name": r[1], "ziniao_account": r[2], "inventory_name": r[3], "platform": r[4], "site": r[5], "status": r[6]} for r in rows]
+        stores = [{"id": r[0], "name": r[1], "ziniao_account": r[2], "inventory_name": r[3], "platform": r[4], "site": r[5], "status": r[6], "ziniao_start_name": r[7] or ""} for r in rows]
         return {"success": True, "data": stores}
     except HTTPException:
         raise

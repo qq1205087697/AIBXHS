@@ -73,7 +73,10 @@ apiClient.interceptors.response.use(
       const url = error.config?.url || "";
       // 登录/注册请求的 401 是「账号密码错」，不是会话失效
       const isAuthEntry = url.includes("/auth/login") || url.includes("/auth/register");
-      if (!isAuthEntry && window.location.pathname !== "/login" && !error.config?._retried401) {
+      const pathname = window.location.pathname;
+      const isOaArea = pathname === "/oa" || pathname.startsWith("/oa/");
+      const isLoginPage = pathname === "/login" || pathname === "/oa/login";
+      if (!isAuthEntry && !isLoginPage && !error.config?._retried401) {
         try {
           // 复核：用当前 token 裸 axios 调 me（不走本实例拦截器，避免递归）
           const token = localStorage.getItem("token");
@@ -96,7 +99,8 @@ apiClient.interceptors.response.use(
             localStorage.removeItem("token");
             // 除 token 外还要清页签等用户级缓存，避免换账号后残留上一个账号的痕迹
             clearUserScopedCache();
-            window.location.assign("/login?expired=1");
+            // OA 板块内过期回 OA 独立登录页，总系统仍回总系统登录页
+            window.location.assign(isOaArea ? "/oa/login?expired=1" : "/login?expired=1");
           }
           // 复核失败但非 401（网络抖动/5xx）：保留登录态，原错误交由调用方兜底
         }
@@ -247,8 +251,15 @@ export const inventoryApi = {
     apiClient.put("/restock/inspection-quantity", null, {
       params: { snapshot_id: snapshotId, inspection_quantity: quantity },
     }),
-  getSummaryChildren: (asin: string, account?: string) =>
-    apiClient.get("/restock/summary-children", { params: { asin, account } }),
+  // libParams：产品库收录判定的销量口径（与列表「未收录」视图一致），展开父行时透传
+  getSummaryChildren: (
+    asin: string,
+    account?: string,
+    libParams?: { sales_window?: number; min_sales?: number },
+  ) =>
+    apiClient.get("/restock/summary-children", {
+      params: { asin, account, ...libParams },
+    }),
   autoReplenishment: (data: { force?: boolean; group_ids?: number[] | null; skip_existing?: boolean }) =>
     apiClient.post("/restock/auto-replenishment", data),
   // 自动补货预检（只读）：可见分组/行数/跳过数/预计单数（网络抖动时 60s 内失败可重试）
@@ -579,6 +590,8 @@ export const storesApi = {
     platform?: string;
     site?: string;
     inventory_name?: string;
+    ziniao_account?: string;
+    ziniao_start_name: string;
     platform_store_id?: string;
     shop_abbr?: string;
     group_id?: number;
@@ -590,6 +603,9 @@ export const storesApi = {
       platform?: string;
       site?: string;
       inventory_name?: string;
+      ziniao_account?: string;
+      ziniao_start_name?: string;
+      shop_abbr?: string;
       platform_store_id?: string;
       group_id?: number;
       status?: string;
@@ -622,6 +638,17 @@ export const productsApi = {
     around_product_id?: number;
   }) => apiClient.get("/products/", { params }),
   getById: (id: number) => apiClient.get(`/products/${id}`),
+  /** 产品详情「图片资产」：图片工作台绑定到该产品的生成图（Listing / A+ 分组，独立于领星同步的产品图片） */
+  getBoundImages: (id: number) =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        listing: { id: number; url: string; thumb_url?: string | null; source_slot?: string | null; task_client_id?: string | null; created_at?: string }[];
+        aplus: { id: number; url: string; thumb_url?: string | null; source_slot?: string | null; task_client_id?: string | null; created_at?: string }[];
+        total: number;
+        has_more?: boolean;
+      };
+    }>(`/products/${id}/bound-images`),
   create: (data: {
     product_code?: string;
     name: string;
@@ -967,9 +994,32 @@ export const oaApi = {
   deleteLeave: (id: number) => apiClient.delete(`/oa/leaves/${id}`),
   // 耗材领用
   listSupplies: () => apiClient.get("/oa/supplies"),
-  createSupply: (data: { item_name: string; quantity: number; note?: string }) =>
+  createSupply: (data: { item_name: string; quantity: number; note?: string; is_borrow?: boolean; expected_return_date?: string }) =>
     apiClient.post("/oa/supplies", data),
   deleteSupply: (id: number) => apiClient.delete(`/oa/supplies/${id}`),
+  reviewSupply: (id: number, data: { status: string; note?: string }) => apiClient.patch(`/oa/supplies/${id}/review`, data),
+  listSupplyBorrowings: (scope: "mine" | "all" = "mine") =>
+    apiClient.get("/oa/supplies/borrowings", { params: { scope } }),
+  createSupplyBorrowing: (data: { item_name: string; quantity: number; borrower_username: string; note?: string; expected_return_date?: string }) =>
+    apiClient.post("/oa/supplies/borrowings", data),
+  returnSupply: (id: number, return_note?: string) =>
+    apiClient.post(`/oa/supplies/${id}/return`, { return_note: return_note || "" }),
+  // 行政资料库
+  listAdminDocs: () => apiClient.get("/oa/admin/docs"),
+  uploadAdminDoc: (file: File | null, data: { category: string; title: string; note?: string; sourceDocId?: number }) => {
+    const fd = new FormData();
+    if (file) fd.append("file", file);
+    if (data.sourceDocId) fd.append("source_doc_id", String(data.sourceDocId));
+    fd.append("category", data.category);
+    fd.append("title", data.title);
+    fd.append("note", data.note || "");
+    return apiClient.post("/oa/admin/docs", fd, { headers: { "Content-Type": "multipart/form-data" } });
+  },
+  setAdminDocStatus: (id: number, status: string) => apiClient.patch(`/oa/admin/docs/${id}/status`, { status }),
+  deleteAdminDoc: (id: number) => apiClient.delete(`/oa/admin/docs/${id}`),
+  listDocCategories: () => apiClient.get("/oa/admin/docs/categories"),
+  createDocCategory: (name: string) => apiClient.post("/oa/admin/docs/categories", { name }),
+  deleteDocCategory: (id: number) => apiClient.delete(`/oa/admin/docs/categories/${id}`),
   // 验证码中心
   listSms: (params?: { keyword?: string; only_unread?: boolean }) =>
     apiClient.get("/oa/sms", { params }),
@@ -1022,6 +1072,8 @@ export const oaApi = {
     position_name: string;
     requirement?: string;
     salary?: string;
+    department?: string | null;
+    status?: string;
     candidates?: { name: string; resume_url?: string | null }[];
   }) => apiClient.post("/oa/recruit", data),
   updatePosition: (id: number, data: Record<string, any>) => apiClient.patch(`/oa/recruit/${id}`, data),
@@ -1033,10 +1085,18 @@ export const oaApi = {
   updateInterview: (id: number, data: { result?: string; situation?: string; interview_time?: string; interviewer?: string }) =>
     apiClient.patch(`/oa/recruit/interviews/${id}`, data),
   deleteInterview: (id: number) => apiClient.delete(`/oa/recruit/interviews/${id}`),
-  uploadResume: (file: File) => {
+  uploadResume: (file: File, onProgress?: (percent: number) => void) => {
     const fd = new FormData();
     fd.append("file", file);
-    return apiClient.post("/oa/recruit/resume", fd, { headers: { "Content-Type": "multipart/form-data" } });
+    return apiClient.post("/oa/recruit/resume", fd, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 180000,
+      onUploadProgress: (e: any) => {
+        if (onProgress && e?.total) {
+          onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+        }
+      },
+    });
   },
   // OA 背景调查 / 入职
   listBackgroundChecks: () => apiClient.get("/oa/background-checks"),
@@ -1127,7 +1187,7 @@ export const candidateApi = {
 
 export const socialSecurityApi = {
   list: (month?: string) => apiClient.get("/oa/social-security", { params: month ? { month } : undefined }),
-  save: (data: { month: string; items: any[] }) => apiClient.post("/oa/social-security", data),
+  save: (data: { month: string; items: any[]; submit_approval?: boolean }) => apiClient.post("/oa/social-security", data),
 };
 
 export const socialPriceApi = {
@@ -1299,6 +1359,7 @@ export const outboundOrdersApi = {
     logistics_company?: string;
     shipping_channel?: string;
     weight_kg?: number;
+    box_count?: number;
     goods_location?: string;
     goods_images?: string[];
     items: {
@@ -1320,6 +1381,7 @@ export const outboundOrdersApi = {
       logistics_company?: string;
       shipping_channel?: string;
       weight_kg?: number;
+      box_count?: number;
       goods_location?: string;
       goods_images?: string[];
     },
@@ -1470,7 +1532,8 @@ export const operationLogsApi = {
     search?: string;
   }) => apiClient.get("/operation-logs/export", { params, responseType: "blob" }),
   getModules: () => apiClient.get("/operation-logs/modules"),
-  getActions: () => apiClient.get("/operation-logs/actions"),
+  getActions: (module?: string) =>
+    apiClient.get("/operation-logs/actions", { params: module ? { module } : {} }),
 };
 
 // ========== Permissions API ==========
@@ -1850,6 +1913,8 @@ export const productSelectionApi = {
     apiClient.post("/product-selection/recalc-scores", ids && ids.length > 0 ? { ids } : {}, { timeout: 60000 }),
   rescrapeFbaFees: (ids?: number[]) =>
     apiClient.post("/product-selection/rescrape-fba-fees", ids && ids.length > 0 ? { ids } : {}, { timeout: 30000 }),
+  rescrapeFbaProgress: () =>
+    apiClient.get("/product-selection/rescrape-fba-fees/progress", { timeout: 10000 }),
   switchRate: (useRealtime: boolean) =>
     apiClient.post(
       "/product-selection/switch-rate",
@@ -2204,6 +2269,8 @@ export interface DevelopmentProject
   site_owners?: string | null;
   warehouse_note?: string | null;
   six_face_images?: string[];
+  size_images?: string[];
+  flat_images?: string[];
   designer_images?: string[];
   designer_complete_date?: string | null;
   image_review?: string | null;
@@ -2227,6 +2294,7 @@ export interface DevMyRoles {
   can_design: boolean;
   can_review: boolean;
   can_replenish: boolean;
+  can_sync?: boolean;
 }
 
 export interface ProjectDocElement {
@@ -2297,7 +2365,7 @@ export const developmentBotApi = {
   getMyRoles: () => apiClient.get("/product-development/my-roles"),
   updatePurchase: (record_id: string, data: { purchase_price: number; purchased?: string; purchase_note?: string }) =>
     apiClient.put(`/product-development/projects/${record_id}/purchase`, data),
-  updateWarehouse: (record_id: string, data: { six_face_images?: string[]; warehouse_note?: string }) =>
+  updateWarehouse: (record_id: string, data: { six_face_images?: string[]; size_images?: string[]; flat_images?: string[]; warehouse_note?: string }) =>
     apiClient.put(`/product-development/projects/${record_id}/warehouse`, data),
   uploadDesignerImage: (record_id: string, images: string[]) =>
     apiClient.put(`/product-development/projects/${record_id}/designer-image`, { images }),
@@ -2306,14 +2374,28 @@ export const developmentBotApi = {
   createReplenishment: (data: {
     store_group_id?: number;
     notes?: string;
-    items: { record_id: string; quantity: number; notes?: string }[];
+    items: { record_id: string; quantity?: number; notes?: string }[];
   }) => apiClient.post("/product-development/projects/replenishment", data),
   // 按店铺分组采购数量生成进销存采购单
   createPurchaseOrder: (record_id: string) =>
     apiClient.post(`/product-development/projects/${record_id}/purchase-order`),
   // 回传飞书多维表（存在则修改，不存在则新增并回传记录ID）
   pushToFeishu: (record_id: string) =>
-    apiClient.post(`/product-development/projects/${record_id}/push-to-feishu`),
+    apiClient.post(`/product-development/projects/${record_id}/push-to-feishu`, undefined, { timeout: 300000 }),
+  // 飞书多维表双向同步：分步接口（便于前端展示进度，离开页面可中断）
+  // 整表拉取/申报附件转存耗时较长，单独放宽超时（默认 180s 不够）
+  feishuSyncPull: () =>
+    apiClient.post("/product-development/projects/feishu-sync/pull", undefined, { timeout: 600000 }),
+  // 后台拉取任务（避免 nginx 60s 超时）：启动 + 轮询状态
+  feishuSyncPullStart: () =>
+    apiClient.post("/product-development/projects/feishu-sync/pull/async", undefined, { timeout: 60000 }),
+  feishuSyncPullStatus: (job_id: string) =>
+    apiClient.get(`/product-development/projects/feishu-sync/pull/jobs/${job_id}`, { timeout: 30000 }),
+  feishuSyncPush: (record_ids: string[]) =>
+    apiClient.post("/product-development/projects/feishu-sync/push", { record_ids }, { timeout: 600000 }),
+  // 一键版（脚本用）：拉取 + 全部回传
+  syncFeishu: () =>
+    apiClient.post("/product-development/projects/feishu-sync", undefined, { timeout: 600000 }),
   // 美工图片批量迁移到 TOS（管理员，分批执行）
   migrateDesignerImages: (batch = 100) =>
     apiClient.post(`/product-development/designer-images/migrate-to-tos?batch=${batch}`),
@@ -2522,7 +2604,7 @@ export interface VideoUpscaleTask {
   cost_seconds?: number | null;
 }
 
-/** 视频绑定审核申请（AI视频 / 高清处理「绑定至产品」先审后绑） */
+/** 视频绑定记录（AI视频 / 高清处理「绑定至产品」，现为直接绑定；历史审核申请数据结构保留） */
 export interface VideoBindingRequest {
   id: number;
   video_url: string;
@@ -2601,8 +2683,8 @@ export interface OzonTaskStatusResult {
 
 /** ==================== 媒体创作中心 · 视频需求流转 ==================== */
 export type MediaStage =
-  | "待提交" | "待生成" | "已生成" | "待确认"
-  | "待高清" | "待上传" | "已上传";
+  | "待提交" | "待生成" | "待确认"
+  | "待上传" | "已上传";
 
 /** 提报时选中的目标平台 SKU（后端落库的展示字段） */
 export interface MediaPlatformItem {
@@ -2616,6 +2698,8 @@ export interface MediaPlatformItem {
   offer_id?: string;
   has_asin?: boolean;
   has_credentials?: boolean;
+  /** 未绑定产品（媒体检测对未在产品管理中的 ASIN 建单） */
+  unbound?: boolean;
 }
 
 export interface MediaPlanShot {
@@ -2645,7 +2729,7 @@ export interface MediaRequestItem {
   no: number;
   seq: string;
   parent_id?: number | null;
-  product_id: number;
+  product_id: number | null;
   product_code: string;
   product_name: string;
   product_image?: string | null;
@@ -2680,6 +2764,8 @@ export interface MediaRequestItem {
     /** 图片张数（Listing，默认 7） */
     image_count?: number;
   } | null;
+  /** 待生成阶段该单据是否有本业务可用的图片资产（Listing 图资产 / A+ 图片资产）——决定「跳过生成」按钮显隐 */
+  has_image_assets?: boolean;
   stage: MediaStage;
   gen_status?: string | null;
   gen_task_id?: number | null;
@@ -2725,6 +2811,49 @@ export interface MediaRequestLog {
   created_at: string;
 }
 
+/** 提报单图片资产（V1.1 P3：生成/编辑/上传全部历史，含版本与父子关系） */
+export interface MediaRequestAssetItem {
+  /** media_request_assets.id（父子版本关系引用它） */
+  id: number;
+  asset_id: number;
+  client_key: string;
+  source_task_id?: number | null;
+  /** 来源工作台任务 client_id（本地上传为空） */
+  task_client_id?: string | null;
+  task_status?: string | null;
+  /** generated=AI生成 / edited=AI编辑 / uploaded=本地上传 */
+  source_type: string;
+  /** 原始槽位：MAIN / PT01… / A+ 模块标识 */
+  source_slot?: string | null;
+  /** 编辑/替换来源的 media_request_assets.id（首版为空） */
+  parent_asset_id?: number | null;
+  /** 版本号：初次归集/首次上传为 1，替换来源时递增 */
+  version_no: number;
+  created_by?: number | null;
+  created_at?: string | null;
+  url?: string | null;
+  thumb_url?: string | null;
+  width?: number | null;
+  height?: number | null;
+  mime?: string | null;
+  /** 资产本体被软删时 false（显示占位，不删归集行） */
+  available: boolean;
+}
+
+/** 提报单最终图片角色选择（V1.1 P4：Listing MAIN/SIZE；A+ BRAND_BANNER） */
+export interface MediaRequestFinalImageItem {
+  id: number;
+  role_code: string;
+  asset_id: number;
+  source_slot?: string | null;
+  /** 是否当前有效选择（替换后旧记录置 false 保留） */
+  is_current: boolean;
+  selected_by?: number | null;
+  selected_at?: string | null;
+  url?: string | null;
+  thumb_url?: string | null;
+}
+
 /** 提报弹窗：跨产品的平台 SKU×店铺条目 */
 export interface ProductSkuEntry {
   pp_id: number;
@@ -2768,6 +2897,9 @@ export const mediaRequestApi = {
   /** 各阶段数量 */
   counts: () =>
     apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/counts"),
+  /** 各流程待处理数（KPI 用：不含已完成、已提交上传等待 RPA/平台执行的单据） */
+  pendingCounts: () =>
+    apiClient.get<{ success: boolean; data: Record<string, number> }>("/media-requests/pending-counts"),
   /** 提报弹窗数据源：按产品分组的平台 SKU×店铺条目（含可上传性标记） */
   listProductSkus: (params: { keyword?: string; platform?: string; page?: number; page_size?: number }) =>
     apiClient.get<{ success: boolean; data: { items: ProductSkuGroup[]; total: number } }>(
@@ -2785,8 +2917,9 @@ export const mediaRequestApi = {
         limit?: number;
       };
     }>("/media-requests/aplus-layouts"),
-  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（自动绑定产品后落待上传）。
-   *  传 image_business_type（listing/aplus_standard）走新版图片业务线：按站点拆单、不写视频参数 */
+  /** 运营提报（待提交页签）；可传 media_url+media_kind 直接上传已有素材（视频自动绑定产品后落待上传）。
+   *  传 image_business_type（listing/aplus_standard）走新版图片业务线：按站点拆单、不写视频参数；
+   *  已有素材图片传 media_kind='image' + media_urls（多选本地图片 URL），创建后直接进入待确认选择角色 */
   create: (data: {
     product_id: number;
     demand_types: string[];
@@ -2796,7 +2929,9 @@ export const mediaRequestApi = {
     platform_items: { pp_id: number; store_id: number }[];
     media_url?: string;
     media_kind?: 'video' | 'image';
-    /** 图片素材用途：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
+    /** 已有素材图片：多选本地图片上传后的 URL 列表（配合 image_business_type） */
+    media_urls?: string[];
+    /** 旧版图片素材用途（存量兼容）：主图 / 附图 / A+（写 Amazon 图片表「类型」字段） */
     media_style?: string;
     /** 新版图片业务线：listing=Amazon Listing 图片 / aplus_standard=Amazon 普通 A+ 图片 */
     image_business_type?: 'listing' | 'aplus_standard';
@@ -2843,7 +2978,7 @@ export const mediaRequestApi = {
   /** 美工点击生成：提交真实 AI 视频任务 */
   generate: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate`),
-  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入已生成 */
+  /** 图片类需求：待生成页直接提交 AI 生图（复用 AI生图 服务），完成后自动进入待确认 */
   generateImage: (id: number) =>
     apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(`/media-requests/${id}/generate-image`),
   /** 待生成页「AI 生成方案」：只生成 1 套方案并回填提示词（大模型耗时较长，单独放宽超时） */
@@ -2853,34 +2988,73 @@ export const mediaRequestApi = {
       undefined,
       { timeout: 600000 },
     ),
-  /** 美工审核成片 → 待确认 / 退回待生成 */
-  genReview: (id: number, data: { passed: boolean; reason?: string }) =>
-    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/gen-review`, data),
-  /** 运营二次审核 → 待高清 / 退回待生成 */
+  /** 待生成已有图片资产 → 跳过生成直接进入「待确认」审核（仅 Listing/普通A+） */
+  skipGenerate: (id: number) =>
+    apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/skip-generate`),
+  /** 待确认一次审核 → 自动绑定产品进入待上传 / 退回待生成 */
   confirm: (id: number, data: { passed: boolean; reason?: string }) =>
     apiClient.post<{ success: boolean; message: string }>(`/media-requests/${id}/confirm`, data),
   /** 图片工作台自动编排状态回写（新版图片业务线）：start=开始生成 / complete=全部完成（带成片地址） / fail=失败 */
-  workbenchCallback: (id: number, event: 'start' | 'complete' | 'fail', media_urls?: string[]) =>
+  workbenchCallback: (id: number, event: 'start' | 'complete' | 'fail', media_urls?: string[], assets?: { task_client_id: string; asset_client_key: string; source_type?: string }[]) =>
     apiClient.post<{ success: boolean; data: MediaRequestItem }>(
       `/media-requests/${id}/workbench-callback`,
-      { event, ...(media_urls ? { media_urls } : {}) },
+      { event, ...(media_urls ? { media_urls } : {}), ...(assets?.length ? { assets } : {}) },
     ),
-  /** 待高清 → 提交超分任务（强制高清门禁；scale 按 0.3 档高清输出档换算，完成后自动绑定产品进入待上传） */
-  upscale: (id: number, scale?: number) =>
-    apiClient.post<{ success: boolean; message: string; data: MediaRequestItem }>(
-      `/media-requests/${id}/upscale`,
-      scale ? { scale } : undefined,
+  /** 提报单图片资产列表（生成/编辑/上传全部历史，含版本与父子关系） */
+  assets: (id: number) =>
+    apiClient.get<{ items: MediaRequestAssetItem[]; count: number }>(`/media-requests/${id}/assets`),
+  /** 从单据资产中移除本地上传的图片（仅 uploaded；待生成/待确认阶段） */
+  removeAsset: (id: number, rowId: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/media-requests/${id}/assets/${rowId}`),
+  /** 本地上传图片进入提报单资产（source_type=uploaded；parentAssetId 指定替换来源时版本递增） */
+  uploadAsset: (id: number, file: File, opts: { sourceSlot?: string; parentAssetId?: number } = {}) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (opts.sourceSlot) formData.append('source_slot', opts.sourceSlot);
+    if (opts.parentAssetId != null) formData.append('parent_asset_id', String(opts.parentAssetId));
+    return apiClient.post<{ success: boolean; data: MediaRequestAssetItem }>(
+      `/media-requests/${id}/assets/upload`,
+      formData,
+      { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120000 },
+    );
+  },
+  /** 最终图片角色选择历史（is_current=1 在前，替换历史保留） */
+  finalImages: (id: number) =>
+    apiClient.get<{ items: MediaRequestFinalImageItem[]; count: number }>(
+      `/media-requests/${id}/final-images`,
+    ),
+  /** 保存最终图片角色选择（Listing MAIN/SIZE；A+ BRAND_BANNER；同角色旧选择保留历史） */
+  saveFinalImage: (id: number, role_code: string, asset_id: number) =>
+    apiClient.post<{ success: boolean; data: MediaRequestFinalImageItem }>(
+      `/media-requests/${id}/final-images`,
+      { role_code, asset_id },
     ),
   /** 待上传 → 真实调用 Amazon（飞书 RPA）/ Ozon（Seller API）上传；
    * confirm_language_mismatch=true 表示已确认「视频语言与目标站点语言不匹配」警告；
    * confirm_language_unknown=true 表示已确认「无法识别视频语言」提醒 */
-  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false) =>
+  upload: (id: number, confirmLanguageMismatch = false, confirmLanguageUnknown = false, storeId?: number) =>
     apiClient.post<{ success: boolean; message: string; data?: Record<string, unknown>; item?: MediaRequestItem }>(
       `/media-requests/${id}/upload`,
       {
         confirm_language_mismatch: confirmLanguageMismatch,
         confirm_language_unknown: confirmLanguageUnknown,
+        ...(storeId ? { store_id: storeId } : {}),
       },
+    ),
+  /** 未绑定产品单据上传时可选店铺（按任务站点匹配 Amazon 店铺） */
+  uploadStores: (id: number) =>
+    apiClient.get<{
+      success: boolean;
+      data: {
+        asin: string;
+        site: string;
+        stores: { id: number; name: string; site: string; ziniao_account: string; ziniao_start_name?: string; has_ziniao: boolean }[];
+      };
+    }>(`/media-requests/${id}/upload-stores`),
+  /** 标记已完成：RPA 置为「已有图片需人工处理」后，人工确认完成收尾 */
+  markCompleted: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; item?: MediaRequestItem }>(
+      `/media-requests/${id}/mark-completed`,
     ),
 };
 
@@ -2924,9 +3098,9 @@ export const mediaCheckApi = {
   /** 检测批次进度 */
   run: (id: number) =>
     apiClient.get<{ success: boolean; data: MediaCheckRun & { started_at?: string } }>(`/media-check/runs/${id}`),
-  /** 手动检测：all / selected / single（all 时可带店铺/状态筛选） */
+  /** 手动检测：all / selected / single / undetected（all 时可带店铺/状态筛选） */
   scan: (data: {
-    mode: "all" | "selected" | "single";
+    mode: "all" | "selected" | "single" | "undetected";
     targets?: { asin: string; site: string }[];
     stores?: number[];
     sites?: string[];
@@ -3001,7 +3175,7 @@ export const schedulerSettingsApi = {
 };
 
 export const videoBindingApi = {
-  /** 提交绑定申请（ai_video:use） */
+  /** 直接绑定至产品（ai_video:use）；绑定审核页已取消，提交即写入产品详情 */
   submit: (data: { product_id: number; video_url: string; source?: string; media_type?: "video" | "image"; task_title?: string }) =>
     apiClient.post<{ success: boolean; message: string }>("/video-bindings", data),
   /** 申请列表（media_task:center 媒体任务中心），status 不传查全部；status_counts 为各状态计数（页签括号展示） */
@@ -3086,6 +3260,125 @@ export const videoBindingApi = {
     ),
 };
 
+// ========== Finance API（财务机器人） ==========
+export interface FinanceRecordItem {
+  id: number;
+  category: string;
+  categoryId: number | null;
+  subCategoryId: number | null;
+  subCategoryName: string;
+  flowType: "收入" | "支出";
+  status?: string; // 后端已接入；旧数据为空时前端按收支类型给演示状态
+  recordDate: string;
+  amount: number;
+  description: string;
+  createdBy: string;
+  createdAt: string | null;
+}
+
+export const financeApi = {
+  /** 查询财务流水（按板块/日期范围过滤），附带二级分类名 */
+  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
+    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
+  /** 登记一条财务流水（挂分类 ID，可带状态） */
+  create: (data: {
+    category_id: number;
+    sub_category_id?: number;
+    flow_type: string;
+    record_date: string;
+    amount: number;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
+  /** 编辑财务流水（全量可选字段） */
+  update: (id: number, data: {
+    record_date?: string;
+    amount?: number;
+    flow_type?: string;
+    category_id?: number | null;
+    sub_category_id?: number | null;
+    description?: string;
+    status?: string;
+  }) =>
+    apiClient.put<{ success: boolean; data: FinanceRecordItem }>(`/finance/records/${id}`, data),
+  /** 更新流水状态（表格状态 Tag 快捷编辑） */
+  updateStatus: (id: number, status: string) =>
+    apiClient.patch<{ success: boolean; data: { id: number; status: string } }>(`/finance/records/${id}/status`, { status }),
+  /** 删除财务流水（软删除） */
+  remove: (id: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
+  /** 查询流水附件列表 */
+  listAttachments: (recordId: number) =>
+    apiClient.get<{ success: boolean; data: FinanceAttachmentItem[] }>(`/finance/records/${recordId}/attachments`),
+  /** 上传流水附件（multipart 多文件，图片/PDF） */
+  uploadAttachments: (recordId: number, files: File[]) => {
+    const fd = new FormData();
+    files.forEach(f => fd.append("files", f));
+    return apiClient.post<{ success: boolean; data: FinanceAttachmentItem[] }>(
+      `/finance/records/${recordId}/attachments`, fd,
+      { headers: { "Content-Type": "multipart/form-data" } },
+    );
+  },
+  /** 删除单个附件（软删 + 清理 TOS 文件） */
+  removeAttachment: (attId: number) =>
+    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/attachments/${attId}`),
+  /** 收款人常用标签：查询（租户首访自动种子演示标签） */
+  listPayeeTags: () =>
+    apiClient.get<{ success: boolean; data: FinancePayeeTagItem[] }>("/finance/payee-tags"),
+  /** 收款人常用标签：新增（同名幂等） */
+  addPayeeTag: (name: string) =>
+    apiClient.post<{ success: boolean; data: FinancePayeeTagItem }>("/finance/payee-tags", { name }),
+};
+
+// ========== Finance Categories API（财务机器人分类，一级+二级共用一张表） ==========
+export interface FinancePayeeTagItem {
+  id: number;
+  name: string;
+}
+
+export interface FinanceAttachmentItem {
+  id: number;
+  recordId: number;
+  fileName: string;
+  fileType: 'image' | 'pdf';
+  fileUrl: string;
+  fileSize: number | null;
+}
+
+export interface FinanceCategoryItem {
+  id: number;
+  parentId: number | null; // null=一级分类
+  name: string;
+  sort: number;
+  isSystem: boolean;
+  remark: string;
+  icon: string;
+  color: string;
+}
+
+export const financeCategoryApi = {
+  /** 查询分类平铺列表（租户首次访问自动初始化种子数据） */
+  list: () =>
+    apiClient.get<{ success: boolean; data: FinanceCategoryItem[] }>("/finance/categories"),
+  /** 新增分类（parentId 为空=一级分类） */
+  create: (data: { name: string; parent_id?: number | null; sort?: number }) =>
+    apiClient.post<{ success: boolean; data: FinanceCategoryItem }>("/finance/categories", data),
+  /** 编辑分类（重命名/排序；一级改名会同步流水冗余文本） */
+  update: (id: number, data: { name?: string; sort?: number; remark?: string }) =>
+    apiClient.put<{ success: boolean; data: FinanceCategoryItem }>(`/finance/categories/${id}`, data),
+  /** 批量调整排序（ids 按新顺序排列） */
+  reorder: (ids: number[]) =>
+    apiClient.put<{ success: boolean }>("/finance/categories/reorder", { ids }),
+  /** 删除分类（内置分类/有子级/被流水引用会被后端拦截） */
+  /** 删除分类；reassign=true 时先把引用流水归入「其他」分类再删除。
+   *  未带 reassign 且被引用时返回 409：detail = { code, count, samples } */
+  remove: (id: number, reassign?: boolean) =>
+    apiClient.delete<{ success: boolean; data: { id: number; reassigned: boolean } }>(
+      `/finance/categories/${id}`,
+      reassign ? { params: { reassign: true } } : undefined,
+    ),
+};
 export const aiCreationApi = {
   /** 新方案：一次生成产品信息卡 + 3 套口播视频提示词方案。
  * 生成耗时 1~5 分钟以上，走 SSE 流式响应（15 秒心跳）防止网关读超时 504 */
@@ -3215,16 +3508,17 @@ export const aiCreationApi = {
       },
     );
   },
-  /** 视频生成任务列表（分页 + 关键词搜索 + 绑定状态筛选，含状态与成片地址） */
+  /** 视频生成任务列表（分页 + 关键词搜索 + 绑定状态筛选 + 视频类型筛选，含状态与成片地址） */
   listVideoTasks: (
     page = 1,
     pageSize = 20,
     keyword = "",
     bindStatus: "all" | "bound" | "unbound" = "all",
+    videoType: "all" | "口播带货" | "产品展示" = "all",
   ) =>
     apiClient.get<{ success: boolean; data: { items: AIVideoTask[]; total: number } }>(
       "/ai-creation/video-tasks",
-      { params: { page, page_size: pageSize, keyword, bind_status: bindStatus } },
+      { params: { page, page_size: pageSize, keyword, bind_status: bindStatus, video_type: videoType } },
     ),
   /** 单个视频任务详情（含列表接口不返回的 H3 提示词长文本） */
   getVideoTask: (taskId: number) =>
@@ -3686,17 +3980,6 @@ export interface AplusDesignResult {
   };
 }
 
-export interface FinanceRecordItem {
-  id: number;
-  category: string;
-  flowType: "收入" | "支出";
-  recordDate: string;
-  amount: number;
-  description: string;
-  createdBy: string;
-  createdAt: string | null;
-}
-
 export interface GradePoolItem {
   snapshot_id: number;
   asin: string;
@@ -4041,24 +4324,6 @@ export interface GradeSummary {
   fallback_ratio: number;
   integrity_warning?: string | null;
 }
-export const financeApi = {
-  /** 查询财务流水（按板块/日期范围过滤） */
-  list: (params: { category?: string; start_date?: string; end_date?: string }) =>
-    apiClient.get<{ success: boolean; data: FinanceRecordItem[] }>("/finance/records", { params }),
-  /** 登记一条财务流水 */
-  create: (data: {
-    category: string;
-    flow_type: string;
-    record_date: string;
-    amount: number;
-    description?: string;
-  }) =>
-    apiClient.post<{ success: boolean; data: FinanceRecordItem }>("/finance/records", data),
-  /** 删除财务流水（软删除） */
-  remove: (id: number) =>
-    apiClient.delete<{ success: boolean; data: { id: number } }>(`/finance/records/${id}`),
-};
-
 export const gradeApi = {
   /** 等级池列表（可见性=库存页同口径；grade 逗号分隔多选） */
   getPool: (params: {
@@ -4096,6 +4361,44 @@ export const groupPermissionsApi = {
   // 设置指定群的可见用户（全量覆盖）
   setMembers: (groupId: number, data: { user_ids: number[] }) =>
     apiClient.put(`/group-permissions/${groupId}/members`, data),
+};
+
+export const outingApi = {
+  /** 外出申请列表：管理员可传 all 查看全员，普通员工仅本人 */
+  list: (scope: "mine" | "all" = "mine") => apiClient.get("/oa/outing/requests", { params: { scope } }),
+  create: (data: {
+    outing_type: string;
+    reason: string;
+    start_at?: string;
+    end_at?: string;
+    address?: string;
+    attachments?: string[];
+  }) => apiClient.post("/oa/outing/requests", data),
+  review: (id: number, data: { status: "已通过" | "已驳回"; approve_note?: string }) =>
+    apiClient.patch(`/oa/outing/requests/${id}/review`, data),
+  remove: (id: number) => apiClient.delete(`/oa/outing/requests/${id}`),
+};
+
+export const approvalApi = {
+  getFlows: () => apiClient.get("/oa/approval/flows"),
+  saveFlow: (bizType: string, data: { name?: string; steps: any[] }) =>
+    apiClient.put(`/oa/approval/flows/${bizType}`, data),
+  listInstances: (params: { scope?: string; biz_type?: string; status?: string; keyword?: string }) =>
+    apiClient.get("/oa/approval/instances", { params }),
+  getInstance: (id: number) => apiClient.get(`/oa/approval/instances/${id}`),
+  approve: (id: number, comment = "") => apiClient.post(`/oa/approval/instances/${id}/approve`, { comment }),
+  reject: (id: number, comment: string) => apiClient.post(`/oa/approval/instances/${id}/reject`, { comment }),
+  withdraw: (id: number, comment = "") => apiClient.post(`/oa/approval/instances/${id}/withdraw`, { comment }),
+  transfer: (id: number, to_username: string, comment = "") =>
+    apiClient.post(`/oa/approval/instances/${id}/transfer`, { to_username, comment }),
+  addSign: (id: number, usernames: string[], comment = "") =>
+    apiClient.post(`/oa/approval/instances/${id}/add-sign`, { usernames, comment }),
+  addCc: (id: number, usernames: string[], comment = "") =>
+    apiClient.post(`/oa/approval/instances/${id}/cc`, { usernames, comment }),
+  listCc: (onlyUnread = false) => apiClient.get("/oa/approval/cc", { params: { only_unread: onlyUnread } }),
+  readCc: (ccId: number) => apiClient.post(`/oa/approval/cc/${ccId}/read`),
+  stats: () => apiClient.get("/oa/approval/stats"),
+  dashboard: () => apiClient.get("/oa/approval/dashboard"),
 };
 
 export default apiClient;
