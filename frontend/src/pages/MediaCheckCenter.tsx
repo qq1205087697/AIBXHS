@@ -654,6 +654,11 @@ const MediaCheckCenter: React.FC = () => {
             <Typography.Paragraph type="secondary">
               已自动勾选该行所有缺失项，确认后将在「媒体任务中心 → 待提交」生成任务。
             </Typography.Paragraph>
+            {!applyRow.product_code && (
+              <Typography.Paragraph type="warning">
+                该 ASIN 未在产品管理中绑定，申请后将生成未绑定产品任务（产品编码/品名置空），可在任务中心「待生成」上传参考图后生图。
+              </Typography.Paragraph>
+            )}
             <Checkbox.Group
               value={applyKinds}
               onChange={(v) => setApplyKinds(v as string[])}

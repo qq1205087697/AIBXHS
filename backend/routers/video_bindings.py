@@ -92,12 +92,13 @@ def _load_platform_sku_entries(
         placeholders = ",".join([f":sid_{i}" for i in range(len(all_store_ids))])
         sid_params = {f"sid_{i}": sid for i, sid in enumerate(all_store_ids)}
         store_rows = db.execute(
-            text(f"SELECT id, name, ziniao_account, site, ozon_client_id, ozon_api_key FROM stores WHERE id IN ({placeholders}) AND deleted_at IS NULL"),
+            text(f"SELECT id, name, ziniao_account, site, ozon_client_id, ozon_api_key, ziniao_start_name FROM stores WHERE id IN ({placeholders}) AND deleted_at IS NULL"),
             sid_params,
         ).fetchall()
         store_map = {r[0]: {
             "name": r[1] or "", "ziniao_account": r[2] or "", "site": r[3] or "",
             "ozon_client_id": r[4] or "", "ozon_api_key": r[5] or "",
+            "ziniao_start_name": r[6] or "",
         } for r in store_rows}
 
     allowed = None
@@ -110,7 +111,7 @@ def _load_platform_sku_entries(
         for sid in _parse_store_ids(row[3]):
             if allowed is not None and (int(row[0]), int(sid)) not in allowed:
                 continue
-            store = store_map.get(sid, {"name": "", "ziniao_account": "", "site": "", "ozon_client_id": "", "ozon_api_key": ""})
+            store = store_map.get(sid, {"name": "", "ziniao_account": "", "site": "", "ozon_client_id": "", "ozon_api_key": "", "ziniao_start_name": ""})
             sku = (row[1] or "").strip()
             entry = {
                 "pp_id": int(row[0]),
@@ -130,7 +131,7 @@ def _load_platform_sku_entries(
                 entry["asin"] = asin
                 entry["has_asin"] = bool(asin)
                 entry["ziniao_account"] = account
-                entry["ziniao_start_name"] = resolve_start_name(account)
+                entry["ziniao_start_name"] = store.get("ziniao_start_name") or resolve_start_name(account)
             entries.append(entry)
     return product, entries
 
