@@ -158,7 +158,7 @@ const OA_NAV_MODULES: { key: string; label: string; group: string }[] = [
   { key: "sub:notif-sms", label: "验证码", group: "通知中心" },
   { key: "sub:notif-call", label: "来电通知", group: "通知中心" },
   { key: "sub:notif-holiday", label: "放假通知", group: "通知中心" },
-  { key: "sub:notif-custom", label: "自定义", group: "通知中心" },
+  { key: "sub:notif-custom", label: "机器人飞书通知中心", group: "通知中心" },
   { key: "sub:notif-task", label: "任务中心", group: "通知中心" },
   { key: "sub:notif-ziniao", label: "紫鸟IP监控", group: "通知中心" },
   { key: "sec:规章制度", label: "规章制度", group: "规章制度" },

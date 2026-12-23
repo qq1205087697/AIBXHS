@@ -3,7 +3,6 @@ import {
   Alert,
   Button,
   Card,
-  Cascader,
   Checkbox,
   Col,
   DatePicker,
@@ -29,6 +28,7 @@ import {
 import {
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   ImageOff,
@@ -51,14 +51,17 @@ import dayjs from "dayjs";
 import {
   departmentsApi,
   developmentBotApi,
-  storeGroupsApi,
   type DevelopmentProject,
   type DevMyRoles,
+  type LingxingImportJob,
+  type LingxingImportPreview,
+  type LingxingImportResult,
   type ProductDevelopmentPayload,
   type ProjectDocInfo,
 } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
+import StoreGroupPicker, { HAS_VARIANT_OPTIONS } from "../components/StoreGroupPicker";
 
 const { Title, Text } = Typography;
 const PAGE_SIZE = 10;
@@ -72,25 +75,37 @@ const CardOpBtnStyle = () => (
   `}</style>
 );
 
-// 数据库 ad_product_info 商品类目真实取值
+// 商品类目选项（来源：业务「商品类型」清单截图，仅保留英文词组，一个词组一个选项）
 const CATEGORY_OPTIONS = [
-  "BALLOON",
-  "CAKE TOPPER",
-  "PARTY SUPPLIES",
-  "PARTY FAVOR",
   "DISHWARE PLATE",
-  "ADULT COSTUME",
-  "BANNER",
-  "BACKDROP",
-  "GIFT WRAP",
-  "DISPOSABLE NAPKIN",
-  "HANDBAG",
-  "FIGURINE",
-  "COSTUME HEADWEAR",
-  "PET SUPPLIES",
-  "ART CRAFT KIT",
-  "CARRIER BAG CASE",
   "COSTUME OUTFIT",
+  "DECORATIVE CUTOUT",
+  "PARTY FAVOR",
+  "HANGING ORNAMENT",
+  "DISPOSABLE NAPKIN",
+  "BALLOON",
+  "BANNER",
+  "COSTUME HEADWEAR",
+  "CAKE TOPPER",
+  "GIFT WRAP",
+  "PET APPAREL",
+  "FOOD PREPARATION MOLD",
+  "Necklace",
+  "PARTY SUPPLIES",
+  "GREETING CARD",
+  "Label",
+  "CARD STOCK",
+  "ART SUPPLIES",
+  "Skewer",
+  "Fork",
+  "BLANK BOOK",
+  "HANDBAG",
+  "BACKPACK",
+  "TOTE BAG",
+  "ANIMAL SHELTER",
+  "Small Animal Habitat Décor",
+  "TABLE RUNNER",
+  "Decorative Ribbon & Trim",
 ].map((value) => ({ label: value, value }));
 
 const URGENCY_OPTIONS = ["一般", "十分紧急"].map((value) => ({ label: value, value }));
@@ -505,29 +520,9 @@ const ProductDevelopmentBot: React.FC = () => {
   const [copyingId, setCopyingId] = useState<string | null>(null);
   const { user } = useAuth();
 
-  // 店铺分组树（编辑弹窗级联选项）+ 站点负责人站点映射
-  interface StoreNode { id: number; name: string; stores: { id: number; name: string; site?: string | null }[] }
-  const [storeTree, setStoreTree] = useState<{ groups: StoreNode[]; owner_sites: Record<string, string[]> }>({ groups: [], owner_sites: {} });
-  React.useEffect(() => {
-    storeGroupsApi
-      .getTree()
-      .then((res) => {
-        const d = res.data?.data;
-        if (d) setStoreTree({ groups: d.groups || [], owner_sites: d.owner_sites || {} });
-      })
-      .catch(() => {});
-  }, []);
-
-  const storeToGroup = useMemo(() => {
-    const map: Record<string, string> = {};
-    storeTree.groups.forEach((g) => g.stores.forEach((s) => { map[s.name] = g.name; }));
-    return map;
-  }, [storeTree]);
-
-  // 编辑弹窗店铺选择与添加新品一致：只到分组一级，数量对应分组下所有店铺
-  const editStoreOptions = useMemo(() => {
-    return storeTree.groups.map((g) => ({ label: g.name, value: g.name }));
-  }, [storeTree]);
+  // 店铺选择统一使用 StoreGroupPicker（内部自行拉取店铺/分组数据）。
+  // 注意：历史 store_quantities 中可能存的是店铺分组名（组级数量），编辑回填时保持原值，
+  // 由 StoreGroupPicker 归入「已选历史项」展示，避免自动展开成组内每个店铺导致数量倍增。
 
   // 筛选栏状态（与选品机器人筛选栏一致）
   const [categoryFilter, setCategoryFilter] = useState<string>();
@@ -824,6 +819,7 @@ const ProductDevelopmentBot: React.FC = () => {
       category: editing.category || undefined,
       developer: editing.developer || undefined,
       urgency: editing.urgency || "一般",
+      has_variant: editing.has_variant || "无变体",
       seasonality: editing.seasonality || undefined,
       competitors: editing.competitors || "",
       purchase_price: editing.purchase_price ?? undefined,
@@ -834,7 +830,8 @@ const ProductDevelopmentBot: React.FC = () => {
       reference_images: editing.purchase_images || [],
       store_rows: (editing.store_quantities && editing.store_quantities.length > 0
         ? editing.store_quantities.map((s) => ({
-            path: storeToGroup[s.store] ? [storeToGroup[s.store]] : [s.store],
+            // 每行单选一个店铺：具体店铺名直接选中；历史分组名/已删除店铺归入「已选历史项」
+            path: s.store,
             quantity: s.quantity,
           }))
         : [{ path: undefined, quantity: undefined }]),
@@ -855,6 +852,7 @@ const ProductDevelopmentBot: React.FC = () => {
       category: values.category || "",
       developer: values.developer || "",
       urgency: values.urgency || "一般",
+      has_variant: values.has_variant === "有变体" ? "有变体" : "无变体",
       seasonality: values.seasonality || "",
       competitors: values.competitors?.trim() || "",
       purchase_price: values.purchase_price,
@@ -863,12 +861,20 @@ const ProductDevelopmentBot: React.FC = () => {
       au_keywords: values.au_keywords?.trim() || "",
       development_date: values.development_date ? dayjs(values.development_date).format("YYYY-MM-DD") : "",
       reference_images: values.reference_images || [],
-      related_store: (values.store_rows || [])
-        .map((r: any) => (r?.path?.[0] || "").trim())
-        .filter(Boolean)
-        .join("，") || undefined,
+      // 每行单选一个店铺（兼容旧版数组值取第一个）；多行提交多条 {store, quantity}
+      related_store: Array.from(new Set(
+        (values.store_rows || []).map((r: any) => {
+          const p = r?.path;
+          const name = typeof p === "string" ? p : Array.isArray(p) ? p[0] : "";
+          return (name || "").trim();
+        }).filter(Boolean),
+      )).join("，") || undefined,
       store_quantities: (values.store_rows || [])
-        .map((r: any) => ({ store: (r?.path?.[0] || "").trim(), quantity: r?.quantity ?? 0 }))
+        .map((r: any) => {
+          const p = r?.path;
+          const name = typeof p === "string" ? p : Array.isArray(p) ? p[0] : "";
+          return { store: (name || "").trim(), quantity: r?.quantity ?? 0 };
+        })
         .filter((s: any) => s.store),
       purchase_items: (values.purchase_items || [])
         .map((it: any) => ({ link: (it?.link || "").trim() || undefined, images: it?.images || [], info: (it?.info || "").trim() || undefined }))
@@ -1025,6 +1031,112 @@ const ProductDevelopmentBot: React.FC = () => {
     }
   };
 
+  // 领星在售 Listing -> 开发机器人：预览 -> 异步执行 -> 轮询进度
+  const [lxOpen, setLxOpen] = useState(false);
+  const [lxPreviewLoading, setLxPreviewLoading] = useState(false);
+  const [lxPreview, setLxPreview] = useState<LingxingImportPreview | null>(null);
+  const [lxPreviewError, setLxPreviewError] = useState<string | null>(null);
+  const [lxCreateProducts, setLxCreateProducts] = useState(true);
+  const [lxRunning, setLxRunning] = useState(false);
+  const [lxJob, setLxJob] = useState<LingxingImportJob | null>(null);
+  const [lxResult, setLxResult] = useState<LingxingImportResult | null>(null);
+  const lxAbortRef = React.useRef(false);
+  React.useEffect(() => () => { lxAbortRef.current = true; }, []);
+
+  const loadLingxingPreview = async () => {
+    setLxPreviewLoading(true);
+    setLxPreviewError(null);
+    try {
+      const res = await developmentBotApi.lingxingImportPreview(true);
+      setLxPreview(res.data?.data || null);
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || e?.message || "加载领星导入预览失败";
+      setLxPreviewError(detail);
+    } finally {
+      setLxPreviewLoading(false);
+    }
+  };
+
+  const openLingxingImport = () => {
+    setLxOpen(true);
+    setLxPreview(null);
+    setLxPreviewError(null);
+    setLxJob(null);
+    setLxResult(null);
+    setLxRunning(false);
+    setLxCreateProducts(true);
+    lxAbortRef.current = false;
+    void loadLingxingPreview();
+  };
+
+  const closeLingxingImport = () => {
+    if (lxRunning) return;
+    lxAbortRef.current = true;
+    setLxOpen(false);
+  };
+
+  const handleLingxingImport = async () => {
+    if (!lxPreview?.new_names || lxRunning) return;
+    setLxRunning(true);
+    setLxResult(null);
+    setLxJob({
+      status: "running",
+      stage: "starting",
+      processed: 0,
+      total: lxPreview.new_names,
+      inserted: 0,
+      product_linked: 0,
+      product_created: 0,
+      failed: 0,
+    });
+    lxAbortRef.current = false;
+    try {
+      const startRes = await developmentBotApi.lingxingImportRunStart(lxCreateProducts);
+      const jobId = startRes.data?.data?.job_id;
+      if (!jobId) throw new Error("未获取到导入任务 ID");
+
+      let pollErrors = 0;
+      while (true) {
+        if (lxAbortRef.current) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        let job: LingxingImportJob | null = null;
+        try {
+          const statusRes = await developmentBotApi.lingxingImportRunStatus(jobId);
+          job = statusRes.data?.data || null;
+          pollErrors = 0;
+        } catch (pollErr: any) {
+          pollErrors += 1;
+          if (pollErrors >= 4) throw pollErr;
+          continue;
+        }
+        if (!job) continue;
+        setLxJob(job);
+        if (job.status === "done") {
+          const result = job.result || null;
+          setLxResult(result);
+          if (result) {
+            if (result.failed > 0) {
+              message.warning(`导入完成：新增 ${result.inserted} 条，失败 ${result.failed} 条`);
+            } else {
+              message.success(`领星导入完成：新增 ${result.inserted} 条，新建产品 ${result.product_created} 个`);
+            }
+          }
+          fetchData();
+          break;
+        }
+        if (job.status === "error") {
+          throw new Error(job.error || "领星导入失败");
+        }
+      }
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || e?.message || "领星导入失败，请稍后重试";
+      setLxJob({ status: "error", error: detail });
+      message.error(detail);
+    } finally {
+      setLxRunning(false);
+    }
+  };
+
   // 复制商品：以原记录字段生成一条新记录（开发人员为当前账号），随后可编辑修改
   const handleCopyProduct = async (record: DevelopmentProject) => {
     setCopyingId(record.record_id);
@@ -1036,6 +1148,7 @@ const ProductDevelopmentBot: React.FC = () => {
         category: record.category || "",
         developer: user?.nickname || record.developer || "",
         urgency: record.urgency || "一般",
+        has_variant: record.has_variant || "无变体",
         seasonality: record.seasonality || "",
         competitors: record.competitors || "",
         purchase_price: record.purchase_price,
@@ -1167,7 +1280,10 @@ const ProductDevelopmentBot: React.FC = () => {
               </Button>
               <Button icon={<RefreshCw size={15} />} onClick={() => fetchData()}>刷新</Button>
               {(roles?.can_sync ?? roles?.is_admin) && (
-                <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
+                <>
+                  <Button icon={<Download size={15} />} onClick={openLingxingImport}>从领星导入</Button>
+                  <Button icon={<Rocket size={15} />} onClick={handleFeishuSync}>同步飞书</Button>
+                </>
               )}
             </Space>
             <Button type="primary" icon={<Plus size={16} />} onClick={() => navigate("/development/new")}>添加新品</Button>
@@ -1582,6 +1698,11 @@ const ProductDevelopmentBot: React.FC = () => {
               </Form.Item>
             </Col>
             <Col xs={24} md={8}>
+              <Form.Item name="has_variant" label="是否有变体" rules={[{ required: true, message: "请选择是否有变体" }]}>
+                <Select placeholder="请选择" options={HAS_VARIANT_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
               <Form.Item name="purchase_price" label="进货价">
                 <InputNumber min={0} precision={2} addonBefore="$" style={{ width: "100%" }} />
               </Form.Item>
@@ -1608,14 +1729,17 @@ const ProductDevelopmentBot: React.FC = () => {
             </Col>
           </Row>
           <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 14, marginTop: 4 }}>
-            <Text strong style={{ display: "block", marginBottom: 10 }}>关联店铺分组与采购数量（选择分组一级，数量对应分组下所有店铺）</Text>
+            <Text strong style={{ display: "block", marginBottom: 6 }}>关联店铺与采购数量</Text>
+            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 10 }}>
+              每行按地区 / 沃尔玛 / 海外仓 / TSA 分类单选一个店铺管理中的具体店铺；需要多个店铺时点「添加店铺行」分别选择并填写数量，保存后按店铺所属分组生成补货单。
+            </Text>
             <Form.List name="store_rows">
               {(storeFields, { add: addStore, remove: removeStore }) => (
                 <>
                   {storeFields.map((sf) => (
                     <div key={sf.key} style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
                       <Form.Item name={[sf.name, "path"]} style={{ flex: 1, minWidth: 0, marginBottom: 0 }}>
-                        <Cascader options={editStoreOptions} showSearch placeholder="店铺分组" changeOnSelect={false} />
+                        <StoreGroupPicker />
                       </Form.Item>
                       <Form.Item name={[sf.name, "quantity"]} style={{ width: 120, marginBottom: 0 }}>
                         <InputNumber min={0} precision={0} placeholder="采购数量" style={{ width: "100%" }} />
@@ -1626,7 +1750,7 @@ const ProductDevelopmentBot: React.FC = () => {
                     </div>
                   ))}
                   <Button type="dashed" size="small" icon={<PlusCircle size={15} />} onClick={() => addStore({ path: undefined, quantity: undefined })}>
-                    添加店铺
+                    添加店铺行
                   </Button>
                 </>
               )}
@@ -1840,9 +1964,15 @@ const ProductDevelopmentBot: React.FC = () => {
           <ImagesUpload maxCount={6} placeholder="上传六面图" value={warehouseImages} onChange={setWarehouseImages} />
         </Form.Item>
         <Form.Item label="尺寸图（必传）" required style={{ marginBottom: 16 }}>
+          <Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
+            需将尺子比量产品进行拍摄，并保证画面清晰、可看清尺子刻度。
+          </Text>
           <ImagesUpload maxCount={0} placeholder="上传尺寸图" value={warehouseSizeImages} onChange={setWarehouseSizeImages} />
         </Form.Item>
         <Form.Item label="平铺图（必传）" required style={{ marginBottom: 16 }}>
+          <Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
+            请尽量拍摄清晰。
+          </Text>
           <ImagesUpload maxCount={0} placeholder="上传平铺图" value={warehouseFlatImages} onChange={setWarehouseFlatImages} />
         </Form.Item>
         <Form.Item label="仓库备注" style={{ marginBottom: 0 }}>
@@ -1948,6 +2078,165 @@ const ProductDevelopmentBot: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+      </Modal>
+
+      {/* 领星在售 Listing -> 开发机器人：预览、执行进度、结果 */}
+      <Modal
+        open={lxOpen}
+        title={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><Download size={17} />从领星导入在售商品</span>}
+        width={760}
+        closable={!lxRunning}
+        maskClosable={false}
+        onCancel={closeLingxingImport}
+        footer={
+          lxRunning ? null : [
+            <Button key="close" onClick={closeLingxingImport}>{lxResult ? "完成" : "取消"}</Button>,
+            lxJob?.status === "error" ? (
+              <Button key="retry" type="primary" onClick={() => void handleLingxingImport()}>重试导入</Button>
+            ) : null,
+            !lxResult && lxPreview && lxPreview.new_names > 0 && lxJob?.status !== "error" ? (
+              <Button key="run" type="primary" onClick={() => void handleLingxingImport()}>
+                开始导入 {lxPreview.new_names} 个品名
+              </Button>
+            ) : null,
+          ].filter(Boolean)
+        }
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="导入口径"
+          description="只处理领星在售（status=1）、未软删且有中文本地名的 Listing；按归一化中文品名折叠，同一品名在多店铺/多站点/MSKU/ASIN 下的 offer 合并为一条开发机器人记录，完整 offer 明细写入 lingxing_data。开发机器人中任意来源已有相同中文名都会跳过；产品编码复用产品管理「精确同名 → LIKE 包含 → 新建成品」策略。导入记录暂无飞书记录 ID，下次飞书整表同步时会按页面手工新建相同规则回传多维表。"
+        />
+
+        {lxPreviewLoading && (
+          <div style={{ textAlign: "center", padding: "28px 0" }}>
+            <Spin />
+            <div style={{ marginTop: 12, color: "#64748b", fontSize: 13 }}>正在统计领星快照与重名情况…</div>
+          </div>
+        )}
+
+        {lxPreviewError && (
+          <Alert
+            type="error"
+            showIcon
+            message="预览加载失败"
+            description={lxPreviewError}
+            action={<Button size="small" onClick={() => void loadLingxingPreview()}>重试</Button>}
+          />
+        )}
+
+        {!lxPreviewLoading && !lxPreviewError && lxPreview && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <Descriptions column={2} size="small" bordered>
+              <Descriptions.Item label="领星在售 offer">{lxPreview.on_sale_offers}</Descriptions.Item>
+              <Descriptions.Item label="无中文名跳过">{lxPreview.empty_name_offers}</Descriptions.Item>
+              <Descriptions.Item label="折叠后中文品名">{lxPreview.distinct_names}</Descriptions.Item>
+              <Descriptions.Item label="已存在品名跳过">
+                {lxPreview.skipped_existing_names}（{lxPreview.skipped_existing_offers} offer）
+              </Descriptions.Item>
+              <Descriptions.Item label="本次待新增">
+                <Text strong type={lxPreview.new_names > 0 ? "success" : undefined}>
+                  {lxPreview.new_names} 个品名 / {lxPreview.new_offers} offer
+                </Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="可关联产品编码">
+                精确 {lxPreview.product_exact_match}；LIKE {lxPreview.product_like_fallback_match}
+              </Descriptions.Item>
+              <Descriptions.Item label="无匹配将新建产品" span={2}>
+                <Text type={lxPreview.product_would_create > 0 ? "warning" : undefined}>
+                  {lxPreview.product_would_create} 个
+                </Text>
+              </Descriptions.Item>
+            </Descriptions>
+
+            <Checkbox
+              checked={lxCreateProducts}
+              disabled={lxRunning || !!lxResult}
+              onChange={(e) => setLxCreateProducts(e.target.checked)}
+            >
+              未匹配到产品管理商品时自动新建成品（仍先做精确/LIKE 同名匹配，避免产生同名产品）
+            </Checkbox>
+
+            {lxPreview.product_would_create > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message={`以下 ${lxPreview.product_would_create} 个品名无精确/LIKE 匹配，将新建产品（最多展示 30 个）`}
+                description={
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 110, overflowY: "auto" }}>
+                    {(lxPreview.would_create_names_sample || []).map((name) => (
+                      <Tag key={name} color="orange">{name}</Tag>
+                    ))}
+                  </div>
+                }
+              />
+            )}
+
+            {lxPreview.new_names > 0 && (
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>待新增品名样本（最多 30 个）</Text>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, maxHeight: 130, overflowY: "auto" }}>
+                  {(lxPreview.new_names_sample || []).map((name) => (
+                    <Tag key={name}>{name}</Tag>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {lxPreview.new_names === 0 && (
+              <Alert
+                type="success"
+                showIcon
+                message="没有待新增品名"
+                description="当前领星在售商品的中文名均已存在于开发机器人；重复执行导入不会产生重复记录。"
+              />
+            )}
+          </div>
+        )}
+
+        {lxRunning && (
+          <div style={{ marginTop: 14 }}>
+            <div style={{ marginBottom: 8, fontSize: 13, color: "#334155" }}>
+              正在写入 {lxJob?.processed ?? 0}/{lxJob?.total || lxPreview?.new_names || 0}；
+              已新增 {lxJob?.inserted ?? 0}，关联 {lxJob?.product_linked ?? 0}，
+              新建产品 {lxJob?.product_created ?? 0}，失败 {lxJob?.failed ?? 0}
+            </div>
+            <Progress
+              percent={
+                (lxJob?.total || lxPreview?.new_names || 0) > 0
+                  ? Math.min(100, Math.round(((lxJob?.processed ?? 0) / (lxJob?.total || lxPreview!.new_names)) * 100))
+                  : 0
+              }
+              status="active"
+            />
+            <div style={{ marginTop: 6, fontSize: 12, color: "#64748b" }}>每 50 条提交一次，任务在后端线程执行，请勿重复点击。</div>
+          </div>
+        )}
+
+        {!lxRunning && lxJob?.status === "error" && (
+          <Alert style={{ marginTop: 12 }} type="error" showIcon message="导入失败" description={lxJob.error} />
+        )}
+
+        {lxResult && (
+          <Alert
+            style={{ marginTop: 12 }}
+            type={lxResult.failed > 0 ? "warning" : "success"}
+            showIcon
+            message="导入完成"
+            description={
+              <div style={{ fontSize: 13 }}>
+                <div>新增开发机器人记录：<b>{lxResult.inserted}</b>；关联产品编码：<b>{lxResult.product_linked}</b>；新建产品：<b>{lxResult.product_created}</b>；失败：<b>{lxResult.failed}</b>。</div>
+                {lxResult.failed_names.length > 0 && (
+                  <div style={{ marginTop: 8, maxHeight: 120, overflowY: "auto", color: "#b91c1c" }}>
+                    {lxResult.failed_names.map((name, i) => <div key={`${name}-${i}`}>· {name}</div>)}
+                  </div>
+                )}
+              </div>
+            }
+          />
         )}
       </Modal>
     </div>
