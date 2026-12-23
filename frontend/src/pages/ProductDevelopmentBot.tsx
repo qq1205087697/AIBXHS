@@ -3,7 +3,6 @@ import {
   Alert,
   Button,
   Card,
-  Cascader,
   Checkbox,
   Col,
   DatePicker,
@@ -52,7 +51,6 @@ import dayjs from "dayjs";
 import {
   departmentsApi,
   developmentBotApi,
-  storeGroupsApi,
   type DevelopmentProject,
   type DevMyRoles,
   type LingxingImportJob,
@@ -63,6 +61,7 @@ import {
 } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
+import StoreGroupPicker, { HAS_VARIANT_OPTIONS } from "../components/StoreGroupPicker";
 
 const { Title, Text } = Typography;
 const PAGE_SIZE = 10;
@@ -76,25 +75,37 @@ const CardOpBtnStyle = () => (
   `}</style>
 );
 
-// 数据库 ad_product_info 商品类目真实取值
+// 商品类目选项（来源：业务「商品类型」清单截图，仅保留英文词组，一个词组一个选项）
 const CATEGORY_OPTIONS = [
-  "BALLOON",
-  "CAKE TOPPER",
-  "PARTY SUPPLIES",
-  "PARTY FAVOR",
   "DISHWARE PLATE",
-  "ADULT COSTUME",
-  "BANNER",
-  "BACKDROP",
-  "GIFT WRAP",
-  "DISPOSABLE NAPKIN",
-  "HANDBAG",
-  "FIGURINE",
-  "COSTUME HEADWEAR",
-  "PET SUPPLIES",
-  "ART CRAFT KIT",
-  "CARRIER BAG CASE",
   "COSTUME OUTFIT",
+  "DECORATIVE CUTOUT",
+  "PARTY FAVOR",
+  "HANGING ORNAMENT",
+  "DISPOSABLE NAPKIN",
+  "BALLOON",
+  "BANNER",
+  "COSTUME HEADWEAR",
+  "CAKE TOPPER",
+  "GIFT WRAP",
+  "PET APPAREL",
+  "FOOD PREPARATION MOLD",
+  "Necklace",
+  "PARTY SUPPLIES",
+  "GREETING CARD",
+  "Label",
+  "CARD STOCK",
+  "ART SUPPLIES",
+  "Skewer",
+  "Fork",
+  "BLANK BOOK",
+  "HANDBAG",
+  "BACKPACK",
+  "TOTE BAG",
+  "ANIMAL SHELTER",
+  "Small Animal Habitat Décor",
+  "TABLE RUNNER",
+  "Decorative Ribbon & Trim",
 ].map((value) => ({ label: value, value }));
 
 const URGENCY_OPTIONS = ["一般", "十分紧急"].map((value) => ({ label: value, value }));
@@ -509,29 +520,9 @@ const ProductDevelopmentBot: React.FC = () => {
   const [copyingId, setCopyingId] = useState<string | null>(null);
   const { user } = useAuth();
 
-  // 店铺分组树（编辑弹窗级联选项）+ 站点负责人站点映射
-  interface StoreNode { id: number; name: string; stores: { id: number; name: string; site?: string | null }[] }
-  const [storeTree, setStoreTree] = useState<{ groups: StoreNode[]; owner_sites: Record<string, string[]> }>({ groups: [], owner_sites: {} });
-  React.useEffect(() => {
-    storeGroupsApi
-      .getTree()
-      .then((res) => {
-        const d = res.data?.data;
-        if (d) setStoreTree({ groups: d.groups || [], owner_sites: d.owner_sites || {} });
-      })
-      .catch(() => {});
-  }, []);
-
-  const storeToGroup = useMemo(() => {
-    const map: Record<string, string> = {};
-    storeTree.groups.forEach((g) => g.stores.forEach((s) => { map[s.name] = g.name; }));
-    return map;
-  }, [storeTree]);
-
-  // 编辑弹窗店铺选择与添加新品一致：只到分组一级，数量对应分组下所有店铺
-  const editStoreOptions = useMemo(() => {
-    return storeTree.groups.map((g) => ({ label: g.name, value: g.name }));
-  }, [storeTree]);
+  // 店铺选择统一使用 StoreGroupPicker（内部自行拉取店铺/分组数据）。
+  // 注意：历史 store_quantities 中可能存的是店铺分组名（组级数量），编辑回填时保持原值，
+  // 由 StoreGroupPicker 归入「已选历史项」展示，避免自动展开成组内每个店铺导致数量倍增。
 
   // 筛选栏状态（与选品机器人筛选栏一致）
   const [categoryFilter, setCategoryFilter] = useState<string>();
@@ -828,6 +819,7 @@ const ProductDevelopmentBot: React.FC = () => {
       category: editing.category || undefined,
       developer: editing.developer || undefined,
       urgency: editing.urgency || "一般",
+      has_variant: editing.has_variant || "无变体",
       seasonality: editing.seasonality || undefined,
       competitors: editing.competitors || "",
       purchase_price: editing.purchase_price ?? undefined,
@@ -838,7 +830,8 @@ const ProductDevelopmentBot: React.FC = () => {
       reference_images: editing.purchase_images || [],
       store_rows: (editing.store_quantities && editing.store_quantities.length > 0
         ? editing.store_quantities.map((s) => ({
-            path: storeToGroup[s.store] ? [storeToGroup[s.store]] : [s.store],
+            // 每行单选一个店铺：具体店铺名直接选中；历史分组名/已删除店铺归入「已选历史项」
+            path: s.store,
             quantity: s.quantity,
           }))
         : [{ path: undefined, quantity: undefined }]),
@@ -859,6 +852,7 @@ const ProductDevelopmentBot: React.FC = () => {
       category: values.category || "",
       developer: values.developer || "",
       urgency: values.urgency || "一般",
+      has_variant: values.has_variant === "有变体" ? "有变体" : "无变体",
       seasonality: values.seasonality || "",
       competitors: values.competitors?.trim() || "",
       purchase_price: values.purchase_price,
@@ -867,12 +861,20 @@ const ProductDevelopmentBot: React.FC = () => {
       au_keywords: values.au_keywords?.trim() || "",
       development_date: values.development_date ? dayjs(values.development_date).format("YYYY-MM-DD") : "",
       reference_images: values.reference_images || [],
-      related_store: (values.store_rows || [])
-        .map((r: any) => (r?.path?.[0] || "").trim())
-        .filter(Boolean)
-        .join("，") || undefined,
+      // 每行单选一个店铺（兼容旧版数组值取第一个）；多行提交多条 {store, quantity}
+      related_store: Array.from(new Set(
+        (values.store_rows || []).map((r: any) => {
+          const p = r?.path;
+          const name = typeof p === "string" ? p : Array.isArray(p) ? p[0] : "";
+          return (name || "").trim();
+        }).filter(Boolean),
+      )).join("，") || undefined,
       store_quantities: (values.store_rows || [])
-        .map((r: any) => ({ store: (r?.path?.[0] || "").trim(), quantity: r?.quantity ?? 0 }))
+        .map((r: any) => {
+          const p = r?.path;
+          const name = typeof p === "string" ? p : Array.isArray(p) ? p[0] : "";
+          return { store: (name || "").trim(), quantity: r?.quantity ?? 0 };
+        })
         .filter((s: any) => s.store),
       purchase_items: (values.purchase_items || [])
         .map((it: any) => ({ link: (it?.link || "").trim() || undefined, images: it?.images || [], info: (it?.info || "").trim() || undefined }))
@@ -1146,6 +1148,7 @@ const ProductDevelopmentBot: React.FC = () => {
         category: record.category || "",
         developer: user?.nickname || record.developer || "",
         urgency: record.urgency || "一般",
+        has_variant: record.has_variant || "无变体",
         seasonality: record.seasonality || "",
         competitors: record.competitors || "",
         purchase_price: record.purchase_price,
@@ -1695,6 +1698,11 @@ const ProductDevelopmentBot: React.FC = () => {
               </Form.Item>
             </Col>
             <Col xs={24} md={8}>
+              <Form.Item name="has_variant" label="是否有变体" rules={[{ required: true, message: "请选择是否有变体" }]}>
+                <Select placeholder="请选择" options={HAS_VARIANT_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
               <Form.Item name="purchase_price" label="进货价">
                 <InputNumber min={0} precision={2} addonBefore="$" style={{ width: "100%" }} />
               </Form.Item>
@@ -1721,14 +1729,17 @@ const ProductDevelopmentBot: React.FC = () => {
             </Col>
           </Row>
           <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 14, marginTop: 4 }}>
-            <Text strong style={{ display: "block", marginBottom: 10 }}>关联店铺分组与采购数量（选择分组一级，数量对应分组下所有店铺）</Text>
+            <Text strong style={{ display: "block", marginBottom: 6 }}>关联店铺与采购数量</Text>
+            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 10 }}>
+              每行按地区 / 沃尔玛 / 海外仓 / TSA 分类单选一个店铺管理中的具体店铺；需要多个店铺时点「添加店铺行」分别选择并填写数量，保存后按店铺所属分组生成补货单。
+            </Text>
             <Form.List name="store_rows">
               {(storeFields, { add: addStore, remove: removeStore }) => (
                 <>
                   {storeFields.map((sf) => (
                     <div key={sf.key} style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
                       <Form.Item name={[sf.name, "path"]} style={{ flex: 1, minWidth: 0, marginBottom: 0 }}>
-                        <Cascader options={editStoreOptions} showSearch placeholder="店铺分组" changeOnSelect={false} />
+                        <StoreGroupPicker />
                       </Form.Item>
                       <Form.Item name={[sf.name, "quantity"]} style={{ width: 120, marginBottom: 0 }}>
                         <InputNumber min={0} precision={0} placeholder="采购数量" style={{ width: "100%" }} />
@@ -1739,7 +1750,7 @@ const ProductDevelopmentBot: React.FC = () => {
                     </div>
                   ))}
                   <Button type="dashed" size="small" icon={<PlusCircle size={15} />} onClick={() => addStore({ path: undefined, quantity: undefined })}>
-                    添加店铺
+                    添加店铺行
                   </Button>
                 </>
               )}
@@ -1953,9 +1964,15 @@ const ProductDevelopmentBot: React.FC = () => {
           <ImagesUpload maxCount={6} placeholder="上传六面图" value={warehouseImages} onChange={setWarehouseImages} />
         </Form.Item>
         <Form.Item label="尺寸图（必传）" required style={{ marginBottom: 16 }}>
+          <Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
+            需将尺子比量产品进行拍摄，并保证画面清晰、可看清尺子刻度。
+          </Text>
           <ImagesUpload maxCount={0} placeholder="上传尺寸图" value={warehouseSizeImages} onChange={setWarehouseSizeImages} />
         </Form.Item>
         <Form.Item label="平铺图（必传）" required style={{ marginBottom: 16 }}>
+          <Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
+            请尽量拍摄清晰。
+          </Text>
           <ImagesUpload maxCount={0} placeholder="上传平铺图" value={warehouseFlatImages} onChange={setWarehouseFlatImages} />
         </Form.Item>
         <Form.Item label="仓库备注" style={{ marginBottom: 0 }}>

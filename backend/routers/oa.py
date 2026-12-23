@@ -559,7 +559,8 @@ def delete_leave(leave_id: int, db: Session = Depends(get_db), current_user: Use
     before = {"status": row.status, "username": row.username, "leave_type": row.leave_type,
               "start_date": str(row.start_date), "end_date": str(row.end_date)}
     cancel_open_instance(db, current_user.tenant_id, "leave", leave_id, current_user, "请假单已删除")
-    if (row.status or "") == "已通过":
+    if (row.status or "") in ("已通过", "已销假"):
+        # 已通过：回退请假考勤标记与调休扣减；已销假：销假时通常已回退，此处兜底清理残留
         from routers.leave_extra import apply_leave_decision_effects
         apply_leave_decision_effects(db, row, "已删除")
     log_oa_action(db, current_user, "删除请假单", target_type="leave", target_id=row.id,

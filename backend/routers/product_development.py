@@ -54,6 +54,7 @@ class ProductDevelopmentPayload(BaseModel):
     category: Optional[str] = None
     developer: Optional[str] = None
     urgency: Optional[str] = None
+    has_variant: Optional[str] = None
     seasonality: Optional[str] = None
     competitors: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -146,6 +147,11 @@ def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[di
             qty = 0
         result.append({"store": store, "quantity": max(qty, 0)})
     return result or None
+
+
+def _normalize_has_variant(value: Optional[str]) -> str:
+    """是否有变体：仅允许「有变体」，其余（含空值/历史数据）统一为「无变体」"""
+    return "有变体" if str(value or "").strip() == "有变体" else "无变体"
 
 
 def _generate_record_id(db: Session) -> str:
@@ -466,6 +472,7 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "category": item.category,
         "developer": item.developer,
         "urgency": item.urgency,
+        "has_variant": _normalize_has_variant(item.has_variant),
         "seasonality": item.seasonality,
         "competitors": item.competitors,
         "purchase_price": item.purchase_cost,
@@ -657,6 +664,7 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         category=payload.category,
         developer=payload.developer,
         urgency=payload.urgency,
+        has_variant=_normalize_has_variant(payload.has_variant),
         seasonality=payload.seasonality,
         competitors=payload.competitors,
         purchase_cost=payload.purchase_price,
@@ -1445,6 +1453,8 @@ async def update_project(
             item.developer = payload.developer
         if payload.urgency is not None:
             item.urgency = payload.urgency
+        if payload.has_variant is not None:
+            item.has_variant = _normalize_has_variant(payload.has_variant)
         if payload.seasonality is not None:
             item.seasonality = payload.seasonality
         if payload.competitors is not None:

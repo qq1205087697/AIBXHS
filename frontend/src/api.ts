@@ -2310,6 +2310,8 @@ export interface ProductDevelopmentPayload {
   category?: string;
   developer?: string;
   urgency?: string;
+  /** 是否有变体：有变体/无变体（默认无变体） */
+  has_variant?: string;
   seasonality?: string;
   competitors?: string;
   purchase_price?: number;

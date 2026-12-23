@@ -2,6 +2,7 @@
 import calendar
 import io
 import json
+import logging
 import re
 from decimal import Decimal
 from urllib.parse import quote
@@ -27,6 +28,7 @@ from models.user import User
 from services.oa_audit import log_oa_action
 
 router = APIRouter(prefix="/oa-extra/leave", tags=["oa-extra-leave"])
+logger = logging.getLogger(__name__)
 
 # ==================== 工作日历覆盖（节假日/调休上班） ====================
 
@@ -597,6 +599,167 @@ def _apply_leave_to_attendance(db: Session, lv, month: Optional[str] = None) -> 
     return changed
 
 
+# ==================== 删除/驳回/撤回/销假后的考勤备注回退 ====================
+
+# 这些状态意味着请假单不再是「已通过」有效单，需要回退其写入的考勤标记
+_LEAVE_REVERT_STATUSES = ("已删除", "已驳回", "已撤回", "已销假")
+
+
+def _is_late_checkin(cin: Optional[str]) -> bool:
+    """首签 09:00~09:30（含边界）→ 迟到，口径与 attendance_import 内嵌判定一致"""
+    try:
+        t = datetime.strptime((cin or "")[:5], "%H:%M").time()
+        return time_cls(9, 0) <= t <= time_cls(9, 30)
+    except ValueError:
+        return False
+
+
+def _late_within_3h_checkin(cin: Optional[str]) -> bool:
+    """首签 09:30~12:00（不含 09:30）→ 3 小时内晚到，口径与 attendance_import 一致"""
+    try:
+        t = datetime.strptime((cin or "")[:5], "%H:%M").time()
+        return time_cls(9, 30) < t <= time_cls(12, 0)
+    except ValueError:
+        return False
+
+
+def _attendance_exception_detail(row: list) -> Optional[str]:
+    """复刻导入路由的异常明细拼接：时段1/2/3 签到、签退与结果（列 base=4/7/10）"""
+    parts = []
+    for si, base in ((1, 4), (2, 7), (3, 10)):
+        cin = str(row[base]).strip() if len(row) > base and row[base] else ""
+        cout = str(row[base + 1]).strip() if len(row) > base + 1 and row[base + 1] else ""
+        cres = str(row[base + 2]).strip() if len(row) > base + 2 and row[base + 2] else ""
+        if cin or cout:
+            seg = f"时段{si} 签到{cin or '无'} 签退{cout or '无'}"
+            if cres:
+                seg += f" 结果{cres}"
+            parts.append(seg)
+    return "；".join(parts) or None
+
+
+def _classify_attendance_raw(row: list):
+    """按 attendance_import 同一套规则，从飞书原始 14 列数组重建当日分类。
+    纯函数：不查库、不删行、不触发自动请假建单。
+    返回 (status, remark, late_count)；第 14 列结果无法识别时返回 (None, None, 0)。"""
+    result = str(row[13]).strip() if len(row) > 13 and row[13] else ""
+    _punches, first_cin, _last_cout, _missing = _extract_punches(row)
+    if result == "异常" and first_cin and _is_late_checkin(first_cin):
+        return "正常", f"迟到·{first_cin}", 1
+    if result == "异常" and first_cin and _late_within_3h_checkin(first_cin):
+        # 与导入落库一致：保持异常并追加晚到说明（恢复路径不会自动建请假单）
+        detail = _attendance_exception_detail(row) or "异常详情"
+        remark = (detail + f"；晚到{first_cin}（3小时内）→ 已自动生成请假申请，待审批")[:200]
+        return "异常", remark, 0
+    if result == "正常":
+        return "正常", None, 0
+    if result == "异常":
+        return "异常", _attendance_exception_detail(row), 0
+    return None, None, 0
+
+
+def _revert_leave_attendance(db: Session, leave,
+                             date_from: Optional[str] = None,
+                             date_to: Optional[str] = None) -> int:
+    """请假单失效（删除/驳回/撤回/销假）后，回退由该单写入的「请假·类型」考勤标记，
+    使考勤行恢复到飞书原始导入状态。不 commit，由调用方统一提交。
+
+    精确性规则（避免误清）：
+    1. 只处理本单区间（或显式给定的销假尾段）内 remark 以「请假·」开头的考勤行；
+    2. 同日若存在其他有效「已通过」请假单覆盖 → 备注改挂到剩余单据，不清除；
+    3. 无其他单覆盖且为联动补写的合成行（无 raw_json、无打卡时间）→ 删除该行；
+    4. 其余行按 raw_json 复刻导入分类恢复 status/remark/late_count；其中休息日/放假节点
+       的原始异常行按导入口径删除；raw 缺失或解析失败时保守恢复为异常并清空请假备注。
+    单行异常只记日志不抛出，避免阻断删单/审批/销假主流程。
+    """
+    if not getattr(leave, "start_date", None) or not getattr(leave, "end_date", None):
+        return 0
+    d_from = date_from or str(leave.start_date)[:10]
+    d_to = date_to or str(leave.end_date)[:10]
+    tid = getattr(leave, "tenant_id", None)
+    uname = leave.username
+    try:
+        other_leaves = db.query(OaLeaveRequest).filter(
+            OaLeaveRequest.tenant_id == tid,
+            OaLeaveRequest.username == uname,
+            OaLeaveRequest.status == "已通过",
+            OaLeaveRequest.id != leave.id,
+            OaLeaveRequest.start_date <= d_to,
+            OaLeaveRequest.end_date >= d_from,
+        ).order_by(OaLeaveRequest.id.asc()).all()
+        ext_map = _leave_ext_map(db, tid)
+        atts = db.query(PerfAttendance).filter(
+            PerfAttendance.tenant_id == tid,
+            PerfAttendance.username == uname,
+            PerfAttendance.date >= d_from,
+            PerfAttendance.date <= d_to,
+            PerfAttendance.deleted_at.is_(None),
+            PerfAttendance.remark.like("请假·%"),
+        ).all()
+    except Exception as e:
+        logger.warning("回退请假考勤：查询失败 leave=%s: %s", getattr(leave, "id", "?"), e)
+        return 0
+
+    reverted = 0
+    for a in atts:
+        try:
+            dstr = str(a.date)[:10]
+            cover = None
+            for o in other_leaves:
+                os_ = str(o.start_date)[:10]
+                oe_ = str(o.end_date)[:10]
+                if os_ <= dstr <= oe_:
+                    cover = o
+                    break
+            if cover is not None:
+                # 同日仍有其他有效请假单覆盖：备注改挂到剩余单据，保留请假语义
+                a.status = "正常"
+                a.remark = _leave_remark(
+                    cover.leave_type, ext_map.get(cover.id, {}), dstr,
+                    str(cover.start_date)[:10], str(cover.end_date)[:10])
+                reverted += 1
+                continue
+
+            has_raw = bool((a.raw_json or "").strip())
+            has_punch = bool((a.check_in or "").strip() or (a.check_out or "").strip())
+            if not has_raw and not has_punch:
+                # _apply_leave_to_attendance 无考勤行时补写的合成请假记录：直接删除
+                db.delete(a)
+                reverted += 1
+                continue
+
+            if has_raw:
+                try:
+                    raw_row = json.loads(a.raw_json)
+                except (ValueError, TypeError):
+                    raw_row = None
+                if isinstance(raw_row, list) and len(raw_row) > 13:
+                    raw_result = str(raw_row[13]).strip() if raw_row[13] else ""
+                    # 休息日/放假节点的原始异常行：考勤导入本就会删除该日记录
+                    if raw_result == "异常" and _is_rest_day(db, dstr, tid):
+                        db.delete(a)
+                        reverted += 1
+                        continue
+                    new_status, new_remark, new_late = _classify_attendance_raw(raw_row)
+                    if new_status is not None:
+                        a.status = new_status
+                        a.remark = new_remark
+                        a.late_count = new_late or 0
+                        reverted += 1
+                        continue
+                # raw 结构无法识别：落入保守兜底
+
+            # 无 raw（但保留了打卡列）或 raw 解析失败：请假联动只改过 status/remark，逆操作恢复为异常
+            a.status = "异常"
+            a.remark = None
+            reverted += 1
+        except Exception as e:
+            logger.warning("回退请假考勤单行失败 leave=%s att=%s: %s",
+                           getattr(leave, "id", "?"), getattr(a, "id", "?"), e)
+            continue
+    return reverted
+
+
 def sync_leave_attendance(db: Session, username: Optional[str] = None, month: Optional[str] = None, tenant_id: Optional[int] = None) -> int:
     """自动检测：已通过请假覆盖的日期若考勤为「异常」→ 自动改为「请假·类型（时段）」；
     区间内无考勤数据且请假覆盖完整时段 → 补写请假考勤记录。
@@ -644,11 +807,14 @@ def _comp_days_for_leave(db: Session, leave) -> float:
 def apply_leave_decision_effects(db: Session, leave, status: str, days: Optional[float] = None) -> int:
     """审批事务内执行请假联动（不 commit，由调用方统一提交）：
     - 已通过：考勤异常改「请假·类型」/补写考勤；调休类型扣减调休天数
-    - 已驳回/已删除：撤销调休扣除记录
+    - 已删除/已驳回/已撤回/已销假：回退请假写入的考勤标记（同日有其他有效单则改挂），
+      并撤销调休扣除记录
     """
     att_changed = 0
     if status == "已通过":
         att_changed = _apply_leave_to_attendance(db, leave)
+    elif status in _LEAVE_REVERT_STATUSES:
+        att_changed = _revert_leave_attendance(db, leave)
     if leave.leave_type == "调休":
         rec = db.query(OaCompDay).filter(
             OaCompDay.tenant_id == (leave.tenant_id or 0),
@@ -1045,13 +1211,16 @@ def cancel_leave(leave_id: int, body: Optional[LeaveCancelIn] = None,
     before = {"status": row.status, "end_date": str(row.end_date)}
     note = ((body.note if body else "") or "").strip()
     actual_end = ((body.actual_end_date if body else "") or "").strip()[:10]
+    ae: Optional[date_cls] = None
+    old_end = row.end_date if isinstance(row.end_date, date_cls) else (
+        datetime.strptime(str(row.end_date)[:10], "%Y-%m-%d").date() if row.end_date else None)
     if actual_end:
         try:
             ae = datetime.strptime(actual_end, "%Y-%m-%d").date()
         except ValueError:
             raise HTTPException(400, "实际结束日期格式不正确")
         s_date = row.start_date if isinstance(row.start_date, date_cls) else datetime.strptime(str(row.start_date)[:10], "%Y-%m-%d").date()
-        e_date = row.end_date if isinstance(row.end_date, date_cls) else datetime.strptime(str(row.end_date)[:10], "%Y-%m-%d").date()
+        e_date = old_end
         if ae < s_date or ae > e_date:
             raise HTTPException(400, "实际结束日期需在请假开始日期与结束日期之间")
         row.end_date = ae
@@ -1063,6 +1232,17 @@ def cancel_leave(leave_id: int, body: Optional[LeaveCancelIn] = None,
         stamp += f"：{note}"
     row.approve_note = ((row.approve_note or "") + "；" + stamp).strip("；")[:255]
     db.flush()
+    # 考勤联动：提前返岗时只清理被截掉尾段（actual_end+1 ~ 原结束日）的请假标记；
+    # 整单销假（未填实际结束日，或实际结束日等于原结束日）则回退整个请假区间
+    try:
+        if ae is not None and old_end is not None and ae < old_end:
+            tail_from = (ae + timedelta(days=1)).strftime("%Y-%m-%d")
+            _revert_leave_attendance(
+                db, row, date_from=tail_from, date_to=old_end.strftime("%Y-%m-%d"))
+        else:
+            _revert_leave_attendance(db, row)
+    except Exception as _re:
+        logger.warning("销假考勤回退失败 leave=%s: %s", row.id, _re)
     # 调休类型：按实际天数重算扣减
     try:
         if row.leave_type == "调休":
