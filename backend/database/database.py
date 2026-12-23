@@ -173,11 +173,14 @@ def init_db():
         from models.video_binding_request import VideoBindingRequest
         from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
         from models.admin_robot_item import AdminRobotItem
-        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
+        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog, NotifyFeishuApp, NotifyFeishuContact, NotifyDmLog
         from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
         from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
+        from models.lingxing_listing_snapshot import (
+            LingxingListingSnapshot, LingxingListingImportBatch,
+        )
         from models.supplier_document import SupplierDocument
 
         # 创建所有表
@@ -385,6 +388,14 @@ def init_db():
                 # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
                 ("ad_product_info", "feishu_record_id",
                  "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),
+                # 花名册：紫鸟终端码、经常登录的紫鸟账号（来自紫鸟多维表）
+                ("oa_employee_profiles", "ziniao_terminal_code",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_terminal_code VARCHAR(255) NULL COMMENT '紫鸟终端码'"),
+                ("oa_employee_profiles", "ziniao_accounts",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_accounts TEXT NULL COMMENT '经常登录的紫鸟账号'"),
+                # 花名册：飞书 Open ID（来自紫鸟终端/账号花名册多维表「填写人」）
+                ("oa_employee_profiles", "feishu_open_id",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN feishu_open_id VARCHAR(64) NULL COMMENT '飞书Open ID（紫鸟花名册多维表填写人同步）'"),
             ])
             conn.commit()
 

@@ -54,6 +54,7 @@ class ProductDevelopmentPayload(BaseModel):
     category: Optional[str] = None
     developer: Optional[str] = None
     urgency: Optional[str] = None
+    has_variant: Optional[str] = None
     seasonality: Optional[str] = None
     competitors: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -146,6 +147,11 @@ def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[di
             qty = 0
         result.append({"store": store, "quantity": max(qty, 0)})
     return result or None
+
+
+def _normalize_has_variant(value: Optional[str]) -> str:
+    """是否有变体：仅允许「有变体」，其余（含空值/历史数据）统一为「无变体」"""
+    return "有变体" if str(value or "").strip() == "有变体" else "无变体"
 
 
 def _generate_record_id(db: Session) -> str:
@@ -466,6 +472,7 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "category": item.category,
         "developer": item.developer,
         "urgency": item.urgency,
+        "has_variant": _normalize_has_variant(item.has_variant),
         "seasonality": item.seasonality,
         "competitors": item.competitors,
         "purchase_price": item.purchase_cost,
@@ -657,6 +664,7 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         category=payload.category,
         developer=payload.developer,
         urgency=payload.urgency,
+        has_variant=_normalize_has_variant(payload.has_variant),
         seasonality=payload.seasonality,
         competitors=payload.competitors,
         purchase_cost=payload.purchase_price,
@@ -1445,6 +1453,8 @@ async def update_project(
             item.developer = payload.developer
         if payload.urgency is not None:
             item.urgency = payload.urgency
+        if payload.has_variant is not None:
+            item.has_variant = _normalize_has_variant(payload.has_variant)
         if payload.seasonality is not None:
             item.seasonality = payload.seasonality
         if payload.competitors is not None:
@@ -2436,6 +2446,137 @@ async def feishu_sync_pull_status(
     job = _PULL_JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="同步任务不存在或已过期，请重新点击同步飞书")
+    return {"success": True, "data": job}
+
+
+# ==================== 领星在售 Listing -> 开发机器人导入 ====================
+
+from services.lingxing_dev_import import build_preview, run_import
+
+
+class LingxingImportRunRequest(BaseModel):
+    create_products: bool = True
+
+
+_LX_IMPORT_JOBS: dict = {}
+_LX_IMPORT_TASKS: dict = {}
+
+
+def _lx_import_job_worker(job_id: str, tenant_id: int, create_products: bool) -> None:
+    """在线程中执行批量导入，避免长事务/产品匹配阻塞 FastAPI 事件循环。"""
+    from database.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        def on_progress(p: dict) -> None:
+            job = _LX_IMPORT_JOBS.get(job_id)
+            if job is None:
+                return
+            job.update(p)
+            job["status"] = "running"
+            job["tenant_id"] = tenant_id
+            job["updated_at"] = time.time()
+
+        result = run_import(
+            db,
+            tenant_id,
+            create_products=create_products,
+            progress=None,
+            on_progress=on_progress,
+        )
+        _LX_IMPORT_JOBS[job_id] = {
+            "status": "done",
+            "tenant_id": tenant_id,
+            "progress": {
+                "stage": "done",
+                "processed": result.get("candidate_new_names", result.get("inserted", 0)),
+                "total": result.get("candidate_new_names", 0),
+                "inserted": result.get("inserted", 0),
+                "product_linked": result.get("product_linked", 0),
+                "product_created": result.get("product_created", 0),
+                "failed": result.get("failed", 0),
+            },
+            "result": result,
+            "finished_at": time.time(),
+        }
+    except Exception as e:
+        db.rollback()
+        logger.error(f"领星导入开发机器人后台任务失败({job_id}): {e}", exc_info=True)
+        _LX_IMPORT_JOBS[job_id] = {
+            "status": "error",
+            "tenant_id": tenant_id,
+            "error": str(e),
+            "finished_at": time.time(),
+        }
+    finally:
+        db.close()
+
+
+async def _run_lx_import_job(job_id: str, tenant_id: int, create_products: bool) -> None:
+    await asyncio.to_thread(_lx_import_job_worker, job_id, tenant_id, create_products)
+
+
+@router.get("/projects/lingxing-import/preview")
+def lingxing_import_preview(
+    count_like_fallback: bool = Query(True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """预览领星在售 Listing 按中文名折叠后，将新增/跳过/新建产品的数量。"""
+    _require_sync_permission(db, current_user)
+    data = build_preview(db, current_user.tenant_id, count_like_fallback=count_like_fallback)
+    return {"success": True, "data": data}
+
+
+@router.post("/projects/lingxing-import/run/async")
+async def lingxing_import_run_start(
+    payload: LingxingImportRunRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """启动领星 -> 开发机器人导入后台任务，返回 job_id 供轮询。"""
+    _require_sync_permission(db, current_user)
+
+    now = time.time()
+    for jid in [k for k, v in list(_LX_IMPORT_JOBS.items()) if now - (v.get("finished_at") or now) > 1800]:
+        _LX_IMPORT_JOBS.pop(jid, None)
+        _LX_IMPORT_TASKS.pop(jid, None)
+
+    if any(
+        j.get("status") == "running" and j.get("tenant_id") == current_user.tenant_id
+        for j in _LX_IMPORT_JOBS.values()
+    ):
+        raise HTTPException(status_code=409, detail="当前租户已有领星导入任务正在执行，请等待完成")
+
+    job_id = uuid.uuid4().hex
+    _LX_IMPORT_JOBS[job_id] = {
+        "status": "running",
+        "stage": "starting",
+        "processed": 0,
+        "total": 0,
+        "inserted": 0,
+        "product_linked": 0,
+        "product_created": 0,
+        "failed": 0,
+        "tenant_id": current_user.tenant_id,
+        "created_at": now,
+    }
+    _LX_IMPORT_TASKS[job_id] = asyncio.create_task(
+        _run_lx_import_job(job_id, current_user.tenant_id, payload.create_products)
+    )
+    return {"success": True, "data": {"job_id": job_id}}
+
+
+@router.get("/projects/lingxing-import/jobs/{job_id}")
+async def lingxing_import_run_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sync_permission(db, current_user)
+    job = _LX_IMPORT_JOBS.get(job_id)
+    if not job or job.get("tenant_id") != current_user.tenant_id:
+        raise HTTPException(status_code=404, detail="导入任务不存在或已过期，请重新打开领星导入")
     return {"success": True, "data": job}
 
 

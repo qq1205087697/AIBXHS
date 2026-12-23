@@ -4,7 +4,7 @@ routers/oa 与 models/oa 以 pyc 形式运行（ORM 映射字段固定），
 本模块通过原生 SQL 读写 oa_recruit_positions.department 列，
 并包装序列化函数使岗位列表/详情返回 department。
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import json
 import re
@@ -1774,18 +1774,250 @@ except Exception as _e:
 _TEA_COLS = "id, order_no, username, nickname, brand, item, spec, qty, unit_price, total, note, status, created_at"
 
 
+def _tea_parse_day(date: str) -> datetime:
+    day = (date or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    try:
+        return datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD")
+
+
 @router.get("/tea-orders")
-def list_tea_orders(scope: str = "mine", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+def list_tea_orders(scope: str = "mine", date: str = "", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     t = current_user.tenant_id
-    base = "SELECT " + _TEA_COLS + " FROM oa_tea_orders WHERE tenant_id = :t"
+    sql = "SELECT " + _TEA_COLS + " FROM oa_tea_orders WHERE tenant_id = :t"
+    params: dict = {"t": t}
+    if date:
+        d0 = _tea_parse_day(date)
+        sql += " AND created_at >= :d0 AND created_at < :d1"
+        params["d0"] = d0
+        params["d1"] = d0 + timedelta(days=1)
     if scope == "all":
         if not _ot_is_admin(current_user):
             raise HTTPException(status_code=403, detail="仅管理员可查看全部点单")
-        rows = db.execute(text(base + " ORDER BY id DESC LIMIT 300"), {"t": t}).mappings().all()
+        sql += " ORDER BY id DESC LIMIT 500"
     else:
-        rows = db.execute(text(base + " AND username = :u ORDER BY id DESC LIMIT 100"),
-                          {"t": t, "u": current_user.username}).mappings().all()
+        sql += " AND username = :u ORDER BY id DESC LIMIT 100"
+        params["u"] = current_user.username
+    rows = db.execute(text(sql), params).mappings().all()
     return {"success": True, "data": [_tea_serialize(r) for r in rows]}
+
+
+# 不纳入下午茶「应点人数」统计的系统/测试账号（即使 status=active）
+_TEA_SYSTEM_USERNAMES = {"k", "test"}
+
+
+def _tea_name_sort_key(name: str):
+    """中文姓名按拼音首字母排序的近似 key（GBK 一级常用字库按拼音排列，生僻字退回替换编码）。"""
+    s = str(name or "")
+    try:
+        return s.encode("gbk")
+    except UnicodeEncodeError:
+        return s.encode("gbk", errors="replace")
+
+
+def _tea_role_group(role_name: str = "", role_code: str = "") -> str:
+    """下午茶粗分组：仓库（角色 code=warehouseman 或角色名含「仓库」）与办公室（其余全部，含未分配角色）。"""
+    if str(role_code or "").strip().lower() == "warehouseman" or "仓库" in str(role_name or ""):
+        return "warehouse"
+    return "office"
+
+
+@router.get("/tea-orders/overview")
+def tea_orders_overview(date: str = "", include_system: int = 0,
+                        db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """管理员视角的某日下午茶人员统计：已点人员聚合 + 未点名单 + 角色分组。
+
+    口径：
+    - 应点 = 本租户 deleted_at IS NULL 且 status='active' 的员工，默认排除 k/test 系统测试号；
+    - 已点 = 当日存在至少一行 status<>'已取消' 订单的去重 username（一人多批次合并）；
+    - 全部行均为「已取消」的人视为未点；
+    - 角色以 users.role_id 关联 roles 表为准（users.role 为不可靠的历史 code 冗余字段）；
+    - 每人另返回粗分组 group：warehouse=仓库角色，office=其余全部（办公室，含未分配角色）；
+    - 订单 username 在 users 表缺失（离职/外部账号）时仍在已点列表展示并标记 in_directory=false；
+    - 已点/未点名单均按员工姓名拼音首字母升序返回。
+    """
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可查看全部点单统计")
+    d0 = _tea_parse_day(date)
+    day = d0.strftime("%Y-%m-%d")
+    d1 = d0 + timedelta(days=1)
+    t = current_user.tenant_id
+    system_set: set = set() if int(include_system or 0) == 1 else set(_TEA_SYSTEM_USERNAMES)
+
+    rows = db.execute(text(
+        "SELECT " + _TEA_COLS + " FROM oa_tea_orders "
+        "WHERE tenant_id = :t AND created_at >= :d0 AND created_at < :d1 ORDER BY id ASC"
+    ), {"t": t, "d0": d0, "d1": d1}).mappings().all()
+
+    # 角色以 users.role_id 关联角色表 roles（users.role 仅为历史 code 冗余，不可作为分组依据）
+    users = db.execute(text("""
+        SELECT u.id, u.username, u.nickname, u.role_id,
+               r.name AS role_name, r.code AS role_code,
+               COALESCE(r.sort_order, 0) AS role_sort
+        FROM users u
+        LEFT JOIN roles r
+          ON r.id = u.role_id AND r.tenant_id = u.tenant_id AND r.deleted_at IS NULL
+        WHERE u.tenant_id = :t AND u.deleted_at IS NULL AND u.status = 'active'
+        ORDER BY u.id
+    """), {"t": t}).mappings().all()
+    user_by_name = {u["username"]: u for u in users}
+
+    person_map: dict = {}
+
+    def _get_person(uname: str) -> dict:
+        p = person_map.get(uname)
+        if p is None:
+            u = user_by_name.get(uname)
+            if u:
+                role_id = u["role_id"]
+                role_name = u["role_name"] or "未分配角色"
+                role_code = u["role_code"] or ""
+            else:
+                role_id = None
+                role_name = ""
+                role_code = ""
+            p = {
+                "username": uname,
+                "nickname": (u["nickname"] if u and u["nickname"] else None) or uname,
+                "role_id": role_id,
+                "role_name": role_name,
+                "group": _tea_role_group(role_name, role_code),
+                "in_directory": bool(u),
+                "excluded": uname in system_set,
+                "order_count": 0,
+                "cup_count": 0,
+                "amount": 0.0,
+                "canceled_cup_count": 0,
+                "canceled_amount": 0.0,
+                "brands": [],
+                "items": [],
+                "first_at": None,
+                "last_at": None,
+                "has_valid": False,
+            }
+            person_map[uname] = p
+        return p
+
+    for r in rows:
+        rs = _tea_serialize(r)
+        p = _get_person(rs["username"])
+        p["items"].append(rs)
+        created = rs.get("created_at") or ""
+        if created:
+            p["first_at"] = created if not p["first_at"] or created < p["first_at"] else p["first_at"]
+            p["last_at"] = created if not p["last_at"] or created > p["last_at"] else p["last_at"]
+        qty = int(rs.get("qty") or 0)
+        amt = round(float(rs.get("total") or 0), 2)
+        if rs.get("status") != "已取消":
+            p["has_valid"] = True
+            p["cup_count"] += qty
+            p["amount"] = round(p["amount"] + amt, 2)
+            brand = rs.get("brand") or ""
+            if brand and brand not in p["brands"]:
+                p["brands"].append(brand)
+        else:
+            p["canceled_cup_count"] += qty
+            p["canceled_amount"] = round(p["canceled_amount"] + amt, 2)
+
+    # 批次数按非取消行的 distinct order_no 计（一人可提交多个批次）
+    for p in person_map.values():
+        p["order_count"] = len({
+            it["order_no"] for it in p["items"] if it.get("status") != "已取消"
+        })
+
+    ordered: list = []
+    unordered: list = []
+    for u in users:
+        uname = u["username"]
+        is_excluded = uname in system_set
+        p = person_map.get(uname)
+        if p and p["has_valid"]:
+            p["excluded"] = is_excluded
+            ordered.append(p)
+        elif not is_excluded:
+            unordered.append({
+                "username": uname,
+                "nickname": u["nickname"] or uname,
+                "role_id": u["role_id"],
+                "role_name": u["role_name"] or "未分配角色",
+                "group": _tea_role_group(u["role_name"] or "未分配角色", u["role_code"]),
+            })
+
+    # 订单里有、但在职 users 名单没有的账号（离职/外部），保留订单可见性
+    for uname, p in person_map.items():
+        if not p["in_directory"] and p["has_valid"]:
+            p["excluded"] = False
+            ordered.append(p)
+
+    # 名单统一按员工姓名拼音首字母升序（同姓名以 username 兜底，保证顺序稳定）
+    ordered.sort(key=lambda x: (_tea_name_sort_key(x.get("nickname")), str(x.get("username") or "")))
+    unordered.sort(key=lambda x: (_tea_name_sort_key(x.get("nickname")), str(x.get("username") or "")))
+
+    scoped_ordered = [p for p in ordered if not p["excluded"]]
+    # 取消统计覆盖当日所有非排除人员（含全天订单均被取消、未进入 ordered 的人）
+    scoped_persons = [p for p in person_map.values() if not p["excluded"]]
+    total_people = sum(1 for u in users if u["username"] not in system_set)
+    summary = {
+        "total_people": total_people,
+        "ordered_count": len(scoped_ordered),
+        "absent_count": total_people - len(scoped_ordered),
+        "order_count": sum(p["order_count"] for p in scoped_ordered),
+        "cup_count": sum(p["cup_count"] for p in scoped_ordered),
+        "total_amount": round(sum(p["amount"] for p in scoped_ordered), 2),
+        "canceled_cup_count": sum(p["canceled_cup_count"] for p in scoped_persons),
+        "canceled_amount": round(sum(p["canceled_amount"] for p in scoped_persons), 2),
+    }
+
+    excluded_ordered = [{
+        "username": p["username"],
+        "nickname": p["nickname"],
+        "order_count": p["order_count"],
+        "cup_count": p["cup_count"],
+        "amount": p["amount"],
+    } for p in ordered if p["excluded"]]
+
+    # 角色聚合：每人仅归属一个主角色（users.role_id），无角色的归入「未分配角色」
+    role_map: dict = {}
+    for u in users:
+        if u["username"] in system_set:
+            continue
+        rn = u["role_name"] or "未分配角色"
+        p = person_map.get(u["username"])
+        is_ordered = bool(p and p["has_valid"])
+        sort_order = int(u["role_sort"] or 0)
+        slot = role_map.setdefault(rn, {
+            "name": rn,
+            "total": 0,
+            "ordered": 0,
+            "sort_order": sort_order,
+            "members": [],
+        })
+        slot["total"] += 1
+        slot["sort_order"] = min(slot["sort_order"], sort_order)
+        if is_ordered:
+            slot["ordered"] += 1
+        slot["members"].append({
+            "username": u["username"],
+            "nickname": u["nickname"] or u["username"],
+            "role_name": rn,
+            "ordered": is_ordered,
+            "cup_count": p["cup_count"] if (p and is_ordered) else 0,
+        })
+    # 角色组按角色表 sort_order 升序，同值按角色名稳定排序；组内成员按姓名拼音排序
+    roles = sorted(role_map.values(), key=lambda d: (d["sort_order"], _tea_name_sort_key(d["name"])))
+    for rl in roles:
+        rl["members"].sort(key=lambda m: (_tea_name_sort_key(m["nickname"]), m["username"]))
+
+    return {"success": True, "data": {
+        "date": day,
+        "summary": summary,
+        "ordered": ordered,
+        "unordered": unordered,
+        "roles": roles,
+        "excluded_users": sorted(system_set),
+        "excluded_ordered": excluded_ordered,
+    }}
 
 
 @router.post("/tea-orders")

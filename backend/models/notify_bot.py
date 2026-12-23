@@ -84,3 +84,72 @@ class NotifySendLog(Base):
     error = Column(Text, nullable=True)
     trigger = Column(String(20), nullable=False, default="manual", comment="auto/manual/test")
     sent_at = Column(DateTime, server_default=func.now())
+
+
+class NotifyFeishuApp(Base):
+    """机器人飞书通知中心 - 页面可配置的飞书自建应用（支持多应用，租户隔离）。
+
+    凭证优先取本表（租户默认应用），未配置时回退 .env 的
+    FEISHU_NOTIFY_APP_ID/SECRET → FEISHU_APP_ID/SECRET。
+    """
+    __tablename__ = "notify_feishu_apps"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(100), nullable=False, comment="应用/机器人备注名称")
+    app_id = Column(String(64), nullable=False, comment="飞书应用 App ID，cli_ 开头")
+    app_secret = Column(String(200), nullable=False, comment="飞书应用 App Secret（接口不回显）")
+    enabled = Column(Boolean, nullable=False, default=True, comment="是否启用")
+    is_default = Column(Boolean, nullable=False, default=False, comment="是否为租户默认私发应用")
+    remark = Column(String(200), nullable=True, comment="备注")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class NotifyFeishuContact(Base):
+    """机器人飞书通知中心 - 飞书联系人簿（租户隔离）。
+
+    可关联 OA 用户（oa_user_id），也可只保存飞书身份；
+    receive_id_type/receive_id 为实际发送目标（open_id/user_id/email/mobile）。
+    """
+    __tablename__ = "notify_feishu_contacts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(100), nullable=False, comment="联系人姓名/备注名")
+    oa_user_id = Column(Integer, nullable=True, index=True, comment="关联 OA users.id")
+    receive_id_type = Column(String(20), nullable=False, default="open_id",
+                             comment="接收者 ID 类型：open_id/user_id/email/mobile")
+    receive_id = Column(String(255), nullable=False, default="", comment="接收者 ID（实际发送目标）")
+    open_id = Column(String(64), nullable=True, index=True, comment="飞书 open_id（解析后冗余存储）")
+    email = Column(String(255), nullable=True, comment="飞书账号邮箱")
+    mobile = Column(String(50), nullable=True, comment="飞书账号手机号")
+    remark = Column(String(200), nullable=True, comment="备注")
+    enabled = Column(Boolean, nullable=False, default=True, comment="是否启用")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class NotifyDmLog(Base):
+    """机器人飞书通知中心 - 私聊消息记录（页面手动发送 / 各业务板块经服务或接口自动发送，全部留痕）"""
+    __tablename__ = "notify_dm_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False, index=True)
+    scene = Column(String(50), nullable=False, default="manual", index=True,
+                   comment="业务场景码：manual=页面手动；其他板块传如 leave_approve/tea_remind")
+    trigger = Column(String(20), nullable=False, default="manual", comment="manual/auto/api/test")
+    sender_id = Column(Integer, nullable=True, comment="OA 操作人 users.id（自动发送为空）")
+    sender_name = Column(String(100), nullable=True, comment="操作人姓名（冗余）")
+    contact_id = Column(Integer, nullable=True, index=True, comment="关联联系人簿 ID（临时目标为空）")
+    oa_user_id = Column(Integer, nullable=True, index=True, comment="目标 OA 用户 ID（按 OA 用户发送时）")
+    recipient_name = Column(String(100), nullable=True, comment="收件人姓名/备注")
+    receive_id_type = Column(String(20), nullable=False, default="open_id")
+    receive_id = Column(String(255), nullable=True, comment="实际发送目标 ID")
+    msg_type = Column(String(20), nullable=False, default="text", comment="消息类型：text/post 等")
+    title = Column(String(200), nullable=True, comment="标题（可选，拼入文本）")
+    content = Column(Text, nullable=True, comment="文本内容")
+    feishu_message_id = Column(String(100), nullable=True, comment="飞书消息 ID（发送成功返回）")
+    status = Column(String(20), nullable=False, default="success", comment="success/failed")
+    error = Column(Text, nullable=True, comment="失败原因")
+    created_at = Column(DateTime, server_default=func.now(), index=True)
