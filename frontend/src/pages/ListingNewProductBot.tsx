@@ -10,16 +10,18 @@ import {
   Image,
   Input,
   Modal,
+  Pagination,
   Popconfirm,
-  Select,
   Space,
   Spin,
+  Table,
   Tag,
   Tooltip,
   Typography,
   Upload,
   message,
 } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
 import {
   ArrowLeftOutlined,
   CloudUploadOutlined,
@@ -30,7 +32,10 @@ import {
   FileTextOutlined,
   LoadingOutlined,
   PictureOutlined,
+  ProfileOutlined,
   ReloadOutlined,
+  SearchOutlined,
+  ShoppingOutlined,
   ThunderboltOutlined,
   TranslationOutlined,
 } from '@ant-design/icons'
@@ -45,18 +50,29 @@ import { useTheme } from '../contexts/ThemeContext'
 const { Text, Paragraph } = Typography
 const { TextArea } = Input
 
-// 站点选项：值与后端 listing_generator_config.json 的 market_profiles 键一致
-const MARKET_OPTIONS = [
-  { value: 'US', label: '美国' },
-  { value: 'UK', label: '英国' },
-  { value: 'EU', label: '欧洲' },
-]
-
 const MARKET_LABEL_MAP: Record<string, string> = {
   US: '美国',
   UK: '英国',
   EU: '欧洲',
 }
+
+// 生成模式标签：1=参考竞品写Listing 2=创建新品Listing
+const MODE_LABEL_MAP: Record<number, { label: string; color: string }> = {
+  1: { label: '参考竞品', color: 'cyan' },
+  2: { label: '新品创作', color: 'purple' },
+}
+
+// 竞品ASIN格式：B0开头、共10位
+const ASIN_PATTERN = /^B0[A-Z0-9]{8}$/
+
+// 竞品ASIN文本归一化：常见分隔符拆分→大写→去重→剔除不符合格式项→换行显示
+const normalizeAsinText = (text: string) =>
+  (text || '')
+    .split(/[\n、,，;；\s]+/)
+    .map((s) => s.trim().toUpperCase())
+    .filter((s, i, arr) => s && arr.indexOf(s) === i)
+    .filter((s) => ASIN_PATTERN.test(s))
+    .join('\n')
 
 // 队列条目：记录 + 客户端生成状态
 type QueueItem = ListingGenerationRecord & { status: 'generating' | 'done' | 'failed' }
@@ -75,8 +91,25 @@ interface DetailData {
   fresh: boolean
 }
 
-// 输入方式：image=上传图片为主 / text=手动输入（上传区禁用）
-type InputMode = 'image' | 'text'
+// 输入方式：image=上传图片为主 / text=手动输入（上传区禁用）/ info=产品选择（标题+关键词等信息生成，不落库）
+type InputMode = 'image' | 'text' | 'info'
+
+// 产品选择弹窗条目（开发机器人产品库 ad_product_info，仅含英文标题与关键词不为空的记录）
+interface ProductOption {
+  id: number
+  record_id: string
+  product_name_zh: string
+  title_en: string
+  keywords_en: string
+  category: string
+  seasonality: string
+  competitors: string
+}
+
+const PROD_PAGE_SIZE = 10
+
+// 生成队列每页条数（服务端分页）
+const QUEUE_PAGE_SIZE = 10
 
 /**
  * 创建新品Listing：通过产品图片与提示词生成可直接上架的Listing
@@ -98,6 +131,18 @@ export default function ListingNewProductBot() {
   const [detailOpen, setDetailOpen] = useState(false)
   const [showTranslation, setShowTranslation] = useState(false)
   const [translating, setTranslating] = useState(false)
+  // 产品选择弹窗（开发机器人产品库）
+  const [prodModalOpen, setProdModalOpen] = useState(false)
+  const [prodKeyword, setProdKeyword] = useState('')
+  const [prodList, setProdList] = useState<ProductOption[]>([])
+  const [prodTotal, setProdTotal] = useState(0)
+  const [prodPage, setProdPage] = useState(1)
+  const [prodLoading, setProdLoading] = useState(false)
+  // 已导入产品的中文名（按钮上回显）
+  const [selectedProduct, setSelectedProduct] = useState('')
+  // 生成队列分页（服务端分页）
+  const [queuePage, setQueuePage] = useState(1)
+  const [queueTotal, setQueueTotal] = useState(0)
 
   const canGenerate = hasPermission('robot:listing:generate')
   const canDelete = hasPermission('robot:listing:delete')
@@ -109,13 +154,16 @@ export default function ListingNewProductBot() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // ====== 生成队列（mode=2 新品模式） ======
-  const loadQueue = async () => {
+  // ====== 生成队列（数据库全部记录，服务端分页；本地占位条目置顶） ======
+  const loadQueue = async (page = queuePage) => {
     setQueueLoading(true)
     try {
-      const resp = await listingGenerationApi.getList(2)
+      // 显示数据库全部记录（含参考竞品/新品创作各模式），带模式标签区分
+      const resp = await listingGenerationApi.getList({ page, page_size: QUEUE_PAGE_SIZE })
       if (resp.data.success) {
         const serverItems = resp.data.data.map(toQueueItem)
+        setQueueTotal(resp.data.total || serverItems.length)
+        setQueuePage(page)
         // 保留本地"生成中"占位条目，服务端已有同站点生成中记录时丢弃本地占位，避免重复
         const localPending = queueList.filter(
           (it) =>
@@ -137,7 +185,7 @@ export default function ListingNewProductBot() {
   useEffect(() => {
     const hasGenerating = queueList.some((it) => it.status === 'generating')
     if (hasGenerating && !pollTimerRef.current) {
-      pollTimerRef.current = setInterval(loadQueue, 3000)
+      pollTimerRef.current = setInterval(() => loadQueue(), 3000)
     } else if (!hasGenerating && pollTimerRef.current) {
       clearInterval(pollTimerRef.current)
       pollTimerRef.current = null
@@ -211,6 +259,10 @@ export default function ListingNewProductBot() {
 
   // ====== 生成（异步：立即入队显示生成中，轮询更新状态） ======
   const handleGenerate = async () => {
+    // 产品选择模式：走「标题+关键词等信息」生成链路，不落库
+    if (inputMode === 'info') {
+      return handleGenerateFromInfo()
+    }
     let values: any
     try {
       values = await form.validateFields()
@@ -223,18 +275,22 @@ export default function ListingNewProductBot() {
       message.warning('请填写产品提示词')
       return
     }
-    // 竞品ASIN按行拆分：去空、去重、统一大写
-    const competitorAsins = (values.competitor_asins || '')
-      .split('\n')
+    // 竞品ASIN校验：B0开头、共10位，不符合的去掉
+    const rawAsinList = (values.competitor_asins || '')
+      .split(/[\n、,，;；\s]+/)
       .map((s: string) => s.trim().toUpperCase())
       .filter((s: string, i: number, arr: string[]) => s && arr.indexOf(s) === i)
+    const competitorAsins = rawAsinList.filter((s: string) => ASIN_PATTERN.test(s))
+    if (rawAsinList.length > competitorAsins.length) {
+      message.info(`已忽略 ${rawAsinList.length - competitorAsins.length} 个不符合格式的竞品ASIN（需B0开头、共10位）`)
+    }
 
     const tempId = -Date.now()
     const tempItem: QueueItem = {
       id: tempId,
       product_asin: '',
       competitor_asins: competitorAsins,
-      marketplace: values.marketplace,
+      marketplace: '',
       mode: 2,
       prompt,
       images: inputMode === 'image' ? images : [],
@@ -261,7 +317,7 @@ export default function ListingNewProductBot() {
       const resp = await listingGenerationApi.generate({
         product_asin: '',
         competitor_asins: competitorAsins,
-        marketplace: values.marketplace,
+        marketplace: '',
         mode: 2,
         prompt,
         images: inputMode === 'image' ? images : [],
@@ -284,6 +340,164 @@ export default function ListingNewProductBot() {
       setLoading(false)
     }
   }
+
+  // ====== 产品选择模式生成：标题/关键词/类目/季节性/竞品（选填）→ 异步加入生成队列 ======
+  // 关键词直接作为后台搜索词提交；完成后在队列点「详情」查看（与其他输入方式同一弹窗布局）
+  const handleGenerateFromInfo = async () => {
+    let values: any
+    try {
+      values = await form.validateFields()
+    } catch (e: any) {
+      if (e?.errorFields) return
+      throw e
+    }
+    const infoTitle = (values.info_title || '').trim()
+    const infoKeywords = (values.info_keywords || '').trim()
+    const infoCategory = (values.info_category || '').trim()
+    const infoSeasonality = (values.info_seasonality || '').trim()
+    if (!infoTitle || !infoKeywords || !infoCategory || !infoSeasonality) {
+      message.warning('标题、关键词、产品类目、产品季节性均为必填项')
+      return
+    }
+    // 竞品ASIN校验：B0开头、共10位，不符合的去掉
+    const rawAsinList = (values.info_competitors || '')
+      .split(/[\n、,，;；\s]+/)
+      .map((s: string) => s.trim().toUpperCase())
+      .filter((s: string, i: number, arr: string[]) => s && arr.indexOf(s) === i)
+    const competitors = rawAsinList.filter((s: string) => ASIN_PATTERN.test(s))
+    if (rawAsinList.length > competitors.length) {
+      message.info(`已忽略 ${rawAsinList.length - competitors.length} 个不符合格式的竞品ASIN（需B0开头、共10位）`)
+    }
+
+    const tempId = -Date.now()
+    const tempItem: QueueItem = {
+      id: tempId,
+      product_asin: '',
+      competitor_asins: competitors,
+      marketplace: '',
+      mode: 2,
+      prompt: '',
+      images: [],
+      title: infoTitle,
+      item_highlights: '',
+      bullet_points: '',
+      product_description: '',
+      search_terms: '',
+      subject_matter: '',
+      translation: '',
+      status: 'generating',
+      error_message: '',
+      created_by: user?.username || '',
+      created_at: new Date().toLocaleString('sv-SE').slice(0, 16),
+      updated_at: '',
+    }
+    setQueueList((list) => [tempItem, ...list])
+    form.resetFields()
+    setSelectedProduct('')
+
+    setLoading(true)
+    try {
+      const resp = await listingGenerationApi.generate({
+        product_asin: '',
+        competitor_asins: competitors,
+        marketplace: '',
+        mode: 2,
+        prompt: '',
+        images: [],
+        info_title: infoTitle,
+        info_keywords: infoKeywords,
+        info_category: infoCategory,
+        info_seasonality: infoSeasonality,
+      })
+      if (resp.data.success) {
+        message.success('已加入生成队列，完成后自动更新状态')
+        setQueueList((list) =>
+          list.map((it) => (it.id === tempId ? toQueueItem(resp.data.data.record) : it)),
+        )
+        loadQueue(1)
+      } else {
+        setQueueList((list) => list.filter((it) => it.id !== tempId))
+        message.error(resp.data.message || '提交生成失败')
+      }
+    } catch (e: any) {
+      setQueueList((list) => list.filter((it) => it.id !== tempId))
+      message.error(e?.response?.data?.detail || e?.message || '提交生成失败，请重试')
+      loadQueue()
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // ====== 产品选择弹窗：拉取开发机器人产品库（标题+关键词不为空），中文名模糊搜索 ======
+  const loadProductOptions = async (page = 1, keyword = '') => {
+    setProdLoading(true)
+    try {
+      const resp = await listingGenerationApi.getProductOptions({ keyword, page, page_size: PROD_PAGE_SIZE })
+      if (resp.data.success) {
+        setProdList(resp.data.data.items)
+        setProdTotal(resp.data.data.total)
+        setProdPage(page)
+      } else {
+        message.error(resp.data.message || '获取产品列表失败')
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || '获取产品列表失败')
+    } finally {
+      setProdLoading(false)
+    }
+  }
+
+  // ====== 导入产品：覆盖产品选择模式的输入框 ======
+  // 标题/关键词必覆盖（数据源已保证非空）；类目/季节性/竞品有值才覆盖，避免清空已填内容
+  const handleImportProduct = (item: ProductOption) => {
+    // 竞品ASIN校验：B0开头、10位，不符合的去掉，换行显示
+    const competitorsText = normalizeAsinText(item.competitors)
+    // 关键词压缩为单行：换行符替换为空格（后台搜索词为空格分隔格式）
+    const keywordsText = (item.keywords_en || '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
+    form.setFieldsValue({
+      info_title: item.title_en,
+      info_keywords: keywordsText,
+      ...(item.category ? { info_category: item.category } : {}),
+      ...(item.seasonality ? { info_seasonality: item.seasonality } : {}),
+      ...(competitorsText ? { info_competitors: competitorsText } : {}),
+    })
+    setSelectedProduct(item.product_name_zh || `产品#${item.id}`)
+    setProdModalOpen(false)
+    message.success('已导入产品信息')
+  }
+
+  // 产品选择弹窗列定义
+  const prodColumns: ColumnsType<ProductOption> = [
+    {
+      title: '产品中文名',
+      dataIndex: 'product_name_zh',
+      width: 200,
+      ellipsis: true,
+      render: (v: string) => v || '-',
+    },
+    {
+      title: '英文标题',
+      dataIndex: 'title_en',
+      ellipsis: true,
+    },
+    {
+      title: '关键词',
+      dataIndex: 'keywords_en',
+      ellipsis: true,
+      render: (v: string) => <Text type="secondary">{v}</Text>,
+    },
+    {
+      title: '操作',
+      key: 'action',
+      width: 80,
+      align: 'center',
+      render: (_: unknown, record: ProductOption) => (
+        <Button type="primary" size="small" onClick={() => handleImportProduct(record)}>
+          导入
+        </Button>
+      ),
+    },
+  ]
 
   // ====== 删除记录 ======
   const handleDelete = async (item: QueueItem) => {
@@ -653,8 +867,8 @@ export default function ListingNewProductBot() {
               }
               styles={{ body: { padding: '16px 20px' } }}
             >
-              <Form form={form} layout="vertical" size="middle" initialValues={{ marketplace: 'US' }}>
-                {/* 输入方式：上传图片 / 手动输入（提示文案仿照AI视频页），两按钮与表单两侧对齐 */}
+              <Form form={form} layout="vertical" size="middle">
+                {/* 输入方式：上传图片 / 手动输入 / 产品选择（三按钮与表单两侧对齐） */}
                 <Form.Item label="输入方式">
                   <div style={{ display: 'flex', gap: 8 }}>
                     <Tooltip title="只有产品图：上传图片，再补一句品牌和卖点">
@@ -677,19 +891,48 @@ export default function ListingNewProductBot() {
                         手动输入
                       </Button>
                     </Tooltip>
+                    <Tooltip title="已定标题和关键词：导入产品信息，加入生成队列，完成后在队列查看详情">
+                      <Button
+                        type={inputMode === 'info' ? 'primary' : 'default'}
+                        icon={<ProfileOutlined />}
+                        onClick={() => setInputMode('info')}
+                        style={{ flex: 1 }}
+                      >
+                        产品选择
+                      </Button>
+                    </Tooltip>
                   </div>
                   <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 6 }}>
                     {inputMode === 'image'
                       ? '只有产品图：上传图片，再补一句品牌和卖点'
-                      : '手头只有产品资料或现成文案，没有ASIN'}
+                      : inputMode === 'text'
+                        ? '手头只有产品资料或现成文案，没有ASIN'
+                        : '已定标题和关键词：导入产品信息，加入生成队列，完成后在队列查看详情'}
                   </Text>
                 </Form.Item>
 
-                <Form.Item label="站点" name="marketplace" rules={[{ required: true, message: '请选择站点' }]}>
-                  <Select options={MARKET_OPTIONS} />
+                {/* 产品选择按钮：仅产品选择输入方式显示 */}
+                {inputMode === 'info' && (
+                <Form.Item
+                  label="产品选择"
+                  extra="从开发机器人产品库导入，自动填入标题、关键词、类目等信息"
+                >
+                  <Button
+                    block
+                    icon={<ShoppingOutlined />}
+                    onClick={() => {
+                      setProdModalOpen(true)
+                      setProdKeyword('')
+                      loadProductOptions(1, '')
+                    }}
+                  >
+                    {selectedProduct || '点击选择产品'}
+                  </Button>
                 </Form.Item>
+                )}
 
-                {/* 上传图片区域（手动输入模式下禁用） */}
+                {/* 上传图片区域（手动输入/产品选择模式下禁用） */}
+                {inputMode !== 'info' && (
                 <Form.Item label={inputMode === 'image' ? '产品图片' : '产品图片（手动输入模式下禁用）'}>
                   <div style={{ opacity: inputMode === 'text' ? 0.5 : 1 }}>
                     <Upload.Dragger
@@ -717,7 +960,9 @@ export default function ListingNewProductBot() {
                     </Upload.Dragger>
                   </div>
                 </Form.Item>
+                )}
 
+                {inputMode !== 'info' && (
                 <Form.Item
                   label="竞品ASIN（选填，可多个，辅助抓取数据）"
                   name="competitor_asins"
@@ -728,7 +973,9 @@ export default function ListingNewProductBot() {
                     placeholder={'如：\nB0XXXXXXX1\nB0XXXXXXX2'}
                   />
                 </Form.Item>
+                )}
 
+                {inputMode !== 'info' && (
                 <Form.Item
                   label="产品提示词"
                   name="prompt"
@@ -742,24 +989,70 @@ export default function ListingNewProductBot() {
                     }
                   />
                 </Form.Item>
+                )}
+
+                {/* 产品选择模式专属：标题/关键词/类目/季节性/竞品（选填），不写数据库，仅揉入提示词 */}
+                {inputMode === 'info' && (
+                  <>
+                    <Form.Item
+                      label="标题"
+                      name="info_title"
+                      rules={[{ required: true, message: '请填写产品标题' }]}
+                      extra="围绕标题生成，标题为既定事实不重写（建议不超过75字符）"
+                    >
+                      <TextArea rows={2} placeholder="产品英文标题（已定稿）" />
+                    </Form.Item>
+                    <Form.Item
+                      label="关键词"
+                      name="info_keywords"
+                      rules={[{ required: true, message: '请填写关键词' }]}
+                      extra="关键词将直接作为后台搜索词（Search Terms）提交，AI创作五点与描述时自然融入相关表达"
+                    >
+                      <TextArea rows={3} placeholder="核心关键词，空格或逗号分隔，如：car seat protector auto seat cover" />
+                    </Form.Item>
+                    <Form.Item
+                      label="产品类目"
+                      name="info_category"
+                      rules={[{ required: true, message: '请填写产品类目' }]}
+                    >
+                      <Input placeholder="如：汽车内饰用品 / 家居收纳" />
+                    </Form.Item>
+                    <Form.Item
+                      label="产品季节性"
+                      name="info_seasonality"
+                      rules={[{ required: true, message: '请填写产品季节性' }]}
+                    >
+                      <Input placeholder="如：全年通用 / 夏季热销 / 圣诞节日款" />
+                    </Form.Item>
+                    <Form.Item
+                      label="竞品ASIN（选填）"
+                      name="info_competitors"
+                      extra="生成时将抓取竞品页面信息辅助参考卖点角度（需B0开头、共10位），禁止照搬品牌与句式"
+                    >
+                      <TextArea rows={2} placeholder={'如：\nB0XXXXXXX1\nB0XXXXXXX2'} />
+                    </Form.Item>
+                  </>
+                )}
               </Form>
             </Card>
           </div>
 
-          {/* 固定在左栏底部：提示词优化 + 生成按钮 */}
+          {/* 固定在左栏底部：提示词优化 + 生成按钮（产品选择模式无提示词优化） */}
           <div style={{ flexShrink: 0, paddingTop: 12, background: '#fff' }}>
-            <Tooltip title={canGenerate ? 'AI将填入的信息与图片整理为【场景】/【卖点】/【适用人群】提示词' : '暂无AI生成权限，请联系管理员在功能权限中分配'}>
-              <Button
-                block
-                icon={optimizing ? <LoadingOutlined /> : <ThunderboltOutlined />}
-                onClick={handleOptimizePrompt}
-                loading={optimizing}
-                disabled={!canGenerate || (!(promptValue || '').trim() && images.length === 0)}
-                style={{ marginBottom: 8 }}
-              >
-                {optimizing ? '生成中…' : '生成提示词'}
-              </Button>
-            </Tooltip>
+            {inputMode !== 'info' && (
+              <Tooltip title={canGenerate ? 'AI将填入的信息与图片整理为【场景】/【卖点】/【适用人群】提示词' : '暂无AI生成权限，请联系管理员在功能权限中分配'}>
+                <Button
+                  block
+                  icon={optimizing ? <LoadingOutlined /> : <ThunderboltOutlined />}
+                  onClick={handleOptimizePrompt}
+                  loading={optimizing}
+                  disabled={!canGenerate || (!(promptValue || '').trim() && images.length === 0)}
+                  style={{ marginBottom: 8 }}
+                >
+                  {optimizing ? '生成中…' : '生成提示词'}
+                </Button>
+              </Tooltip>
+            )}
             <Tooltip title={canGenerate ? '' : '暂无AI生成权限，请联系管理员在功能权限中分配'}>
               <Button
                 type="primary"
@@ -776,24 +1069,32 @@ export default function ListingNewProductBot() {
           </div>
         </div>
 
-        {/* 右侧：生成队列（mode=2 新品模式） */}
-        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+        {/* 右侧：生成队列（mode=2 新品模式），内部滚动 */}
+        <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
           <Card
             title={
               <Space>
                 <FileTextOutlined />
                 <span>生成队列</span>
-                <Tag style={{ marginRight: 0, color: '#999' }}>{queueList.length}</Tag>
+                <Tag style={{ marginRight: 0, color: '#999' }}>{queueTotal || queueList.length}</Tag>
               </Space>
             }
             extra={
-              <Button size="small" icon={<ReloadOutlined />} onClick={loadQueue} loading={queueLoading}>
+              <Button size="small" icon={<ReloadOutlined />} onClick={() => loadQueue()} loading={queueLoading}>
                 刷新
               </Button>
             }
-            styles={{ body: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 20px' } }}
-            style={{ display: 'flex', flexDirection: 'column', width: '100%' }}
+            styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: 0, overflow: 'hidden' } }}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              width: '100%',
+              overflow: 'hidden',
+            }}
           >
+            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 20px' }}>
             {queueList.length === 0 ? (
               <div style={{ padding: '40px 0', textAlign: 'center' }}>
                 <Empty description="暂无生成记录" />
@@ -823,15 +1124,23 @@ export default function ListingNewProductBot() {
                     }}
                   >
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      {/* 标题：视觉主体，独占一行 */}
+                      {/* 标题：视觉主体，独占一行（参考竞品记录无标题时回退产品ASIN） */}
                       <Text strong ellipsis style={{ fontSize: 14, display: 'block', marginBottom: 8 }}>
-                        {item.title || item.prompt?.slice(0, 30) || '新品Listing'}
+                        {item.title || item.product_asin || item.prompt?.slice(0, 30) || '新品Listing'}
                       </Text>
-                      {/* 状态芯片行：站点 + 生成状态 */}
+                      {/* 状态芯片行：生成模式 + 站点 + 生成状态 */}
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                        <Tag color="blue" style={{ marginRight: 0 }}>
-                          {MARKET_LABEL_MAP[item.marketplace] || item.marketplace}
-                        </Tag>
+                        {MODE_LABEL_MAP[item.mode] && (
+                          <Tag color={MODE_LABEL_MAP[item.mode].color} style={{ marginRight: 0 }}>
+                            {MODE_LABEL_MAP[item.mode].label}
+                          </Tag>
+                        )}
+                        {/* 站点标签：新品页未选择站点时不显示 */}
+                        {item.marketplace && (
+                          <Tag color="blue" style={{ marginRight: 0 }}>
+                            {MARKET_LABEL_MAP[item.marketplace] || item.marketplace}
+                          </Tag>
+                        )}
                         {item.status === 'generating' ? (
                           <Tag color="processing" style={{ marginRight: 0 }}>
                             <Space size={4}>
@@ -847,8 +1156,9 @@ export default function ListingNewProductBot() {
                           <Tag color="success" style={{ marginRight: 0 }}>已生成</Tag>
                         )}
                       </div>
-                      {/* 元信息：弱化灰字，中点分隔 */}
+                      {/* 元信息：弱化灰字，中点分隔（参考竞品记录显示产品ASIN） */}
                       <Text type="secondary" style={{ fontSize: 12 }}>
+                        {item.product_asin && `产品 ${item.product_asin} · `}
                         {item.competitor_asins.length > 0 && `竞品 ×${item.competitor_asins.length} · `}
                         {item.images.length > 0 && `图片 ×${item.images.length} · `}
                         {item.created_at} · {item.created_by}
@@ -873,11 +1183,81 @@ export default function ListingNewProductBot() {
                 ))}
               </div>
             )}
+            </div>
+            {queueTotal > QUEUE_PAGE_SIZE && (
+              <div
+                style={{
+                  flexShrink: 0,
+                  padding: '8px 16px',
+                  borderTop: '1px solid #f0f0f0',
+                  display: 'flex',
+                  justifyContent: 'flex-end',
+                }}
+              >
+                <Pagination
+                  size="small"
+                  current={queuePage}
+                  pageSize={QUEUE_PAGE_SIZE}
+                  total={queueTotal}
+                  showSizeChanger={false}
+                  showTotal={(t) => `共 ${t} 条`}
+                  onChange={(p) => loadQueue(p)}
+                />
+              </div>
+            )}
           </Card>
         </div>
       </div>
 
       {renderDetailModal()}
+
+      {/* 产品选择弹窗：开发机器人产品库（标题+关键词不为空），导入覆盖生成输入框 */}
+      <Modal
+        title="选择产品"
+        open={prodModalOpen}
+        onCancel={() => setProdModalOpen(false)}
+        footer={null}
+        width={880}
+      >
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          <Input
+            allowClear
+            placeholder="输入产品中文名模糊搜索"
+            value={prodKeyword}
+            onChange={(e) => setProdKeyword(e.target.value)}
+            onPressEnter={() => loadProductOptions(1, prodKeyword)}
+            prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
+            style={{ width: 300 }}
+          />
+          <Button type="primary" icon={<SearchOutlined />} onClick={() => loadProductOptions(1, prodKeyword)}>
+            搜索
+          </Button>
+          <Button
+            onClick={() => {
+              setProdKeyword('')
+              loadProductOptions(1, '')
+            }}
+          >
+            重置
+          </Button>
+        </div>
+        <Table
+          size="small"
+          rowKey="id"
+          loading={prodLoading}
+          dataSource={prodList}
+          columns={prodColumns}
+          locale={{ emptyText: '暂无数据：仅显示已填写英文标题和关键词的产品' }}
+          pagination={{
+            current: prodPage,
+            pageSize: PROD_PAGE_SIZE,
+            total: prodTotal,
+            showSizeChanger: false,
+            showTotal: (t) => `共 ${t} 条`,
+            onChange: (p) => loadProductOptions(p, prodKeyword),
+          }}
+        />
+      </Modal>
     </div>
   )
 }

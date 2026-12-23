@@ -90,7 +90,7 @@ export default function ListingGenerationBot() {
   const loadQueue = async () => {
     setQueueLoading(true)
     try {
-      const resp = await listingGenerationApi.getList(1)
+      const resp = await listingGenerationApi.getList({ mode: 1 })
       if (resp.data.success) {
         const serverItems = resp.data.data.map(toQueueItem)
         // 保留本地"生成中"占位条目，但服务端已存在同产品同站点的生成中记录时丢弃本地占位，避免重复

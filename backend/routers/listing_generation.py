@@ -5,7 +5,7 @@ import os
 import re
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from openai import OpenAI
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -14,9 +14,11 @@ from sqlalchemy.orm import Session
 from config import get_settings
 from database.database import get_db, SessionLocal
 from dependencies import get_current_user, PermissionChecker
+from models.ad_product_info import AdProductInfo
 from models.listing_generation import ListingGeneration
 from models.forbidden_word import ForbiddenWord
 from models.user import User
+from routers.product_development import _apply_visibility_filter
 from services.amazon_page_service import fetch_asin_info
 
 logger = logging.getLogger(__name__)
@@ -227,11 +229,150 @@ class GeneratePayload(BaseModel):
     mode: int = 1  # 1=参考竞品写Listing 2=创建新品Listing
     prompt: str = ""  # 新品模式提示词
     images: List[str] = []  # 新品模式产品图片URL（TOS）
+    # 产品选择模式字段（mode=2且info_title+info_keywords齐备时生效）：
+    # 标题既定不重写，关键词直接作为后台搜索词，AI只生成其余部分
+    info_title: str = ""
+    info_keywords: str = ""
+    info_category: str = ""
+    info_seasonality: str = ""
 
 
 class FetchAsinsPayload(BaseModel):
     asins: List[str] = []
     marketplace: str = "US"
+
+
+class ProductInfoPayload(BaseModel):
+    """产品选择模式：按标题/关键词等信息生成Listing其余部分（不落库，纯API返回）
+
+    供前端「产品选择」输入方式与开发机器人新建产品流程集成调用。
+    """
+    title: str
+    keywords: str
+    category: str
+    seasonality: str
+    competitors: str = ""  # 竞品ASIN（选填，文本揉入提示词参考卖点角度，不做页面抓取）
+    site: str = "US"
+
+
+@router.post("/generate-from-info")
+async def generate_from_info(
+    payload: ProductInfoPayload,
+    current_user: User = Depends(get_current_user),
+):
+    """产品选择模式生成：输入标题/关键词/类目/季节性/竞品（选填），围绕标题与关键词生成Listing其余部分
+
+    - 不写数据库：输入信息仅揉入提示词，结果直接返回
+    - 注入违禁词库规避要求（US→北美区域）与代码层禁用词校验
+    - AI调用（同步SDK）通过 asyncio.to_thread 放入线程池，不阻塞事件循环
+    """
+    title = (payload.title or "").strip()
+    keywords = (payload.keywords or "").strip()
+    category = (payload.category or "").strip()
+    seasonality = (payload.seasonality or "").strip()
+    if not all([title, keywords, category, seasonality]):
+        return {"success": False, "message": "标题、关键词、产品类目、产品季节性均为必填项"}
+    if not ai_client:
+        return {"success": False, "message": "AI服务未配置，请检查.env中的OPENAI_API_KEY"}
+
+    market_key = (payload.site or "US").strip().upper()
+    config = load_config()
+    profiles = config.get("market_profiles", {})
+    profile = profiles.get(market_key, {})
+    site = profile.get("site", f"亚马逊{market_key}站")
+    language = profile.get("language", "美式英语")
+
+    system_template = (config.get("prompt_templates", {}).get("product_info_system") or "").strip()
+    if not system_template:
+        return {"success": False, "message": "配置文件缺少 prompt_templates.product_info_system 模板"}
+
+    constraint_prompt = (config.get("global_constraints", {}).get("constraint_prompt") or "").strip()
+    site_group = config.get("input", {}).get("market_site_group_map", {}).get(market_key, "")
+
+    # 违禁词库注入（独立DB会话，只读）
+    library_forbidden_block = ""
+    library_words = []
+    if site_group:
+        db = SessionLocal()
+        try:
+            library_words = _get_library_forbidden_words(db, current_user.tenant_id, site_group)
+        except Exception as e:
+            logger.warning(f"[Listing生成-产品选择] 违禁词库读取失败: {e}")
+        finally:
+            db.close()
+    library_forbidden_block = _build_library_forbidden_block(library_words)
+    all_forbidden_terms = _flatten_forbidden_terms(
+        config.get("global_constraints", {}).get("forbidden_terms", {})
+    ) + [w["main_word"] for w in library_words]
+
+    # 竞品ASIN校验：B0开头、共10位，不符合的剔除；传入竞品时抓取页面信息辅助参考
+    info_competitors = []
+    for a in re.split(r"[\n、,，;；\s]+", (payload.competitors or "").strip().upper()):
+        a = a.strip()
+        if a and re.fullmatch(r"B0[0-9A-Z]{8}", a) and a not in info_competitors:
+            info_competitors.append(a)
+    competitor_details_text = "（未提供竞品ASIN）"
+    if info_competitors:
+        fetched = await _fetch_competitor_details_text(info_competitors, market_key)
+        competitor_details_text = fetched or "（竞品页面抓取失败，仅按标题与关键词创作）"
+
+    system_prompt = (
+        system_template
+        .replace("{{site}}", site)
+        .replace("{{language}}", language)
+        .replace("{{title}}", title)
+        .replace("{{keywords}}", keywords)
+        .replace("{{category}}", category)
+        .replace("{{seasonality}}", seasonality)
+        .replace("{{competitors}}", "、".join(info_competitors) if info_competitors else "（未提供竞品参考）")
+        .replace("{{competitor_details}}", competitor_details_text)
+        .replace("{{constraint_prompt}}", constraint_prompt)
+        + library_forbidden_block
+    )
+
+    try:
+        resp = await asyncio.to_thread(
+            ai_client.chat.completions.create,
+            model=settings.OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "请根据以上产品信息生成Listing其余部分。按系统指令输出JSON。"},
+            ],
+            temperature=0.7,
+            timeout=settings.OPENAI_TIMEOUT,
+        )
+        raw = resp.choices[0].message.content if resp.choices else ""
+    except Exception as e:
+        logger.error(f"[Listing生成-产品选择] AI调用失败: {e}")
+        return {"success": False, "message": f"AI生成失败: {str(e)}"}
+
+    parsed = _parse_listing_json(raw or "")
+    if not parsed:
+        return {"success": False, "message": "AI返回内容解析失败，请重试"}
+
+    bullets = [str(b).strip() for b in (parsed.get("bullet_points") or []) if str(b).strip()]
+    item_highlights = str(parsed.get("item_highlights") or "").strip()
+    description = str(parsed.get("product_description") or "").strip()
+    # 关键词即后台搜索词，不再由AI生成
+    search_terms = keywords
+    subject_matter = str(parsed.get("subject_matter") or "").strip()
+    if not bullets or not description:
+        return {"success": False, "message": "AI返回内容不完整（缺少五点或产品描述），请重试"}
+
+    full_text = "\n".join([item_highlights, "\n".join(bullets), description, search_terms, subject_matter])
+    forbidden_hits = _check_forbidden_terms(full_text, all_forbidden_terms)
+
+    return {
+        "success": True,
+        "data": {
+            "item_highlights": item_highlights,
+            "bullet_points": bullets,
+            "product_description": description,
+            "search_terms": search_terms,
+            "subject_matter": subject_matter,
+            "forbidden_hits": forbidden_hits,
+        },
+    }
 
 
 @router.post("/fetch-asins", dependencies=[Depends(PermissionChecker("robot:listing:view"))])
@@ -315,6 +456,21 @@ async def _analyze_product_images(image_urls: List[str], prompt: str) -> str:
         return ""
 
 
+async def _fetch_competitor_details_text(competitors: List[str], market_key: str) -> str:
+    """批量抓取竞品页面信息（逐个抓取，单个失败跳过），返回拼接文本；无竞品或全部失败返回空串"""
+    parts = []
+    for asin in competitors:
+        try:
+            r = await asyncio.to_thread(fetch_asin_info, asin, market_key)
+            if r.get("success") and (r.get("text") or "").strip():
+                parts.append(f"--- 竞品 {asin} ---\n{r['text']}")
+            else:
+                logger.warning(f"[Listing生成] 竞品页面抓取失败: {asin}: {r.get('message')}")
+        except Exception as e:
+            logger.warning(f"[Listing生成] 竞品页面抓取异常: {asin}: {e}")
+    return "\n\n".join(parts)
+
+
 async def _perform_generation(db: Session, row: ListingGeneration, params: dict):
     """执行Listing生成核心流程：组装提示词→AI生成→解析→禁用词校验→中文翻译→回填记录字段
 
@@ -325,10 +481,15 @@ async def _perform_generation(db: Session, row: ListingGeneration, params: dict)
     market_key = row.marketplace
     mode = row.mode or 1
     tenant_id = params["tenant_id"]
+    # 产品选择模式：标题/关键词既定，围绕生成其余部分（关键词直接作为后台搜索词）
+    info_mode = mode == 2 and bool((params.get("info_title") or "").strip() and (params.get("info_keywords") or "").strip())
 
     config = load_config()
     input_config = config.get("input", {})
     profiles = config.get("market_profiles", {})
+    if not market_key:
+        # 未选择站点（新品页不填）：生成上下文沿用默认市场档案，记录中站点保持为空
+        market_key = input_config.get("market_profile_key", "US")
     profile = profiles.get(market_key, {})
     site = profile.get("site", f"亚马逊{market_key}站")
     market = profile.get("market", market_key)
@@ -352,7 +513,30 @@ async def _perform_generation(db: Session, row: ListingGeneration, params: dict)
     templates = config.get("prompt_templates", {})
     constraint_prompt = (config.get("global_constraints", {}).get("constraint_prompt") or "").strip()
 
-    if mode == 2:
+    if info_mode:
+        # 产品选择模式：标题/关键词既定；竞品ASIN选填，抓取页面信息辅助参考（单个失败跳过），无图片分析
+        system_template = (templates.get("product_info_system") or "").strip()
+        if not system_template:
+            raise RuntimeError("配置文件缺少 prompt_templates.product_info_system 模板")
+        competitor_details_text = "（未提供竞品ASIN）"
+        if competitors:
+            fetched = await _fetch_competitor_details_text(competitors, market_key)
+            competitor_details_text = fetched or "（竞品页面抓取失败，仅按标题与关键词创作）"
+        system_prompt = (
+            system_template
+            .replace("{{site}}", site)
+            .replace("{{language}}", language)
+            .replace("{{title}}", params["info_title"])
+            .replace("{{keywords}}", params["info_keywords"])
+            .replace("{{category}}", params["info_category"] or "（未提供）")
+            .replace("{{seasonality}}", params["info_seasonality"] or "（未提供）")
+            .replace("{{competitors}}", "、".join(competitors) if competitors else "（未提供竞品参考）")
+            .replace("{{competitor_details}}", competitor_details_text)
+            .replace("{{constraint_prompt}}", constraint_prompt)
+            + library_forbidden_block
+        )
+        user_content = "请根据以上产品信息生成Listing其余部分。按系统指令输出JSON。"
+    elif mode == 2:
         # 新品模式：用户提示词 + 产品图片（多模态识别），可选竞品ASIN辅助抓取
         system_template = (templates.get("new_product_system") or "").strip()
         if not system_template:
@@ -361,18 +545,9 @@ async def _perform_generation(db: Session, row: ListingGeneration, params: dict)
         # ====== 竞品页面抓取（选填）：逐个抓取，单个失败跳过，全部失败则仅引用提示词 ======
         competitor_details_text = "（未提供竞品信息，仅按用户提示词创作）"
         if competitors:
-            parts = []
-            for asin in competitors:
-                try:
-                    r = await asyncio.to_thread(fetch_asin_info, asin, market_key)
-                    if r.get("success") and (r.get("text") or "").strip():
-                        parts.append(f"--- 竞品 {asin} ---\n{r['text']}")
-                    else:
-                        logger.warning(f"[Listing生成] 竞品页面抓取失败: {asin}: {r.get('message')}")
-                except Exception as e:
-                    logger.warning(f"[Listing生成] 竞品页面抓取异常: {asin}: {e}")
-            if parts:
-                competitor_details_text = "\n\n".join(parts)
+            fetched = await _fetch_competitor_details_text(competitors, market_key)
+            if fetched:
+                competitor_details_text = fetched
 
         replacements = {
             "{{site}}": site,
@@ -453,19 +628,26 @@ async def _perform_generation(db: Session, row: ListingGeneration, params: dict)
     if not listing:
         raise RuntimeError("AI返回内容解析失败，请重试")
 
-    title = str(listing.get("title") or "").strip()[:500]
+    if info_mode:
+        # 产品选择模式：标题既定不重写，关键词直接作为后台搜索词（不AI生成）
+        title = params["info_title"][:500]
+        search_terms = params["info_keywords"][:500]
+    else:
+        title = str(listing.get("title") or "").strip()[:500]
+        search_terms = str(listing.get("search_terms") or "").strip()[:500]
     item_highlights = str(listing.get("item_highlights") or "").strip()[:1000]
     bullets = listing.get("bullet_points") or []
     if isinstance(bullets, str):
         bullets = [b.strip() for b in bullets.split("\n") if b.strip()]
     bullets = [str(b).strip() for b in bullets if str(b).strip()]
     bullet_points = "\n".join(bullets)
-    product_description = str(listing.get("product_description") or "").strip()
-    search_terms = str(listing.get("search_terms") or "").strip()[:500]
+    product_description = str(listing.get("product_description") or "").strip()[:600]
     subject_matter = str(listing.get("subject_matter") or "").strip()[:500]
 
-    if not title or not bullets:
-        raise RuntimeError("AI生成内容不完整（缺少标题或五点描述），请重试")
+    if not bullets:
+        raise RuntimeError("AI生成内容不完整（缺少五点描述），请重试")
+    if not title:
+        raise RuntimeError("AI生成内容不完整（缺少标题），请重试")
 
     # ====== 代码层禁用词校验（配置文件禁用词 + 违禁词库主词） ======
     full_text = "\n".join([title, item_highlights, bullet_points, product_description, search_terms, subject_matter])
@@ -524,24 +706,46 @@ async def generate_listing(
 
     mode = payload.mode if payload.mode in (1, 2) else 1
     product_asin = (payload.product_asin or "").strip().upper()
-    competitors = [a.strip().upper() for a in (payload.competitor_asins or []) if a.strip()]
+    # 竞品ASIN校验：B0开头、共10位，不符合的剔除（去重）
+    competitors = []
+    for a in (payload.competitor_asins or []):
+        a = a.strip().upper()
+        if a and re.fullmatch(r"B0[0-9A-Z]{8}", a) and a not in competitors:
+            competitors.append(a)
     prompt = (payload.prompt or "").strip()
     image_urls = [u.strip() for u in (payload.images or []) if u.strip().startswith("http")]
+    info_title = (payload.info_title or "").strip()
+    info_keywords = (payload.info_keywords or "").strip()
+    info_category = (payload.info_category or "").strip()
+    info_seasonality = (payload.info_seasonality or "").strip()
+    # 产品选择模式：标题+关键词齐备即走信息生成链路（标题既定不重写，关键词直接作为后台搜索词）
+    is_info_mode = mode == 2 and bool(info_title and info_keywords)
 
     # ====== 按模式校验必填项 ======
     if mode == 2:
-        if not prompt:
+        if is_info_mode:
+            if not info_category or not info_seasonality:
+                return {"success": False, "message": "标题、关键词、产品类目、产品季节性均为必填项"}
+        elif not prompt:
             return {"success": False, "message": "请填写产品提示词（品牌、卖点、规格或图片说明）"}
     else:
         if not product_asin:
             return {"success": False, "message": "我方产品ASIN不能为空"}
 
+    if is_info_mode:
+        # 输入信息组合存入提示词列留痕（队列标题直接显示既定标题，详情弹窗与其他方式同布局）
+        prompt = (
+            f"【标题】{info_title}\n【关键词】{info_keywords}\n"
+            f"【类目】{info_category}\n【季节性】{info_seasonality}"
+        )
+
     marketplace_input = (payload.marketplace or "").strip()
 
     config = load_config()
     alias_map = config.get("input", {}).get("site_alias_map", {})
+    # 新品页不填站点：记录中站点保持为空（生成上下文在后台任务内沿用默认市场档案）
     market_key = alias_map.get(marketplace_input) or alias_map.get(marketplace_input.upper()) \
-        or marketplace_input.upper() or config.get("input", {}).get("market_profile_key", "US")
+        or marketplace_input.upper()
 
     # ====== 立即建记录落库（生成中状态），前端队列即时可见 ======
     row = ListingGeneration(
@@ -550,6 +754,8 @@ async def generate_listing(
         competitor_asins=",".join(competitors),
         marketplace=market_key,
         mode=mode,
+        # 产品选择模式：既定标题建记录时即写入，队列轮询期间直接显示英文标题
+        title=info_title if is_info_mode else "",
         prompt=prompt,
         images=",".join(image_urls),
         status="generating",
@@ -566,6 +772,11 @@ async def generate_listing(
         "competitor_details": payload.competitor_details or "",
         "extra_requirements": payload.extra_requirements or "",
     }
+    if is_info_mode:
+        params["info_title"] = info_title
+        params["info_keywords"] = info_keywords
+        params["info_category"] = info_category
+        params["info_seasonality"] = info_seasonality
     asyncio.create_task(_run_generation_task(row.id, params))
 
     return {"success": True, "data": {"record": _serialize(row)}}
@@ -574,6 +785,8 @@ async def generate_listing(
 @router.get("", dependencies=[Depends(PermissionChecker("robot:listing:view"))])
 async def list_generations(
     mode: Optional[int] = None,
+    page: Optional[int] = Query(None, ge=1, description="页码，传page+page_size启用服务端分页"),
+    page_size: Optional[int] = Query(None, ge=1, le=100, description="每页条数"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -581,6 +794,7 @@ async def list_generations(
 
     可见范围：管理员可见租户内所有创建人的记录，其他用户仅可见自己创建的记录。
     mode：可选筛选（1参考竞品/2创建新品），不传返回全部。
+    page/page_size：可选分页，传则返回当前页数据+total；不传返回全量（兼容旧调用）。
     """
     query = db.query(ListingGeneration).filter(
         ListingGeneration.tenant_id == current_user.tenant_id,
@@ -590,8 +804,68 @@ async def list_generations(
         query = query.filter(ListingGeneration.mode == mode)
     if not _is_admin(db, current_user):
         query = query.filter(ListingGeneration.created_by == current_user.username)
-    rows = query.order_by(ListingGeneration.created_at.desc(), ListingGeneration.id.desc()).all()
+    query = query.order_by(ListingGeneration.created_at.desc(), ListingGeneration.id.desc())
+    if page and page_size:
+        total = query.count()
+        rows = query.offset((page - 1) * page_size).limit(page_size).all()
+        return {"success": True, "data": [_serialize(r) for r in rows], "total": total}
+    rows = query.all()
     return {"success": True, "data": [_serialize(r) for r in rows]}
+
+
+@router.get("/product-options", dependencies=[Depends(PermissionChecker("robot:listing:generate"))])
+async def list_product_options(
+    keyword: Optional[str] = Query(None, description="产品中文名称模糊搜索"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """产品选择弹窗数据源：ad_product_info 中英文标题与关键词均不为空的记录
+
+    供创建新品Listing的产品选择弹窗使用，按产品中文名模糊搜索，
+    导入后覆盖Listing生成的输入框（标题/关键词/类目/季节性/竞品ASIN）。
+    数据可见性与开发机器人一致（租户隔离+运营部门按负责人拆分）。
+    """
+    query = db.query(AdProductInfo).filter(
+        AdProductInfo.deleted_at.is_(None),
+        AdProductInfo.title_en.isnot(None),
+        AdProductInfo.title_en != "",
+        AdProductInfo.keywords_en.isnot(None),
+        AdProductInfo.keywords_en != "",
+    )
+    kw = (keyword or "").strip()
+    if kw:
+        query = query.filter(AdProductInfo.product_name_zh.like(f"%{kw}%"))
+    query = _apply_visibility_filter(query, db, current_user)
+    total = query.count()
+    rows = (
+        query.order_by(AdProductInfo.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "success": True,
+        "data": {
+            "items": [
+                {
+                    "id": r.id,
+                    "record_id": r.record_id,
+                    "product_name_zh": (r.product_name_zh or "").strip(),
+                    "title_en": (r.title_en or "").strip(),
+                    "keywords_en": (r.keywords_en or "").strip(),
+                    "category": (r.category or "").strip(),
+                    "seasonality": (r.seasonality or "").strip(),
+                    "competitors": (r.competitors or "").strip(),
+                }
+                for r in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        },
+    }
 
 
 class OptimizePromptPayload(BaseModel):

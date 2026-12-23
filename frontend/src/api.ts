@@ -1811,6 +1811,12 @@ export interface ListingGenerationPayload {
   mode?: number;
   prompt?: string;
   images?: string[];
+  // 产品选择模式（mode=2 且 info_title/info_keywords 齐备时走信息生成链路）：
+  // 标题既定不重写，关键词直接作为后台搜索词，AI只生成其余部分
+  info_title?: string;
+  info_keywords?: string;
+  info_category?: string;
+  info_seasonality?: string;
 }
 
 export const listingGenerationApi = {
@@ -1838,11 +1844,34 @@ export const listingGenerationApi = {
         translation?: string;
       };
     }>("/listing-generation/generate", data, { timeout: 600000 }),
-  getList: (mode?: number) =>
-    apiClient.get<{ success: boolean; data: ListingGenerationRecord[] }>(
-      "/listing-generation",
-      { params: mode ? { mode } : undefined },
-    ),
+  getList: (params?: { mode?: number; page?: number; page_size?: number }) =>
+    // 分页可选：传page/page_size服务端分页并返回total；不传返回全量
+    apiClient.get<{
+      success: boolean;
+      data: ListingGenerationRecord[];
+      total?: number;
+    }>("/listing-generation", { params }),
+  getProductOptions: (params?: { keyword?: string; page?: number; page_size?: number }) =>
+    // 产品选择弹窗：ad_product_info中英文标题与关键词均不为空的记录，支持产品中文名模糊搜索
+    apiClient.get<{
+      success: boolean;
+      message?: string;
+      data: {
+        items: Array<{
+          id: number;
+          record_id: string;
+          product_name_zh: string;
+          title_en: string;
+          keywords_en: string;
+          category: string;
+          seasonality: string;
+          competitors: string;
+        }>;
+        total: number;
+        page: number;
+        page_size: number;
+      };
+    }>("/listing-generation/product-options", { params }),
   getDetail: (id: number) =>
     apiClient.get<{ success: boolean; data: ListingGenerationRecord }>(
       `/listing-generation/${id}`,
