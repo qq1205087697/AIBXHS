@@ -11008,7 +11008,7 @@ function PerformanceModule({ panel }: { panel: "att" | "biz" | "report" }) {
           <Tag color="green">正常</Tag>
           <Tag color="red">异常</Tag>
           <Tag color="purple">请假</Tag>
-          <Tag color="gold">迟到（9:00-9:30 签到）</Tag>
+          <Tag color="gold">迟到（9:01-9:30 签到）</Tag>
           <Tag>未到日期/未记录</Tag>
           <Tag color="green">放假节点（绿色）</Tag>
         </Space>
