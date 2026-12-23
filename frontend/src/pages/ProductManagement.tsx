@@ -473,6 +473,8 @@ const ProductManagement: React.FC = () => {
   const [ppCurrentProductName, setPpCurrentProductName] = useState('')
   const [ppList, setPpList] = useState<PlatformProduct[]>([])
   const [ppLoading, setPpLoading] = useState(false)
+  const [ppSelectedRowKeys, setPpSelectedRowKeys] = useState<React.Key[]>([])
+  const [ppListToPlatformLoading, setPpListToPlatformLoading] = useState(false)
   const [ppDrawerOpen, setPpDrawerOpen] = useState(false)
   const [ppForm] = Form.useForm()
   const watchPpPlatform = Form.useWatch('platform', ppForm)
@@ -1587,12 +1589,47 @@ const productAttributeLabelMap: Record<string, string> = {
       const res = await productsApi.getPlatformProducts(productId)
       if (res.data.success) {
         setPpList(res.data.data)
+        setPpSelectedRowKeys([])
       }
     } catch (e) {
       message.error('获取平台商品失败')
     } finally {
       setPpLoading(false)
     }
+  }
+
+  // 上品至平台（占位接口）：勾选平台商品行后提交，真实上品 RPA 后续对接
+  const handlePpListToPlatform = () => {
+    const productId = ppCurrentProductId || detailModalProduct?.id
+    if (!productId) return
+    const ids = ppSelectedRowKeys.map(k => Number(k)).filter(n => !Number.isNaN(n))
+    if (!ids.length) {
+      message.warning('请先勾选需要上品至平台的平台商品行')
+      return
+    }
+    if (ppListToPlatformLoading) return
+    Modal.confirm({
+      title: '上品至平台',
+      content: `确定对勾选的 ${ids.length} 条平台商品行提交「上品至平台」？`,
+      okText: '确定',
+      cancelText: '取消',
+      onOk: async () => {
+        setPpListToPlatformLoading(true)
+        try {
+          const res = await productsApi.listPlatformProductsToPlatform(productId, ids)
+          if (res.data?.success) {
+            message.success(res.data.message || '已提交上品至平台请求')
+            setPpSelectedRowKeys([])
+          } else {
+            message.error(res.data?.message || '提交上品至平台请求失败')
+          }
+        } catch (e: any) {
+          message.error(e?.response?.data?.detail || e?.message || '提交上品至平台请求失败')
+        } finally {
+          setPpListToPlatformLoading(false)
+        }
+      },
+    })
   }
 
   const fetchDetailLogs = async (product: Product, page: number = 1) => {
@@ -4739,17 +4776,29 @@ const productAttributeLabelMap: Record<string, string> = {
                 <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexShrink: 0 }}>
                     <h3 style={{ margin: 0 }}>平台商品</h3>
-                    {hasPermission('platform:create') && (
-                      <Button type="primary" icon={<PlusOutlined />} onClick={handlePpCreate}>
-                        新增平台商品
-                      </Button>
-                    )}
+                    <Space>
+                      {(hasPermission('platform:edit') || hasPermission('product:edit')) && (
+                        <Button onClick={handlePpListToPlatform} loading={ppListToPlatformLoading}>
+                          上品至平台
+                        </Button>
+                      )}
+                      {hasPermission('platform:create') && (
+                        <Button type="primary" icon={<PlusOutlined />} onClick={handlePpCreate}>
+                          新增平台商品
+                        </Button>
+                      )}
+                    </Space>
                   </div>
                   <div ref={detailPpTableWrapperRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
                   <Table
                     className="pp-center-table"
                     dataSource={ppList.slice((detailPpPage - 1) * detailPpPageSize, detailPpPage * detailPpPageSize)}
                     rowKey="id"
+                    rowSelection={{
+                      selectedRowKeys: ppSelectedRowKeys,
+                      onChange: (keys) => setPpSelectedRowKeys(keys),
+                      preserveSelectedRowKeys: true,
+                    }}
                     loading={ppLoading}
                     size="small"
                     pagination={{

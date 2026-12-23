@@ -2557,10 +2557,22 @@ async def review_generated_media(
     )
 
 
+async def _auto_after_confirm_hook(db: Session, background_tasks: BackgroundTasks,
+                                   current_user: User, request_id: int) -> None:
+    """自动提报单据审核通过后的联动（回写/自动上传/建 A+ 与视频任务），异常不阻断审核。"""
+    try:
+        from services.auto_media_service import handle_auto_task_approved
+        await handle_auto_task_approved(db, background_tasks, current_user, request_id)
+    except Exception:
+        db.rollback()
+        logger.exception("自动提报单据审核后联动失败 request=%s", request_id)
+
+
 @router.post("/{request_id}/confirm")
 async def confirm_media_request(
     request_id: int,
     body: ReviewBody,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(APPROVE_PERM),
 ):
@@ -2593,6 +2605,7 @@ async def confirm_media_request(
                      f"图片业务线（{IMAGE_BUSINESS_LABEL.get(row_ibt, row_ibt)}）最终确认通过，"
                      "进入「待上传」；不自动写入产品图集")
             db.commit()
+            await _auto_after_confirm_hook(db, background_tasks, current_user, request_id)
             return {"success": True, "message": "审核通过，已进入「待上传」（图片业务线不自动绑定产品）"}
         if (row.demand_type or "") in IMAGE_TYPES:
             # 图片类需求免高清（Topaz 超分仅针对视频）：确认通过后自动绑定产品并进入「待上传」
@@ -2613,6 +2626,7 @@ async def confirm_media_request(
             _auto_bind_and_advance(db, current_user.tenant_id, request_id, is_image=True,
                                    note="图片需求免高清，自动写入产品图集并进入「待上传」")
             db.commit()
+            await _auto_after_confirm_hook(db, background_tasks, current_user, request_id)
             if not row.product_id:
                 return {"success": True, "message": "审核通过；未绑定产品，已跳过自动绑定并进入「待上传」"}
             return {"success": True, "message": "审核通过；图片已自动绑定产品，进入「待上传」"}
@@ -2634,6 +2648,7 @@ async def confirm_media_request(
         _auto_bind_and_advance(db, current_user.tenant_id, request_id, is_image=False,
                                note="审核通过，成片自动写入产品并进入「待上传」")
         db.commit()
+        await _auto_after_confirm_hook(db, background_tasks, current_user, request_id)
         if not row.product_id:
             return {"success": True, "message": "审核通过；未绑定产品，已跳过自动绑定并进入「待上传」"}
         return {"success": True, "message": "审核通过；视频已自动绑定产品，进入「待上传」"}
