@@ -37,6 +37,9 @@ import AdminRobot from "./pages/AdminRobot";
 import OASystem from "./pages/OASystem";
 import ProductDevelopmentCreate from "./pages/ProductDevelopmentCreate";
 import AICreationCenter from './pages/AICreationCenter';
+import ListingGenerationBot from './pages/ListingGenerationBot';
+import ListingCreationHub from './pages/ListingCreationHub';
+import ListingNewProductBot from './pages/ListingNewProductBot';
 import UpscaleCenter from './pages/UpscaleCenter';
 import AIImageStudio from './pages/AIImageStudio';
 import VideoUploadCenter from './pages/VideoUploadCenter';
@@ -86,6 +89,30 @@ function AppRoutes() {
         <Route path="/business-settings" element={<BusinessSettings />} />
         <Route path="/review" element={<ReviewBot />} />
         <Route path="/email" element={<EmailBot />} />
+        <Route
+          path="/listing-creation"
+          element={
+            <PermissionRoute code="robot:listing:view">
+              <ListingCreationHub />
+            </PermissionRoute>
+          }
+        />
+        <Route
+          path="/listing-new-product"
+          element={
+            <PermissionRoute code="robot:listing:view">
+              <ListingNewProductBot />
+            </PermissionRoute>
+          }
+        />
+        <Route
+          path="/listing-generation"
+          element={
+            <PermissionRoute code="robot:listing:view">
+              <ListingGenerationBot />
+            </PermissionRoute>
+          }
+        />
         {/* 页面优化机器人由 KeepAliveHost 常驻渲染，切换路由不卸载 */}
         <Route path="/rating-optimization" element={null} />
         {/* 图片工作台：同样由 KeepAliveHost 常驻渲染，保留生图/策划的进行中状态。
