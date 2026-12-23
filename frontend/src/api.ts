@@ -784,6 +784,12 @@ export const productsApi = {
   ) => apiClient.put(`/products/${productId}/platform-products/${ppId}`, data),
   deletePlatformProduct: (productId: number, ppId: number) =>
     apiClient.delete(`/products/${productId}/platform-products/${ppId}`),
+  /** 上品至平台（占位接口：勾选平台商品行后提交） */
+  listPlatformProductsToPlatform: (productId: number, platform_product_ids: number[]) =>
+    apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }),
+  /** 阶段4统一检查函数手动触发（开发/测试用） */
+  autoMediaCheck: (productId: number) =>
+    apiClient.post(`/products/${productId}/auto-media/check`),
   downloadTemplate: () =>
     apiClient.get("/products/template/download", {
       responseType: "blob",

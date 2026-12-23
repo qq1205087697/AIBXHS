@@ -1659,6 +1659,22 @@ async def update_warehouse(
     if payload.warehouse_note is not None:
         item.warehouse_note = payload.warehouse_note
     db.commit()
+    # 仓库传图事件：若对应产品平台行已有 ASIN，自动执行阶段4统一检查（阶段5自动提报）
+    try:
+        pc = (item.product_code or "").strip()
+        nm = (item.product_name_zh or "").strip()
+        if pc or nm:
+            prow = db.execute(text("""
+                SELECT id FROM products
+                WHERE tenant_id = :tid AND deleted_at IS NULL
+                  AND ((:pc <> '' AND product_code = :pc) OR (:nm <> '' AND name = :nm))
+                ORDER BY id LIMIT 1
+            """), {"tid": current_user.tenant_id, "pc": pc, "nm": nm}).first()
+            if prow:
+                from services.auto_media_service import trigger_auto_media_check
+                trigger_auto_media_check(current_user.tenant_id, int(prow[0]), getattr(current_user, "id", None))
+    except Exception as e:
+        logger.warning("仓库传图后触发自动媒体检查失败（不阻断上传）: %s", e)
     return {"success": True, "data": _serialize(item)}
 
 
