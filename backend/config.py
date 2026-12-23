@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # 字段约定：任务类型(发票/箱唛)/出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/商品明细/触发时间
     FEISHU_OUTBOUND_RPA_BASE_TOKEN: str = ""
     FEISHU_OUTBOUND_RPA_TABLE_ID: str = ""
+    # 飞书多维表 - 合并做变体RPA表（产品管理勾选产品合并为变体后写记录触发RPA）
+    # 字段约定：任务ID/父体编码/父标题/子体数量/子体明细/提交人/触发时间/状态
+    FEISHU_VARIANT_RPA_BASE_TOKEN: str = ""
+    FEISHU_VARIANT_RPA_TABLE_ID: str = ""
     # RPA 回调令牌：RPA 上传发票/箱唛附件时请求头 X-Callback-Token 需与此一致
     RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）

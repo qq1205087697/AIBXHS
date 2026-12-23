@@ -654,6 +654,9 @@ export const productsApi = {
     product_type?: string | string[];
     product_attribute?: string;
     category?: string;
+    product_category?: string;
+    parent_code?: string;
+    parent_title?: string;
     brand?: string;
     purchase_price?: number;
     sale_price?: number;
@@ -685,6 +688,9 @@ export const productsApi = {
       product_type?: string;
       product_attribute?: string;
       category?: string;
+      product_category?: string;
+      parent_code?: string;
+      parent_title?: string;
       brand?: string;
       purchase_price?: number;
       sale_price?: number;
@@ -706,6 +712,10 @@ export const productsApi = {
     },
   ) => apiClient.put(`/products/${id}`, data),
   delete: (id: number) => apiClient.delete(`/products/${id}`),
+  mergeVariant: (data: {
+    items: { product_id: number; platform_product_id: number }[];
+    parent_title: string;
+  }) => apiClient.post("/products/merge-variant", data),
   getProfitMargins: (productId: number) =>
     apiClient.get(`/products/${productId}/profit-margins`),
   getProfitMarginsBatch: (productIds: number[]) =>
@@ -744,6 +754,7 @@ export const productsApi = {
       price?: number;
       cost_price?: number;
       status?: string;
+      is_uploaded_to_platform?: boolean;
     },
   ) => apiClient.post(`/products/${productId}/platform-products`, data),
   updatePlatformProduct: (
@@ -765,6 +776,7 @@ export const productsApi = {
       price?: number;
       cost_price?: number;
       status?: string;
+      is_uploaded_to_platform?: boolean;
       store_ids?: number[];
     },
   ) => apiClient.put(`/products/${productId}/platform-products/${ppId}`, data),
