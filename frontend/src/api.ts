@@ -1864,6 +1864,125 @@ export const forbiddenWordsApi = {
   remove: (id: number) => apiClient.delete(`/forbidden-words/${id}`),
 };
 
+// ========== Listing Generation API ==========
+export interface ListingGenerationRecord {
+  id: number;
+  product_asin: string;
+  competitor_asins: string[];
+  marketplace: string;
+  mode: number; // 1=参考竞品写Listing 2=创建新品Listing
+  prompt: string;
+  images: string[];
+  title: string;
+  item_highlights: string;
+  bullet_points: string;
+  product_description: string;
+  search_terms: string;
+  subject_matter: string;
+  translation: string;
+  status: 'generating' | 'done' | 'failed';
+  error_message: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ListingGenerationPayload {
+  product_asin: string;
+  competitor_asins: string[];
+  marketplace: string;
+  product_details?: string;
+  competitor_details?: string;
+  extra_requirements?: string;
+  mode?: number;
+  prompt?: string;
+  images?: string[];
+  // 产品选择模式（mode=2 且 info_title/info_keywords 齐备时走信息生成链路）：
+  // 标题既定不重写，关键词直接作为后台搜索词，AI只生成其余部分
+  info_title?: string;
+  info_keywords?: string;
+  info_category?: string;
+  info_seasonality?: string;
+}
+
+export const listingGenerationApi = {
+  fetchAsins: (data: { asins: string[]; marketplace: string }) =>
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data: Array<{
+        asin: string;
+        success: boolean;
+        message: string;
+        info: Record<string, any> | null;
+        text: string;
+      }>;
+    }>("/listing-generation/fetch-asins", data),
+  generate: (data: ListingGenerationPayload) =>
+    // 异步生成：后端立即返回生成中记录，AI生成由后台任务执行；超时放宽仅作兜底
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data: {
+        record: ListingGenerationRecord;
+        bullet_list?: string[];
+        forbidden_hits?: string[];
+        translation?: string;
+      };
+    }>("/listing-generation/generate", data, { timeout: 600000 }),
+  getList: (params?: { mode?: number; page?: number; page_size?: number }) =>
+    // 分页可选：传page/page_size服务端分页并返回total；不传返回全量
+    apiClient.get<{
+      success: boolean;
+      data: ListingGenerationRecord[];
+      total?: number;
+    }>("/listing-generation", { params }),
+  getProductOptions: (params?: { keyword?: string; page?: number; page_size?: number }) =>
+    // 产品选择弹窗：ad_product_info中英文标题与关键词均不为空的记录，支持产品中文名模糊搜索
+    apiClient.get<{
+      success: boolean;
+      message?: string;
+      data: {
+        items: Array<{
+          id: number;
+          record_id: string;
+          product_name_zh: string;
+          title_en: string;
+          keywords_en: string;
+          category: string;
+          seasonality: string;
+          competitors: string;
+        }>;
+        total: number;
+        page: number;
+        page_size: number;
+      };
+    }>("/listing-generation/product-options", { params }),
+  getDetail: (id: number) =>
+    apiClient.get<{ success: boolean; data: ListingGenerationRecord }>(
+      `/listing-generation/${id}`,
+    ),
+  remove: (id: number) => apiClient.delete(`/listing-generation/${id}`),
+  optimizePrompt: (prompt: string, images?: string[]) =>
+    // AI提示词优化（有图时结合图片识别分析，单次AI调用），放宽到3分钟
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data: { prompt: string };
+    }>(
+      "/listing-generation/optimize-prompt",
+      { prompt, images: images || [] },
+      { timeout: 180000 },
+    ),
+  translate: (id: number) =>
+    // 历史记录无翻译时后端调用AI生成（耗时较长），单独放宽到5分钟
+    apiClient.post<{ success: boolean; message?: string; data: { translation: string } }>(
+      `/listing-generation/${id}/translate`,
+      {},
+      { timeout: 300000 },
+    ),
+};
+
 // ========== Product Bindings API ==========
 export const productBindingsApi = {
   getByFinished: (productId: number) =>

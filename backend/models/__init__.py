@@ -24,6 +24,7 @@ from models.ad_product_info import AdProductInfo
 from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
 from models.currency_rate import CurrencyRate
 from models.platform_sync_log import PlatformSyncLog
+from models.listing_generation import ListingGeneration
 from models.lingxing_listing_snapshot import (
     LingxingListingSnapshot,
     LingxingListingImportBatch,
@@ -72,6 +73,7 @@ __all__ = [
     "GroupUserPermission",
     "CurrencyRate",
     "PlatformSyncLog",
+    "ListingGeneration",
     "LingxingListingSnapshot",
     "LingxingListingImportBatch",
     "AIStudioProject",
