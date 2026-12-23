@@ -2341,8 +2341,16 @@ export interface ProductDevelopmentPayload {
   purchase_info?: string;
   // 采购分组对应：[{link, images[], info}]
   purchase_items?: { link?: string; images?: string[]; info?: string }[];
-  // 关联店铺采购数量对应：[{store, quantity}]
-  store_quantities?: { store: string; quantity: number }[];
+  // 关联店铺采购数量对应：[{store, quantity, sku?}]，sku 为按分组自动生成/手填的店铺 SKU
+  store_quantities?: { store: string; quantity: number; sku?: string }[];
+  /** 卡级父标题（同卡变体共享），保存同步 products.parent_title */
+  parent_title?: string;
+  /** 父体编码（通常由后端按 parent_group_key 统一分配，无需前端传） */
+  parent_code?: string;
+  /** 同一张新品卡展开的多条记录共享的临时归组键，用于后端分配同一父体编码 */
+  parent_group_key?: string;
+  /** 选品审批联动：关联的选品申请 ID（保存后自动审批并创建补货单） */
+  selection_id?: number;
 }
 
 export interface DevelopmentProject

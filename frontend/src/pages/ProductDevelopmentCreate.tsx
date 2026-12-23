@@ -28,7 +28,7 @@ import type { FormInstance } from "antd";
 import { developmentBotApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
-import StoreGroupPicker from "../components/StoreGroupPicker";
+import StoreGroupPicker, { fetchAllStores, skuPrefixFromGroupName } from "../components/StoreGroupPicker";
 
 const { Title, Text } = Typography;
 
@@ -94,6 +94,8 @@ interface PurchaseItem {
 interface StoreRow {
   path?: string;
   quantity?: number;
+  /** 店铺行 SKU：按「国家缩写-分组字母-序号」自动生成（如 USA-E-2000），可手动修改 */
+  sku?: string;
 }
 
 interface ProductBaseRow {
@@ -120,6 +122,8 @@ interface ProductBaseRow {
 // 新品行 = 基础资料 + 若干子级变体（变体本身不再嵌套变体）
 interface ProductFormRow extends ProductBaseRow {
   variants?: ProductBaseRow[];
+  /** 卡级父标题：标题旁输入，卡内所有变体共享，保存时同步产品管理 parent_title/parent_code */
+  parent_title?: string;
 }
 
 interface FormValues {
@@ -133,9 +137,15 @@ const rowStoreNames = (r: StoreRow): string[] => {
   return name ? [name] : [];
 };
 
-const toPayload = (row: ProductBaseRow, developer?: string, hasVariant?: string): ProductDevelopmentPayload => {
+const toPayload = (
+  row: ProductBaseRow,
+  developer?: string,
+  hasVariant?: string,
+  parent?: { title?: string; groupKey?: string },
+): ProductDevelopmentPayload => {
   const storeRows = row.store_rows || [];
   const allStoreNames = Array.from(new Set(storeRows.flatMap(rowStoreNames)));
+  const parentTitle = parent?.title?.trim();
   return {
   title: row.title?.trim() || "",
   product_title: row.product_title?.trim() || "",
@@ -150,8 +160,15 @@ const toPayload = (row: ProductBaseRow, developer?: string, hasVariant?: string)
   // 勾选的具体店铺名（含兼容的历史分组名）去重后写入关联店铺
   related_store: allStoreNames.length > 0 ? allStoreNames.join("，") : undefined,
   store_quantities: storeRows.flatMap((r) =>
-    rowStoreNames(r).map((store) => ({ store, quantity: r.quantity ?? 0 })),
+    rowStoreNames(r).map((store) => ({
+      store,
+      quantity: r.quantity ?? 0,
+      sku: (r.sku || "").trim() || undefined,
+    })),
   ),
+  // 卡级父标题与同卡归组键：后端为同一 groupKey 分配共享父体编码 BXHS-FT-xxxxx
+  parent_title: parentTitle || undefined,
+  parent_group_key: parentTitle ? parent?.groupKey : undefined,
   purchase_links: (row.purchase_items || [])
     .map((it) => (it.link || "").trim())
     .filter(Boolean),
@@ -201,6 +218,7 @@ const cloneRow = (r: any): any => {
     c.store_rows = c.store_rows.map((s: any) => ({
       path: typeof s.path === "string" ? s.path : (Array.isArray(s.path) ? s.path[0] : undefined),
       quantity: s.quantity,
+      sku: typeof s.sku === "string" ? s.sku : undefined,
     }));
   }
   if (Array.isArray(c.purchase_items)) {
@@ -216,8 +234,127 @@ const cloneProductRow = (row: any): any => {
   return copy;
 };
 
-// 新品与变体共用的表单字段；namePath 为相对当前 Form.List 上下文的名称前缀
-const ProductFields: React.FC<{ namePath: (string | number)[] }> = ({ namePath }) => (
+// ==================== 店铺行 SKU 自动生成 ====================
+// 规则：国家英文缩写-分组字母-排序序号（如 E-US 属 E美 → USA-E-2000）。
+// 序号新规统一从 2000 起；每个「国家-字母」前缀在当前表单内各自顺序计数，
+// 跨新品卡与卡内变体统一排号。输入框自动填入但可手动修改。
+const SKU_START_SEQ = 2000;
+
+interface FlatStoreRow {
+  rowKey: string;
+  path?: string;
+}
+
+// 按提交口径展平当前表单全部店铺行：有变体的卡只取变体行（主表单已收起），无变体取卡自身
+const collectFlatStoreRows = (products: any[]): FlatStoreRow[] => {
+  const out: FlatStoreRow[] = [];
+  (products || []).forEach((p, pi) => {
+    if (!p) return;
+    const variants = Array.isArray(p.variants) ? p.variants.filter(Boolean) : [];
+    if (variants.length > 0) {
+      variants.forEach((v: any, vi: number) => {
+        ((v?.store_rows as any[]) || []).forEach((r, si) => {
+          out.push({ rowKey: `products.${pi}.variants.${vi}.store_rows.${si}`, path: r?.path });
+        });
+      });
+    } else {
+      ((p?.store_rows as any[]) || []).forEach((r, si) => {
+        out.push({ rowKey: `products.${pi}.store_rows.${si}`, path: r?.path });
+      });
+    }
+  });
+  return out;
+};
+
+const StoreSkuCell: React.FC<{
+  form: FormInstance;
+  /** 当前店铺行在 store_rows Form.List 中的下标（用于相对 Form.Item name） */
+  rowIndex: number;
+  /** 当前店铺行相对表单根的完整路径，用于 watch / setFieldValue */
+  rowPath: (string | number)[];
+}> = ({ form, rowIndex, rowPath }) => {
+  const rowKey = rowPath.join(".");
+  const path = Form.useWatch([...rowPath, "path"], form) as string | undefined;
+  const products = Form.useWatch(["products"], form) as any[] | undefined;
+  const [prefixMap, setPrefixMap] = React.useState<Map<string, string>>(new Map());
+  // 用户手动改过 SKU 后，不再被自动值覆盖；切换店铺时重置
+  const manualRef = React.useRef(false);
+  const prevPathRef = React.useRef<string | undefined>(undefined);
+
+  React.useEffect(() => {
+    let alive = true;
+    fetchAllStores()
+      .then((list) => {
+        if (!alive) return;
+        const m = new Map<string, string>();
+        list.forEach((s) => {
+          const prefix = skuPrefixFromGroupName(s.group_name);
+          if (!prefix) return;
+          m.set(s.name, prefix);
+          if (s.group_name) m.set(s.group_name.trim(), prefix);
+        });
+        setPrefixMap(m);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const storeName = (path || "").trim();
+  const prefix = storeName ? prefixMap.get(storeName) || skuPrefixFromGroupName(storeName) : "";
+
+  // 当前行在同前缀序列中的次序（1 起），决定 2000+ 序号
+  let ordinal = 0;
+  if (prefix) {
+    let seq = 0;
+    for (const r of collectFlatStoreRows(products || [])) {
+      const rn = (r.path || "").trim();
+      if (!rn) continue;
+      const rp = prefixMap.get(rn) || skuPrefixFromGroupName(rn);
+      if (rp !== prefix) continue;
+      seq += 1;
+      if (r.rowKey === rowKey) {
+        ordinal = seq;
+        break;
+      }
+    }
+  }
+  const autoSku = prefix && ordinal > 0 ? `${prefix}-${SKU_START_SEQ + ordinal - 1}` : "";
+
+  // 每次渲染后同步：切换店铺先解除手动标记；非手动状态下自动值（含增删行/变体导致的序号变化）实时回填
+  React.useEffect(() => {
+    if (prevPathRef.current !== path) {
+      prevPathRef.current = path;
+      manualRef.current = false;
+    }
+    if (!manualRef.current && autoSku) {
+      const cur = form.getFieldValue([...rowPath, "sku"]);
+      if (cur !== autoSku) form.setFieldValue([...rowPath, "sku"], autoSku);
+    }
+  });
+
+  return (
+    <Form.Item name={[rowIndex, "sku"]} style={{ width: 156, flex: "0 0 auto", marginBottom: 0 }}>
+      <Input
+        allowClear
+        placeholder={prefix ? "SKU 自动生成" : "SKU 可手填"}
+        title={prefix ? `前缀 ${prefix}，序号自 ${SKU_START_SEQ} 起按同前缀店铺行顺序排列；可手动修改` : "该店铺所属分组（沃尔玛/TSA/海外仓等）不支持自动编号，可手动填写 SKU"}
+        onChange={() => {
+          manualRef.current = true;
+        }}
+      />
+    </Form.Item>
+  );
+};
+
+// 新品与变体共用的表单字段；namePath 为相对当前 Form.List 上下文的名称前缀；
+// rootPath 为相对表单根 products 的路径，供店铺行 SKU 单元格 watch/赋值使用
+const ProductFields: React.FC<{
+  form: FormInstance;
+  namePath: (string | number)[];
+  rootPath: (string | number)[];
+}> = ({ form, namePath, rootPath }) => (
   <>
     <Row gutter={[16, 0]}>
       <Col xs={24} md={8}>
@@ -324,22 +461,27 @@ const ProductFields: React.FC<{ namePath: (string | number)[] }> = ({ namePath }
         </Col>
         <Col xs={24} md={10}>
           <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
-            关联店铺与采购数量：每行按地区 / 沃尔玛 / 海外仓 / TSA 分类单选一个店铺管理中的具体店铺；需要多个店铺时点「添加店铺行」分别选择并填写数量。保存后自动同步产品管理的平台店铺，并按店铺所属分组生成补货单。
+            关联店铺、SKU 与采购数量：每行单选一个具体店铺（如 E-US 属「E美」分组），选择后按「国家缩写-分组字母-序号」自动生成 SKU（如 USA-E-2000，序号从 2000 起，可手动修改）；需要多个店铺时点「添加店铺行」。保存后店铺与 SKU 自动同步到产品管理的平台商品，并按店铺所属分组生成补货单。
           </Text>
           <Form.List name={[...namePath, "store_rows"]}>
             {(storeFields, { add: addStore, remove: removeStore }) => (
               <>
                 {storeFields.map((sf) => (
-                  <div key={sf.key} style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
+                  <div key={sf.key} style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
                     <Form.Item
                       name={[sf.name, "path"]}
-                      style={{ flex: 1, minWidth: 0, marginBottom: 0 }}
+                      style={{ flex: "1 1 180px", minWidth: 160, marginBottom: 0 }}
                     >
                       <StoreGroupPicker />
                     </Form.Item>
+                    <StoreSkuCell
+                      form={form}
+                      rowIndex={sf.name}
+                      rowPath={[...rootPath, "store_rows", sf.name]}
+                    />
                     <Form.Item
                       name={[sf.name, "quantity"]}
-                      style={{ width: 110, marginBottom: 0 }}
+                      style={{ width: 104, flex: "0 0 auto", marginBottom: 0 }}
                     >
                       <InputNumber min={0} precision={0} placeholder="采购数量" style={{ width: "100%" }} />
                     </Form.Item>
@@ -352,7 +494,7 @@ const ProductFields: React.FC<{ namePath: (string | number)[] }> = ({ namePath }
                   type="dashed"
                   size="small"
                   icon={<PlusCircle size={15} />}
-                  onClick={() => addStore({ path: undefined, quantity: undefined })}
+                  onClick={() => addStore({ path: undefined, quantity: undefined, sku: undefined })}
                 >
                   添加店铺行
                 </Button>
@@ -389,9 +531,20 @@ const ProductCardTitle: React.FC<{ form: FormInstance; name: number; index: numb
   // 转为变体模式后主表单已卸载，标题跟随变体 1 的中文名
   const title = (count > 0 ? firstVariantNameZh || "" : nameZh || "").trim() || `新品 ${index + 1}`;
   return (
-    <Space>
+    <Space size={8} wrap>
       <span style={{ color: "#1677ff", fontWeight: 600 }}>{title}</span>
-      <Tag color={count > 0 ? "purple" : "default"}>{count} 个变体</Tag>
+      {/* 卡级父标题：卡内所有变体共用，保存时写产品管理 parent_title 并自动分配共享父体编码 */}
+      <Form.Item name={[name, "parent_title"]} noStyle>
+        <Input
+          size="small"
+          allowClear
+          style={{ width: 210 }}
+          placeholder="父标题（变体共用，选填）"
+          title="填写后保存到产品管理的父标题，并自动分配同卡共享父体编码 BXHS-FT-xxxxx，同卡变体在产品管理中归属同一父体"
+          onClick={(e) => e.stopPropagation()}
+        />
+      </Form.Item>
+      <Tag color={count > 0 ? "purple" : "default"} style={{ marginInlineEnd: 0 }}>{count} 个变体</Tag>
       <Text type="secondary">基础资料与上新信息</Text>
     </Space>
   );
@@ -412,7 +565,7 @@ const ParentProductFields: React.FC<{ form: FormInstance; name: number }> = ({ f
   if (Array.isArray(variants) && variants.length > 0) return null;
   return (
     <div style={{ order: 2 }}>
-      <ProductFields namePath={[name]} />
+      <ProductFields form={form} namePath={[name]} rootPath={["products", name]} />
     </div>
   );
 };
@@ -618,17 +771,22 @@ const ProductDevelopmentCreate: React.FC = () => {
     // 展开提交：未添加变体的卡片提交新品自身；添加变体后卡片内容已转入变体，只提交变体；
     // 多变体时变体 1 标记 has_variant=有变体，其余记录标记为无变体。
     const payloads: ProductDevelopmentPayload[] = [];
-    (values.products || []).forEach((row) => {
+    (values.products || []).forEach((row, cardIdx) => {
+      // 每张新品卡一个父标题与归组键：卡内展开的多条变体提交时共享，后端据此分配同一父体编码
+      const parentTitle = (row.parent_title || "").trim();
+      const parent = parentTitle
+        ? { title: parentTitle, groupKey: `card-${cardIdx + 1}-${Date.now()}` }
+        : undefined;
       const variants = (Array.isArray(row.variants) ? row.variants : []).filter(Boolean);
       if (variants.length === 0) {
         // 未添加变体：提交新品自身
-        payloads.push(toPayload(row, user?.nickname || undefined, "无变体"));
+        payloads.push(toPayload(row, user?.nickname || undefined, "无变体", parent));
       } else {
         // 已转为变体模式：主表单已收起，只提交各变体；
         // 变体 1 作为该产品的主记录，存在 2 个及以上变体时标记「有变体」，其余变体标记「无变体」
         variants.forEach((v, i) =>
           payloads.push(
-            toPayload(v, user?.nickname || undefined, i === 0 && variants.length > 1 ? "有变体" : "无变体"),
+            toPayload(v, user?.nickname || undefined, i === 0 && variants.length > 1 ? "有变体" : "无变体", parent),
           ),
         );
       }
@@ -890,7 +1048,11 @@ const ProductDevelopmentCreate: React.FC = () => {
                                     </Button>
                                   </div>
                                   <div style={{ padding: collapsed ? 0 : "12px 14px 4px", display: collapsed ? "none" : "block" }}>
-                                    <ProductFields namePath={[vf.name]} />
+                                    <ProductFields
+                                      form={form}
+                                      namePath={[vf.name]}
+                                      rootPath={["products", field.name, "variants", vf.name]}
+                                    />
                                   </div>
                                 </div>
                               );

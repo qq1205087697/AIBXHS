@@ -70,10 +70,15 @@ class ProductDevelopmentPayload(BaseModel):
     purchase_info: Optional[str] = None
     # 采购分组对应：[{link, images[], info}]
     purchase_items: Optional[List[dict]] = None
-    # 关联店铺采购数量对应：[{store, quantity}]
+    # 关联店铺采购数量对应：[{store, quantity, sku?}]
     store_quantities: Optional[List[dict]] = None
     # 来自选品审批：保存新品后自动创建产品与补货单，并将选品标记为已审批
     selection_id: Optional[int] = None
+    # 新品卡级父标题（同一张卡的所有变体共享）；父体编码由后端按 parent_group_key 统一分配
+    parent_title: Optional[str] = None
+    parent_code: Optional[str] = None
+    # 前端同一张新品卡（含其全部变体）共享的临时分组键，用于批量提交时分配同一父体编码
+    parent_group_key: Optional[str] = None
 
 
 class BatchPayload(BaseModel):
@@ -131,7 +136,7 @@ def _parse_purchase_items(raw) -> List[dict]:
 
 
 def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[dict]]:
-    """清洗店铺采购数量数据：[{store, quantity}]，去掉店铺名为空的项"""
+    """清洗店铺采购数量数据：[{store, quantity, sku?}]，去掉店铺名为空的项；sku 为可选自动编码"""
     if items is None:
         return None
     result = []
@@ -145,8 +150,97 @@ def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[di
             qty = int(it.get("quantity") or 0)
         except (TypeError, ValueError):
             qty = 0
-        result.append({"store": store, "quantity": max(qty, 0)})
+        entry = {"store": store, "quantity": max(qty, 0)}
+        sku = str(it.get("sku") or "").strip()
+        if sku:
+            entry["sku"] = sku[:100]
+        result.append(entry)
     return result or None
+
+
+def _merge_store_id_json(raw, extra_ids) -> list:
+    """合并 platform_products.store_id（JSON 数字数组）与新增店铺ID，去重保序"""
+    merged: list = []
+    try:
+        cur = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        if isinstance(cur, (list, tuple)):
+            merged = [int(x) for x in cur]
+        elif cur is not None:
+            merged = [int(cur)]
+    except Exception:
+        merged = []
+    merged.extend(int(x) for x in (extra_ids or []))
+    return list(dict.fromkeys(merged))
+
+
+def _ensure_parent_codes(db: Session, tenant_id: int, payloads: List["ProductDevelopmentPayload"]) -> None:
+    """为填写了父标题的新品分配共享父体编码 BXHS-FT-000xx（与产品管理合并变体同一编码体系）。
+    同一 parent_group_key（前端同一张新品卡展开出的多条变体记录）复用同一编码；
+    已显式携带 parent_code 的记录沿用传入值。直接就地改写 payload。"""
+    prefix = "BXHS-FT-"
+    row = db.execute(text("""
+        SELECT parent_code FROM products
+        WHERE tenant_id = :tid AND BINARY parent_code REGEXP '^BXHS-FT-[0-9]{5}$'
+        ORDER BY CAST(SUBSTRING(parent_code, :pl) AS UNSIGNED) DESC
+        LIMIT 1
+    """), {"tid": tenant_id, "pl": len(prefix) + 1}).fetchone()
+    next_num = 1
+    if row and row[0]:
+        digits = "".join(ch for ch in str(row[0])[len(prefix):] if ch.isdigit())
+        if digits:
+            next_num = int(digits) + 1
+    group_code: dict = {}
+    for p in payloads:
+        title = (getattr(p, "parent_title", None) or "").strip()
+        if not title:
+            continue
+        p.parent_title = title[:500]
+        if (p.parent_code or "").strip():
+            p.parent_code = p.parent_code.strip()[:100]
+            continue
+        gk = (p.parent_group_key or "").strip()
+        if gk and gk in group_code:
+            p.parent_code = group_code[gk]
+            continue
+        code = f"{prefix}{next_num:05d}"
+        next_num += 1
+        p.parent_code = code
+        if gk:
+            group_code[gk] = code
+
+
+def _sync_product_parent(
+    db: Session,
+    tenant_id: int,
+    product_code: Optional[str],
+    parent_title: Optional[str],
+    parent_code: Optional[str],
+) -> None:
+    """把新品卡的父标题/父体编码同步到产品管理 products，使同卡变体在产品管理中归属同一父体。
+    不阻塞主流程：任何异常仅记录日志。"""
+    if not product_code:
+        return
+    title = (parent_title or "").strip()[:500]
+    code = (parent_code or "").strip()[:100]
+    if not title and not code:
+        return
+    try:
+        prow = db.execute(text(
+            "SELECT id FROM products WHERE product_code = :code AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
+        ), {"code": product_code, "tid": tenant_id}).fetchone()
+        if not prow:
+            return
+        sets, params = [], {"pid": prow[0]}
+        if title:
+            sets.append("parent_title = :pt")
+            params["pt"] = title
+        if code:
+            sets.append("parent_code = :pc")
+            params["pc"] = code
+        db.execute(text(f"UPDATE products SET {', '.join(sets)} WHERE id = :pid"), params)
+        logger.info(f"产品 {product_code} 已同步父标题/父体编码: {code or '(仅父标题)'}")
+    except Exception as e:
+        logger.warning(f"同步父标题/父体编码失败（不阻塞新品创建）: {e}")
 
 
 def _normalize_has_variant(value: Optional[str]) -> str:
@@ -273,25 +367,34 @@ def _match_or_create_product_code(db: Session, tenant_id: int, item: AdProductIn
 
 def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str], item: AdProductInfo) -> None:
     """新品创建后，将填写的店铺分组解析为具体店铺，自动建立产品-店铺绑定（写入 platform_products）。
+    - 带 SKU 的店铺行：按 (产品, 平台, SKU) 维度 upsert，store_id 合并到同一 SKU 行并写入 sku；
+    - 不带 SKU 的店铺名与 related_store：沿用按平台合并到无 SKU 绑定行的旧逻辑。
     不阻塞主流程：任何异常仅记录日志。"""
     if not product_code:
         return
     try:
-        # 收集分组名：store_quantity_json 的 store 与 related_store 均为分组名
-        names: set = set()
+        # 解析店铺行：(店铺/分组名, sku)；related_store 中的名称没有 SKU，走旧逻辑
+        sku_entries: list = []
+        plain_names: set = set()
         if item.store_quantity_json:
             try:
                 for sq in json.loads(item.store_quantity_json):
-                    name = str((sq or {}).get("store") or "").strip()
-                    if name:
-                        names.add(name)
+                    sq = sq or {}
+                    name = str(sq.get("store") or "").strip()
+                    if not name:
+                        continue
+                    sku = str(sq.get("sku") or "").strip()
+                    if sku:
+                        sku_entries.append((name, sku[:100]))
+                    else:
+                        plain_names.add(name)
             except Exception:
                 pass
         for part in re.split(r"[,，、]", item.related_store or ""):
             name = part.strip()
             if name:
-                names.add(name)
-        if not names:
+                plain_names.add(name)
+        if not sku_entries and not plain_names:
             return
 
         # 定位产品
@@ -302,56 +405,85 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
             return
         product_id = prow[0]
 
-        # 分组名/店铺名 -> 具体店铺（含平台）
-        name_list = list(names)
-        placeholders = ",".join([f":n{i}" for i in range(len(name_list))])
-        params: dict = {"tid": tenant_id}
-        for i, n in enumerate(name_list):
-            params[f"n{i}"] = n
-        srows = db.execute(text(f"""
-            SELECT s.id, s.platform FROM stores s
-            LEFT JOIN store_groups sg ON sg.id = s.group_id AND sg.deleted_at IS NULL
-            WHERE s.tenant_id = :tid AND s.deleted_at IS NULL
-              AND (sg.name IN ({placeholders}) OR s.name IN ({placeholders}))
-        """), params).fetchall()
-        # 按平台归集店铺ID
-        by_platform: dict = {}
-        for sid, platform in srows:
-            pf = (platform or "").strip()
-            if not pf:
-                continue
-            by_platform.setdefault(pf, set()).add(int(sid))
-        if not by_platform:
-            return
+        # 店铺名/分组名 -> 具体店铺列表 [(store_id, platform)]，分别按 s.name 与 sg.name 精确命中
+        def resolve_store_names(name_list: List[str]) -> dict:
+            result: dict = {n: [] for n in name_list}
+            if not name_list:
+                return result
+            placeholders = ",".join([f":n{i}" for i in range(len(name_list))])
+            params: dict = {"tid": tenant_id}
+            for i, n in enumerate(name_list):
+                params[f"n{i}"] = n
+            for sid, platform, sname in db.execute(text(f"""
+                SELECT s.id, s.platform, s.name FROM stores s
+                WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND s.name IN ({placeholders})
+            """), params).fetchall():
+                pf = (platform or "").strip()
+                if pf:
+                    result.setdefault(sname, []).append((int(sid), pf))
+            for sid, platform, gname in db.execute(text(f"""
+                SELECT s.id, s.platform, sg.name FROM stores s
+                JOIN store_groups sg ON sg.id = s.group_id AND sg.deleted_at IS NULL
+                WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND sg.name IN ({placeholders})
+            """), params).fetchall():
+                pf = (platform or "").strip()
+                if pf:
+                    result.setdefault(gname, []).append((int(sid), pf))
+            return result
 
-        for platform, sids in by_platform.items():
-            existing = db.execute(text("""
-                SELECT id, store_id FROM platform_products
-                WHERE product_id = :pid AND platform = :pf AND tenant_id = :tid AND deleted_at IS NULL
-                ORDER BY id LIMIT 1
-            """), {"pid": product_id, "pf": platform, "tid": tenant_id}).fetchone()
-            if existing:
-                # 已有绑定则合并店铺ID
-                merged: list = []
-                try:
-                    cur = json.loads(existing[1]) if isinstance(existing[1], str) else (existing[1] or [])
-                    if isinstance(cur, (list, tuple)):
-                        merged = [int(x) for x in cur]
+        # 1) 带 SKU 的店铺行：同一 (平台, SKU) 的店铺合并到一行 platform_products
+        if sku_entries:
+            resolved = resolve_store_names(list({n for n, _ in sku_entries}))
+            for store_name, sku in sku_entries:
+                by_platform: dict = {}
+                for sid, pf in resolved.get(store_name, []):
+                    by_platform.setdefault(pf, set()).add(sid)
+                for platform, sids in by_platform.items():
+                    existing = db.execute(text("""
+                        SELECT id, store_id FROM platform_products
+                        WHERE product_id = :pid AND platform = :pf AND sku = :sku
+                          AND tenant_id = :tid AND deleted_at IS NULL
+                        ORDER BY id LIMIT 1
+                    """), {"pid": product_id, "pf": platform, "sku": sku, "tid": tenant_id}).fetchone()
+                    if existing:
+                        merged = _merge_store_id_json(existing[1], sids)
+                        db.execute(text(
+                            "UPDATE platform_products SET store_id = :sids WHERE id = :id"
+                        ), {"sids": json.dumps(merged), "id": existing[0]})
                     else:
-                        merged = [int(cur)]
-                except Exception:
-                    merged = []
-                merged.extend(sids)
-                merged = list(dict.fromkeys(merged))
-                db.execute(text(
-                    "UPDATE platform_products SET store_id = :sids WHERE id = :id"
-                ), {"sids": json.dumps(merged), "id": existing[0]})
-            else:
-                db.execute(text("""
-                    INSERT INTO platform_products (tenant_id, product_id, platform, store_id, status, created_at, updated_at)
-                    VALUES (:tid, :pid, :pf, :sids, 'active', NOW(), NOW())
-                """), {"tid": tenant_id, "pid": product_id, "pf": platform, "sids": json.dumps(sorted(sids))})
-        logger.info(f"新品「{item.product_name_zh}」已同步店铺绑定到产品管理: {product_code}")
+                        db.execute(text("""
+                            INSERT INTO platform_products (tenant_id, product_id, platform, sku, store_id, status, created_at, updated_at)
+                            VALUES (:tid, :pid, :pf, :sku, :sids, 'active', NOW(), NOW())
+                        """), {
+                            "tid": tenant_id, "pid": product_id, "pf": platform,
+                            "sku": sku, "sids": json.dumps(sorted(sids)),
+                        })
+
+        # 2) 不带 SKU 的店铺/分组：沿用按平台合并（只合并到 sku 为空的绑定行，避免混入 SKU 维度行）
+        if plain_names:
+            resolved = resolve_store_names(list(plain_names))
+            by_platform = {}
+            for name in plain_names:
+                for sid, pf in resolved.get(name, []):
+                    by_platform.setdefault(pf, set()).add(sid)
+            for platform, sids in by_platform.items():
+                existing = db.execute(text("""
+                    SELECT id, store_id FROM platform_products
+                    WHERE product_id = :pid AND platform = :pf AND tenant_id = :tid
+                      AND deleted_at IS NULL AND (sku IS NULL OR sku = '')
+                    ORDER BY id LIMIT 1
+                """), {"pid": product_id, "pf": platform, "tid": tenant_id}).fetchone()
+                if existing:
+                    merged = _merge_store_id_json(existing[1], sids)
+                    db.execute(text(
+                        "UPDATE platform_products SET store_id = :sids WHERE id = :id"
+                    ), {"sids": json.dumps(merged), "id": existing[0]})
+                else:
+                    db.execute(text("""
+                        INSERT INTO platform_products (tenant_id, product_id, platform, store_id, status, created_at, updated_at)
+                        VALUES (:tid, :pid, :pf, :sids, 'active', NOW(), NOW())
+                    """), {"tid": tenant_id, "pid": product_id, "pf": platform, "sids": json.dumps(sorted(sids))})
+        logger.info(f"新品「{item.product_name_zh}」已同步店铺/SKU绑定到产品管理: {product_code}")
     except Exception as e:
         logger.warning(f"同步新品店铺绑定失败（不阻塞新品创建）: {e}")
 
@@ -684,7 +816,9 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
     db.flush()
     # 根据中文产品名称与现有商品匹配产品编码，未匹配到则生成新编码
     item.product_code = _match_or_create_product_code(db, tenant_id, item)
-    # 将填写的店铺分组解析为具体店铺，同步建立产品-店铺绑定（不阻塞创建）
+    # 同步卡级父标题/共享父体编码到产品管理（同卡变体在产品管理中归属同一父体）
+    _sync_product_parent(db, tenant_id, item.product_code, payload.parent_title, payload.parent_code)
+    # 将填写的店铺分组解析为具体店铺，同步建立产品-店铺/SKU 绑定（不阻塞创建）
     _sync_product_stores(db, tenant_id, item.product_code, item)
     return item
 
@@ -1345,6 +1479,7 @@ async def create_project(
     """新增一条开发新品记录"""
     try:
         logger.info(f"[选品联动] 创建新品：selection_id={payload.selection_id}，品名={payload.product_name_zh}")
+        _ensure_parent_codes(db, current_user.tenant_id, [payload])
         item = _create_one(db, current_user.tenant_id, payload)
         db.flush()
         selection_approved = False
@@ -1388,6 +1523,8 @@ async def create_projects_batch(
 ):
     """批量新增开发新品记录"""
     try:
+        # 同一张新品卡展开的多条变体共享同一父体编码（按 parent_group_key 归组）
+        _ensure_parent_codes(db, current_user.tenant_id, payload.projects)
         items = [_create_one(db, current_user.tenant_id, p) for p in payload.projects]
         db.flush()
         auto_orders_map: dict = {}
@@ -1482,9 +1619,18 @@ async def update_project(
         if payload.purchase_items is not None:
             items = _normalize_purchase_items(payload.purchase_items)
             item.purchase_items_json = json.dumps(items, ensure_ascii=False) if items else None
+        if payload.parent_title is not None or payload.parent_code is not None:
+            if (payload.parent_title or "").strip() and not (payload.parent_code or "").strip():
+                _ensure_parent_codes(db, current_user.tenant_id, [payload])
+            _sync_product_parent(
+                db, current_user.tenant_id, item.product_code,
+                payload.parent_title, payload.parent_code,
+            )
         if payload.store_quantities is not None:
             sqs = _normalize_store_quantities(payload.store_quantities)
             item.store_quantity_json = json.dumps(sqs, ensure_ascii=False) if sqs else None
+            # 编辑保存后同样把店铺/SKU 绑定增量同步到产品管理（仅合并不删除）
+            _sync_product_stores(db, current_user.tenant_id, item.product_code, item)
 
         db.commit()
         return {"success": True, "data": _serialize(item)}

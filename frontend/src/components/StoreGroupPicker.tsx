@@ -16,7 +16,7 @@ import "./StoreGroupPicker.css";
  * 保证回填可见、可清除，不会静默丢失。
  */
 
-interface StoreOption {
+export interface StoreOption {
   id: number;
   name: string;
   platform?: string | null;
@@ -25,6 +25,28 @@ interface StoreOption {
   group_name?: string | null;
   status?: string | null;
 }
+
+// 分组后缀（国家中文）→ SKU 国家英文缩写，与领星历史 SKU 口径一致：
+// 美=USA、英=UK、欧=EU（德/法/意/西等欧洲站）、加=CA、澳=AU
+const GROUP_COUNTRY_CODE: Record<string, string> = {
+  美: "USA",
+  英: "UK",
+  欧: "EU",
+  加: "CA",
+  澳: "AU",
+};
+
+/**
+ * 从店铺分组名解析 SKU 前缀，如「E美」→「USA-E」、「E英」→「UK-E」。
+ * 仅识别「分组字母 + 美/英/欧/加/澳」的标准分组（A-G/N 系列）；
+ * 沃尔玛、TSA全托、海外仓等特殊分组返回空串（SKU 可手动填写）。
+ */
+export const skuPrefixFromGroupName = (groupName?: string | null): string => {
+  const g = (groupName || "").trim();
+  const m = g.match(/^([A-Z])\s*([美英欧加澳])$/);
+  if (!m) return "";
+  return `${GROUP_COUNTRY_CODE[m[2]]}-${m[1]}`;
+};
 
 interface PickerItem {
   value: string;
@@ -228,7 +250,7 @@ const buildGroups = (stores: StoreOption[], selected: string[]): PickerGroup[] =
 let cachedStores: StoreOption[] | null = null;
 let inflight: Promise<StoreOption[]> | null = null;
 
-const fetchAllStores = (): Promise<StoreOption[]> => {
+export const fetchAllStores = (): Promise<StoreOption[]> => {
   if (cachedStores) return Promise.resolve(cachedStores);
   if (inflight) return inflight;
   inflight = Promise.all([
