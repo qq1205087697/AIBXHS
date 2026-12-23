@@ -52,6 +52,9 @@ class ProductCreate(BaseModel):
     product_type: Optional[List[str]] = None
     product_attribute: Optional[str] = "general"
     category: Optional[str] = None
+    product_category: Optional[str] = None
+    parent_code: Optional[str] = None
+    parent_title: Optional[str] = None
     brand: Optional[str] = None
     supplier: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -80,6 +83,9 @@ class ProductUpdate(BaseModel):
     product_type: Optional[List[str]] = None
     product_attribute: Optional[str] = None
     category: Optional[str] = None
+    product_category: Optional[str] = None
+    parent_code: Optional[str] = None
+    parent_title: Optional[str] = None
     brand: Optional[str] = None
     supplier: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -120,6 +126,7 @@ class PlatformProductBatchCreate(BaseModel):
     price: Optional[float] = None
     cost_price: Optional[float] = None
     status: str = "on_sale"
+    is_uploaded_to_platform: bool = False
 
 
 def _normalize_platform_status(status: Optional[str]) -> str:
@@ -163,8 +170,19 @@ class PlatformProductUpdate(BaseModel):
     price: Optional[float] = None
     cost_price: Optional[float] = None
     status: Optional[str] = None
+    is_uploaded_to_platform: Optional[bool] = None
     store_ids: Optional[list[int]] = None
     extra_data: Optional[dict] = None
+
+
+class MergeVariantItem(BaseModel):
+    product_id: int
+    platform_product_id: int
+
+
+class MergeVariantRequest(BaseModel):
+    items: List[MergeVariantItem]
+    parent_title: Optional[str] = None
 
 
 @router.get("/next-code")
@@ -183,6 +201,32 @@ async def get_next_product_code(
             LIMIT 1
         """),
         {"tid": current_user.tenant_id, "pat": f"{prefix}%", "pl": len(prefix) + 1},
+    ).fetchone()
+    next_num = 1
+    if row and row[0]:
+        suffix = str(row[0])[len(prefix):]
+        digits = "".join(ch for ch in suffix if ch.isdigit())
+        if digits:
+            next_num = int(digits) + 1
+    return {"code": f"{prefix}{next_num:05d}"}
+
+
+@router.get("/latest-parent-code")
+async def get_latest_parent_code(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """生成下一个父体编码（规则同成品/配件编码：前缀 BXHS-FT-，从 00001 起按最后一位+1）。"""
+    prefix = "BXHS-FT-"
+    # 仅匹配标准 5 位格式（如 BXHS-FT-00001），忽略历史手动填写的非标准父体编码
+    row = db.execute(
+        text("""
+            SELECT parent_code FROM products
+            WHERE tenant_id = :tid AND BINARY parent_code REGEXP '^BXHS-FT-[0-9]{5}$'
+            ORDER BY CAST(SUBSTRING(parent_code, :pl) AS UNSIGNED) DESC
+            LIMIT 1
+        """),
+        {"tid": current_user.tenant_id, "pl": len(prefix) + 1},
     ).fetchone()
     next_num = 1
     if row and row[0]:
@@ -296,6 +340,9 @@ async def get_products(
                 OR p.name LIKE :search 
                 OR p.name_en LIKE :search
                 OR p.category LIKE :search
+                OR p.product_category LIKE :search
+                OR p.parent_code LIKE :search
+                OR p.parent_title LIKE :search
                 OR p.brand LIKE :search
                 OR EXISTS (
                     SELECT 1 FROM platform_products pp 
@@ -398,6 +445,9 @@ async def get_products(
                             "name": "p.name",
                             "product_type": "p.product_type",
                             "category": "p.category",
+                            "product_category": "p.product_category",
+                            "parent_code": "p.parent_code",
+                            "parent_title": "p.parent_title",
                             "brand": "p.brand",
                             "local_value": "(p.purchase_price * COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0))",
                             "replenishment_quantity": "COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0)",
@@ -513,7 +563,7 @@ async def get_products(
                             p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                             COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                             COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                            p.no_accessory
+                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
                      FROM products p
                      WHERE {where_clause} AND p.product_code >= :around_code
                      ORDER BY p.product_code ASC
@@ -529,7 +579,7 @@ async def get_products(
                             p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                             COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                             COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                            p.no_accessory
+                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
                      FROM products p
                      WHERE {where_clause} AND p.product_code < :around_code
                      ORDER BY p.product_code DESC
@@ -579,7 +629,7 @@ async def get_products(
                        p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                        COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                        COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                       p.no_accessory, p.videos
+                       p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
                 FROM products p
                 WHERE {where_clause}
                 {order_by_clause}
@@ -633,6 +683,9 @@ async def get_products(
                 "purchased_quantity": int(row[28]) if row[28] else 0,
                 "no_accessory": bool(row[29]) if row[29] is not None else False,
                 "videos": _parse_json_images(row[30]),
+                "product_category": row[31] or "",
+                "parent_code": row[32] or "",
+                "parent_title": row[33] or "",
             })
         
         # 计算筛选后所有数据的货值总合计
@@ -683,6 +736,9 @@ async def export_products(
                 OR p.name LIKE :search 
                 OR p.name_en LIKE :search
                 OR p.category LIKE :search
+                OR p.product_category LIKE :search
+                OR p.parent_code LIKE :search
+                OR p.parent_title LIKE :search
                 OR p.brand LIKE :search
                 OR EXISTS (
                     SELECT 1 FROM platform_products pp 
@@ -723,7 +779,7 @@ async def export_products(
                    p.status, p.created_at,
                    (SELECT COUNT(*) FROM platform_products pp WHERE pp.product_id = p.id AND pp.deleted_at IS NULL) as platform_count,
                    COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0) as local_quantity,
-                   p.local_warehouse
+                   p.local_warehouse, p.product_category, p.parent_code, p.parent_title
             FROM products p
             WHERE {where_clause}
             ORDER BY p.created_at DESC
@@ -748,6 +804,9 @@ async def export_products(
             name = row[2] or ""
             name_en = row[3] or ""
             category = row[6] or ""
+            product_category = row[20] or ""
+            parent_code = row[21] or ""
+            parent_title = row[22] or ""
             brand = row[7] or ""
             supplier = row[8] or ""
             purchase_price = float(row[9]) if row[9] else 0
@@ -763,6 +822,9 @@ async def export_products(
                 "产品类型": type_display,
                 "产品属性": attribute_map.get(row[5], row[5] or ""),
                 "分类": category,
+                "类目": product_category,
+                "父体编码": parent_code,
+                "父标题": parent_title,
                 "品牌": brand,
                 "供应商": supplier,
                 "采购价": purchase_price,
@@ -795,7 +857,7 @@ async def export_products(
                 SELECT p.product_code, p.name,
                        pp.platform, pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                        pp.title, pp.title_en, pp.currency, pp.price, pp.cost_price,
-                       pp.store_id, pp.status, pp.sync_status, pp.created_at
+                       pp.store_id, pp.status, pp.sync_status, pp.created_at, pp.is_uploaded_to_platform
                 FROM platform_products pp
                 JOIN products p ON p.id = pp.product_id
                 WHERE pp.product_id IN ({placeholders})
@@ -894,6 +956,7 @@ async def export_products(
                     "状态": pp_status_map.get(pp[13], pp[13] or ""),
                     "同步状态": sync_status_map.get(pp[14], pp[14] or ""),
                     "创建时间": pp[15].strftime("%Y-%m-%d %H:%M:%S") if pp[15] else "",
+                    "是否已上传平台": "是" if pp[16] else "否",
                 })
 
         # 生成BytesIO
@@ -1242,6 +1305,9 @@ def _process_import_task(record_id, products, platform_products, tenant_id, user
                     "product_type": product_type_str,
                     "product_attribute": item.get("product_attribute"),
                     "category": item.get("category"),
+                    "product_category": item.get("product_category"),
+                    "parent_code": item.get("parent_code"),
+                    "parent_title": item.get("parent_title"),
                     "brand": item.get("brand"),
                     "purchase_price": item.get("purchase_price"),
                     "sale_price": item.get("sale_price"),
@@ -1263,10 +1329,10 @@ def _process_import_task(record_id, products, platform_products, tenant_id, user
             # 1c. 分批批量执行 ON DUPLICATE KEY UPDATE（每 500 条一批）
             upsert_sql = text("""
                 INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute,
-                                      category, brand, purchase_price, sale_price, main_image,
+                                      category, product_category, parent_code, parent_title, brand, purchase_price, sale_price, main_image,
                                       weight, length, width, height, status, created_at, updated_at)
                 VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute,
-                        :category, :brand, :purchase_price, :sale_price, :main_image,
+                        :category, :product_category, :parent_code, :parent_title, :brand, :purchase_price, :sale_price, :main_image,
                         :weight, :length, :width, :height, :status, NOW(), NOW())
                 ON DUPLICATE KEY UPDATE
                     name = VALUES(name),
@@ -1274,6 +1340,9 @@ def _process_import_task(record_id, products, platform_products, tenant_id, user
                     product_type = VALUES(product_type),
                     product_attribute = VALUES(product_attribute),
                     category = VALUES(category),
+                    product_category = VALUES(product_category),
+                    parent_code = VALUES(parent_code),
+                    parent_title = VALUES(parent_title),
                     brand = VALUES(brand),
                     purchase_price = VALUES(purchase_price),
                     sale_price = VALUES(sale_price),
@@ -1807,7 +1876,7 @@ async def batch_update_product_missing_data(
             updates = []
             params = {"id": product_id}
             
-            for field in ["purchase_price", "sale_price", "weight", "length", "width", "height", "category", "brand"]:
+            for field in ["purchase_price", "sale_price", "weight", "length", "width", "height", "category", "product_category", "parent_code", "parent_title", "brand"]:
                 val = item.get(field)
                 if val is not None:
                     updates.append(f"{field} = :{field}")
@@ -1825,6 +1894,128 @@ async def batch_update_product_missing_data(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"批量更新失败: {str(e)}")
+
+
+@router.post("/merge-variant")
+async def merge_variant_rpa(
+    data: MergeVariantRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("product:edit"))
+):
+    """合并做变体：校验所选产品父体编码一致后，把每个产品选中的 Amazon 平台商品写入飞书 RPA 表。"""
+    import uuid
+
+    try:
+        if not data.items:
+            raise HTTPException(status_code=400, detail="请先选择要合并的产品")
+
+        product_ids: List[int] = []
+        pp_by_product: dict = {}
+        for item in data.items:
+            if item.product_id in pp_by_product:
+                raise HTTPException(status_code=400, detail="存在重复选择的产品")
+            if not item.platform_product_id:
+                raise HTTPException(status_code=400, detail="每个勾选的产品都需要选择一个平台商品")
+            product_ids.append(item.product_id)
+            pp_by_product[item.product_id] = item.platform_product_id
+
+        placeholders = ",".join(f":pid_{i}" for i in range(len(product_ids)))
+        params = {f"pid_{i}": pid for i, pid in enumerate(product_ids)}
+        params["tid"] = current_user.tenant_id
+        product_rows = db.execute(text(f"""
+            SELECT id, product_code, name, COALESCE(parent_code, '')
+            FROM products
+            WHERE id IN ({placeholders}) AND tenant_id = :tid AND deleted_at IS NULL
+        """), params).fetchall()
+        product_map = {int(r[0]): r for r in product_rows}
+        missing = [pid for pid in product_ids if pid not in product_map]
+        if missing:
+            raise HTTPException(status_code=404, detail="存在无效或已删除的产品")
+
+        # 父体编码一致性校验：全部必填且一致
+        parent_codes = [str(product_map[pid][3] or "").strip() for pid in product_ids]
+        if any(not code for code in parent_codes):
+            raise HTTPException(status_code=400, detail="所选产品存在未填写父体编码的产品，请先完善父体编码")
+        if len(set(parent_codes)) > 1:
+            raise HTTPException(status_code=400, detail="所选产品的父体编码不一致，无法合并做变体")
+        parent_code = parent_codes[0]
+
+        parent_title = str(data.parent_title or "").strip()
+        if not parent_title:
+            raise HTTPException(status_code=400, detail="请填写父标题")
+
+        child_details = []
+        for pid in product_ids:
+            pp_id = pp_by_product[pid]
+            pp_row = db.execute(text("""
+                SELECT id, platform, store_id, platform_product_id, asin, sku
+                FROM platform_products
+                WHERE id = :pp_id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
+            """), {"pp_id": pp_id, "pid": pid, "tid": current_user.tenant_id}).fetchone()
+            if not pp_row:
+                raise HTTPException(status_code=404, detail="所选平台商品不存在或不属于对应产品")
+            if str(pp_row[1] or "").strip().lower() != "amazon":
+                raise HTTPException(status_code=400, detail="合并做变体仅支持选择 Amazon 平台商品")
+
+            store_ids = _parse_store_ids(pp_row[2])
+            store_names = []
+            if store_ids:
+                s_placeholders = ",".join(f":sid_{i}" for i in range(len(store_ids)))
+                s_params = {f"sid_{i}": sid for i, sid in enumerate(store_ids)}
+                s_params["tid"] = current_user.tenant_id
+                store_rows = db.execute(text(f"""
+                    SELECT id, inventory_name, name FROM stores
+                    WHERE id IN ({s_placeholders}) AND tenant_id = :tid AND deleted_at IS NULL
+                """), s_params).fetchall()
+                name_map = {int(r[0]): (r[1] or r[2] or f"店铺ID:{r[0]}") for r in store_rows}
+                store_names = [name_map.get(int(sid), f"店铺ID:{sid}") for sid in store_ids]
+
+            child_details.append({
+                "product_id": pid,
+                "product_code": product_map[pid][1] or "",
+                "product_name": product_map[pid][2] or "",
+                "platform_product_id": pp_row[3] or "",
+                "asin": pp_row[4] or "",
+                "sku": pp_row[5] or "",
+                "store_names": store_names,
+            })
+
+        from services.feishu_variant_rpa_service import create_variant_merge_record
+        task_id = uuid.uuid4().hex[:16]
+        result = await create_variant_merge_record({
+            "task_id": task_id,
+            "parent_code": parent_code,
+            "parent_title": parent_title,
+            "child_details": child_details,
+            "operator_name": current_user.nickname or current_user.username,
+        })
+        if not result.get("triggered"):
+            raise HTTPException(status_code=400, detail=result.get("message") or "合并变体RPA任务写入失败")
+
+        # RPA 任务写入成功后，把父标题回填到本次合并的产品，便于商品详情查看
+        try:
+            db.execute(text(f"""
+                UPDATE products SET parent_title = :pt, updated_at = NOW()
+                WHERE id IN ({placeholders}) AND tenant_id = :tid AND deleted_at IS NULL
+            """), {**params, "pt": parent_title})
+            db.commit()
+        except Exception:
+            db.rollback()
+
+        return {
+            "success": True,
+            "message": result.get("message") or "合并变体RPA任务已写入飞书",
+            "data": {
+                "task_id": task_id,
+                "parent_code": parent_code,
+                "parent_title": parent_title,
+                "record_id": result.get("record_id") or "",
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"合并做变体失败: {str(e)}")
 
 
 @router.post("/batch-delete")
@@ -2271,7 +2462,7 @@ async def get_product(
                    p.status, p.is_robot_monitored, p.created_at, p.config,
                    COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0) as local_quantity,
                    p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos,
-                   p.aplus_images
+                   p.aplus_images, p.product_category, p.parent_code, p.parent_title
             FROM products p
             WHERE p.id = :product_id AND p.tenant_id = :tenant_id AND p.deleted_at IS NULL
         """)
@@ -2285,7 +2476,8 @@ async def get_product(
             SELECT pp.id, pp.platform, pp.store_id,
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
-                   pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at
+                   pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
+                   pp.is_uploaded_to_platform
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -2358,6 +2550,7 @@ async def get_product(
                 "status": pp[17],
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
+                "is_uploaded_to_platform": bool(pp[20]),
             })
 
         purchase_price = float(row[9]) if row[9] else None
@@ -2402,6 +2595,9 @@ async def get_product(
             "no_accessory": bool(row[26]) if row[26] is not None else False,
             "videos": _parse_json_images(row[27]),
             "aplus_images": _parse_json_images(row[28]),
+            "product_category": row[29] or "",
+            "parent_code": row[30] or "",
+            "parent_title": row[31] or "",
             "platform_products": platform_products,
         }
         return {"success": True, "data": product}
@@ -2483,11 +2679,11 @@ async def create_product(
         _ensure_supplier(db, current_user.tenant_id, product_data.supplier)
 
         insert_sql = text("""
-            INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, brand, supplier,
+            INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, product_category, parent_code, parent_title, brand, supplier,
                                   purchase_price, sale_price, main_image, images, video_url, weight, length, width, height,
                                   status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
                                   aplus_images)
-            VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :brand, :supplier,
+            VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :product_category, :parent_code, :parent_title, :brand, :supplier,
                     :purchase_price, :sale_price, :main_image, :images, :video_url, :weight, :length, :width, :height,
                     :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age,
                     :aplus_images)
@@ -2500,6 +2696,9 @@ async def create_product(
             "product_type": product_type_str,
             "product_attribute": product_data.product_attribute,
             "category": product_data.category,
+            "product_category": product_data.product_category,
+            "parent_code": product_data.parent_code,
+            "parent_title": product_data.parent_title,
             "brand": product_data.brand,
             "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
@@ -2530,6 +2729,9 @@ async def create_product(
             "product_type": product_type_str,
             "product_attribute": product_data.product_attribute,
             "category": product_data.category,
+            "product_category": product_data.product_category,
+            "parent_code": product_data.parent_code,
+            "parent_title": product_data.parent_title,
             "brand": product_data.brand,
             "purchase_price": product_data.purchase_price,
             "sale_price": product_data.sale_price,
@@ -2646,7 +2848,7 @@ async def update_product(
                        category, brand, supplier, purchase_price, sale_price, main_image,
                        images, video_url, weight, length, width, height, status, is_robot_monitored,
                        no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
-                       videos, aplus_images
+                       videos, aplus_images, product_category, parent_code, parent_title
                 FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
             """),
             {"id": product_id, "tid": current_user.tenant_id}
@@ -2709,6 +2911,9 @@ async def update_product(
             "product_type": product_type_str,
             "product_attribute": product_data.product_attribute,
             "category": product_data.category,
+            "product_category": product_data.product_category,
+            "parent_code": product_data.parent_code,
+            "parent_title": product_data.parent_title,
             "brand": product_data.brand,
             "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
@@ -2761,6 +2966,9 @@ async def update_product(
                 "product_type": product_row[4],
                 "product_attribute": product_row[5],
                 "category": product_row[6],
+                "product_category": product_row[27],
+                "parent_code": product_row[28],
+                "parent_title": product_row[29],
                 "brand": product_row[7],
                 "supplier": product_row[8],
                 "purchase_price": float(product_row[9]) if product_row[9] is not None else None,
@@ -3565,7 +3773,8 @@ async def get_platform_products(
             SELECT pp.id, pp.platform, pp.store_id,
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
-                   pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at
+                   pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
+                   pp.is_uploaded_to_platform
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -3641,6 +3850,7 @@ async def get_platform_products(
                 "status": pp[17],
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
+                "is_uploaded_to_platform": bool(pp[20]),
             })
         return {"success": True, "data": items}
     except HTTPException:
@@ -3694,11 +3904,11 @@ async def create_platform_product(
             INSERT INTO platform_products (tenant_id, product_id, platform, store_id, platform_product_id,
                                            asin, spu, sku, title, title_en, image_url, images,
                                            description, bullet_points, keywords, currency,
-                                           price, cost_price, status)
+                                           price, cost_price, status, is_uploaded_to_platform)
             VALUES (:tenant_id, :product_id, :platform, :store_id, :platform_product_id,
                     :asin, :spu, :sku, :title, :title_en, :image_url, :images,
                     :description, :bullet_points, :keywords, :currency,
-                    :price, :cost_price, :status)
+                    :price, :cost_price, :status, :is_uploaded_to_platform)
         """)
         result = db.execute(insert_sql, {
             "tenant_id": current_user.tenant_id,
@@ -3720,6 +3930,7 @@ async def create_platform_product(
             "price": data.price,
             "cost_price": data.cost_price,
             "status": data.status,
+            "is_uploaded_to_platform": 1 if data.is_uploaded_to_platform else 0,
         })
         
         # 准备日志数据
@@ -3733,6 +3944,7 @@ async def create_platform_product(
             "price": data.price,
             "cost_price": data.cost_price,
             "status": data.status,
+            "is_uploaded_to_platform": data.is_uploaded_to_platform,
         }
         
         # 记录日志（不提交，由业务逻辑提交）
@@ -3765,7 +3977,7 @@ async def update_platform_product(
         # 先获取平台商品和产品信息用于日志
         pp_row = db.execute(
             text("""
-                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status
+                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status, is_uploaded_to_platform
                 FROM platform_products 
                 WHERE id = :id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """),
@@ -3797,6 +4009,7 @@ async def update_platform_product(
             "price": data.price,
             "cost_price": data.cost_price,
             "status": data.status,
+            "is_uploaded_to_platform": data.is_uploaded_to_platform,
         }
         for field, value in field_map.items():
             if value is not None:
@@ -3830,6 +4043,7 @@ async def update_platform_product(
                 "price": pp_row[7],
                 "cost_price": pp_row[8],
                 "status": pp_row[9],
+                "is_uploaded_to_platform": bool(pp_row[10]),
             }
             
             # 准备日志的 after_data（合并新值）
@@ -3872,7 +4086,7 @@ async def delete_platform_product(
         # 先获取平台商品和产品信息用于日志
         pp_row = db.execute(
             text("""
-                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status
+                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status, is_uploaded_to_platform
                 FROM platform_products 
                 WHERE id = :id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """),
@@ -4246,7 +4460,7 @@ async def delete_platform_product(
 #             updates = []
 #             params = {"id": product_id}
             
-#             for field in ["purchase_price", "sale_price", "weight", "length", "width", "height", "category", "brand"]:
+#             for field in ["purchase_price", "sale_price", "weight", "length", "width", "height", "category", "product_category", "parent_code", "parent_title", "brand"]:
 #                 val = item.get(field)
 #                 if val is not None:
 #                     updates.append(f"{field} = :{field}")

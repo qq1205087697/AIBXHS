@@ -173,11 +173,14 @@ def init_db():
         from models.video_binding_request import VideoBindingRequest
         from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
         from models.admin_robot_item import AdminRobotItem
-        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
+        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog, NotifyFeishuApp, NotifyFeishuContact, NotifyDmLog
         from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
         from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
+        from models.lingxing_listing_snapshot import (
+            LingxingListingSnapshot, LingxingListingImportBatch,
+        )
         from models.supplier_document import SupplierDocument
 
         # 创建所有表
@@ -236,7 +239,25 @@ def init_db():
                     conn.execute(text(f"ALTER TABLE oa_onboardings ADD COLUMN {col_name} {col_def}"))
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
+            # 平台商品「是否已上传平台」列新增前记录状态：仅首次新增时把存量数据全部设为「是」
+            _pp_uploaded_col_existed = _column_exists(conn, "platform_products", "is_uploaded_to_platform")
             _ensure_columns(conn, [
+                # 产品管理：类目字段（与分类 category 独立的业务类目）
+                ("products", "product_category",
+                 "ALTER TABLE products ADD COLUMN product_category VARCHAR(255) NULL "
+                 "COMMENT '产品类目（与分类 category 不同）'"),
+                # 产品管理：父体编码（合并做变体时校验同父体）
+                ("products", "parent_code",
+                 "ALTER TABLE products ADD COLUMN parent_code VARCHAR(100) NULL "
+                 "COMMENT '父体编码'"),
+                # 产品管理：父标题
+                ("products", "parent_title",
+                 "ALTER TABLE products ADD COLUMN parent_title VARCHAR(500) NULL "
+                 "COMMENT '父标题'"),
+                # 平台商品：是否已上传平台（新增默认否，存量数据首次建列时统一回填为是）
+                ("platform_products", "is_uploaded_to_platform",
+                 "ALTER TABLE platform_products ADD COLUMN is_uploaded_to_platform TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否已上传平台（1=是 0=否）'"),
                 # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
                 ("products", "base_table_remark",
                  "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
@@ -385,8 +406,25 @@ def init_db():
                 # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
                 ("ad_product_info", "feishu_record_id",
                  "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),
+                # 花名册：紫鸟终端码、经常登录的紫鸟账号（来自紫鸟多维表）
+                ("oa_employee_profiles", "ziniao_terminal_code",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_terminal_code VARCHAR(255) NULL COMMENT '紫鸟终端码'"),
+                ("oa_employee_profiles", "ziniao_accounts",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_accounts TEXT NULL COMMENT '经常登录的紫鸟账号'"),
+                # 花名册：飞书 Open ID（来自紫鸟终端/账号花名册多维表「填写人」）
+                ("oa_employee_profiles", "feishu_open_id",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN feishu_open_id VARCHAR(64) NULL COMMENT '飞书Open ID（紫鸟花名册多维表填写人同步）'"),
             ])
             conn.commit()
+            # 首次新增「是否已上传平台」列：存量平台数据全部设为「是」
+            if not _pp_uploaded_col_existed:
+                try:
+                    conn.execute(text("UPDATE platform_products SET is_uploaded_to_platform = 1"))
+                    conn.commit()
+                    print("平台商品「是否已上传平台」存量数据已全部设为是")
+                except Exception as e:  # noqa: BLE001
+                    conn.rollback()
+                    print(f"平台商品「是否已上传平台」存量回填失败（不影响启动）: {e}")
 
         # 发票附件单URL → JSON数组迁移（2026-12-10）：invoice_url/invoice_name 数据并入 invoice_urls/invoice_names 后删除旧列
         with engine.connect() as conn:

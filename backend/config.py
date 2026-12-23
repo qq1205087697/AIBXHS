@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     
     FEISHU_APP_ID: str = ""
     FEISHU_APP_SECRET: str = ""
+    # 通知中心「机器人飞书通知中心」专用自建应用（私发消息/手机号邮箱解析联系人）。
+    # 留空时回退使用 FEISHU_APP_ID/FEISHU_APP_SECRET，避免多环境重复配置。
+    FEISHU_NOTIFY_APP_ID: str = ""
+    FEISHU_NOTIFY_APP_SECRET: str = ""
     FEISHU_INVENTORY_BASE_TOKEN: str = ""
     FEISHU_INVENTORY_TABLE_ID: str = ""
     FEISHU_REVIEW_BASE_TOKEN: str = ""
@@ -65,10 +69,17 @@ class Settings(BaseSettings):
     # 字段约定：任务类型(发票/箱唛)/出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/商品明细/触发时间
     FEISHU_OUTBOUND_RPA_BASE_TOKEN: str = ""
     FEISHU_OUTBOUND_RPA_TABLE_ID: str = ""
+    # 飞书多维表 - 合并做变体RPA表（产品管理勾选产品合并为变体后写记录触发RPA）
+    # 字段约定：任务ID/父体编码/父标题/子体数量/子体明细/提交人/触发时间/状态
+    FEISHU_VARIANT_RPA_BASE_TOKEN: str = ""
+    FEISHU_VARIANT_RPA_TABLE_ID: str = ""
     # RPA 回调令牌：RPA 上传发票/箱唛附件时请求头 X-Callback-Token 需与此一致
     RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）
     ZINIAO_ACCOUNT_MAP: str = ""
+    # 紫鸟终端/账号花名册同步多维表（「填写人」人员字段用于回填花名册飞书 Open ID）
+    ZINIAO_BITABLE_APP_TOKEN: str = ""
+    ZINIAO_BITABLE_TABLE_ID: str = ""
     # 飞书 webhook - 邮件机器人自动化
     FEISHU_EMAIL_WEBHOOK_URL: str = ""
     # 飞书 webhook - 产品页信息自动化
