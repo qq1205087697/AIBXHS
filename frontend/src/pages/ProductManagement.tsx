@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, Switch, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
 import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
@@ -25,6 +25,9 @@ interface Product {
   product_type: string | string[]
   product_attribute: string
   category: string
+  product_category?: string
+  parent_code?: string
+  parent_title?: string
   brand: string
   supplier: string
   purchase_price: number | null
@@ -76,6 +79,17 @@ interface PlatformProduct {
   status: string
   sync_status: string
   created_at: string
+  is_uploaded_to_platform: boolean
+}
+
+interface MergeVariantRow {
+  productId: number
+  productCode: string
+  productName: string
+  parentCode: string
+  parentTitle: string
+  amazonProducts: PlatformProduct[]
+  selectedPlatformProductId?: number
 }
 
 interface Store {
@@ -114,6 +128,7 @@ const defaultPpColumns: ColumnState[] = [
   { key: 'title', title: '标题', visible: true, width: 300 },
   { key: 'price', title: '售价', visible: true, width: 110 },
   { key: 'status', title: '状态', visible: true, width: 90 },
+  { key: 'is_uploaded_to_platform', title: '是否已上传平台', visible: true, width: 130, minWidth: 110 },
 ]
 
 const defaultColumns: ColumnState[] = [
@@ -124,6 +139,9 @@ const defaultColumns: ColumnState[] = [
   { key: 'product_type', title: '产品类型', visible: true, width: 120, minWidth: 100 },
   { key: 'product_attribute', title: '产品属性', visible: true, width: 120, minWidth: 100 },
   { key: 'category', title: '分类', visible: true, width: 120, minWidth: 100 },
+  { key: 'parent_code', title: '父体编码', visible: true, width: 130, minWidth: 110 },
+  { key: 'parent_title', title: '父标题', visible: true, width: 160, minWidth: 130 },
+  { key: 'product_category', title: '类目', visible: true, width: 120, minWidth: 100 },
   { key: 'brand', title: '品牌', visible: true, width: 120, minWidth: 100 },
   { key: 'supplier', title: '供应商', visible: true, width: 120, minWidth: 100 },
   { key: 'purchase_price', title: '采购价', visible: true, width: 110, minWidth: 90 },
@@ -196,6 +214,61 @@ const platformLabelMap: Record<string, string> = {
   other: '其他',
 }
 
+// 货币单位选项（含货币符号）
+const currencyOptions = [
+  { label: 'USD - 美元 ($)', value: 'USD' },
+  { label: 'CNY - 人民币 (¥)', value: 'CNY' },
+  { label: 'EUR - 欧元 (€)', value: 'EUR' },
+  { label: 'GBP - 英镑 (£)', value: 'GBP' },
+  { label: 'JPY - 日元 (¥)', value: 'JPY' },
+  { label: 'CAD - 加拿大元 (C$)', value: 'CAD' },
+  { label: 'AUD - 澳大利亚元 (A$)', value: 'AUD' },
+  { label: 'MXN - 墨西哥比索 (MX$)', value: 'MXN' },
+  { label: 'BRL - 巴西雷亚尔 (R$)', value: 'BRL' },
+  { label: 'RUB - 俄罗斯卢布 (₽)', value: 'RUB' },
+  { label: 'INR - 印度卢比 (₹)', value: 'INR' },
+  { label: 'AED - 阿联酋迪拉姆 (د.إ)', value: 'AED' },
+  { label: 'SAR - 沙特里亚尔 (﷼)', value: 'SAR' },
+  { label: 'SEK - 瑞典克朗 (kr)', value: 'SEK' },
+  { label: 'PLN - 波兰兹罗提 (zł)', value: 'PLN' },
+  { label: 'TRY - 土耳其里拉 (₺)', value: 'TRY' },
+  { label: 'SGD - 新加坡元 (S$)', value: 'SGD' },
+  { label: 'NZD - 新西兰元 (NZ$)', value: 'NZD' },
+  { label: 'HKD - 港币 (HK$)', value: 'HKD' },
+  { label: 'TWD - 新台币 (NT$)', value: 'TWD' },
+]
+
+const currencySymbolMap: Record<string, string> = {
+  USD: '$',
+  CNY: '¥',
+  RMB: '¥',
+  EUR: '€',
+  GBP: '£',
+  JPY: '¥',
+  CAD: 'C$',
+  AUD: 'A$',
+  MXN: 'MX$',
+  BRL: 'R$',
+  RUB: '₽',
+  INR: '₹',
+  AED: 'د.إ',
+  SAR: '﷼',
+  SEK: 'kr',
+  PLN: 'zł',
+  TRY: '₺',
+  SGD: 'S$',
+  NZD: 'NZ$',
+  HKD: 'HK$',
+  TWD: 'NT$',
+}
+
+const formatCurrencyPrice = (price: number | null, currency?: string) => {
+  if (price == null) return '-'
+  const code = (currency || '').trim().toUpperCase()
+  const symbol = currencySymbolMap[code]
+  return symbol ? `${symbol}${price.toFixed(2)}` : `${currency || ''}${price.toFixed(2)}`
+}
+
 const ResizableTitle = (props: any) => {
   const { onResize, width, minWidth, ...restProps } = props
 
@@ -254,6 +327,9 @@ const filterFieldOptions = [
   { label: '产品名称', value: 'name' },
   { label: '产品类型', value: 'product_type' },
   { label: '分类', value: 'category' },
+  { label: '类目', value: 'product_category' },
+  { label: '父体编码', value: 'parent_code' },
+  { label: '父标题', value: 'parent_title' },
   { label: '品牌', value: 'brand' },
   { label: '货值', value: 'local_value' },
   { label: '补货数量', value: 'replenishment_quantity' },
@@ -384,6 +460,13 @@ const ProductManagement: React.FC = () => {
   const [importRecordDateRange, setImportRecordDateRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
   const [importRecordDetail, setImportRecordDetail] = useState<any>(null)
 
+  // 合并做变体弹窗
+  const [mergeVariantOpen, setMergeVariantOpen] = useState(false)
+  const [mergeVariantParentCode, setMergeVariantParentCode] = useState('')
+  const [mergeVariantTitle, setMergeVariantTitle] = useState('')
+  const [mergeVariantRows, setMergeVariantRows] = useState<MergeVariantRow[]>([])
+  const [mergeVariantLoading, setMergeVariantLoading] = useState(false)
+  const [mergeVariantSubmitting, setMergeVariantSubmitting] = useState(false)
   const [ppModalOpen, setPpModalOpen] = useState(false)
   const [ppEditingItem, setPpEditingItem] = useState<PlatformProduct | null>(null)
   const [ppCurrentProductId, setPpCurrentProductId] = useState<number | null>(null)
@@ -705,6 +788,22 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
+  // 自动填入最新的父体编码（取系统内最近创建且已填写父体编码的值）
+  const handleFillLatestParentCode = async () => {
+    try {
+      const res = await apiClient.get('/products/latest-parent-code')
+      const code = res.data?.code || ''
+      if (!code) {
+        message.warning('暂无已填写的父体编码')
+        return
+      }
+      form.setFieldsValue({ parent_code: code })
+      message.success('已填入最新父体编码')
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '获取最新父体编码失败')
+    }
+  }
+
   const fillProductForm = (product: Product) => {
     form.setFieldsValue({
       product_code: product.product_code,
@@ -714,6 +813,9 @@ const productAttributeLabelMap: Record<string, string> = {
                    (product.product_type ? product.product_type.split(',') : []),
       product_attribute: product.product_attribute,
       category: product.category,
+      product_category: product.product_category,
+      parent_code: product.parent_code,
+      parent_title: product.parent_title,
       brand: product.brand,
       supplier: product.supplier,
       purchase_price: product.purchase_price,
@@ -740,6 +842,7 @@ const productAttributeLabelMap: Record<string, string> = {
   // （aplus_images 等全量字段仅在详情接口返回，列表接口不含）
   const openDetailModal = async (product: Product) => {
     setDetailModalProduct(product)
+    setPpCurrentProductId(product.id)
     // 图片资产：工作台绑定该产品的生成图（Listing / A+ 分块）
     setDetailBoundTab('listing')
     setDetailBoundImages({ listing: [], aplus: [] })
@@ -1582,6 +1685,7 @@ const productAttributeLabelMap: Record<string, string> = {
       price: item.price,
       cost_price: item.cost_price,
       status: item.status,
+      is_uploaded_to_platform: !!item.is_uploaded_to_platform,
     })
     setPpModalOpen(true)
   }
@@ -1631,6 +1735,93 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
+  // ===== 合并做变体：校验父体编码一致 → 每个产品选择 Amazon 平台商品 → 写入飞书 RPA =====
+  const handleOpenMergeVariant = async () => {
+    if (selectedRowKeys.length === 0) {
+      message.warning('请先选择要操作的商品')
+      return
+    }
+    if (mergeVariantLoading) {
+      message.info('正在处理中，请稍候')
+      return
+    }
+    setMergeVariantLoading(true)
+    try {
+      const ids = selectedRowKeys.map(k => Number(k))
+      const detailResults = await Promise.all(ids.map(id => productsApi.getById(id)))
+      const rows: MergeVariantRow[] = detailResults.map((res, idx) => {
+        const d = res.data?.data
+        if (!d) throw new Error(`获取产品信息失败（ID:${ids[idx]}）`)
+        const amazonProducts = (d.platform_products || []).filter(
+          (pp: PlatformProduct) => (pp.platform || '').toLowerCase() === 'amazon'
+        )
+        return {
+          productId: d.id,
+          productCode: d.product_code || '',
+          productName: d.name || '',
+          parentCode: (d.parent_code || '').trim(),
+          parentTitle: (d.parent_title || '').trim(),
+          amazonProducts,
+        }
+      })
+      const codes = rows.map(r => r.parentCode)
+      if (codes.some(c => !c)) {
+        message.error('勾选的产品中存在未填写父体编码的产品，请先完善父体编码')
+        return
+      }
+      if (new Set(codes).size > 1) {
+        message.error('勾选的产品父体编码不一致，无法合并做变体')
+        return
+      }
+      const titles = Array.from(new Set(rows.map(r => r.parentTitle).filter(Boolean)))
+      setMergeVariantParentCode(codes[0])
+      setMergeVariantTitle(titles.length === 1 ? titles[0] : '')
+      setMergeVariantRows(rows)
+      setMergeVariantOpen(true)
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || '获取产品信息失败')
+    } finally {
+      setMergeVariantLoading(false)
+    }
+  }
+
+  const handleSubmitMergeVariant = async () => {
+    if (mergeVariantRows.length === 0) return
+    const parentTitle = mergeVariantTitle.trim()
+    if (!parentTitle) {
+      message.warning('请填写父标题')
+      return
+    }
+    const unselected = mergeVariantRows.filter(r => !r.selectedPlatformProductId)
+    if (unselected.length > 0) {
+      message.warning('请为每个勾选的产品选择一个平台商品')
+      return
+    }
+    setMergeVariantSubmitting(true)
+    try {
+      const res = await productsApi.mergeVariant({
+        items: mergeVariantRows.map(r => ({
+          product_id: r.productId,
+          platform_product_id: r.selectedPlatformProductId!,
+        })),
+        parent_title: parentTitle,
+      })
+      if (res.data?.success) {
+        message.success(res.data.message || '合并变体RPA任务已触发')
+        setMergeVariantOpen(false)
+        setMergeVariantTitle('')
+        setSelectedRowKeys([])
+        fetchData()
+      } else {
+        message.error(res.data?.message || '合并做变体失败')
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || '合并做变体失败')
+    } finally {
+      setMergeVariantSubmitting(false)
+    }
+  }
+
   const handlePpDelete = async (ppId: number) => {
     const productId = ppCurrentProductId || detailModalProduct?.id
     if (!productId) return
@@ -1643,6 +1834,38 @@ const productAttributeLabelMap: Record<string, string> = {
     } catch (e) {
       message.error('删除失败')
     }
+  }
+
+  // 平台商品操作列下拉菜单：编辑 / 删除
+  const getPpActionMenuItems = (record: PlatformProduct): MenuProps['items'] => {
+    const items: NonNullable<MenuProps['items']> = []
+    if (hasPermission('platform:edit')) {
+      items.push({
+        key: 'edit',
+        label: '编辑',
+        icon: <EditOutlined />,
+        onClick: () => handlePpEdit(record),
+      })
+    }
+    if (hasPermission('platform:delete')) {
+      items.push({
+        key: 'delete',
+        label: '删除',
+        icon: <DeleteOutlined />,
+        danger: true,
+        onClick: () => {
+          Modal.confirm({
+            title: '确定删除该平台商品?',
+            okText: '确定删除',
+            cancelText: '取消',
+            okButtonProps: { danger: true },
+            zIndex: 1050,
+            onOk: () => handlePpDelete(record.id),
+          })
+        },
+      })
+    }
+    return items
   }
 
   const handleStockClick = async (product: Product) => {
@@ -2667,11 +2890,34 @@ const productAttributeLabelMap: Record<string, string> = {
     return () => ro.disconnect()
   }, [platformPreviewOpen, platformPreviewResult])
 
+  // 详情弹窗平台商品表格高度：仅表格内部滚动，详情右侧面板不滚动
+  const detailPpTableWrapperRef = useRef<HTMLDivElement | null>(null)
+  const [detailPpScrollY, setDetailPpScrollY] = useState(360)
+  useEffect(() => {
+    if (!detailModalOpen || detailActiveTab !== 'platform') return
+    const el = detailPpTableWrapperRef.current
+    if (!el) return
+    const update = () => {
+      const header = el.querySelector<HTMLElement>('.ant-table-header')
+      const pager = el.querySelector<HTMLElement>('.ant-pagination')
+      const headerH = header ? header.offsetHeight : 40
+      const pagerH = pager ? pager.offsetHeight + 16 : 56
+      setDetailPpScrollY(Math.max(160, el.clientHeight - headerH - pagerH - 4))
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [detailModalOpen, detailActiveTab, ppList.length, detailPpPageSize])
+
   return (
     <div style={{ padding: 24, height: '100%', display: 'flex', flexDirection: 'column' }}>
       <style>{`
         .react-resizable { position: relative; background-clip: padding-box; }
         .react-resizable-handle { position: absolute; right: -5px; bottom: 0; width: 10px; height: 100%; cursor: col-resize; z-index: 1; }
+        .pp-center-table .ant-table-thead > tr > th,
+        .pp-center-table .ant-table-tbody > tr > td { text-align: center !important; }
+        .pp-center-table .ant-table-tbody > tr > td .ant-space { justify-content: center; }
       `}</style>
       <Card
         loading={loading}
@@ -2679,7 +2925,7 @@ const productAttributeLabelMap: Record<string, string> = {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, width: '100%', padding: '12px 8px' }}>
             <Space wrap style={{ width: '100%' }} size="middle">
               <Input
-                placeholder="搜索产品编码、名称、分类、品牌、平台SKU、ASIN..."
+                placeholder="搜索产品编码、父体编码、父标题、名称、分类、类目、品牌、平台SKU、ASIN..."
                 prefix={<SearchOutlined />}
                 allowClear
                 style={{ width: 450 }}
@@ -2740,6 +2986,11 @@ const productAttributeLabelMap: Record<string, string> = {
                           setSelectedAccessoryIds([])
                           setBatchBindOpen(true)
                         },
+                      } : null,
+                      hasPermission('product:edit') ? {
+                        key: 'mergeVariant',
+                        label: '合并做变体',
+                        onClick: handleOpenMergeVariant,
                       } : null,
                       hasPermission('product:edit') ? {
                         key: 'syncImages',
@@ -3427,6 +3678,22 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="category" label="分类">
             <Input placeholder="请输入分类" />
           </Form.Item>
+          <Form.Item name="product_category" label="类目">
+            <Input placeholder="请输入类目" />
+          </Form.Item>
+          <Form.Item name="parent_code" label="父体编码">
+            <Input
+              placeholder="请输入父体编码"
+              addonAfter={
+                <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={handleFillLatestParentCode}>
+                  填入最新
+                </Button>
+              }
+            />
+          </Form.Item>
+          <Form.Item name="parent_title" label="父标题">
+            <Input placeholder="请输入父标题" maxLength={500} allowClear />
+          </Form.Item>
           <Form.Item name="brand" label="品牌">
             <Input placeholder="请输入品牌" />
           </Form.Item>
@@ -3491,6 +3758,7 @@ const productAttributeLabelMap: Record<string, string> = {
       >
         <div style={{ flex: 1, padding: 16, display: 'flex', flexDirection: 'column' }}>
           <Table
+            className="pp-center-table"
             dataSource={ppList}
             rowKey="id"
             loading={ppLoading}
@@ -3540,7 +3808,7 @@ const productAttributeLabelMap: Record<string, string> = {
                   column.render = (p: string) => <Tag color={platformColorMap[p] || 'default'}>{platformLabelMap[p] || p}</Tag>
                 } else if (col.key === 'store_names') {
                   column.render = (names: string[]) => names?.length > 0
-                    ? <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                    ? <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'center' }}>
                         {names.map((n, i) => <Tag key={i} color="blue" style={{ margin: 0 }}>{n}</Tag>)}
                       </div>
                     : '-'
@@ -3556,10 +3824,14 @@ const productAttributeLabelMap: Record<string, string> = {
                   )
                 } else if (col.key === 'price') {
                   column.render = (price: number | null, row: PlatformProduct) =>
-                    price != null ? `${row.currency || ''}${price.toFixed(2)}` : '-'
+                    formatCurrencyPrice(price, row.currency)
                 } else if (col.key === 'status') {
                   column.render = (s: string) => (
                     <Tag color={platformStatusColorMap[s] || 'default'}>{platformStatusLabelMap[s] || s}</Tag>
+                  )
+                } else if (col.key === 'is_uploaded_to_platform') {
+                  column.render = (v: boolean) => (
+                    <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag>
                   )
                 }
                 
@@ -3568,7 +3840,7 @@ const productAttributeLabelMap: Record<string, string> = {
                 {
                   title: '操作',
                   key: 'actions',
-                  width: 120,
+                  width: 100,
                   fixed: 'right' as const,
                   onCell: () => ({
                     style: {
@@ -3582,23 +3854,89 @@ const productAttributeLabelMap: Record<string, string> = {
                       backgroundColor: '#fafafa'
                     }
                   }),
-                  render: (_: any, record: PlatformProduct) => (
-                    <Space>
-                      {hasPermission('platform:edit') && (
-                        <Button size="small" icon={<EditOutlined />} onClick={() => handlePpEdit(record)} />
-                      )}
-                      {hasPermission('platform:delete') && (
-                        <Popconfirm title="确定删除?" onConfirm={() => handlePpDelete(record.id)}>
-                          <Button size="small" danger icon={<DeleteOutlined />} />
-                        </Popconfirm>
-                      )}
-                    </Space>
-                  ),
+                  render: (_: any, record: PlatformProduct) => {
+                    const items = getPpActionMenuItems(record)
+                    if (!items || items.length === 0) return null
+                    return (
+                      <Dropdown menu={{ items }} trigger={['click']}>
+                        <Button size="small">
+                          操作 <DownOutlined />
+                        </Button>
+                      </Dropdown>
+                    )
+                  },
                 },
               ])}
           />
         </div>
       </Drawer>
+
+      <Modal
+        title="合并做变体"
+        open={mergeVariantOpen}
+        onOk={handleSubmitMergeVariant}
+        onCancel={() => setMergeVariantOpen(false)}
+        okText="确定"
+        cancelText="取消"
+        confirmLoading={mergeVariantSubmitting}
+        width={res.isMobile ? '95vw' : 900}
+        zIndex={1020}
+      >
+        <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div>
+            父体编码：<Tag color="blue">{mergeVariantParentCode}</Tag>
+            <span style={{ color: '#999', marginLeft: 8 }}>请为每个勾选的产品选择一个 Amazon 平台商品</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ whiteSpace: 'nowrap' }}><span style={{ color: '#ff4d4f' }}>*</span> 父标题：</span>
+            <Input
+              value={mergeVariantTitle}
+              onChange={(e) => setMergeVariantTitle(e.target.value)}
+              placeholder="请输入父标题"
+              maxLength={500}
+              allowClear
+            />
+          </div>
+        </div>
+        <Table
+          className="pp-center-table"
+          dataSource={mergeVariantRows}
+          rowKey="productId"
+          size="small"
+          pagination={false}
+          scroll={{ y: 400 }}
+          columns={[
+            { title: '产品编码', dataIndex: 'productCode', width: 130 },
+            { title: '产品名称', dataIndex: 'productName', width: 180, ellipsis: true },
+            { title: '父体编码', dataIndex: 'parentCode', width: 110 },
+            {
+              title: '选择平台商品（Amazon）',
+              key: 'platform_product',
+              render: (_: any, row: MergeVariantRow, index: number) => {
+                if (row.amazonProducts.length === 0) {
+                  return <span style={{ color: '#ff4d4f' }}>暂无 Amazon 平台商品</span>
+                }
+                return (
+                  <Select
+                    style={{ width: '100%', minWidth: 260 }}
+                    placeholder="请选择一个 Amazon 平台商品"
+                    value={row.selectedPlatformProductId}
+                    onChange={(value) => {
+                      setMergeVariantRows(prev => prev.map((r, i) =>
+                        i === index ? { ...r, selectedPlatformProductId: value } : r
+                      ))
+                    }}
+                    options={row.amazonProducts.map(pp => ({
+                      value: pp.id,
+                      label: `${pp.sku || '无SKU'} / ${pp.asin || '无ASIN'} / ${(pp.store_names || []).join('、') || '无店铺'}`,
+                    }))}
+                  />
+                )
+              },
+            },
+          ]}
+        />
+      </Modal>
 
       <Modal
         title={ppEditingItem ? '编辑平台商品' : '新增平台商品'}
@@ -3612,6 +3950,7 @@ const productAttributeLabelMap: Record<string, string> = {
         }}
         width={res.isMobile ? '95vw' : 720}
         style={{ top: 20 }}
+        zIndex={1020}
         styles={{ body: {
           maxHeight: 'calc(100vh - 180px)',
           overflow: 'auto',
@@ -3718,7 +4057,13 @@ const productAttributeLabelMap: Record<string, string> = {
           </Form.Item>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12 }}>
             <Form.Item name="currency" label="货币">
-              <Input placeholder="USD / CNY" />
+              <Select
+                placeholder="请选择货币"
+                options={currencyOptions}
+                showSearch
+                optionFilterProp="label"
+                allowClear
+              />
             </Form.Item>
             <Form.Item name="price" label="售价">
               <InputNumber style={{ width: '100%' }} min={0} precision={2} />
@@ -3730,6 +4075,9 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="status" label="状态" initialValue="on_sale">
             <Select options={platformStatusOptions} />
           </Form.Item>
+          <Form.Item name="is_uploaded_to_platform" label="是否已上传平台" valuePropName="checked" initialValue={false}>
+            <Switch checkedChildren="是" unCheckedChildren="否" />
+          </Form.Item>
         </Form>
       </Modal>
 
@@ -3739,6 +4087,7 @@ const productAttributeLabelMap: Record<string, string> = {
         onOk={() => setPpTransferOpen(false)}
         onCancel={() => setPpTransferOpen(false)}
         width={res.isMobile ? '95vw' : 700}
+        zIndex={1030}
       >
         <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
           <Select
@@ -4088,7 +4437,7 @@ const productAttributeLabelMap: Record<string, string> = {
         {detailModalProduct && (
           <div style={{ display: 'flex', height: '100%' }}>
             {/* 左侧菜单 */}
-            <div style={{ width: 180, borderRight: '1px solid #f0f0f0', padding: '16px 0', background: '#fafafa', flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
+            <div style={{ width: 180, borderRight: '1px solid #f0f0f0', padding: '16px 0', background: '#fff', flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
               {/* 产品图片和标题 */}
               <div style={{ padding: '0 16px 16px', textAlign: 'center', borderBottom: '1px solid #f0f0f0', marginBottom: 8 }}>
                 {(() => {
@@ -4128,9 +4477,9 @@ const productAttributeLabelMap: Record<string, string> = {
                   style={{
                     padding: '10px 24px',
                     cursor: 'pointer',
-                    color: detailActiveTab === item.key ? '#1890ff' : '#595959',
-                    background: detailActiveTab === item.key ? '#e6f7ff' : 'transparent',
-                    borderRight: detailActiveTab === item.key ? '3px solid #1890ff' : '3px solid transparent',
+                    color: detailActiveTab === item.key ? currentTheme.primary : '#595959',
+                    background: detailActiveTab === item.key ? currentTheme.selectedBg : 'transparent',
+                    borderRight: detailActiveTab === item.key ? `3px solid ${currentTheme.primary}` : '3px solid transparent',
                     fontSize: 14,
                   }}
                 >
@@ -4140,7 +4489,7 @@ const productAttributeLabelMap: Record<string, string> = {
             </div>
 
             {/* 右侧内容 */}
-            <div style={{ flex: 1, padding: 24, overflow: 'auto', minWidth: 0 }}>
+            <div style={{ flex: 1, padding: 24, overflow: detailActiveTab === 'platform' ? 'hidden' : 'auto', minWidth: 0, ...(detailActiveTab === 'platform' ? { display: 'flex', flexDirection: 'column' as const } : {}) }}>
               {detailActiveTab === 'basic' && (
                 detailEditMode ? (
                   <Form form={form} layout="vertical">
@@ -4175,10 +4524,26 @@ const productAttributeLabelMap: Record<string, string> = {
                       <Form.Item name="category" label="分类">
                         <Input placeholder="请输入分类" />
                       </Form.Item>
-                      <Form.Item name="brand" label="品牌">
-                        <Input placeholder="请输入品牌" />
+                      <Form.Item name="product_category" label="类目">
+                        <Input placeholder="请输入类目" />
                       </Form.Item>
                     </div>
+                    <Form.Item name="parent_code" label="父体编码">
+                      <Input
+                        placeholder="请输入父体编码"
+                        addonAfter={
+                          <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={handleFillLatestParentCode}>
+                            填入最新
+                          </Button>
+                        }
+                      />
+                    </Form.Item>
+                    <Form.Item name="parent_title" label="父标题">
+                      <Input placeholder="请输入父标题" maxLength={500} allowClear />
+                    </Form.Item>
+                    <Form.Item name="brand" label="品牌">
+                      <Input placeholder="请输入品牌" />
+                    </Form.Item>
                     <Form.Item name="supplier" label="供应商">
                       <AutoComplete
                         options={supplierOptions}
@@ -4249,6 +4614,9 @@ const productAttributeLabelMap: Record<string, string> = {
                         </div>
                         <div><strong>产品属性:</strong> {productAttributeLabelMap[detailModalProduct.product_attribute] || detailModalProduct.product_attribute}</div>
                         <div><strong>分类:</strong> {detailModalProduct.category || '-'}</div>
+                        <div><strong>类目:</strong> {detailModalProduct.product_category || '-'}</div>
+                        <div><strong>父体编码:</strong> {detailModalProduct.parent_code || '-'}</div>
+                        <div><strong>父标题:</strong> {detailModalProduct.parent_title || '-'}</div>
                         <div><strong>品牌:</strong> {detailModalProduct.brand || '-'}</div>
                         <div><strong>供应商:</strong> {detailModalProduct.supplier || '-'}</div>
                         <div><strong>采购价:</strong> {detailModalProduct.purchase_price != null ? `¥${detailModalProduct.purchase_price.toFixed(2)}` : '-'}</div>
@@ -4368,8 +4736,8 @@ const productAttributeLabelMap: Record<string, string> = {
               )}
 
               {detailActiveTab === 'platform' && (
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexShrink: 0 }}>
                     <h3 style={{ margin: 0 }}>平台商品</h3>
                     {hasPermission('platform:create') && (
                       <Button type="primary" icon={<PlusOutlined />} onClick={handlePpCreate}>
@@ -4377,7 +4745,9 @@ const productAttributeLabelMap: Record<string, string> = {
                       </Button>
                     )}
                   </div>
+                  <div ref={detailPpTableWrapperRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
                   <Table
+                    className="pp-center-table"
                     dataSource={ppList.slice((detailPpPage - 1) * detailPpPageSize, detailPpPage * detailPpPageSize)}
                     rowKey="id"
                     loading={ppLoading}
@@ -4393,7 +4763,7 @@ const productAttributeLabelMap: Record<string, string> = {
                         if (pageSize) setDetailPpPageSize(pageSize)
                       },
                     }}
-                    scroll={{ x: 'max-content' }}
+                    scroll={{ x: 'max-content', y: detailPpScrollY }}
                     columns={[
                       {
                         title: '图片',
@@ -4424,32 +4794,33 @@ const productAttributeLabelMap: Record<string, string> = {
                         },
                       },
                       { title: '平台', dataIndex: 'platform', key: 'platform', width: 100, render: (p: string) => <Tag color={platformColorMap[p] || 'default'}>{platformLabelMap[p] || p}</Tag> },
-                      { title: '店铺', dataIndex: 'store_names', key: 'store_names', width: 180, render: (names: string[]) => names?.length > 0 ? <Space size={4} wrap>{names.map((n, i) => <Tag key={i} color="blue">{n}</Tag>)}</Space> : '-' },
+                      { title: '店铺', dataIndex: 'store_names', key: 'store_names', width: 180, render: (names: string[]) => names?.length > 0 ? <Space size={4} wrap style={{ justifyContent: 'center' }}>{names.map((n, i) => <Tag key={i} color="blue">{n}</Tag>)}</Space> : '-' },
                       { title: 'SKU', dataIndex: 'sku', key: 'sku', width: 120, ellipsis: true },
                       { title: 'ASIN', dataIndex: 'asin', key: 'asin', width: 120, ellipsis: true },
-                      { title: '标题', dataIndex: 'title', key: 'title', width: 200, ellipsis: true },
-                      { title: '价格', dataIndex: 'price', key: 'price', width: 100, render: (price: number | null, row: PlatformProduct) => price != null ? `${row.currency || ''}${price.toFixed(2)}` : '-' },
+                      { title: '标题', dataIndex: 'title', key: 'title', width: 220, render: (text: string) => text || '-' },
+                      { title: '价格', dataIndex: 'price', key: 'price', width: 100, render: (price: number | null, row: PlatformProduct) => formatCurrencyPrice(price, row.currency) },
                       { title: '状态', dataIndex: 'status', key: 'status', width: 80, render: (s: string) => <Tag color={platformStatusColorMap[s] || 'default'}>{platformStatusLabelMap[s] || s}</Tag> },
+                      { title: '是否已上传平台', dataIndex: 'is_uploaded_to_platform', key: 'is_uploaded_to_platform', width: 130, render: (v: boolean) => <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag> },
                       {
                         title: '操作',
                         key: 'actions',
-                        width: 120,
+                        width: 100,
                         fixed: 'right',
-                        render: (_: any, record: PlatformProduct) => (
-                          <Space>
-                            {hasPermission('platform:edit') && (
-                              <Button size="small" icon={<EditOutlined />} onClick={() => handlePpEdit(record)} />
-                            )}
-                            {hasPermission('platform:delete') && (
-                              <Popconfirm title="确定删除?" onConfirm={() => handlePpDelete(record.id)}>
-                                <Button size="small" danger icon={<DeleteOutlined />} />
-                              </Popconfirm>
-                            )}
-                          </Space>
-                        ),
+                        render: (_: any, record: PlatformProduct) => {
+                          const items = getPpActionMenuItems(record)
+                          if (!items || items.length === 0) return null
+                          return (
+                            <Dropdown menu={{ items }} trigger={['click']}>
+                              <Button size="small">
+                                操作 <DownOutlined />
+                              </Button>
+                            </Dropdown>
+                          )
+                        },
                       },
                     ]}
                   />
+                  </div>
                 </div>
               )}
 
@@ -4677,6 +5048,9 @@ const productAttributeLabelMap: Record<string, string> = {
                 { title: '产品编码', dataIndex: 'product_code', width: 120 },
                 { title: '产品名称', dataIndex: 'name', width: 200 },
                 { title: '分类', dataIndex: 'category', width: 100, render: (v: string) => v || '-' },
+                { title: '父体编码', dataIndex: 'parent_code', width: 110, render: (v: string) => v || '-' },
+                { title: '父标题', dataIndex: 'parent_title', width: 140, render: (v: string) => v || '-' },
+                { title: '类目', dataIndex: 'product_category', width: 100, render: (v: string) => v || '-' },
                 { title: '品牌', dataIndex: 'brand', width: 100, render: (v: string) => v || '-' },
                 { title: '采购价', dataIndex: 'purchase_price', width: 100, render: (v: number) => v != null ? `¥${v.toFixed(2)}` : '-' },
                 { title: '建议售价', dataIndex: 'sale_price', width: 100, render: (v: number) => v != null ? `¥${v.toFixed(2)}` : '-' },
@@ -4700,7 +5074,7 @@ const productAttributeLabelMap: Record<string, string> = {
                 { title: '店铺', dataIndex: 'store_with_site_raw', width: 180, render: (v: string) => v || '-' },
                 { title: 'SKU', dataIndex: 'sku', width: 120, render: (v: string) => v || '-' },
                 { title: '标题', dataIndex: 'title', width: 200, render: (v: string) => v || '-' },
-                { title: '售价', dataIndex: 'price', width: 100, render: (v: number, record: any) => v != null ? `${record.currency || ''} ${v.toFixed(2)}` : '-' },
+                { title: '售价', dataIndex: 'price', width: 100, render: (v: number, record: any) => formatCurrencyPrice(v, record.currency) },
                 { title: '状态', dataIndex: 'status', width: 80, render: (v: string) => (
                   <Tag color={platformStatusColorMap[v] || 'default'}>{platformStatusLabelMap[v] || v}</Tag>
                 )},
