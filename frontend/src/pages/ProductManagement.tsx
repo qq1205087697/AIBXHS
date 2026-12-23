@@ -134,13 +134,13 @@ const defaultPpColumns: ColumnState[] = [
 const defaultColumns: ColumnState[] = [
   { key: 'main_image', title: '图片', visible: true, width: 70, minWidth: 70 },
   { key: 'product_code', title: '产品编码', visible: true, width: 180, minWidth: 150 },
-  { key: 'parent_code', title: '父体编码', visible: true, width: 130, minWidth: 110 },
-  { key: 'parent_title', title: '父标题', visible: true, width: 160, minWidth: 130 },
   { key: 'name', title: '产品名称', visible: true, width: 200, minWidth: 150 },
   { key: 'name_en', title: '英文名称', visible: false, width: 200, minWidth: 150 },
   { key: 'product_type', title: '产品类型', visible: true, width: 120, minWidth: 100 },
   { key: 'product_attribute', title: '产品属性', visible: true, width: 120, minWidth: 100 },
   { key: 'category', title: '分类', visible: true, width: 120, minWidth: 100 },
+  { key: 'parent_code', title: '父体编码', visible: true, width: 130, minWidth: 110 },
+  { key: 'parent_title', title: '父标题', visible: true, width: 160, minWidth: 130 },
   { key: 'product_category', title: '类目', visible: true, width: 120, minWidth: 100 },
   { key: 'brand', title: '品牌', visible: true, width: 120, minWidth: 100 },
   { key: 'supplier', title: '供应商', visible: true, width: 120, minWidth: 100 },
@@ -5046,10 +5046,10 @@ const productAttributeLabelMap: Record<string, string> = {
               pagination={{ pageSize: 50, showSizeChanger: false, showQuickJumper: true, showTotal: (t) => `共 ${t} 条`, size: 'small' }}
               columns={[
                 { title: '产品编码', dataIndex: 'product_code', width: 120 },
-                { title: '父体编码', dataIndex: 'parent_code', width: 110, render: (v: string) => v || '-' },
-                { title: '父标题', dataIndex: 'parent_title', width: 140, render: (v: string) => v || '-' },
                 { title: '产品名称', dataIndex: 'name', width: 200 },
                 { title: '分类', dataIndex: 'category', width: 100, render: (v: string) => v || '-' },
+                { title: '父体编码', dataIndex: 'parent_code', width: 110, render: (v: string) => v || '-' },
+                { title: '父标题', dataIndex: 'parent_title', width: 140, render: (v: string) => v || '-' },
                 { title: '类目', dataIndex: 'product_category', width: 100, render: (v: string) => v || '-' },
                 { title: '品牌', dataIndex: 'brand', width: 100, render: (v: string) => v || '-' },
                 { title: '采购价', dataIndex: 'purchase_price', width: 100, render: (v: number) => v != null ? `¥${v.toFixed(2)}` : '-' },
