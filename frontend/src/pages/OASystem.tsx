@@ -7279,97 +7279,6 @@ function parseSize(name: string): { base: string; size: string } {
   return m ? { base: m[1].trim(), size: m[2] } : { base: name, size: "标准" };
 }
 
-/** 清洗 HTML 描述文本 */
-function cleanHtmlDesc(html: any): string {
-  if (typeof html !== "string") return "";
-  const txt = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-  return txt.split("*杯型")[0].split("*金奖茶")[0].replace(/[，。、\s]+$/, "").slice(0, 60);
-}
-
-/** 价格规范化：分单位自动转元（奶茶价格合理区间 3-60 元） */
-function normalizePrice(v: any): number | null {
-  const n = Number(v);
-  if (!n || isNaN(n) || n <= 0) return null;
-  const yuan = n > 200 ? n / 100 : n;
-  return yuan >= 3 && yuan <= 60 ? Math.round(yuan * 10) / 10 : null;
-}
-
-/** 智能 JSON 解析：兼容各品牌字段名（奈雪 itemName/discountPrice 等），返回 {items} 或 {error} */
-function parseItemsFromJsonSmart(raw: string): { items?: { name: string; price: number; description?: string }[]; error?: string } {
-  let text = raw.trim();
-  // 粘贴内容常带前后缀文本/日志，截取首个 { 到最后一个 } 之间的 JSON 主体
-  const s = text.indexOf("{");
-  const e = text.lastIndexOf("}");
-  if (s === -1 || e === -1 || e <= s) return { error: "未找到 JSON 内容（需包含 { } 结构），请粘贴接口的完整响应体" };
-  text = text.slice(s, e + 1);
-  let data: any;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    // 兼容多个 JSON 对象拼接粘贴（如连续多款单品详情），逐对象拆分解析
-    const chunks: string[] = [];
-    let depth = 0, start = -1, inStr = false, esc = false;
-    for (let i = 0; i < text.length; i++) {
-      const c = text[i];
-      if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; continue; }
-      if (c === '"') { inStr = true; continue; }
-      if (c === "{") { if (depth === 0) start = i; depth++; }
-      else if (c === "}") { depth--; if (depth === 0 && start >= 0) { chunks.push(text.slice(start, i + 1)); start = -1; } }
-    }
-    const parsed = chunks.map((c) => { try { return JSON.parse(c); } catch { return null; } }).filter(Boolean);
-    if (parsed.length === 0) return { error: "JSON 解析失败：内容可能被截断或为加密响应（密文无法解析），请换明文响应" };
-    data = parsed;
-  }
-  const items: { name: string; price: number; description?: string }[] = [];
-  const seen = new Set<string>();
-  let foundName = 0, foundPrice = 0;
-  const walk = (obj: any, parent?: any) => {
-    if (!obj || typeof obj !== "object") return;
-    if (Array.isArray(obj)) { obj.forEach((v) => walk(v, parent)); return; }
-    const name = obj.productName || obj.product_name_cn || obj.goods_name || obj.itemName || obj.name || obj.productName2 || obj.goodsName || obj.spuName || obj.title;
-    if (typeof name === "string" && name.trim()) foundName++;
-    let rawPrice = obj.money ?? obj.productPrice ?? obj.price ?? obj.discountPrice ?? obj.salePrice ?? obj.sellPrice ?? obj.originalPrice
-      ?? obj.membershipPrice ?? obj.activityPrice ?? obj.showPriceLow ?? obj.minPrice;
-    // 部分品牌结构：价格在 goods_sku 数组（当前对象或其父级）
-    const skuArr = Array.isArray(obj.goods_sku) ? obj.goods_sku : (name != null && Array.isArray(parent?.goods_sku) ? parent.goods_sku : null);
-    if (rawPrice == null && skuArr && skuArr.length > 0) {
-      const prices = skuArr.map((s: any) => normalizePrice(s?.price ?? s?.special_price)).filter(Boolean) as number[];
-      if (prices.length > 0) rawPrice = Math.min(...prices);
-    }
-    if (rawPrice != null) foundPrice++;
-    const price = normalizePrice(rawPrice);
-    if (typeof name === "string" && name.trim() && price && !seen.has(name.trim())) {
-      seen.add(name.trim());
-      const desc = cleanHtmlDesc(obj.itemDesc || obj.description || obj.desc || obj.describe || obj.productDesc) || (typeof obj.brief === "string" ? obj.brief : "");
-      items.push({ name: name.trim(), price, description: desc });
-    }
-    Object.values(obj).forEach((v) => { if (v && typeof v === "object") walk(v, obj); });
-  };
-  walk(data);
-  if (items.length === 0) {
-    return { error: `解析出 0 款商品（识别到 ${foundName} 个名称字段、${foundPrice} 个价格字段）。常见原因：\n1. 响应是加密密文（如古茗）——请换其他数据源\n2. 粘贴内容不含商品名+价格结构\n3. 页面登录态/门店信息缺失的空响应` };
-  }
-  return { items };
-}
-
-/** 从网页文本（阅读代理输出的 Markdown）解析菜单条目 */
-function parseMenuFromText(text: string): { name: string; price: number; description?: string }[] {
-  const items: { name: string; price: number }[] = [];
-  const seen = new Set<string>();
-  for (const line of text.split(/\n+/)) {
-    // 形如 "霸气橙子 ... ¥19" / "| 霸气橙子 | 19 |" / "霸气橙子 19元"
-    const m = line.match(/[|：:\s]*([\u4e00-\u9fa5A-Za-z0-9·（）()·\+]{2,20})[\s|：:]+(?:¥|￥|RMB|价格[:：]?)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*元?[\s|,，)]*(?:$)/);
-    if (!m) continue;
-    const name = m[1].trim();
-    const price = Number(m[2]);
-    if (price >= 3 && price <= 60 && !seen.has(name) && !/^(价格|菜单|商品|共|合计|元|¥|￥)$/.test(name)) {
-      seen.add(name);
-      items.push({ name, price });
-    }
-  }
-  return items.slice(0, 100);
-}
-
 function TeaModule() {
   const [menus, setMenus] = useState<{ menus: Record<string, any[]>; sources: Record<string, string> }>({ menus: {}, sources: {} });
   const [selectedBrand, setSelectedBrand] = useState<string>("");
@@ -7381,34 +7290,32 @@ function TeaModule() {
   const [openDay, setOpenDay] = useState<string>(dayjs().format("YYYY-MM-DD"));
   const [loading, setLoading] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [importUrlList, setImportUrlList] = useState("");
-  const [importUrl, setImportUrl] = useState("");
-  const [importJson, setImportJson] = useState("");
   const [importBrand, setImportBrand] = useState("");
+  const [importLink, setImportLink] = useState("");
   const [importLoading, setImportLoading] = useState(false);
+  const [shopBindings, setShopBindings] = useState<any[]>([]);
   const [aiLoading, setAiLoading] = useState(false);
   const [orderNote, setOrderNote] = useState("");
   const [customOpen, setCustomOpen] = useState(false);
   const [customItem, setCustomItem] = useState({ name: "", price: "", desc: "" });
+  // 美团真实菜单：品牌→门店ID、规格选择弹窗、同步状态
+  const [shopIds, setShopIds] = useState<Record<string, string>>({});
+  const [specItem, setSpecItem] = useState<any>(null);
+  const [specSel, setSpecSel] = useState<Record<string, string>>({});
+  const [specQty, setSpecQty] = useState(1);
+  const [syncMeituanLoading, setSyncMeituanLoading] = useState(false);
+  // 美团账号设置（手机号来自验证码转发器，自动登录）
+  const [acctOpen, setAcctOpen] = useState(false);
+  const [acctLoading, setAcctLoading] = useState(false);
+  const [acctSaving, setAcctSaving] = useState(false);
+  const [acctLogging, setAcctLogging] = useState(false);
+  const [acctCfg, setAcctCfg] = useState<any>(null);
+  const [acctForwarders, setAcctForwarders] = useState<any[]>([]);
+  const [acctSession, setAcctSession] = useState(false);
+  const [acctPhone, setAcctPhone] = useState("");
+  const [acctForwarderId, setAcctForwarderId] = useState<number | undefined>(undefined);
+  const [acctPlatform, setAcctPlatform] = useState("美团");
 
-  /** 调用系统 AI 从任意内容（响应 JSON/网页文本/菜单截图文字）提取商品清单 */
-  const aiExtractItems = async (raw: string): Promise<{ name: string; price: number; description?: string }[]> => {
-    const prompt = `你是奶茶菜单数据提取助手。从下面的内容（可能是接口响应JSON、网页文本或商品列表）中提取所有商品，只输出严格 JSON 数组，禁止输出任何其他文字或解释：
-[{"name":"商品名","price":单价数字（元，如 15.5）,"description":"一句话描述（可选）"}]
-要求：去重；价格合理区间 3-60 元；无法确定价格的商品跳过。若内容被截断，请提取截断前可见的完整商品。内容：
-${raw.slice(0, 30000)}`;
-    const r: any = await chatApi.sendMessage(prompt, undefined, "review");
-    const d = r?.data?.data ?? r?.data;
-    const reply = typeof d === "string" ? d : d?.reply || d?.message || d?.content || JSON.stringify(d);
-    const m = String(reply).match(/\[[\s\S]*\]/);
-    if (!m) throw new Error("AI 未返回有效商品数组");
-    const arr = JSON.parse(m[0]);
-    const items = (Array.isArray(arr) ? arr : [])
-      .filter((x: any) => x && typeof x.name === "string" && Number(x.price) > 0)
-      .map((x: any) => ({ name: x.name.trim(), price: Math.round(Number(x.price) * 10) / 10, description: String(x.description || "").slice(0, 60) }));
-    if (items.length === 0) throw new Error("AI 未能从内容中识别出商品");
-    return items;
-  };
   const { user } = useAuth();
   const isAdmin = isAdminRole(user?.role);
 
@@ -7418,8 +7325,10 @@ ${raw.slice(0, 30000)}`;
       const r: any = await oaApi.loadTeaMenus();
       const d = r?.data?.data || {};
       setMenus({ menus: d.menus || {}, sources: d.sources || {} });
+      setShopIds(d.shops || {});
     } catch {
       setMenus({ menus: {}, sources: {} });
+      setShopIds({});
     } finally {
       setLoading(false);
     }
@@ -7435,7 +7344,18 @@ ${raw.slice(0, 30000)}`;
     }
   }, [viewMode, isAdmin]);
 
-  useEffect(() => { loadMenus(); }, [loadMenus]);
+  // 管理员：加载各品牌当前绑定的美团门店与同步状态
+  const loadShopBindings = useCallback(async () => {
+    if (!isAdmin) { setShopBindings([]); return; }
+    try {
+      const r: any = await oaApi.listTeaBrandShops();
+      setShopBindings(r?.data?.data || []);
+    } catch {
+      setShopBindings([]);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => { loadMenus(); loadShopBindings(); }, [loadMenus, loadShopBindings]);
   useEffect(() => { if (viewMode !== "order") { loadOrders(); setShowMine(true); } }, [viewMode, loadOrders]);
 
   // 品牌 → 菜单（数据库优先，缺失时兜底菜单）
@@ -7443,9 +7363,19 @@ ${raw.slice(0, 30000)}`;
     const db = (menus.menus?.[selectedBrand] || []).map((m: any) => ({
       name: m.name, price: m.price, description: m.desc || m.description || "",
       source: menus.sources?.[selectedBrand] || "ai",
+      groups: Array.isArray(m.groups) ? m.groups : [],
+      picture: m.picture || "",
+      sold_out: !!m.sold_out,
+      app_only: !!m.app_only,
+      category: m.category || "",
+      sku_id: m.sku_id || "",
+      spu_id: m.spu_id || "",
     }));
     if (db.length > 0) return db;
-    return (TEA_FALLBACK[selectedBrand] || []).map((m, i) => ({ ...m, id: `fb-${i}`, source: "ai" }));
+    return (TEA_FALLBACK[selectedBrand] || []).map((m, i) => ({
+      ...m, id: `fb-${i}`, source: "ai", groups: [], picture: "", sold_out: false, app_only: false, category: "",
+      sku_id: "", spu_id: "",
+    }));
   }, [menus, selectedBrand]);
 
   const brandList = useMemo(() => {
@@ -7493,9 +7423,62 @@ ${raw.slice(0, 30000)}`;
     setShowMine(true);
   };
 
+  // 点击菜单商品：带真实规格组的打开规格弹窗；无规格组的沿用原有直接加购
+  const openSpecModal = (m: any) => {
+    if (m.sold_out) { message.warning(`${m.name} 已售罄`); return; }
+    if (m.groups && m.groups.length > 0) {
+      const init: Record<string, string> = {};
+      m.groups.forEach((g: any) => { if (g.values && g.values.length > 0) init[g.name] = g.values[0].name; });
+      setSpecSel(init);
+      setSpecQty(1);
+      setSpecItem(m);
+      return;
+    }
+    addToCart(m);
+  };
+
+  // 规格弹窗确认：把选中的真实规格组拼成 spec 写入购物车
+  const confirmSpecAdd = () => {
+    if (!specItem) return;
+    const parts = (specItem.groups || []).map((g: any) => specSel[g.name]).filter(Boolean);
+    const specText = parts.join("·") || "标准";
+    const specSelections = (specItem.groups || [])
+      .map((g: any) => ({ group: g.name, value: specSel[g.name] || "" }))
+      .filter((x: any) => x.value);
+    const name = specItem.name;
+    const price = Number(specItem.price) || 0;
+    const qty = Math.max(1, specQty || 1);
+    setCart((prev) => {
+      const found = prev.find((c) => c.realSpec && c.item === name && c.spec === specText);
+      if (found) return prev.map((c) => (c === found ? { ...c, qty: c.qty + qty } : c));
+      return [...prev, {
+        item: name,
+        description: specItem.description || "",
+        spec: specText,
+        spec_json: JSON.stringify(specSelections),
+        sku_id: specItem.sku_id || "",
+        spu_id: specItem.spu_id || "",
+        realSpec: true,
+        qty,
+        unit_price: price,
+        custom: false,
+      }];
+    });
+    message.success(`已加入购物车：${name}（${specText}）`);
+    setSpecItem(null);
+    setViewMode("order");
+    setShowMine(true);
+  };
+
   // 提交时把杯型/甜度/冰量组合进 spec（后端 TeaOrderItem.spec 为单字符串字段）
   const buildCartPayload = () =>
     cart.map((c) => {
+      if (c.realSpec) {
+        return {
+          item: c.item, spec: c.spec || "标准", qty: c.qty, unit_price: c.unit_price,
+          sku_id: c.sku_id || "", spu_id: c.spu_id || "", spec_json: c.spec_json || "",
+        };
+      }
       const parts = [c.size && c.size !== "标准" ? c.size : "", c.ice, c.sweetness].filter(Boolean);
       return {
         item: c.item,
@@ -7632,90 +7615,107 @@ ${raw.slice(0, 30000)}`;
     });
   };
 
-  const showErrorDetail = (e: any) => {
-    const detail = e?.response?.data?.detail || e?.message || "导入失败，请稍后重试";
-    const isNetwork = !e?.response && /network/i.test(String(e?.message || ""));
-    Modal.error({
-      title: "导入失败",
-      width: 580,
-      content: (
-        <div style={{ whiteSpace: "pre-wrap", maxHeight: 320, overflow: "auto", fontSize: 13, lineHeight: 1.8 }}>
-          {isNetwork
-            ? "Network Error：无法连接后端服务。请确认后端（8002 端口）已启动后重试；若粘贴内容刚超过约 100KB，请稍候再试或分段粘贴。"
-            : typeof detail === "string" ? detail : JSON.stringify(detail)}
-        </div>
-      ),
-    });
+  // 美团账号设置弹窗
+  const openAccountModal = async () => {
+    setAcctOpen(true);
+    setAcctLoading(true);
+    try {
+      const r: any = await oaApi.getMeituanAccount();
+      const d = r?.data?.data || {};
+      const cfg = d.config || {};
+      const fws: any[] = d.forwarders || [];
+      setAcctCfg(cfg);
+      setAcctForwarders(fws);
+      setAcctSession(!!d.session_exists);
+      setAcctPhone(cfg.phone || "");
+      setAcctForwarderId(cfg.forwarder_id || undefined);
+      setAcctPlatform(cfg.platform_keyword || "美团");
+      if (!cfg.forwarder_id && fws.length > 0) {
+        const first = fws.find((f) => f.enabled) || fws[0];
+        setAcctForwarderId(first.id);
+        if (first.phone) setAcctPhone(first.phone);
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "加载美团账号设置失败");
+    } finally {
+      setAcctLoading(false);
+    }
   };
 
-  const submitImport = async () => {
-    if (!importBrand.trim()) { message.warning("请先选择或输入品牌"); return; }
+  const onPickForwarder = (id: number) => {
+    setAcctForwarderId(id);
+    const f = acctForwarders.find((x) => x.id === id);
+    if (f && f.phone) setAcctPhone(f.phone);
+  };
+
+  const saveMeituanAccount = async () => {
+    if (!acctPhone.trim() && !acctForwarderId) { message.warning("请选择验证码转发器手机号或填写网页手机号"); return false; }
+    setAcctSaving(true);
+    try {
+      const r: any = await oaApi.saveMeituanAccount({
+        phone: acctPhone.trim(),
+        forwarder_id: acctForwarderId || null,
+        platform_keyword: acctPlatform.trim() || "美团",
+      });
+      const cfg = r?.data?.data?.config;
+      if (cfg) setAcctCfg(cfg);
+      message.success(r?.data?.message || "美团账号设置已保存");
+      return true;
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败");
+      return false;
+    } finally {
+      setAcctSaving(false);
+    }
+  };
+
+  const autoLoginMeituan = async () => {
+    if (!acctPhone.trim()) { message.warning("请先选择验证码转发器中的手机号"); return; }
+    const ok = await saveMeituanAccount();
+    if (!ok) return;
+    setAcctLogging(true);
+    message.loading({ content: "正在自动登录美团（将打开浏览器并等待短信验证码，最长约 2 分钟）…", key: "meituanLogin", duration: 0 });
+    try {
+      const r: any = await oaApi.loginMeituanAccount();
+      message.success({ content: r?.data?.message || "美团账号自动登录成功", key: "meituanLogin" });
+      const d = r?.data?.data || {};
+      if (d.config) setAcctCfg(d.config);
+      setAcctSession(true);
+    } catch (e: any) {
+      message.error({ content: e?.response?.data?.detail || "自动登录失败", key: "meituanLogin", duration: 6 });
+      try {
+        const rr: any = await oaApi.getMeituanAccount();
+        const dd = rr?.data?.data || {};
+        setAcctCfg(dd.config || null);
+        setAcctSession(!!dd.session_exists);
+      } catch { /* ignore */ }
+    } finally {
+      setAcctLogging(false);
+    }
+  };
+
+  // 打开「导入真实菜单」弹窗：按品牌粘贴美团门店分享链接/ID 导入并更新菜单
+  const openImportModal = (brand?: string) => {
+    setImportBrand((brand || selectedBrand || brandList[0] || "").trim());
+    setImportLink("");
+    setImportOpen(true);
+    loadShopBindings();
+  };
+
+  // 导入弹窗确认：解析门店链接/短链 → 绑定并更新该品牌菜单（链接留空时按已绑定门店重新同步）
+  const submitMeituanImport = async () => {
+    const brand = importBrand.trim();
+    if (!brand) { message.warning("请先选择品牌"); return; }
     setImportLoading(true);
     try {
-      if (importUrlList.trim()) {
-        // AI 识别导入：后端 url_list 为字符串（多 URL 用换行分隔）
-        const urls = importUrlList.split(/\n+/).map((u) => u.trim()).filter((u) => u.startsWith("http"));
-        if (urls.length === 0) { message.warning("未识别到有效 URL（需以 http 开头）"); return; }
-        const r: any = await oaApi.importTeaMenuSmart({ brand: importBrand.trim(), url_list: urls.join("\n") });
-        message.success(r?.data?.message || `AI 识别导入成功：${importBrand}`);
-      } else if (importUrl.trim()) {
-        // URL 导入：先用 CORS 阅读代理取页面文本；若响应本身是 JSON 接口（如奈雪单品或列表接口）则走智能 JSON 解析，
-        // 否则按网页文本解析商品清单（绕过服务端 WAF 拦截）
-        let ok = false;
-        try {
-          const resp = await fetch(`https://r.jina.ai/${importUrl.trim()}`, { signal: AbortSignal.timeout(30000) });
-          if (resp.ok) {
-            const text = await resp.text();
-            const body = text.trim().startsWith("{") ? text : (text.match(/\{[\s\S]*\}/)?.[0] || "");
-            if (body && (body.includes("goods_name") || body.includes("itemName") || body.includes('"name"'))) {
-              const result = parseItemsFromJsonSmart(body);
-              if (result.items && result.items.length > 0) {
-                await oaApi.importTeaMenu({ brand: importBrand.trim(), items: result.items });
-                message.success(`URL 导入成功：${importBrand} 共 ${result.items.length} 款（JSON 接口解析）`);
-                ok = true;
-              }
-            }
-            if (!ok) {
-              const items = parseMenuFromText(text);
-              if (items.length >= 5) {
-                await oaApi.importTeaMenu({ brand: importBrand.trim(), items });
-                message.success(`URL 导入成功：${importBrand} 共 ${items.length} 款（经阅读代理解析）`);
-                ok = true;
-              } else {
-                message.warning(`从页面解析出 ${items.length} 款商品（需≥5），已回退到后端直接抓取`);
-              }
-            }
-          }
-        } catch { /* 代理不可用，回退后端抓取 */ }
-        if (!ok) {
-          await oaApi.importTeaMenu({ brand: importBrand.trim(), url: importUrl.trim() });
-          message.success(`URL 导入成功：${importBrand}`);
-        }
-      } else if (importJson.trim()) {
-        // JSON 导入：先常规智能解析，失败自动调用系统 AI 识别
-        const result = parseItemsFromJsonSmart(importJson);
-        let items = result.items;
-        if (!items || items.length === 0) {
-          message.loading({ content: "常规解析未识别出商品，正在调用 AI 识别…", key: "aiExtract", duration: 0 });
-          try {
-            items = await aiExtractItems(importJson);
-            message.success({ content: `AI 识别出 ${items.length} 款商品`, key: "aiExtract" });
-          } catch (aiErr: any) {
-            message.error({ content: aiErr?.message || "AI 识别失败", key: "aiExtract" });
-            return;
-          }
-        }
-        await oaApi.importTeaMenu({ brand: importBrand.trim(), items: items! });
-        message.success(`导入成功：${importBrand} 共 ${items!.length} 款`);
-      } else {
-        message.warning("请填写任一导入方式的内容");
-        return;
-      }
+      const r: any = await oaApi.syncMeituanTeaMenu({ brand, shop_id: importLink.trim() });
+      message.success(r?.data?.message || "门店菜单已导入更新");
       setImportOpen(false);
-      setImportUrlList(""); setImportUrl(""); setImportJson("");
-      loadMenus();
+      setImportLink("");
+      await loadMenus();
+      loadShopBindings();
     } catch (e: any) {
-      showErrorDetail(e);
+      message.error(e?.response?.data?.detail || "导入失败，请检查门店链接或稍后重试");
     } finally {
       setImportLoading(false);
     }
@@ -7734,6 +7734,50 @@ ${raw.slice(0, 30000)}`;
       setAiLoading(false);
     }
   };
+
+  // 管理员同步当前品牌美团菜单；未绑定门店时打开导入弹窗（按品牌粘贴门店链接）
+  const syncMeituanMenu = async () => {
+    const brand = selectedBrand || brandList[0] || "霸王茶姬";
+    if (!shopIds[brand]) {
+      openImportModal(brand);
+      return;
+    }
+    setSyncMeituanLoading(true);
+    try {
+      const r: any = await oaApi.syncMeituanTeaMenu({ brand, shop_id: shopIds[brand] });
+      message.success(r?.data?.message || "美团菜单已同步");
+      await loadMenus();
+      loadShopBindings();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "美团菜单同步失败");
+    } finally {
+      setSyncMeituanLoading(false);
+    }
+  };
+
+  // 导入弹窗：按当前配送地址搜索品牌门店 → 绑定并更新菜单
+  const discoverMeituanShop = async () => {
+    const brand = importBrand.trim();
+    if (!brand) { message.warning("请先选择品牌"); return; }
+    setImportLoading(true);
+    try {
+      const r: any = await oaApi.discoverTeaBrandShop({ brand });
+      message.success(r?.data?.message || "已按地址匹配门店并更新菜单");
+      setImportOpen(false);
+      await loadMenus();
+      loadShopBindings();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "按地址匹配门店失败");
+    } finally {
+      setImportLoading(false);
+    }
+  };
+
+  // 弹窗内当前选中品牌已绑定的美团门店信息
+  const importBinding = useMemo(
+    () => shopBindings.find((x: any) => x.brand === importBrand),
+    [shopBindings, importBrand],
+  );
 
   const teaStickyStyle: React.CSSProperties = {
     position: "sticky", top: 0, zIndex: 20,
@@ -7766,9 +7810,11 @@ ${raw.slice(0, 30000)}`;
               />
               {isAdmin && (
                 <>
-                  <Button size="small" onClick={() => { setImportOpen(true); if (!importBrand && brandList.length) setImportBrand(brandList[0]); }}>
+                  <Button size="small" onClick={openAccountModal}>美团账号</Button>
+                  <Button size="small" onClick={() => openImportModal()}>
                     导入真实菜单
                   </Button>
+                  <Button size="small" loading={syncMeituanLoading} onClick={syncMeituanMenu}>同步美团菜单</Button>
                   <Button size="small" loading={aiLoading} onClick={refreshAI}>AI 更新菜单</Button>
                 </>
               )}
@@ -7781,7 +7827,7 @@ ${raw.slice(0, 30000)}`;
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "8px 0 10px" }}>
             {brandList.map((b) => {
-              const isReal = menus.sources?.[b] === "real";
+              const isReal = menus.sources?.[b] === "real" || menus.sources?.[b] === "meituan";
               return (
                 <div
                   key={b}
@@ -7814,11 +7860,22 @@ ${raw.slice(0, 30000)}`;
                 key={`${m.id}-${idx}`}
                 size="small"
                 hoverable
-                onClick={() => addToCart(m)}
+                onClick={() => openSpecModal(m)}
                 styles={{ body: { padding: 10 } }}
+                style={m.sold_out ? { opacity: 0.55 } : undefined}
               >
-                <div style={{ fontWeight: 600, fontSize: 13, lineHeight: 1.4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {m.name}
+                {m.picture && (
+                  <img
+                    src={m.picture}
+                    alt={m.name}
+                    style={{ width: "100%", height: 84, objectFit: "cover", borderRadius: 6, marginBottom: 6, display: "block" }}
+                  />
+                )}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 4 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13, lineHeight: 1.4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {m.name}
+                  </div>
+                  {m.sold_out && <Tag style={{ fontSize: 11, marginRight: 0, flexShrink: 0 }}>售罄</Tag>}
                 </div>
                 <div style={{ color: "#fa541c", fontSize: 14, fontWeight: 600, marginTop: 2 }}>¥{Number(m.price) || 0}</div>
                 {m.description && (
@@ -7827,10 +7884,10 @@ ${raw.slice(0, 30000)}`;
                   </div>
                 )}
                 <div style={{ marginTop: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <Tag color={m.source === "real" ? "green" : "blue"} style={{ fontSize: 11, marginRight: 0 }}>
-                    {m.source === "real" ? "已校准" : "AI 数据"}
+                  <Tag color={m.source === "meituan" ? "volcano" : m.source === "real" ? "green" : "blue"} style={{ fontSize: 11, marginRight: 0 }}>
+                    {m.source === "meituan" ? "美团实时" : m.source === "real" ? "已校准" : "AI 数据"}
                   </Tag>
-                  <Plus size={15} color="#3370ff" />
+                  <Plus size={15} color={m.sold_out ? "#bfbfbf" : "#3370ff"} />
                 </div>
               </Card>
             ))}
@@ -7897,42 +7954,55 @@ ${raw.slice(0, 30000)}`;
                     <Button size="small" type="text" danger icon={<Trash2 size={13} />} onClick={() => setCart(cart.filter((_, j) => j !== i))} />
                   </div>
                   {c.description && (
-                    <div style={{ color: "#8c8c8c", fontSize: 12, marginTop: 2, lineHeight: 1.5 }}>{c.description}</div>
+                    <div style={{
+                      color: "#8c8c8c", fontSize: 12, marginTop: 2, lineHeight: 1.5,
+                      ...(c.realSpec ? { overflow: "hidden", textOverflow: "ellipsis", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } : {}),
+                    }}>{c.description}</div>
                   )}
-                  <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center" }}>
-                    <Text type="secondary" style={{ fontSize: 12 }}>杯型</Text>
-                    <Select
-                      size="small"
-                      value={c.size || "标准"}
-                      onChange={(v) => setCart(cart.map((x, j) => {
-                        if (j !== i) return x;
-                        const np = sizePriceMap[x.item]?.[v];
-                        return { ...x, size: v, unit_price: np != null ? np : x.unit_price };
-                      }))}
-                      options={Array.from(new Set(["标准", ...TEA_SIZES.filter((s) => s !== "标准" && sizePriceMap[c.item]?.[s] != null), c.size || "标准"]))
-                        .map((s: string) => ({ label: sizePriceMap[c.item]?.[s] != null && s !== "标准" ? `${s} ¥${sizePriceMap[c.item][s]}` : s, value: s }))}
-                      style={{ width: 110 }}
-                    />
-                    {c.size && c.size !== "标准" && sizePriceMap[c.item]?.[c.size] == null && (
-                      <Text type="secondary" style={{ fontSize: 11 }}>（价格以门店为准）</Text>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                    <Select
-                      size="small"
-                      value={c.ice}
-                      onChange={(v) => setCart(cart.map((x, j) => (j === i ? { ...x, ice: v } : x)))}
-                      options={iceOpts.map((s: string) => ({ label: s, value: s }))}
-                      style={{ flex: 1 }}
-                    />
-                    <Select
-                      size="small"
-                      value={c.sweetness}
-                      onChange={(v) => setCart(cart.map((x, j) => (j === i ? { ...x, sweetness: v } : x)))}
-                      options={sweetOpts.map((s: string) => ({ label: s, value: s }))}
-                      style={{ flex: 1 }}
-                    />
-                  </div>
+                  {c.realSpec ? (
+                    <div style={{ marginTop: 6 }}>
+                      <Tag color="orange" style={{ fontSize: 11, whiteSpace: "normal", lineHeight: 1.6, marginRight: 0 }}>
+                        {c.spec || "标准"}
+                      </Tag>
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center" }}>
+                        <Text type="secondary" style={{ fontSize: 12 }}>杯型</Text>
+                        <Select
+                          size="small"
+                          value={c.size || "标准"}
+                          onChange={(v) => setCart(cart.map((x, j) => {
+                            if (j !== i) return x;
+                            const np = sizePriceMap[x.item]?.[v];
+                            return { ...x, size: v, unit_price: np != null ? np : x.unit_price };
+                          }))}
+                          options={Array.from(new Set(["标准", ...TEA_SIZES.filter((s) => s !== "标准" && sizePriceMap[c.item]?.[s] != null), c.size || "标准"]))
+                            .map((s: string) => ({ label: sizePriceMap[c.item]?.[s] != null && s !== "标准" ? `${s} ¥${sizePriceMap[c.item][s]}` : s, value: s }))}
+                          style={{ width: 110 }}
+                        />
+                        {c.size && c.size !== "标准" && sizePriceMap[c.item]?.[c.size] == null && (
+                          <Text type="secondary" style={{ fontSize: 11 }}>（价格以门店为准）</Text>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                        <Select
+                          size="small"
+                          value={c.ice}
+                          onChange={(v) => setCart(cart.map((x, j) => (j === i ? { ...x, ice: v } : x)))}
+                          options={iceOpts.map((s: string) => ({ label: s, value: s }))}
+                          style={{ flex: 1 }}
+                        />
+                        <Select
+                          size="small"
+                          value={c.sweetness}
+                          onChange={(v) => setCart(cart.map((x, j) => (j === i ? { ...x, sweetness: v } : x)))}
+                          options={sweetOpts.map((s: string) => ({ label: s, value: s }))}
+                          style={{ flex: 1 }}
+                        />
+                      </div>
+                    </>
+                  )}
                   <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center" }}>
                     <Button size="small" onClick={() => setCart(cart.map((x, j) => (j === i ? { ...x, qty: Math.max(1, x.qty - 1) } : x)))}>-</Button>
                     <span style={{ minWidth: 20, textAlign: "center" }}>{c.qty}</span>
@@ -8045,83 +8115,173 @@ ${raw.slice(0, 30000)}`;
         </div>
       )}
 
-      {/* 导入真实菜单弹窗 */}
+      {/* 美团真实规格选择弹窗 */}
       <Modal
-        title="导入真实菜单"
+        title={specItem ? `${specItem.name} · 选择规格` : "选择规格"}
+        open={!!specItem}
+        onCancel={() => setSpecItem(null)}
+        onOk={confirmSpecAdd}
+        okText="加入购物车"
+        cancelText="取消"
+        width={480}
+      >
+        {specItem && (
+          <div style={{ display: "grid", gap: 12 }}>
+            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+              {specItem.picture && (
+                <img src={specItem.picture} alt={specItem.name} style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 8, flexShrink: 0 }} />
+              )}
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{specItem.name}</div>
+                <div style={{ color: "#fa541c", fontWeight: 600, marginTop: 2 }}>¥{Number(specItem.price) || 0}</div>
+                {specItem.category && <Tag color="volcano" style={{ fontSize: 11, marginTop: 4 }}>{specItem.category}</Tag>}
+              </div>
+            </div>
+            {(specItem.groups || []).map((g: any) => (
+              <div key={g.name}>
+                <div style={{ fontSize: 13, marginBottom: 6 }}>{g.name}</div>
+                <Space wrap size={6}>
+                  {(g.values || []).map((v: any) => (
+                    <Button
+                      key={v.name}
+                      size="small"
+                      type={specSel[g.name] === v.name ? "primary" : "default"}
+                      onClick={() => setSpecSel((s) => ({ ...s, [g.name]: v.name }))}
+                    >
+                      {v.name}
+                    </Button>
+                  ))}
+                </Space>
+              </div>
+            ))}
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 13 }}>数量</span>
+              <Button size="small" onClick={() => setSpecQty((q) => Math.max(1, q - 1))}>-</Button>
+              <span style={{ minWidth: 20, textAlign: "center" }}>{specQty}</span>
+              <Button size="small" onClick={() => setSpecQty((q) => q + 1)}>+</Button>
+              <Text type="danger" strong style={{ marginLeft: "auto" }}>
+                ¥{((Number(specItem.price) || 0) * specQty).toFixed(2)}
+              </Text>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* 美团门店导入弹窗：选择品牌 → 粘贴美团分享短链/门店链接 → 解析并更新菜单 */}
+      <Modal
+        title="导入真实菜单（美团门店链接）"
         open={importOpen}
         onCancel={() => setImportOpen(false)}
-        width={640}
+        width={560}
         footer={[
           <Button key="cancel" onClick={() => setImportOpen(false)}>取消</Button>,
-          <Button key="ok" type="primary" loading={importLoading} onClick={submitImport}>导入</Button>,
+          <Button key="discover" loading={importLoading} onClick={discoverMeituanShop}>按地址自动查找并同步</Button>,
+          <Button key="ok" type="primary" loading={importLoading} onClick={submitMeituanImport}>解析链接并更新菜单</Button>,
         ]}
       >
         <div style={{ display: "grid", gap: 12 }}>
-          <Collapse
-            size="small"
-            items={[{
-              key: "guide",
-              label: "导入方法说明（如何抓包获取菜单数据）",
-              children: (
-                <div style={{ fontSize: 13, lineHeight: 1.9 }}>
-                  <div>1. 下载抓包工具 <a href="https://reqable.com/zh-CN/download/" target="_blank" rel="noreferrer">Reqable</a> 并安装</div>
-                  <div>2. 打开 Reqable，确保顶部开关为「已启用」状态（本机抓包无需配证书）</div>
-                  <div>3. 电脑微信打开目标品牌小程序（如喜茶/霸王茶姬），进入点单页面并下拉浏览</div>
-                  <div>4. 回到 Reqable，在请求列表中找到菜单接口（域名含品牌关键词、响应含商品名和价格）</div>
-                  <div>5. 判断方法：点击请求 → 「响应」标签 → JSON 里能搜到「拿铁」「奶茶」等品名</div>
-                  <div>6. 方式一（URL）：右键请求 → 复制 URL，若响应是公开 JSON（如喜茶 CDN）直接导入成功</div>
-                  <div>7. 方式三（推荐）：右键请求 → 复制响应体，粘贴到下方「粘贴响应 JSON」框</div>
-                  <div>8. 全部 URL 列表也可以整包粘贴到方式一，系统会 AI 自动识别菜单接口</div>
-                </div>
-              ),
-            }]}
-          />
           <div>
-            <Text strong style={{ fontSize: 13 }}>品牌</Text>
+            <div style={{ fontSize: 13, marginBottom: 4 }}>品牌</div>
             <Select
-              mode="tags" showSearch
-              value={importBrand ? [importBrand] : []}
-              onChange={(vals: string[]) => setImportBrand((vals[0] || "").slice(0, 50))}
+              showSearch
+              value={importBrand || undefined}
+              onChange={(v: string) => { setImportBrand(v); setImportLink(""); }}
               options={brandList.map((b) => ({ value: b, label: b }))}
-              placeholder="点此下拉选择品牌；直接输入名称可导入新品牌"
-              maxCount={1}
+              placeholder="选择要导入菜单的品牌"
               optionFilterProp="label"
-              style={{ width: "100%", marginTop: 6 }}
+              style={{ width: "100%" }}
             />
           </div>
+          {importBrand && (
+            <div style={{ fontSize: 12, lineHeight: 1.8 }}>
+              {importBinding ? (
+                <Space size={6} wrap>
+                  <Tag color="green">已绑定门店</Tag>
+                  <span>{importBinding.shop_name || importBinding.shop_id}</span>
+                  {importBinding.last_sync_status === "failed"
+                    ? <Tag color="red">最近同步失败</Tag>
+                    : importBinding.last_sync_at && (
+                      <Text type="secondary">
+                        最近同步：{String(importBinding.last_sync_at).slice(5, 16)}
+                        {importBinding.last_sync_message ? `（${importBinding.last_sync_message}）` : ""}
+                      </Text>
+                    )}
+                </Space>
+              ) : (
+                <Text type="secondary">该品牌尚未绑定美团门店，请粘贴门店分享链接后导入。</Text>
+              )}
+            </div>
+          )}
           <div>
-            <Text strong style={{ fontSize: 13 }}>方式一：粘贴 URL 列表（AI 自动识别菜单接口）</Text>
+            <div style={{ fontSize: 13, marginBottom: 4 }}>美团门店链接 / 分享短链 / 门店 ID</div>
             <TextArea
-              rows={4}
-              value={importUrlList}
-              onChange={(e) => setImportUrlList(e.target.value)}
-              placeholder="把 Reqable 里复制的 URL 列表整包粘贴进来（每行一个）"
-              style={{ marginTop: 6 }}
+              rows={3}
+              value={importLink}
+              onChange={(e) => setImportLink(e.target.value)}
+              placeholder="把美团 App 门店页「分享→复制链接」得到的短链（如 http://dpurl.cn/xxxx）粘贴到这里，自动解析门店 ID；留空则按当前已绑定门店重新同步"
             />
           </div>
-          <div>
-            <Text strong style={{ fontSize: 13 }}>方式二：单个菜单接口 URL（响应为公开 JSON 时）</Text>
-            <Input
-              value={importUrl}
-              onChange={(e) => setImportUrl(e.target.value)}
-              placeholder="https://static-cos-menu.example.com/menu.json?..."
-              style={{ marginTop: 6 }}
-            />
-          </div>
-          <div>
-            <Text strong style={{ fontSize: 13 }}>方式三：粘贴响应 JSON / 任意菜单内容（识别失败自动调用 AI）</Text>
-            <TextArea
-              rows={6}
-              value={importJson}
-              onChange={(e) => setImportJson(e.target.value)}
-              placeholder="右键请求 → 复制响应体，完整粘贴；常规解析识别不出商品时将自动调用 AI 兜底识别"
-              style={{ marginTop: 6 }}
-            />
-          </div>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            三种方式按顺序自动择一执行；导入成功后该品牌标记为「已校准」，每周 AI 更新自动跳过。
+          <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.8 }}>
+            粘贴链接后点「解析链接并更新菜单」：后端自动解析门店 ID → 绑定该品牌 → 拉取美团真实菜单（菜品 / 规格组 / 图片 / 售罄 / 价格）。
+            「按地址自动查找」会用当前美团账号的配送地址调用 search 接口，受美团风控影响可能返回 403，失败时请改用分享链接。
+            导入成功后纳入每天 09:05 的自动同步（需正式环境开启定时任务调度器）。
           </Text>
         </div>
+      </Modal>
+
+      {/* 美团账号设置弹窗：选择验证码转发器手机号 + 自动登录 */}
+      <Modal
+        title="美团账号（自动登录）"
+        open={acctOpen}
+        onCancel={() => setAcctOpen(false)}
+        width={560}
+        footer={[
+          <Button key="cancel" onClick={() => setAcctOpen(false)}>关闭</Button>,
+          <Button key="save" loading={acctSaving && !acctLogging} onClick={saveMeituanAccount}>保存设置</Button>,
+          <Button key="login" type="primary" loading={acctLogging} onClick={autoLoginMeituan}>保存并自动登录</Button>,
+        ]}
+      >
+        <Spin spinning={acctLoading}>
+          <div style={{ display: "grid", gap: 12 }}>
+            <div>
+              <div style={{ fontSize: 13, marginBottom: 4 }}>选择验证码转发器手机号</div>
+              <Select
+                showSearch
+                value={acctForwarderId}
+                onChange={onPickForwarder}
+                options={acctForwarders.map((f: any) => ({
+                  value: f.id,
+                  label: `${f.name}${f.phone ? `（${f.phone}）` : "（未填手机号）"}${f.enabled ? "" : " · 已停用"}`,
+                  disabled: !f.enabled,
+                }))}
+                placeholder={acctForwarders.length ? "选择短信验证码转发器" : "暂无转发器，请先在验证码中心配置"}
+                optionFilterProp="label"
+                style={{ width: "100%" }}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 13, marginBottom: 4 }}>美团登录手机号</div>
+              <Input value={acctPhone} onChange={(e) => setAcctPhone(e.target.value)} placeholder="选择转发器后自动填充，也可手动修改" />
+            </div>
+            <div>
+              <div style={{ fontSize: 13, marginBottom: 4 }}>短信平台过滤关键词</div>
+              <Input value={acctPlatform} onChange={(e) => setAcctPlatform(e.target.value)} placeholder="默认「美团」，用于从转发短信中筛选美团验证码" />
+            </div>
+            <div style={{ fontSize: 12, color: "#86909c", lineHeight: 1.8 }}>
+              当前会话：{acctSession ? <Tag color="green" style={{ margin: 0 }}>已存在登录会话</Tag> : <Tag color="red" style={{ margin: 0 }}>未登录/会话缺失</Tag>}
+              {acctCfg?.last_status && (
+                <>
+                  {" "}· 最近登录：{acctCfg.last_status === "success" ? <Tag color="green" style={{ margin: 0 }}>成功</Tag> : <Tag color="red" style={{ margin: 0 }}>失败</Tag>}
+                  {acctCfg.last_login_at ? `（${String(acctCfg.last_login_at).slice(0, 16)}）` : ""}
+                </>
+              )}
+              {acctCfg?.last_message && <div style={{ marginTop: 4, color: acctCfg.last_status === "failed" ? "#cf1322" : "#86909c" }}>最近信息：{acctCfg.last_message}</div>}
+            </div>
+            <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.8 }}>
+              自动登录会打开 Chrome 访问美团外卖登录页：自动填写手机号 → 点击获取验证码 → 轮询验证码转发器获取最新短信 → 自动填写并登录，成功后写入 meituan-cli 会话（session.json）。若出现滑块/安全验证，需人工在弹出的浏览器窗口完成。
+            </Text>
+          </div>
+        </Spin>
       </Modal>
     </div>
   );
@@ -8186,6 +8346,13 @@ function TeaAdminWorkspace({ onBack }: { onBack: () => void }) {
   );
 
   const dateStr = date.format("YYYY-MM-DD");
+  // 批次下单（财务审批后推送美团）
+  const [batches, setBatches] = useState<any[]>([]);
+  const [batchBrand, setBatchBrand] = useState<string>("");
+  const [batchBusy, setBatchBusy] = useState<string>("");
+  const [batchPay, setBatchPay] = useState<{ open: boolean; url: string; orderId: string; total: number }>({ open: false, url: "", orderId: "", total: 0 });
+  const [batchReject, setBatchReject] = useState<{ open: boolean; id: number; note: string }>({ open: false, id: 0, note: "" });
+  const [batchPaid, setBatchPaid] = useState<{ open: boolean; id: number; amount: number }>({ open: false, id: 0, amount: 0 });
 
   const load = useCallback(async (d: string, inc: boolean) => {
     setLoading(true);
@@ -8200,16 +8367,29 @@ function TeaAdminWorkspace({ onBack }: { onBack: () => void }) {
     }
   }, []);
 
+  const loadBatches = useCallback(async (d: string) => {
+    try {
+      const r: any = await oaApi.listTeaOrderBatches(d);
+      setBatches(r?.data?.data || []);
+    } catch {
+      setBatches([]);
+    }
+  }, []);
+
   useEffect(() => {
     load(dateStr, includeSystem);
-  }, [dateStr, includeSystem, load]);
+    loadBatches(dateStr);
+  }, [dateStr, includeSystem, load, loadBatches]);
 
   const toggleSystem = (v: boolean) => {
     setIncludeSystem(v);
     localStorage.setItem("tea_include_system", v ? "1" : "0");
   };
 
-  const reload = () => load(dateStr, includeSystem);
+  const reload = () => {
+    load(dateStr, includeSystem);
+    loadBatches(dateStr);
+  };
 
   const handleFinish = async (id: number) => {
     setBusyId(id);
@@ -8237,10 +8417,91 @@ function TeaAdminWorkspace({ onBack }: { onBack: () => void }) {
     }
   };
 
+  const runBatchAction = async (key: string, fn: () => Promise<any>) => {
+    if (batchBusy) return null;
+    setBatchBusy(key);
+    try {
+      const r: any = await fn();
+      message.success(r?.data?.message || "操作成功");
+      await Promise.all([loadBatches(dateStr), load(dateStr, includeSystem)]);
+      return r;
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "操作失败，请稍后重试");
+      loadBatches(dateStr);
+      return null;
+    } finally {
+      setBatchBusy("");
+    }
+  };
+
+  const previewBatch = (brand?: string) => {
+    const b = (brand || batchBrand || "").trim();
+    if (!b) { message.warning("请先选择品牌"); return; }
+    runBatchAction(`preview-${b}`, () => oaApi.previewTeaOrderBatch({ date: dateStr, brand: b }));
+  };
+
+  const submitBatchApproval = (b: any) => runBatchAction(`submit-${b.id}`, () => oaApi.submitTeaBatchApproval(b.id));
+  const withdrawBatchApproval = (b: any) => runBatchAction(`withdraw-${b.id}`, () => oaApi.withdrawTeaBatchApproval(b.id));
+  const reviewBatch = (b: any, status: "已通过" | "已驳回", note = "") =>
+    runBatchAction(`review-${b.id}`, () => oaApi.reviewTeaBatch(b.id, { status, note }));
+  const pushBatch = (b: any) => {
+    Modal.confirm({
+      title: `推送美团订单（${b.brand} ¥${Number(b.pay_total || 0).toFixed(2)}）`,
+      content: "财务审批已通过。确认后将调用美团外卖创建真实未支付订单，请确认金额无误。",
+      okText: "确认推送",
+      onOk: async () => { await runBatchAction(`push-${b.id}`, () => oaApi.pushTeaBatchMeituan(b.id)); },
+    });
+  };
+  const getBatchPayLink = async (b: any) => {
+    const r = await runBatchAction(`pay-${b.id}`, () => oaApi.getTeaBatchPayLink(b.id));
+    if (r) {
+      const d = r?.data?.data || {};
+      setBatchPay({ open: true, url: d.pay_url || "", orderId: d.order_id || b.order_id || "", total: Number(d.pay_total || b.pay_total || 0) });
+    }
+  };
+  const doConfirmBatchPaid = async () => {
+    const id = batchPaid.id;
+    const amount = batchPaid.amount;
+    setBatchPaid({ open: false, id: 0, amount: 0 });
+    await runBatchAction(`paid-${id}`, () => oaApi.confirmTeaBatchPaid(id, { paid_amount: amount }));
+  };
+  const cancelBatch = (b: any) =>
+    Modal.confirm({
+      title: `取消批次（${b.brand}）`,
+      content: b.order_id ? "将同时尝试取消美团未支付订单并释放员工订单，确定继续？" : "确定取消该批次并释放员工订单？",
+      okText: "确认取消",
+      okButtonProps: { danger: true },
+      onOk: async () => { await runBatchAction(`cancel-${b.id}`, () => oaApi.cancelTeaBatch(b.id)); },
+    });
+
   const summary = data?.summary || {};
   const orderedAll: any[] = data?.ordered || [];
   const unorderedAll: any[] = data?.unordered || [];
   const roles: any[] = data?.roles || [];
+
+  const batchBrandOptions = useMemo(() => {
+    const set = new Set<string>();
+    orderedAll.forEach((p: any) => (p.items || []).forEach((it: any) => {
+      if (it.status !== "已取消" && it.brand) set.add(it.brand);
+    }));
+    batches.forEach((b: any) => { if (b.brand) set.add(b.brand); });
+    return Array.from(set).map((b) => ({ label: b, value: b }));
+  }, [orderedAll, batches]);
+
+  useEffect(() => {
+    if (batchBrandOptions.length === 0) return;
+    if (!batchBrand || !batchBrandOptions.some((o) => o.value === batchBrand)) {
+      setBatchBrand(batchBrandOptions[0].value);
+    }
+  }, [batchBrand, batchBrandOptions]);
+
+  const batchStatusColor = (s: string) =>
+    s === "已报价" ? "blue"
+      : s === "审批中" ? "gold"
+        : s === "已通过待推单" ? "cyan"
+          : s === "已下单待支付" ? "orange"
+            : s === "已完成" ? "green"
+              : s === "已驳回" ? "red" : "default";
 
   const kwNorm = kw.trim().toLowerCase();
   const matchKw = useCallback(
@@ -8480,6 +8741,152 @@ function TeaAdminWorkspace({ onBack }: { onBack: () => void }) {
           />
         )}
 
+        {/* 批次下单：汇总 → 美团报价 → 提交财务审批 → 审批通过后推送美团订单 → 支付码 */}
+        <Card
+          size="small"
+          style={{ borderRadius: 10, marginBottom: 12 }}
+          styles={{ body: { padding: "12px 16px" } }}
+          title={(
+            <Space size={8} wrap>
+              <span style={{ fontWeight: 600 }}>批次下单（财务审批后推送美团）</span>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                汇总当日品牌点单 → 美团报价 → 提交财务审批 → 审批通过后推送美团订单 → 人工支付
+              </Text>
+            </Space>
+          )}
+          extra={(
+            <Space size={8}>
+              <Select
+                size="small"
+                value={batchBrand || undefined}
+                onChange={(v) => setBatchBrand(v)}
+                options={batchBrandOptions}
+                placeholder="选择品牌"
+                style={{ width: 140 }}
+              />
+              <Button
+                size="small"
+                type="primary"
+                loading={batchBusy === `preview-${batchBrand}`}
+                disabled={!batchBrand}
+                onClick={() => previewBatch()}
+              >
+                生成报价预览
+              </Button>
+            </Space>
+          )}
+        >
+          {batches.length === 0 ? (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无批次：先选择品牌点「生成报价预览」，预览通过后提交财务审批" />
+          ) : (
+            <div style={{ display: "grid", gap: 10 }}>
+              {batches.map((b: any) => {
+                const quote = b.quote || {};
+                const rawQ = quote.raw || {};
+                const items = b.items || {};
+                const lines = items.lines || [];
+                const anomalies = items.anomalies || [];
+                const cups = lines.reduce((s: number, l: any) => s + Number(l.qty || 0), 0);
+                return (
+                  <Card key={b.id} size="small" style={{ borderRadius: 8, border: "1px solid #f0f0f0" }} styles={{ body: { padding: 12 } }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <Tag color="geekblue" style={{ margin: 0 }}>{b.brand}</Tag>
+                      <span style={{ fontSize: 12, color: "#86909c" }}>{b.biz_date} · {b.batch_no}</span>
+                      <Tag color={batchStatusColor(b.status)} style={{ margin: 0 }}>{b.status}</Tag>
+                      {b.approval_status && <Tag style={{ margin: 0 }}>审批：{b.approval_status}</Tag>}
+                      <span style={{ fontSize: 12, color: "#86909c" }}>{items.shop_name || b.shop_id}</span>
+                      <Space size={6} style={{ marginLeft: "auto" }} wrap>
+                        {b.status === "已报价" && (
+                          <>
+                            <Button size="small" type="primary" loading={batchBusy === `submit-${b.id}`} disabled={!!quote.error} onClick={() => submitBatchApproval(b)}>
+                              提交财务审批
+                            </Button>
+                            <Button size="small" loading={batchBusy === `preview-${b.brand}`} onClick={() => previewBatch(b.brand)}>重新报价</Button>
+                            <Button size="small" danger onClick={() => cancelBatch(b)}>取消批次</Button>
+                          </>
+                        )}
+                        {b.status === "审批中" && (
+                          <>
+                            <Button size="small" type="primary" loading={batchBusy === `review-${b.id}`} onClick={() => reviewBatch(b, "已通过")}>财务通过</Button>
+                            <Button size="small" danger disabled={batchBusy === `review-${b.id}`} onClick={() => setBatchReject({ open: true, id: b.id, note: "" })}>驳回</Button>
+                            <Button size="small" loading={batchBusy === `withdraw-${b.id}`} onClick={() => withdrawBatchApproval(b)}>撤回审批</Button>
+                          </>
+                        )}
+                        {b.status === "已通过待推单" && (
+                          <>
+                            <Button size="small" type="primary" loading={batchBusy === `push-${b.id}`} onClick={() => pushBatch(b)}>推送美团订单</Button>
+                            <Button size="small" danger onClick={() => cancelBatch(b)}>取消批次</Button>
+                          </>
+                        )}
+                        {b.status === "已下单待支付" && (
+                          <>
+                            <Button size="small" type="primary" loading={batchBusy === `pay-${b.id}`} onClick={() => getBatchPayLink(b)}>获取支付码</Button>
+                            <Button size="small" loading={batchBusy === `paid-${b.id}`} onClick={() => setBatchPaid({ open: true, id: b.id, amount: Number(b.pay_total || 0) })}>确认已支付</Button>
+                            <Button size="small" danger onClick={() => cancelBatch(b)}>取消订单</Button>
+                          </>
+                        )}
+                        {b.status === "已驳回" && (
+                          <>
+                            <Button size="small" loading={batchBusy === `preview-${b.brand}`} onClick={() => previewBatch(b.brand)}>重新报价</Button>
+                            <Button size="small" danger onClick={() => cancelBatch(b)}>取消批次</Button>
+                          </>
+                        )}
+                      </Space>
+                    </div>
+                    <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12, marginTop: 8 }}>
+                      <span>OA 预估：<b>¥{Number(b.oa_total || 0).toFixed(2)}</b></span>
+                      <span>美团预估实付：<b style={{ color: "#fa541c" }}>¥{Number(b.pay_total || 0).toFixed(2)}</b></span>
+                      {rawQ.delivery != null && <span>配送 ¥{Number(rawQ.delivery).toFixed(2)}</span>}
+                      {rawQ.packaging != null && <span>包装 ¥{Number(rawQ.packaging).toFixed(2)}</span>}
+                      {rawQ.discount != null && <span>优惠 -¥{Number(rawQ.discount).toFixed(2)}</span>}
+                      {rawQ.eta && <span>预计送达 {rawQ.eta}</span>}
+                      <span>合并 {lines.length} 项 / {cups} 杯</span>
+                    </div>
+                    {quote.error && <Alert type="warning" showIcon style={{ marginTop: 8 }} message={`美团报价异常：${quote.error}`} />}
+                    {b.approve_note && (
+                      <div style={{ fontSize: 12, color: b.status === "已驳回" ? "#cf1322" : "#86909c", marginTop: 6 }}>
+                        审批意见：{b.approve_note}{b.approver ? `（${b.approver}）` : ""}
+                      </div>
+                    )}
+                    {b.order_id && (
+                      <div style={{ fontSize: 12, marginTop: 6 }}>
+                        美团订单号：<b>{b.order_id}</b>
+                        {b.status === "已完成" && b.paid_at ? ` · 已支付 ¥${Number(b.paid_amount || b.pay_total || 0).toFixed(2)}（${String(b.paid_at).slice(0, 16)}）` : ""}
+                      </div>
+                    )}
+                    {b.error && <Alert type="error" showIcon style={{ marginTop: 8 }} message={`最近错误：${b.error}`} />}
+                    {lines.length > 0 && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: "#4e5969", display: "grid", gap: 2 }}>
+                        {lines.map((l: any, i: number) => (
+                          <div key={i}>
+                            {l.qty}× {l.item}（{l.spec}）¥{Number(l.oa_total || 0).toFixed(2)}｜
+                            {(l.options || []).join("、") || "标准"}｜{(l.employees || []).join("、")}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {anomalies.length > 0 && (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        style={{ marginTop: 8 }}
+                        message={`${anomalies.length} 行异常未纳入本次美团下单（请取消批次/调整后重试或人工在美团 App 下单）`}
+                        description={(
+                          <div style={{ fontSize: 12, lineHeight: 1.8 }}>
+                            {anomalies.map((a: any, i: number) => (
+                              <div key={i}>{a.nickname}｜{a.qty}× {a.item}（{a.spec}）— {a.reason}</div>
+                            ))}
+                          </div>
+                        )}
+                      />
+                    )}
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+
         <Card style={{ borderRadius: 10 }} styles={{ body: { padding: "14px 16px 18px" } }}>
           <Tabs
             activeKey={tab}
@@ -8691,6 +9098,79 @@ function TeaAdminWorkspace({ onBack }: { onBack: () => void }) {
           />
         </Card>
       </Spin>
+
+      {/* 美团支付码弹窗 */}
+      <Modal
+        title="美团订单支付"
+        open={batchPay.open}
+        onCancel={() => setBatchPay({ open: false, url: "", orderId: "", total: 0 })}
+        footer={[
+          <Button
+            key="copy"
+            disabled={!batchPay.url}
+            onClick={() => { copyText(batchPay.url); message.success("支付链接已复制"); }}
+          >
+            复制支付链接
+          </Button>,
+          <Button key="close" type="primary" onClick={() => setBatchPay({ open: false, url: "", orderId: "", total: 0 })}>
+            我已支付
+          </Button>,
+        ]}
+      >
+        <div style={{ display: "grid", gap: 8 }}>
+          <div style={{ fontSize: 13 }}>美团订单号：<b>{batchPay.orderId}</b></div>
+          <div style={{ fontSize: 13 }}>应付金额：<b style={{ color: "#fa541c" }}>¥{batchPay.total.toFixed(2)}</b></div>
+          <div style={{ fontSize: 12, color: "#86909c", lineHeight: 1.8 }}>
+            请用手机打开下方支付链接，或用同一美团账号在美团 App「我的订单 → 待支付」中完成支付；
+            支付完成后回到本页点击「确认已支付」。
+          </div>
+          <TextArea rows={3} value={batchPay.url} readOnly />
+        </div>
+      </Modal>
+
+      {/* 驳回下午茶下单申请弹窗 */}
+      <Modal
+        title="驳回下午茶下单申请"
+        open={batchReject.open}
+        onCancel={() => setBatchReject({ open: false, id: 0, note: "" })}
+        onOk={async () => {
+          if (!batchReject.note.trim()) { message.warning("请填写驳回原因"); return; }
+          const id = batchReject.id;
+          const note = batchReject.note.trim();
+          setBatchReject({ open: false, id: 0, note: "" });
+          const b = batches.find((x: any) => x.id === id);
+          if (b) await reviewBatch(b, "已驳回", note);
+        }}
+        okText="确认驳回"
+        okButtonProps={{ danger: true }}
+      >
+        <TextArea
+          rows={3}
+          value={batchReject.note}
+          onChange={(e) => setBatchReject({ ...batchReject, note: e.target.value })}
+          placeholder="请填写驳回原因（必填）"
+        />
+      </Modal>
+
+      {/* 确认已支付弹窗 */}
+      <Modal
+        title="确认已支付"
+        open={batchPaid.open}
+        onCancel={() => setBatchPaid({ open: false, id: 0, amount: 0 })}
+        onOk={doConfirmBatchPaid}
+        okText="确认已支付"
+      >
+        <div style={{ display: "grid", gap: 10 }}>
+          <div style={{ fontSize: 13 }}>请确认已在美团完成支付，并填写实际支付金额（元）：</div>
+          <InputNumber
+            min={0}
+            precision={2}
+            style={{ width: "100%" }}
+            value={batchPaid.amount}
+            onChange={(v) => setBatchPaid({ ...batchPaid, amount: Number(v) || 0 })}
+          />
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -1248,7 +1248,10 @@ export const oaApi = {
   // 下午茶：菜单与点单
   loadTeaMenus: () => apiClient.get("/oa/tea-menus"),
   refreshTeaMenus: () => apiClient.post("/oa/tea-menus/refresh"),
-  importTeaMenu: (data: { brand: string; url?: string; items?: { name: string; price: number; description?: string }[] }) =>
+  syncMeituanTeaMenu: (data: Record<string, any>) => apiClient.post("/oa/tea-menus/sync-meituan", data),
+  discoverTeaBrandShop: (data: Record<string, any>) => apiClient.post("/oa/tea-menus/shops/discover", data),
+  listTeaBrandShops: () => apiClient.get("/oa/tea-menus/shops"),
+  importTeaMenu: (data: { brand: string; url?: string; raw?: string; items?: { name: string; price: number; description?: string }[] }) =>
     apiClient.post("/oa/tea-menus/import", data),
   importTeaMenuSmart: (data: { brand: string; url_list: string }) =>
     apiClient.post("/oa/tea-menus/import-smart", data),
@@ -1261,6 +1264,20 @@ export const oaApi = {
   submitTeaOrder: (data: Record<string, any>) => apiClient.post("/oa/tea-orders", data),
   cancelTeaOrder: (id: number) => apiClient.post(`/oa/tea-orders/${id}/cancel`),
   finishTeaOrder: (id: number) => apiClient.post(`/oa/tea-orders/${id}/finish`),
+  // 下午茶统一下单批次（财务审批后推送美团）
+  listTeaOrderBatches: (date: string) => apiClient.get("/oa/tea-order-batches", { params: { date } }),
+  previewTeaOrderBatch: (data: { date: string; brand: string }) => apiClient.post("/oa/tea-order-batches/preview", data),
+  submitTeaBatchApproval: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/submit-approval`),
+  withdrawTeaBatchApproval: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/withdraw-approval`, {}),
+  reviewTeaBatch: (id: number, data: { status: "已通过" | "已驳回"; note?: string }) => apiClient.post(`/oa/tea-order-batches/${id}/review`, data),
+  pushTeaBatchMeituan: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/push-meituan`),
+  getTeaBatchPayLink: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/pay-link`),
+  confirmTeaBatchPaid: (id: number, data?: { paid_amount?: number }) => apiClient.post(`/oa/tea-order-batches/${id}/confirm-paid`, data || {}),
+  cancelTeaBatch: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/cancel`),
+  // 美团账号设置与自动登录
+  getMeituanAccount: () => apiClient.get("/oa/tea-menus/meituan-account"),
+  saveMeituanAccount: (data: Record<string, any>) => apiClient.put("/oa/tea-menus/meituan-account", data),
+  loginMeituanAccount: () => apiClient.post("/oa/tea-menus/meituan-account/login", {}, { timeout: 240000 }),
 };
 
 // ========== OA 候选人池 / 社保 ==========

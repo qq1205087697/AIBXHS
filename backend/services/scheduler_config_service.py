@@ -82,6 +82,8 @@ def get_registry() -> List[Dict[str, Any]]:
              desc="页面优化机器人全量评分流水线（每周日4:30）"),
         cron("oa_social_security_monthly", "OA", day=10, hour=9, minute=0,
              desc="每月10号自动生成社保公积金缴纳报销单并提交报销审批"),
+        cron("oa_tea_menu_daily_sync", "OA", hour=9, minute=5,
+             desc="每日同步下午茶美团菜单"),
     ]
 
     # 各任务的详细描述（系统设置页描述列展示）
@@ -110,6 +112,7 @@ def get_registry() -> List[Dict[str, Any]]:
         "e_grade_page_info_push": "每月 3 日凌晨筛选月销量等级为 E 的页面优化记录，自动推送到飞书待评分队列",
         "pending_queue_pipeline_weekly": "每周日凌晨跑页面优化机器人待评分队列全量流水线：前台检查视频/A+（英德站错峰限速）→ 星级/图片数 → 广告数 → 反查流量词+自动评分 → 已填竞品价格的记录自动评分收官并退出待评分队列",
         "oa_social_security_monthly": "每月 10 日自动为在职员工生成当月社保公积金缴纳明细（沿用最近月份明细），并生成普通报销单（类型：社保公积金）走报销审批流程、通知审批人",
+        "oa_tea_menu_daily_sync": "每天定时通过 meituan-cli 读取已绑定门店的美团真实菜单，更新下午茶各品牌菜品、规格组、价格与售罄状态（需配置 MEITUAN_CLI_* 且 ENABLE_SCHEDULER=true）",
     }
     for item in registry:
         item["desc"] = details.get(item["id"], "")
