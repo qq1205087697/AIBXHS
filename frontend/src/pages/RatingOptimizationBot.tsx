@@ -692,7 +692,7 @@ const RatingOptimizationBot: React.FC = () => {
     try {
       const res = await productPageInfoApi.submitRating(selectedIds)
       if (res.data.success) {
-        message.success(`成功提交 ${res.data.data.count} 条数据到飞书`)
+        message.success(`已提交 ${res.data.data.count} 条到待评分队列`)
         // 清空选中状态并刷新列表（记录已标记为待评分）
         setSelectedIds([])
         dataCache.current.clear()

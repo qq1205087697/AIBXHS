@@ -587,6 +587,7 @@ const PermissionManagement: React.FC = () => {
         '差评机器人': { icon: <RobotOutlined />, color: '#fa8c16' },
         '邮件机器人': { icon: <MailOutlined />, color: '#1890ff' },
         '页面优化机器人': { icon: <StarOutlined />, color: '#faad14' },
+        'Listing生成机器人': { icon: <FileTextOutlined />, color: '#52c41a' },
         '补货管理': { icon: <PlusSquareOutlined />, color: '#7c3aed' },
         '发货管理': { icon: <ShopOutlined />, color: '#1890ff' },
         '选品管理': { icon: <StarOutlined />, color: '#eb2f96' },
@@ -629,7 +630,7 @@ const PermissionManagement: React.FC = () => {
       label: '机器人',
       icon: <RobotOutlined />,
       color: '#1677ff',
-      modules: ['库存机器人', '差评机器人', '邮件机器人', '页面优化机器人', '选品管理', '开发机器人', '财务机器人'],
+      modules: ['库存机器人', '差评机器人', '邮件机器人', '页面优化机器人', 'Listing生成机器人', '选品管理', '开发机器人', '财务机器人'],
     },
     {
       key: 'media',
