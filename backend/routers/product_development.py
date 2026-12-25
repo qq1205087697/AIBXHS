@@ -254,9 +254,10 @@ def _match_or_create_product_code(db: Session, tenant_id: int, item: AdProductIn
             code = _next_product_code(db, tenant_id)
             db.execute(text("""
                 INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute,
-                                      category, purchase_price, status, is_robot_monitored, no_accessory, local_quantity)
+                                      category, purchase_price, status, is_robot_monitored, no_accessory, local_quantity,
+                                      auto_media_enabled)
                 VALUES (:tid, :code, :name, :name_en, 'finished', 'general',
-                        :category, :price, 'active', 1, 0, 0)
+                        :category, :price, 'active', 1, 0, 0, 1)
             """), {
                 "tid": tenant_id, "code": code, "name": name,
                 "name_en": (item.title_en or "").strip()[:255] or None,
@@ -1259,10 +1260,10 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
         result = db.execute(text("""
             INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
                 purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
-                created_at, updated_at)
+                auto_media_enabled, created_at, updated_at)
             VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
                 :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
-                :created_at, :updated_at)
+                1, :created_at, :updated_at)
         """), {
             "tenant_id": tenant_id,
             "product_code": product_code,
@@ -1659,6 +1660,22 @@ async def update_warehouse(
     if payload.warehouse_note is not None:
         item.warehouse_note = payload.warehouse_note
     db.commit()
+    # 仓库传图事件：若对应产品平台行已有 ASIN，自动执行阶段4统一检查（阶段5自动提报）
+    try:
+        pc = (item.product_code or "").strip()
+        nm = (item.product_name_zh or "").strip()
+        if pc or nm:
+            prow = db.execute(text("""
+                SELECT id FROM products
+                WHERE tenant_id = :tid AND deleted_at IS NULL
+                  AND ((:pc <> '' AND product_code = :pc) OR (:nm <> '' AND name = :nm))
+                ORDER BY id LIMIT 1
+            """), {"tid": current_user.tenant_id, "pc": pc, "nm": nm}).first()
+            if prow:
+                from services.auto_media_service import trigger_auto_media_check
+                trigger_auto_media_check(current_user.tenant_id, int(prow[0]), getattr(current_user, "id", None))
+    except Exception as e:
+        logger.warning("仓库传图后触发自动媒体检查失败（不阻断上传）: %s", e)
     return {"success": True, "data": _serialize(item)}
 
 

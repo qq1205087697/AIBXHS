@@ -134,13 +134,13 @@ const defaultPpColumns: ColumnState[] = [
 const defaultColumns: ColumnState[] = [
   { key: 'main_image', title: '图片', visible: true, width: 70, minWidth: 70 },
   { key: 'product_code', title: '产品编码', visible: true, width: 180, minWidth: 150 },
-  { key: 'parent_code', title: '父体编码', visible: true, width: 130, minWidth: 110 },
-  { key: 'parent_title', title: '父标题', visible: true, width: 160, minWidth: 130 },
   { key: 'name', title: '产品名称', visible: true, width: 200, minWidth: 150 },
   { key: 'name_en', title: '英文名称', visible: false, width: 200, minWidth: 150 },
   { key: 'product_type', title: '产品类型', visible: true, width: 120, minWidth: 100 },
   { key: 'product_attribute', title: '产品属性', visible: true, width: 120, minWidth: 100 },
   { key: 'category', title: '分类', visible: true, width: 120, minWidth: 100 },
+  { key: 'parent_code', title: '父体编码', visible: true, width: 130, minWidth: 110 },
+  { key: 'parent_title', title: '父标题', visible: true, width: 160, minWidth: 130 },
   { key: 'product_category', title: '类目', visible: true, width: 120, minWidth: 100 },
   { key: 'brand', title: '品牌', visible: true, width: 120, minWidth: 100 },
   { key: 'supplier', title: '供应商', visible: true, width: 120, minWidth: 100 },
@@ -473,6 +473,8 @@ const ProductManagement: React.FC = () => {
   const [ppCurrentProductName, setPpCurrentProductName] = useState('')
   const [ppList, setPpList] = useState<PlatformProduct[]>([])
   const [ppLoading, setPpLoading] = useState(false)
+  const [ppSelectedRowKeys, setPpSelectedRowKeys] = useState<React.Key[]>([])
+  const [ppListToPlatformLoading, setPpListToPlatformLoading] = useState(false)
   const [ppDrawerOpen, setPpDrawerOpen] = useState(false)
   const [ppForm] = Form.useForm()
   const watchPpPlatform = Form.useWatch('platform', ppForm)
@@ -1587,12 +1589,47 @@ const productAttributeLabelMap: Record<string, string> = {
       const res = await productsApi.getPlatformProducts(productId)
       if (res.data.success) {
         setPpList(res.data.data)
+        setPpSelectedRowKeys([])
       }
     } catch (e) {
       message.error('获取平台商品失败')
     } finally {
       setPpLoading(false)
     }
+  }
+
+  // 上品至平台（占位接口）：勾选平台商品行后提交，真实上品 RPA 后续对接
+  const handlePpListToPlatform = () => {
+    const productId = ppCurrentProductId || detailModalProduct?.id
+    if (!productId) return
+    const ids = ppSelectedRowKeys.map(k => Number(k)).filter(n => !Number.isNaN(n))
+    if (!ids.length) {
+      message.warning('请先勾选需要上品至平台的平台商品行')
+      return
+    }
+    if (ppListToPlatformLoading) return
+    Modal.confirm({
+      title: '上品至平台',
+      content: `确定对勾选的 ${ids.length} 条平台商品行提交「上品至平台」？`,
+      okText: '确定',
+      cancelText: '取消',
+      onOk: async () => {
+        setPpListToPlatformLoading(true)
+        try {
+          const res = await productsApi.listPlatformProductsToPlatform(productId, ids)
+          if (res.data?.success) {
+            message.success(res.data.message || '已提交上品至平台请求')
+            setPpSelectedRowKeys([])
+          } else {
+            message.error(res.data?.message || '提交上品至平台请求失败')
+          }
+        } catch (e: any) {
+          message.error(e?.response?.data?.detail || e?.message || '提交上品至平台请求失败')
+        } finally {
+          setPpListToPlatformLoading(false)
+        }
+      },
+    })
   }
 
   const fetchDetailLogs = async (product: Product, page: number = 1) => {
@@ -4739,17 +4776,29 @@ const productAttributeLabelMap: Record<string, string> = {
                 <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexShrink: 0 }}>
                     <h3 style={{ margin: 0 }}>平台商品</h3>
-                    {hasPermission('platform:create') && (
-                      <Button type="primary" icon={<PlusOutlined />} onClick={handlePpCreate}>
-                        新增平台商品
-                      </Button>
-                    )}
+                    <Space>
+                      {(hasPermission('platform:edit') || hasPermission('product:edit')) && (
+                        <Button onClick={handlePpListToPlatform} loading={ppListToPlatformLoading}>
+                          上品至平台
+                        </Button>
+                      )}
+                      {hasPermission('platform:create') && (
+                        <Button type="primary" icon={<PlusOutlined />} onClick={handlePpCreate}>
+                          新增平台商品
+                        </Button>
+                      )}
+                    </Space>
                   </div>
                   <div ref={detailPpTableWrapperRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
                   <Table
                     className="pp-center-table"
                     dataSource={ppList.slice((detailPpPage - 1) * detailPpPageSize, detailPpPage * detailPpPageSize)}
                     rowKey="id"
+                    rowSelection={{
+                      selectedRowKeys: ppSelectedRowKeys,
+                      onChange: (keys) => setPpSelectedRowKeys(keys),
+                      preserveSelectedRowKeys: true,
+                    }}
                     loading={ppLoading}
                     size="small"
                     pagination={{
@@ -5046,10 +5095,10 @@ const productAttributeLabelMap: Record<string, string> = {
               pagination={{ pageSize: 50, showSizeChanger: false, showQuickJumper: true, showTotal: (t) => `共 ${t} 条`, size: 'small' }}
               columns={[
                 { title: '产品编码', dataIndex: 'product_code', width: 120 },
-                { title: '父体编码', dataIndex: 'parent_code', width: 110, render: (v: string) => v || '-' },
-                { title: '父标题', dataIndex: 'parent_title', width: 140, render: (v: string) => v || '-' },
                 { title: '产品名称', dataIndex: 'name', width: 200 },
                 { title: '分类', dataIndex: 'category', width: 100, render: (v: string) => v || '-' },
+                { title: '父体编码', dataIndex: 'parent_code', width: 110, render: (v: string) => v || '-' },
+                { title: '父标题', dataIndex: 'parent_title', width: 140, render: (v: string) => v || '-' },
                 { title: '类目', dataIndex: 'product_category', width: 100, render: (v: string) => v || '-' },
                 { title: '品牌', dataIndex: 'brand', width: 100, render: (v: string) => v || '-' },
                 { title: '采购价', dataIndex: 'purchase_price', width: 100, render: (v: number) => v != null ? `¥${v.toFixed(2)}` : '-' },

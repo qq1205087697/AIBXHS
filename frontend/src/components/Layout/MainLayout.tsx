@@ -68,6 +68,7 @@ import {
   Send,
   Wallet,
   BookOpen,
+  FileText,
   FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
@@ -371,6 +372,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           : []),
         ...(hasPermission("robot:rating:view")
           ? [{ key: "/rating-optimization", icon: <Star size={18} />, label: "页面优化机器人" }]
+          : []),
+        ...(hasPermission("robot:listing:view")
+          ? [{ key: "/listing-creation", icon: <FileText size={18} />, label: "Listing创作" }]
           : []),
         ...(hasPermission("robot:ad:view")
           ? [{ key: "/ads", icon: <Megaphone size={18} />, label: "广告机器人" }]
@@ -704,6 +708,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/email": "邮件机器人",
       "/ads": "广告机器人",
       "/rating-optimization": "页面优化机器人",
+      "/listing-creation": "Listing创作",
+      "/listing-new-product": "创建新品Listing",
+      "/listing-generation": "参考竞品写Listing",
       "/data-alert": "数据驾驶舱",
       "/finance": "财务机器人",
       "/org": "组织管理",

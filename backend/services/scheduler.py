@@ -113,6 +113,19 @@ def init_scheduler():
         replace_existing=True
     )
 
+    # 开发机器人新品：阶段4自动提报补偿扫描（每晚 20:00 至次日 08:00 每小时整点，默认关闭，系统设置显式开启后生效）
+    from apscheduler.triggers.cron import CronTrigger
+    from services.auto_media_service import auto_media_scan_job
+    scheduler.add_job(
+        auto_media_scan_job,
+        trigger=CronTrigger(hour="20-23,0-7", minute=0),
+        id="auto_media_scan",
+        name="开发新品自动媒体提报补偿扫描",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+
     scheduler.add_job(
         send_daily_report_job,
         trigger="cron",
@@ -2663,6 +2676,8 @@ def generate_social_security_month(db, oa_ext, tenant_id: int, month: str):
     return {**res, "inserted": inserted}
 
 
+from services.auto_media_service import auto_media_scan_job as _auto_media_scan_job
+
 _JOB_FUNCS = {
     "inventory_check": check_inventory_job,
     "reviews_check": check_reviews_job,
@@ -2687,6 +2702,7 @@ _JOB_FUNCS = {
     "media_gap_scan": media_gap_scan_job,
     "e_grade_page_info_push": push_e_grade_page_info_job,
     "oa_social_security_monthly": social_security_monthly_job,
+    "auto_media_scan": _auto_media_scan_job,
 }
 
 

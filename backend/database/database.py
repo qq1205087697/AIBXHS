@@ -414,6 +414,10 @@ def init_db():
                 # 花名册：飞书 Open ID（来自紫鸟终端/账号花名册多维表「填写人」）
                 ("oa_employee_profiles", "feishu_open_id",
                  "ALTER TABLE oa_employee_profiles ADD COLUMN feishu_open_id VARCHAR(64) NULL COMMENT '飞书Open ID（紫鸟花名册多维表填写人同步）'"),
+                # 开发新品自动媒体提报资格：仅开发机器人/选品审批自动新建的成品置1，老品默认0
+                ("products", "auto_media_enabled",
+                 "ALTER TABLE products ADD COLUMN auto_media_enabled TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否参与开发新品自动媒体提报（1=是，仅新品自动创建时置1）'"),
             ])
             conn.commit()
             # 首次新增「是否已上传平台」列：存量平台数据全部设为「是」
@@ -745,6 +749,24 @@ def init_db():
                     INDEX idx_media_log_request (request_id),
                     INDEX idx_media_log_tenant (tenant_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体创作中心操作日志'
+            """))
+            # 开发机器人新品：全自动媒体提报判定占位表（阶段4/5）
+            # 同一产品 + 媒体类型 + 站点只允许一次自动提报；processing/created 幂等跳过，failed 允许下次扫描重试
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS auto_media_submissions (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    product_id INT NOT NULL COMMENT '产品ID products.id',
+                    media_kind VARCHAR(32) NOT NULL COMMENT 'listing / aplus_standard / video_showcase',
+                    site_key VARCHAR(64) NOT NULL DEFAULT '' COMMENT '站点语言键（视频产品展示为空=产品级）',
+                    status VARCHAR(20) NOT NULL DEFAULT 'processing' COMMENT 'processing/created/failed',
+                    media_request_id INT NULL COMMENT '创建的媒体任务ID media_requests.id',
+                    reason VARCHAR(500) NULL COMMENT '失败或跳过原因',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY uk_auto_media_claim (tenant_id, product_id, media_kind, site_key),
+                    INDEX idx_auto_media_request (tenant_id, media_request_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='开发机器人新品自动媒体提报占位'
             """))
             conn.commit()
             # 媒体检测中心：检测批次表

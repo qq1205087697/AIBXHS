@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>开发机器人新品全流程图</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #eaf0ec; color: #16241d; font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; }
+  .toolbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 8px; padding: 10px 18px; background: rgba(255,255,255,.94); border-bottom: 1px solid #d9e4dd; backdrop-filter: blur(6px); }
+  .toolbar .brand { font-size: 14px; font-weight: 700; margin-right: auto; letter-spacing: .2px; }
+  .toolbar .hint { font-size: 12px; color: #6b7f73; margin-right: 10px; }
+  .toolbar button { border: 1px solid #cfded5; background: #fff; color: #21402f; border-radius: 8px; padding: 6px 11px; font-size: 12.5px; font-weight: 600; cursor: pointer; font-family: inherit; }
+  .toolbar button:hover { background: #f0f7f3; border-color: #a9cfba; }
+  .toolbar button.active { background: #e6f4ec; border-color: #8ec6aa; color: #0c6b47; }
+  .toolbar .sep { width: 1px; height: 20px; background: #dbe5df; margin: 0 4px; }
+  #stage { padding: 22px 24px 40px; }
+  #canvas { width: 100%; max-width: 1440px; margin: 0 auto; background: #fff; border-radius: 14px; box-shadow: 0 6px 24px rgba(24, 52, 38, .08); overflow: hidden; }
+  #flow { display: block; width: 100%; height: auto; }
+  body.export-mode .toolbar { display: none; }
+  body.export-mode #stage { padding: 0; }
+  body.export-mode #canvas { width: 1440px !important; max-width: none !important; border-radius: 0; box-shadow: none; }
+  @media print {
+    .toolbar { display: none; }
+    html, body { background: #fff; }
+    #stage { padding: 0; }
+    #canvas { width: 100% !important; max-width: none !important; box-shadow: none; border-radius: 0; }
+    @page { size: A3 portrait; margin: 8mm; }
+  }
+</style>
+</head>
+<body>
+<header class="toolbar">
+  <span class="brand">开发机器人新品全流程图</span>
+  <span class="hint">滚轮 / 按钮缩放 · 可导出高清 PNG</span>
+  <button id="btnFit" class="active" type="button">适应宽度</button>
+  <button id="btn100" type="button">100%</button>
+  <button id="btnOut" type="button">－</button>
+  <button id="btnIn" type="button">＋</button>
+  <span class="sep"></span>
+  <button id="btnPng" type="button">导出 PNG</button>
+  <button id="btnSvg" type="button">导出 SVG</button>
+</header>
+<main id="stage">
+  <div id="canvas">
+    <svg id="flow" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 2970" role="img" aria-label="开发机器人新品全流程图">
+      <defs>
+        <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M1 1 L7 4 L1 7 Z" fill="#6b8074"></path>
+        </marker>
+        <marker id="arrow-slate" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M1 1 L7 4 L1 7 Z" fill="#8798aa"></path>
+        </marker>
+      </defs>
+      <style>
+        .t-title { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 28px; font-weight: 700; fill: #14231c; }
+        .t-sub { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 14px; font-weight: 400; fill: #5d7165; }
+        .t-foot { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 400; fill: #64786c; }
+        .t-pill { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 14px; font-weight: 600; fill: #0e6946; }
+        .t-wait { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 14px; font-weight: 600; fill: #42546a; }
+        .t-node { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 15px; font-weight: 700; fill: #182a21; }
+        .t-node-sm { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13px; font-weight: 700; fill: #182a21; }
+        .t-node-lg { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: #16281f; }
+        .t-body { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13px; font-weight: 500; fill: #465a4f; }
+        .t-fn { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12.5px; font-weight: 500; fill: #465a4f; }
+        .t-small { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13px; font-weight: 500; fill: #465a4f; }
+        .t-body-strong { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 14px; font-weight: 600; fill: #22382c; }
+        .t-sub2 { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 400; fill: #64786c; }
+        .t-mini { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 500; fill: #64786c; }
+        .t-row { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12.5px; font-weight: 700; fill: #1f3a2c; }
+        .t-card-sub { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13.5px; font-weight: 700; fill: #14271d; }
+        .t-chip { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 500; fill: #2d4a3c; }
+        .t-cond { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 600; fill: #0e6946; }
+        .t-label { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13px; font-weight: 700; fill: #1f4a36; }
+        .t-label-num { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13px; font-weight: 800; fill: #0f7b52; }
+        .t-card-title { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 17px; font-weight: 700; fill: #14271d; }
+        .t-tag-green { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 600; fill: #0d6b47; }
+        .t-tag-slate { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 600; fill: #52657a; }
+        .t-tag-amber { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 600; fill: #8a4b06; }
+        .t-choice { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 14px; font-weight: 700; fill: #8a4b06; }
+        .t-node-amber { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 15px; font-weight: 700; fill: #8a4b06; }
+        .t-node-amber-sm { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 13px; font-weight: 700; fill: #8a4b06; }
+        .t-amber-sub { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 500; fill: #9a6a2a; }
+        .t-amber-mini { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 500; fill: #9a6a2a; }
+        .t-node-green { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 15px; font-weight: 700; fill: #0b5a3c; }
+        .t-green-sub { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 12px; font-weight: 500; fill: #3d6a56; }
+        .t-badge { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 14px; font-weight: 800; fill: #ffffff; }
+        .t-badge-sm { font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif; font-size: 11px; font-weight: 800; fill: #ffffff; }
+        .conn { fill: none; stroke: #6f8378; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+        .conn-dashed { fill: none; stroke: #8798aa; stroke-width: 1.8; stroke-dasharray: 6 5; stroke-linecap: round; stroke-linejoin: round; }
+      </style>
+
+      <!-- 背景 -->
+      <rect x="0" y="0" width="1440" height="2970" fill="#f1f5f2"></rect>
+
+      <!-- 标题与图例 -->
+      <text x="40" y="58" class="t-title">开发机器人新品流程：Listing 生成 → 自动上品 → 媒体任务提报</text>
+      <text x="40" y="86" class="t-sub">从选品审批 / 手动建品开始，仓库传图后触发 Listing 机器人，含变体判断与合并变体 RPA，直至三类媒体任务自动生成与上传</text>
+      <circle cx="1152" cy="58" r="5" fill="#128158"></circle>
+      <text x="1164" y="62" class="t-sub2">自动流转</text>
+      <circle cx="1244" cy="58" r="5" fill="#c47b12"></circle>
+      <text x="1256" y="62" class="t-sub2">人工审核</text>
+      <circle cx="1336" cy="58" r="5" fill="#7b8fa3"></circle>
+      <text x="1348" y="62" class="t-sub2">条件等待</text>
+      <line x1="40" y1="102" x2="1400" y2="102" stroke="#d9e5de" stroke-width="1.2"></line>
+
+      <!-- 阶段面板 -->
+      <rect x="40" y="116" width="1360" height="560" rx="22" fill="#ffffff" stroke="#e0eae4" stroke-width="1.2"></rect>
+      <rect x="40" y="696" width="1360" height="310" rx="22" fill="#ffffff" stroke="#e0eae4" stroke-width="1.2"></rect>
+      <rect x="40" y="1026" width="880" height="494" rx="22" fill="#ffffff" stroke="#e0eae4" stroke-width="1.2"></rect>
+      <rect x="940" y="1026" width="460" height="494" rx="22" fill="#ffffff" stroke="#e0eae4" stroke-width="1.2"></rect>
+      <rect x="40" y="1560" width="1360" height="360" rx="22" fill="#ffffff" stroke="#e0eae4" stroke-width="1.2"></rect>
+      <rect x="40" y="1980" width="1360" height="936" rx="22" fill="#ffffff" stroke="#e0eae4" stroke-width="1.2"></rect>
+
+      <!-- 阶段标签 -->
+      <g>
+        <rect x="64" y="134" width="214" height="30" rx="15" fill="#e8f4ee" stroke="#c6e0d2"></rect>
+        <text x="80" y="154" class="t-label-num">01</text>
+        <text x="110" y="154" class="t-label">触发与 Listing 文案生成</text>
+      </g>
+      <g>
+        <rect x="64" y="714" width="272" height="30" rx="15" fill="#e8f4ee" stroke="#c6e0d2"></rect>
+        <text x="80" y="734" class="t-label-num">02</text>
+        <text x="110" y="734" class="t-label">产品管理 · 自动生成（是否含变体）</text>
+      </g>
+      <g>
+        <rect x="64" y="1044" width="214" height="30" rx="15" fill="#e8f4ee" stroke="#c6e0d2"></rect>
+        <text x="80" y="1064" class="t-label-num">03</text>
+        <text x="110" y="1064" class="t-label">上品 RPA 与双条件等待</text>
+      </g>
+      <g>
+        <rect x="964" y="1044" width="204" height="30" rx="15" fill="#fdf4e6" stroke="#edc98c"></rect>
+        <text x="982" y="1064" class="t-label" fill="#8a4b06">变体场景 · 合并变体 RPA</text>
+      </g>
+      <g>
+        <rect x="64" y="1578" width="318" height="30" rx="15" fill="#e8f4ee" stroke="#c6e0d2"></rect>
+        <text x="80" y="1598" class="t-label-num">04</text>
+        <text x="110" y="1598" class="t-label">自动提报判定（统一检查 · 去重跳过）</text>
+      </g>
+      <g>
+        <rect x="64" y="1998" width="214" height="30" rx="15" fill="#e8f4ee" stroke="#c6e0d2"></rect>
+        <text x="80" y="2018" class="t-label-num">05</text>
+        <text x="110" y="2018" class="t-label">媒体任务中心 · 自动提报</text>
+      </g>
+
+      <!-- ============ 阶段 01 ============ -->
+      <!-- 两个来源 -->
+      <rect x="400" y="166" width="300" height="46" rx="23" fill="#ffffff" stroke="#b8d9c6" stroke-width="1.4"></rect>
+      <text x="550" y="194" text-anchor="middle" class="t-pill">选品机器人审批通过</text>
+      <rect x="740" y="166" width="300" height="46" rx="23" fill="#ffffff" stroke="#b8d9c6" stroke-width="1.4"></rect>
+      <text x="890" y="194" text-anchor="middle" class="t-pill">开发机器人手动创建新品</text>
+
+      <!-- 连线：来源 → 新品 -->
+      <path d="M550 212 V238" class="conn"></path>
+      <path d="M890 212 V238" class="conn"></path>
+      <path d="M550 238 H890" class="conn"></path>
+      <path d="M720 238 V266" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 新品 -->
+      <rect x="520" y="266" width="400" height="64" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="520" y="278" width="4" height="40" rx="2" fill="#128158"></rect>
+      <text x="720" y="293" text-anchor="middle" class="t-node">开发机器人 · 新增一条新品</text>
+      <text x="720" y="316" text-anchor="middle" class="t-body">标题 + 关键词　·　可勾选：是否含变体</text>
+
+      <!-- 连线：新品 → 仓库上传 -->
+      <path d="M720 330 V360" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 仓库上传（Listing 前置条件） -->
+      <rect x="420" y="360" width="600" height="78" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="420" y="374" width="4" height="50" rx="2" fill="#128158"></rect>
+      <text x="720" y="391" text-anchor="middle" class="t-node">仓库上传该新品图片</text>
+      <text x="720" y="415" text-anchor="middle" class="t-sub2"><tspan fill="#0f7b52" font-weight="700">前置条件：</tspan><tspan fill="#64786c">仓库传图完成后，才向 Listing 机器人输出</tspan></text>
+
+      <!-- 连线：仓库已传图 → Listing 机器人 -->
+      <path d="M720 438 V484" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="736" y="448" width="104" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="748" y="464" class="t-cond">仓库已传图</text>
+
+      <!-- Listing 机器人 -->
+      <rect x="440" y="484" width="560" height="102" rx="12" fill="#ffffff" stroke="#96c3ab" stroke-width="1.4" stroke-dasharray="6 5"></rect>
+      <text x="720" y="513" text-anchor="middle" class="t-node">Listing 机器人（尚未创建）</text>
+      <rect x="892" y="495" width="80" height="24" rx="12" fill="#f1f5f8" stroke="#cbd7e2"></rect>
+      <text x="932" y="511" text-anchor="middle" class="t-tag-slate">待开发</text>
+      <text x="720" y="537" text-anchor="middle" class="t-body"><tspan fill="#6a7e72">输入：</tspan><tspan fill="#1f3b2e" font-weight="600">标题 + 关键词</tspan></text>
+      <text x="720" y="561" text-anchor="middle" class="t-body"><tspan fill="#6a7e72">输出：</tspan><tspan fill="#0f7b52" font-weight="700">五点描述 + 产品描述</tspan></text>
+
+      <!-- 连线：Listing 机器人 → 等待 -->
+      <path d="M720 586 V612" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 等待 -->
+      <rect x="520" y="612" width="400" height="44" rx="22" fill="#f3f6f9" stroke="#a8b8c8" stroke-width="1.4" stroke-dasharray="5 4"></rect>
+      <text x="720" y="639" text-anchor="middle" class="t-wait">开发机器人 · 等待 Listing 生成完毕</text>
+
+      <!-- ============ 阶段 02 ============ -->
+      <!-- 连线：等待 → 是否含变体 -->
+      <path d="M720 656 V736" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 是否含变体 -->
+      <rect x="500" y="736" width="440" height="48" rx="12" fill="#fff7e8" stroke="#e8bf7d" stroke-width="1.4"></rect>
+      <text x="720" y="765" text-anchor="middle" class="t-choice">新品创建时：是否勾选含变体？</text>
+
+      <!-- 分叉 -->
+      <path d="M720 784 V810" class="conn"></path>
+      <path d="M390 810 H1050" class="conn"></path>
+      <path d="M390 810 V830" class="conn" marker-end="url(#arrow)"></path>
+      <path d="M1050 810 V830" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 不含变体 -->
+      <rect x="110" y="830" width="560" height="128" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="110" y="844" width="4" height="100" rx="2" fill="#128158"></rect>
+      <rect x="134" y="846" width="88" height="24" rx="12" fill="#eef5f1" stroke="#c6ded1"></rect>
+      <text x="178" y="862" text-anchor="middle" class="t-tag-green">不含变体</text>
+      <text x="134" y="900" class="t-node-lg">1 个新成品 + n 个平台商品</text>
+      <text x="134" y="924" class="t-sub2">平台商品按所需店铺分组创建，每个分组对应 1 个</text>
+      <text x="134" y="946" class="t-sub2">新成品使用独立产品编码</text>
+
+      <!-- 含变体 -->
+      <rect x="770" y="830" width="560" height="128" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="770" y="844" width="4" height="100" rx="2" fill="#128158"></rect>
+      <rect x="794" y="846" width="76" height="24" rx="12" fill="#eef5f1" stroke="#c6ded1"></rect>
+      <text x="832" y="862" text-anchor="middle" class="t-tag-green">含变体</text>
+      <text x="794" y="900" class="t-node-lg">变体商品共用同一父体编码、父标题</text>
+      <text x="794" y="924" class="t-sub2">开发机器人填写的变体内容生成到产品管理，归属同一父体</text>
+      <text x="794" y="946" class="t-sub2">平台商品同样按所需店铺分组创建（每组 1 个）</text>
+
+      <!-- 连线：合并 → 阶段 03 -->
+      <path d="M390 958 V982" class="conn"></path>
+      <path d="M1050 958 V982" class="conn"></path>
+      <path d="M390 982 H1050" class="conn"></path>
+      <path d="M720 982 V1032 Q720 1046 706 1046 H584 Q570 1046 570 1060 V1094" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- ============ 阶段 03（左）：上品 RPA 与双条件等待 ============ -->
+      <!-- 触发上品 RPA -->
+      <rect x="270" y="1094" width="600" height="76" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="270" y="1110" width="4" height="44" rx="2" fill="#128158"></rect>
+      <text x="570" y="1126" text-anchor="middle" class="t-node">自动触发亚马逊上品 RPA</text>
+      <text x="570" y="1150" text-anchor="middle" class="t-sub2"><tspan fill="#64786c">通过飞书多维表</tspan><tspan fill="#0f7b52" font-weight="700">「新增一行记录」</tspan><tspan fill="#64786c">触发（参考媒体任务中心「上传」按钮）</tspan></text>
+
+      <path d="M570 1170 V1194" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 上品 RPA 回传 ASIN -->
+      <rect x="360" y="1194" width="420" height="70" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="360" y="1209" width="4" height="40" rx="2" fill="#128158"></rect>
+      <text x="570" y="1224" text-anchor="middle" class="t-node">上品 RPA 回传 ASIN</text>
+      <text x="570" y="1248" text-anchor="middle" class="t-sub2">自动回写 ASIN 到对应平台商品行</text>
+
+      <!-- 条件 ②：仓库传图（阶段 01 已完成） -->
+      <rect x="64" y="1194" width="224" height="70" rx="12" fill="#f3faf6" stroke="#b4d7c4" stroke-width="1.4"></rect>
+      <rect x="64" y="1209" width="4" height="40" rx="2" fill="#128158"></rect>
+      <text x="176" y="1224" text-anchor="middle" class="t-node">条件 ②：已有仓库传图</text>
+      <text x="176" y="1248" text-anchor="middle" class="t-sub2">阶段 01 已前置完成</text>
+
+      <!-- 连线：ASIN → 网关 -->
+      <path d="M570 1264 V1350" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="586" y="1286" width="150" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="598" y="1302" class="t-cond">条件 1：已回传 ASIN</text>
+
+      <!-- 连线：仓库条件 → 网关 -->
+      <path d="M176 1264 V1409 H270" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 双条件网关 -->
+      <rect x="270" y="1350" width="600" height="118" rx="14" fill="#eff3f8" stroke="#9db0c3" stroke-width="1.5"></rect>
+      <text x="570" y="1378" text-anchor="middle" class="t-node">等待：两个条件同时满足</text>
+      <text x="570" y="1404" text-anchor="middle" class="t-body">① 上品 RPA 已回传 ASIN（含延迟回传）</text>
+      <text x="570" y="1426" text-anchor="middle" class="t-body">② 该新品已有仓库传图（阶段 01 前置完成）</text>
+
+      <!-- ============ 变体场景（右）：合并变体 RPA ============ -->
+      <!-- 情况 A -->
+      <rect x="990" y="1088" width="360" height="120" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="990" y="1100" width="4" height="96" rx="2" fill="#128158"></rect>
+      <rect x="1006" y="1098" width="164" height="24" rx="12" fill="#eef5f1" stroke="#c6ded1"></rect>
+      <text x="1088" y="1114" text-anchor="middle" class="t-tag-green">情况 A · 创建时含变体</text>
+      <text x="1006" y="1146" class="t-small">开发机器人填写的变体商品，在产品管理</text>
+      <text x="1006" y="1168" class="t-small">生成同一父体编码、父标题</text>
+      <text x="1006" y="1190" class="t-small">上品 RPA 完成后自动触发合并变体 RPA</text>
+
+      <!-- 情况 B -->
+      <rect x="990" y="1222" width="360" height="176" rx="12" fill="#ffffff" stroke="#e9cf9f" stroke-width="1.4"></rect>
+      <rect x="990" y="1234" width="4" height="152" rx="2" fill="#c47b12"></rect>
+      <rect x="1006" y="1232" width="184" height="24" rx="12" fill="#fff7e8" stroke="#ebc684"></rect>
+      <text x="1098" y="1248" text-anchor="middle" class="t-tag-amber">情况 B · 后补变体（手动）</text>
+      <text x="1006" y="1270" class="t-small">① 先创建不含变体新品，后续再创建一个</text>
+      <text x="1020" y="1292" class="t-small">与前者互为变体的新品</text>
+      <text x="1006" y="1314" class="t-small">② 在产品管理分别为两个产品填写</text>
+      <text x="1020" y="1336" class="t-small">父体编码、父标题</text>
+      <text x="1006" y="1358" class="t-small">③ 勾选两个产品，点击「合并做变体」触发 RPA</text>
+      <text x="1006" y="1380" class="t-small">④ 上品 RPA 完成后执行合并变体 RPA</text>
+
+      <!-- 合并变体 RPA -->
+      <rect x="980" y="1424" width="380" height="64" rx="12" fill="#e8f5ee" stroke="#8ec6aa" stroke-width="1.4"></rect>
+      <text x="1170" y="1451" text-anchor="middle" class="t-node-green">合并变体 RPA</text>
+      <text x="1170" y="1473" text-anchor="middle" class="t-green-sub">两种情况均为：先上品 RPA，后合并变体 RPA</text>
+
+      <!-- 连线：情况 A/B + 上品完成 → 合并变体 RPA -->
+      <path d="M990 1145 H962 V1456" class="conn"></path>
+      <path d="M990 1340 H962" class="conn"></path>
+      <path d="M1170 1398 V1424" class="conn" marker-end="url(#arrow)"></path>
+      <path d="M780 1229 H930 V1456 H980" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="792" y="1194" width="104" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="844" y="1210" text-anchor="middle" class="t-cond">上品完成后</text>
+
+      <!-- 连线：双条件网关 → 阶段 04 自动提报判定 -->
+      <path d="M570 1468 V1640" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- ============ 阶段 04：自动提报判定 ============ -->
+      <!-- 统一检查函数 -->
+      <rect x="330" y="1640" width="512" height="140" rx="12" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="330" y="1654" width="4" height="54" rx="2" fill="#128158"></rect>
+      <text x="586" y="1668" text-anchor="middle" class="t-node">统一检查函数（可重复执行 · 幂等）</text>
+      <text x="354" y="1692" class="t-fn"><tspan fill="#0f7b52" font-weight="700">触发：</tspan><tspan fill="#465a4f">ASIN 回传接口 / 仓库传图保存 / 定时补偿扫描</tspan></text>
+      <text x="354" y="1714" class="t-fn"><tspan fill="#0f7b52" font-weight="700">条件：</tspan><tspan fill="#465a4f">ASIN 已回传 + 仓库已传图 + 尚未提报</tspan></text>
+      <text x="354" y="1736" class="t-fn"><tspan fill="#0f7b52" font-weight="700">通过：</tspan><tspan fill="#465a4f">原子占位（防并发 / 重复回调）→ 按类型判重后提报</tspan></text>
+      <text x="354" y="1758" class="t-fn"><tspan fill="#64786c">未通过：保持等待，下一次回调或定时扫描再执行检查</tspan></text>
+
+      <!-- 异常 / 延迟回传 -->
+      <text x="64" y="1798" class="t-label" fill="#8a4b06">异常 / 延迟回传（不新增按钮）</text>
+      <rect x="64" y="1808" width="190" height="68" rx="10" fill="#fff8ea" stroke="#ebc684" stroke-width="1.4"></rect>
+      <rect x="64" y="1820" width="4" height="44" rx="2" fill="#c47b12"></rect>
+      <text x="82" y="1836" class="t-node-amber-sm">上品 RPA 失败 / 超时</text>
+      <text x="82" y="1858" class="t-amber-mini">飞书通知人工回传 ASIN</text>
+      <path d="M254 1842 H280" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="280" y="1808" width="160" height="68" rx="10" fill="#fff8ea" stroke="#ebc684" stroke-width="1.4"></rect>
+      <rect x="280" y="1820" width="4" height="44" rx="2" fill="#c47b12"></rect>
+      <text x="298" y="1836" class="t-node-amber-sm">人工回传 ASIN</text>
+      <text x="298" y="1858" class="t-amber-mini">人工处理并更改状态</text>
+      <path d="M440 1842 H466" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="466" y="1808" width="240" height="68" rx="10" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.4"></rect>
+      <rect x="466" y="1820" width="4" height="44" rx="2" fill="#128158"></rect>
+      <text x="484" y="1836" class="t-node-sm">RPA 回传 ASIN 到系统</text>
+      <text x="484" y="1858" class="t-sub2">SQL 更新 RPA 状态=成功</text>
+      <path d="M586 1808 V1780" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 跳过规则 -->
+      <path d="M842 1710 H870" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="870" y="1640" width="506" height="250" rx="12" fill="#f8fbf9" stroke="#c9ded3" stroke-width="1.4"></rect>
+      <text x="888" y="1668" class="t-card-sub">自动提报前 · 跳过规则</text>
+      <rect x="1218" y="1650" width="140" height="24" rx="12" fill="#eef5f1" stroke="#c6ded1"></rect>
+      <text x="1288" y="1666" text-anchor="middle" class="t-tag-green">已有媒体 / 已有任务</text>
+
+      <rect x="888" y="1682" width="84" height="24" rx="12" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="930" y="1698" text-anchor="middle" class="t-tag-green">Listing 图</text>
+      <text x="984" y="1698" class="t-row">按「产品 + 语言站点」判重</text>
+      <text x="984" y="1717" class="t-mini">已有该站 Listing 图 或 任务中心已有同类型任务 → 跳过该站</text>
+
+      <rect x="888" y="1732" width="68" height="24" rx="12" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="922" y="1748" text-anchor="middle" class="t-tag-green">A+ 图</text>
+      <text x="968" y="1748" class="t-row">按「产品 + 语言站点」判重</text>
+      <text x="968" y="1767" class="t-mini">已有 A+ 图 或 任务中心已有同类型任务 → 跳过该站</text>
+
+      <rect x="888" y="1782" width="112" height="24" rx="12" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="944" y="1798" text-anchor="middle" class="t-tag-green">视频 · 产品展示</text>
+      <text x="1012" y="1798" class="t-row">按「产品」级判重 · 跨语言站点可复用</text>
+      <text x="1012" y="1817" class="t-mini">已有产品展示视频或任务 → 跳过，仅提报 1 次</text>
+
+      <line x1="888" y1="1834" x2="1358" y2="1834" stroke="#dbe6df" stroke-width="1.2"></line>
+      <text x="888" y="1854" class="t-mini">不同语言站点的 Listing 图 / A+ 图不可复用；视频展示可复用</text>
+      <text x="888" y="1874" class="t-mini">老品 / 手动上品：已有对应媒体或任务中心已有任务 → 跳过</text>
+
+      <!-- 连线：跳过规则 → 阶段 05 媒体任务 -->
+      <path d="M1123 1890 V1932 Q1123 1946 1109 1946 H734 Q720 1946 720 1960 V2050" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="736" y="2002" width="150" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="748" y="2018" class="t-cond">通过判定 → 按需提报</text>
+
+      <!-- ============ 阶段 05 · 任务 ① Listing 图 ============ -->
+      <rect x="330" y="2050" width="780" height="368" rx="16" fill="#f8fbf9" stroke="#c9ded3" stroke-width="1.5"></rect>
+      <circle cx="374" cy="2076" r="14" fill="#0f7b52"></circle>
+      <text x="374" y="2081" text-anchor="middle" class="t-badge">1</text>
+      <text x="400" y="2082" class="t-card-title">自动生成 Listing 图任务</text>
+      <rect x="998" y="2063" width="84" height="26" rx="13" fill="#e6f4ec" stroke="#b4d7c4"></rect>
+      <text x="1040" y="2080" text-anchor="middle" class="t-tag-green">自动提报</text>
+
+      <rect x="360" y="2102" width="152" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="374" y="2123" class="t-chip">参考图：仓库全部传图</text>
+      <rect x="522" y="2102" width="104" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="536" y="2123" class="t-chip">文案：标题</text>
+
+      <!-- 生成完成 -->
+      <rect x="440" y="2157" width="560" height="44" rx="10" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.3"></rect>
+      <text x="720" y="2184" text-anchor="middle" class="t-body-strong">生成完成 → 进入「待确认」页签</text>
+
+      <path d="M720 2201 V2229" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- 美工审核 -->
+      <rect x="480" y="2229" width="480" height="60" rx="12" fill="#fff8ea" stroke="#ebc684" stroke-width="1.4"></rect>
+      <text x="720" y="2255" text-anchor="middle" class="t-node-amber">美工审核（待确认页签）</text>
+      <text x="720" y="2276" text-anchor="middle" class="t-amber-sub">人工审核生成结果</text>
+
+      <path d="M720 2289 V2325" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="736" y="2294" width="76" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="774" y="2310" text-anchor="middle" class="t-cond">审核通过</text>
+
+      <!-- 自动上传 + 进行后续 -->
+      <rect x="440" y="2325" width="560" height="64" rx="12" fill="#e8f5ee" stroke="#8ec6aa" stroke-width="1.4"></rect>
+      <text x="720" y="2352" text-anchor="middle" class="t-node-green">自动触发 RPA 上传程序</text>
+      <text x="720" y="2374" text-anchor="middle" class="t-green-sub">Listing 图上传</text>
+
+      <!-- 分支到 ②③ -->
+      <path d="M720 2389 V2462" class="conn"></path>
+      <rect x="736" y="2424" width="144" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="748" y="2440" class="t-cond">并进行后续（并行）</text>
+      <path d="M400 2462 H1040" class="conn"></path>
+      <path d="M400 2462 V2490" class="conn" marker-end="url(#arrow)"></path>
+      <path d="M1040 2462 V2490" class="conn" marker-end="url(#arrow)"></path>
+
+      <!-- ============ 任务 2-1：A+ 图片 ============ -->
+      <rect x="100" y="2490" width="600" height="398" rx="16" fill="#f8fbf9" stroke="#c9ded3" stroke-width="1.5"></rect>
+      <circle cx="142" cy="2520" r="16" fill="#0f7b52"></circle>
+      <text x="142" y="2524" text-anchor="middle" class="t-badge-sm">2-1</text>
+      <text x="168" y="2526" class="t-card-title">自动生成 A+ 图片任务</text>
+      <rect x="588" y="2507" width="84" height="26" rx="13" fill="#e6f4ec" stroke="#b4d7c4"></rect>
+      <text x="630" y="2524" text-anchor="middle" class="t-tag-green">自动提报</text>
+
+      <rect x="128" y="2544" width="172" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="142" y="2565" class="t-chip">传入图：Listing 图</text>
+      <rect x="310" y="2544" width="164" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="324" y="2565" class="t-chip">提示词：五点描述</text>
+
+      <rect x="128" y="2628" width="544" height="46" rx="10" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.3"></rect>
+      <text x="400" y="2656" text-anchor="middle" class="t-body-strong">生成完成 → 进入「待确认」页签</text>
+
+      <path d="M400 2674 V2700" class="conn" marker-end="url(#arrow)"></path>
+
+      <rect x="168" y="2700" width="464" height="60" rx="12" fill="#fff8ea" stroke="#ebc684" stroke-width="1.4"></rect>
+      <text x="400" y="2726" text-anchor="middle" class="t-node-amber">美工审核（待确认页签）</text>
+      <text x="400" y="2747" text-anchor="middle" class="t-amber-sub">人工审核生成结果</text>
+
+      <path d="M400 2760 V2796" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="414" y="2766" width="76" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="452" y="2782" text-anchor="middle" class="t-cond">审核通过</text>
+
+      <rect x="128" y="2796" width="544" height="64" rx="12" fill="#e8f5ee" stroke="#8ec6aa" stroke-width="1.4"></rect>
+      <text x="400" y="2823" text-anchor="middle" class="t-node-green">自动触发 RPA 上传程序</text>
+      <text x="400" y="2845" text-anchor="middle" class="t-green-sub">A+ 图片上传</text>
+
+      <!-- ============ 任务 2-2：视频 ============ -->
+      <rect x="740" y="2490" width="600" height="398" rx="16" fill="#f8fbf9" stroke="#c9ded3" stroke-width="1.5"></rect>
+      <circle cx="782" cy="2520" r="16" fill="#0f7b52"></circle>
+      <text x="782" y="2524" text-anchor="middle" class="t-badge-sm">2-2</text>
+      <text x="808" y="2526" class="t-card-title">自动生成视频任务</text>
+      <rect x="1228" y="2507" width="84" height="26" rx="13" fill="#e6f4ec" stroke="#b4d7c4"></rect>
+      <text x="1270" y="2524" text-anchor="middle" class="t-tag-green">自动提报</text>
+
+      <rect x="768" y="2544" width="172" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="782" y="2565" class="t-chip">传入图：Listing 图</text>
+      <rect x="950" y="2544" width="188" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="964" y="2565" class="t-chip">提示词：自动生成方案</text>
+
+      <rect x="768" y="2586" width="96" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="782" y="2607" class="t-chip">比例：16:9</text>
+      <rect x="872" y="2586" width="90" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="886" y="2607" class="t-chip">时长：15s</text>
+      <rect x="970" y="2586" width="124" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="984" y="2607" class="t-chip">语言：自动识别</text>
+      <rect x="1102" y="2586" width="124" height="34" rx="8" fill="#ffffff" stroke="#d5e4db"></rect>
+      <text x="1116" y="2607" class="t-chip">类型：产品展示</text>
+
+      <rect x="768" y="2628" width="544" height="46" rx="10" fill="#ffffff" stroke="#cfe2d7" stroke-width="1.3"></rect>
+      <text x="1040" y="2656" text-anchor="middle" class="t-body-strong">生成完成 → 进入「待确认」页签</text>
+
+      <path d="M1040 2674 V2700" class="conn" marker-end="url(#arrow)"></path>
+
+      <rect x="808" y="2700" width="464" height="60" rx="12" fill="#fff8ea" stroke="#ebc684" stroke-width="1.4"></rect>
+      <text x="1040" y="2726" text-anchor="middle" class="t-node-amber">美工审核（待确认页签）</text>
+      <text x="1040" y="2747" text-anchor="middle" class="t-amber-sub">人工审核生成结果</text>
+
+      <path d="M1040 2760 V2796" class="conn" marker-end="url(#arrow)"></path>
+      <rect x="1054" y="2766" width="76" height="24" rx="12" fill="#eef7f2" stroke="#bddcc9"></rect>
+      <text x="1092" y="2782" text-anchor="middle" class="t-cond">审核通过</text>
+
+      <rect x="768" y="2796" width="544" height="64" rx="12" fill="#e8f5ee" stroke="#8ec6aa" stroke-width="1.4"></rect>
+      <text x="1040" y="2823" text-anchor="middle" class="t-node-green">自动触发 RPA 上传程序</text>
+      <text x="1040" y="2845" text-anchor="middle" class="t-green-sub">视频上传</text>
+
+      <!-- 脚注 -->
+      <text x="40" y="2942" class="t-foot">注：美工在「待确认」页签驳回时退回「待生成」重新生成；上品 RPA 失败时由飞书通知人工回传 ASIN，回传后仍走统一检查函数，不新增手动按钮。</text>
+    </svg>
+  </div>
+</main>
+<script>
+(function () {
+  var svg = document.getElementById('flow');
+  var canvas = document.getElementById('canvas');
+  var btnFit = document.getElementById('btnFit');
+  var btn100 = document.getElementById('btn100');
+  var btnIn = document.getElementById('btnIn');
+  var btnOut = document.getElementById('btnOut');
+  var btnPng = document.getElementById('btnPng');
+  var btnSvg = document.getElementById('btnSvg');
+  var scale = 1;
+
+  function applyZoom() {
+    btnFit.classList.remove('active');
+    btn100.classList.remove('active');
+    canvas.style.maxWidth = 'none';
+    canvas.style.width = Math.round(1440 * scale) + 'px';
+  }
+  function fitWidth() {
+    btn100.classList.remove('active');
+    btnFit.classList.add('active');
+    canvas.style.width = '100%';
+    canvas.style.maxWidth = '1440px';
+  }
+  btnFit.addEventListener('click', fitWidth);
+  btn100.addEventListener('click', function () { scale = 1; applyZoom(); btn100.classList.add('active'); });
+  btnIn.addEventListener('click', function () { scale = Math.min(2, +(scale + 0.1).toFixed(2)); applyZoom(); });
+  btnOut.addEventListener('click', function () { scale = Math.max(0.4, +(scale - 0.1).toFixed(2)); applyZoom(); });
+
+  function serializeSvg() {
+    var clone = svg.cloneNode(true);
+    clone.setAttribute('width', '1440');
+    clone.setAttribute('height', '2970');
+    var xml = new XMLSerializer().serializeToString(clone);
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + xml;
+  }
+  function download(blob, name) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+  }
+  btnSvg.addEventListener('click', function () {
+    download(new Blob([serializeSvg()], { type: 'image/svg+xml;charset=utf-8' }), '开发机器人新品全流程图.svg');
+  });
+  btnPng.addEventListener('click', function () {
+    var xml = serializeSvg();
+    var img = new Image();
+    var url = URL.createObjectURL(new Blob([xml], { type: 'image/svg+xml;charset=utf-8' }));
+    img.onload = function () {
+      var k = 2;
+      var c = document.createElement('canvas');
+      c.width = 1440 * k;
+      c.height = 2970 * k;
+      var ctx = c.getContext('2d');
+      ctx.fillStyle = '#f1f5f2';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob(function (blob) {
+        if (blob) download(blob, '开发机器人新品全流程图.png');
+      }, 'image/png');
+    };
+    img.onerror = function () {
+      URL.revokeObjectURL(url);
+      alert('导出 PNG 失败，请改用「导出 SVG」。');
+    };
+    img.src = url;
+  });
+
+  if (/[?&]export=1/.test(location.search)) {
+    document.body.classList.add('export-mode');
+  }
+})();
+</script>
+</body>
+</html>

@@ -7,6 +7,7 @@ from sqlalchemy import text
 from datetime import datetime
 from urllib.parse import quote
 import json
+import logging
 import threading
 from database.database import get_db
 from dependencies import get_current_user, PermissionChecker
@@ -178,6 +179,11 @@ class PlatformProductUpdate(BaseModel):
 class MergeVariantItem(BaseModel):
     product_id: int
     platform_product_id: int
+
+
+class ListToPlatformRequest(BaseModel):
+    """上品至平台（占位接口）：勾选的平台商品行 ID 列表。"""
+    platform_product_ids: List[int] = []
 
 
 class MergeVariantRequest(BaseModel):
@@ -3859,6 +3865,70 @@ async def get_platform_products(
         raise HTTPException(status_code=500, detail=f"获取平台商品失败: {str(e)}")
 
 
+@router.post("/{product_id}/platform-products/list-to-platform")
+async def list_platform_products_to_platform(
+    product_id: int,
+    data: ListToPlatformRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("platform:edit", "product:edit")),
+):
+    """上品至平台（占位接口）：校验勾选的平台商品行，记录日志并返回占位成功；真实上品 RPA 后续对接。"""
+    try:
+        ids = [int(x) for x in dict.fromkeys(data.platform_product_ids or [])]
+        if not ids:
+            raise HTTPException(status_code=400, detail="请先勾选需要上品的平台商品行")
+        product = db.execute(text("""
+            SELECT id, product_code, name FROM products
+            WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL
+        """), {"pid": product_id, "tid": current_user.tenant_id}).first()
+        if not product:
+            raise HTTPException(status_code=404, detail="商品不存在")
+        placeholders = ",".join(f":id_{i}" for i in range(len(ids)))
+        params = {f"id_{i}": v for i, v in enumerate(ids)}
+        params["pid"] = product_id
+        params["tid"] = current_user.tenant_id
+        rows = db.execute(text(f"""
+            SELECT id, platform, sku, asin FROM platform_products
+            WHERE id IN ({placeholders}) AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
+        """), params).fetchall()
+        found_ids = {int(r[0]) for r in rows}
+        missing = [i for i in ids if i not in found_ids]
+        if missing:
+            raise HTTPException(status_code=404, detail=f"存在不属于当前产品的平台商品行：{missing[:10]}")
+        logging.getLogger(__name__).info(
+            "[上品至平台·占位] tenant=%s user=%s product=%s rows=%s",
+            current_user.tenant_id, getattr(current_user, "username", ""),
+            product_id, [(int(r[0]), r[1], r[2], r[3]) for r in rows],
+        )
+        return {
+            "success": True,
+            "message": f"已提交 {len(rows)} 条平台商品的上品至平台请求（占位接口，上品 RPA 对接后生效）",
+            "data": {"count": len(rows), "platform_product_ids": ids},
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"提交上品至平台请求失败: {str(e)}")
+
+
+@router.post("/{product_id}/auto-media/check")
+async def manual_auto_media_check(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("product:edit", "media_task:center")),
+):
+    """手动触发阶段4统一检查函数（开发/测试用）：满足条件时自动建单并触发生成。"""
+    from services.auto_media_service import check_and_auto_submit
+
+    summary = check_and_auto_submit(
+        db, current_user.tenant_id, product_id, user=current_user, schedule_generation=True
+    )
+    errors = summary.get("errors") or []
+    if errors and len(errors) == 1 and errors[0] == "产品不存在或已删除":
+        raise HTTPException(status_code=404, detail="商品不存在或已删除")
+    return {"success": True, "message": "自动提报检查已执行", "data": summary}
+
+
 @router.post("/{product_id}/platform-products")
 async def create_platform_product(
     product_id: int,
@@ -3954,6 +4024,12 @@ async def create_platform_product(
         )
         
         db.commit()
+        if (data.asin or "").strip():
+            try:
+                from services.auto_media_service import trigger_auto_media_check
+                trigger_auto_media_check(current_user.tenant_id, product_id, getattr(current_user, "id", None))
+            except Exception as _e:
+                logging.getLogger(__name__).warning("平台商品创建后触发自动媒体检查失败: %s", _e)
         return {"success": True, "message": "平台商品创建成功"}
     except HTTPException:
         raise
@@ -4066,6 +4142,12 @@ async def update_platform_product(
             )
             
             db.commit()
+            if (data.asin or "").strip() or (pp_row[3] or "").strip():
+                try:
+                    from services.auto_media_service import trigger_auto_media_check
+                    trigger_auto_media_check(current_user.tenant_id, product_id, getattr(current_user, "id", None))
+                except Exception as _e:
+                    logging.getLogger(__name__).warning("平台商品更新后触发自动媒体检查失败: %s", _e)
 
         return {"success": True, "message": "平台商品更新成功"}
     except HTTPException:
