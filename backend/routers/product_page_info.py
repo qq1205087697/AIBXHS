@@ -157,7 +157,9 @@ def parse_string_score(val: Optional[str]) -> Optional[float]:
 
 def calc_competitor_price_score(current_price_str: str, competitor_str: Optional[str]) -> tuple[int, int]:
     """竞品价格评分：
-    competitor_price 格式：一行一个，每项形如 "ASIN:价格" 或 "ASIN：价格"
+    competitor_price 格式：一行一个，每项形如：
+    - "ASIN:价格"（如 B0CLDL7HH9:29.99）
+    - "ASIN:价格:图片URL"（如 B0CLDL7HH9：29.99：https://m.media-amazon.com/...jpg）
     将所有竞品价格与当前价格比较，按排名给分（满分10，排名*2递减）：
     - 第1便宜 → 10分
     - 第2便宜 → 8分
@@ -179,16 +181,19 @@ def calc_competitor_price_score(current_price_str: str, competitor_str: Optional
         line = line.strip()
         if not line:
             continue
-        # 支持 : 和 ：两种分隔符
-        for sep in [':', '：']:
-            if sep in line:
-                _, price_part = line.split(sep, 1)
-                try:
-                    price = float(price_part.replace('$', '').replace(',', '').strip())
-                    prices.append(price)
-                except ValueError:
-                    continue
-                break
+        # 支持 : 和 ：两种分隔符；价格取第一个与第二个分隔符之间的部分
+        # （图片URL本身含":"，如 https://，所以不能简单按第一个分隔符切到行尾）
+        i1 = min((i for i in (line.find(':'), line.find('：')) if i >= 0), default=-1)
+        if i1 <= 0:
+            continue
+        rest = line[i1 + 1:]
+        i2 = min((i for i in (rest.find(':'), rest.find('：')) if i >= 0), default=-1)
+        price_part = rest[:i2] if i2 >= 0 else rest
+        try:
+            price = float(price_part.replace('$', '').replace(',', '').strip())
+            prices.append(price)
+        except ValueError:
+            continue
 
     if not prices:
         return (0, 0)
@@ -248,6 +253,13 @@ def calc_total_score(
     return int(round(min(total, 100)))
 
 
+def _reevaluate_eliminated_field(item) -> None:
+    """淘汰标记重算：全量评分次数>=2 且 总分<80 → 已淘汰(1)，否则正常(0)。
+    手动移除已淘汰时次数会清零，条件自然不再满足，无需豁免值。"""
+    meets = int(item.full_rating_count or 0) >= 2 and int(item.total_score or 0) < 80
+    item.eliminated = 1 if meets else 0
+
+
 class ProductPageInfoResponse(BaseModel):
     id: int
     tenant_id: int
@@ -297,6 +309,7 @@ async def get_product_page_info_list(
     low_score: Optional[bool] = Query(None, description="低分筛选：已评分且总分<60"),
     rated_no_video: Optional[bool] = Query(None, description="已评分但无视频筛选：rating_status=1 且 has_video 为 0/NULL"),
     pending: Optional[bool] = Query(None, description="待评分筛选：pending_rating=1（已提交待评分队列）"),
+    eliminated: Optional[bool] = Query(None, description="已淘汰筛选：eliminated=1（全量评分次数>=2且总分<80）"),
     grade: Optional[str] = Query(None, description="月销量等级筛选：S/A/B/C/D/E，逗号分隔多个"),
     score_sort: Optional[str] = Query(None, description="分数排序：desc=总分从高到低，asc=从低到高；不传则按最近更新排序"),
     db: Session = Depends(get_db),
@@ -342,6 +355,10 @@ async def get_product_page_info_list(
     if pending:
         # 待评分筛选：已提交到待评分队列的记录
         query = query.filter(ProductPageInfo.pending_rating == 1)
+
+    if eliminated:
+        # 已淘汰筛选：评分次数达标但分数偏低的记录
+        query = query.filter(ProductPageInfo.eliminated == 1)
 
     if asin_search:
         query = query.filter(ProductPageInfo.asin.ilike(f"%{asin_search}%"))
@@ -492,6 +509,10 @@ async def get_product_page_info_list(
     if pending:
         # 待评分筛选（与ORM query保持一致）
         raw_where.append("pending_rating = 1")
+
+    if eliminated:
+        # 已淘汰筛选（与ORM query保持一致）
+        raw_where.append("eliminated = 1")
 
     if asin_search:
         raw_where.append("asin LIKE :asin_search")
@@ -980,8 +1001,9 @@ async def add_competitor_price(
         competitor_score,
     )
 
-    # 竞品价格变更影响总分，重算落库供列表按总分排序
+    # 竞品价格变更影响总分，重算落库供列表按总分排序，并重算淘汰标记
     item.total_score = total_score
+    _reevaluate_eliminated_field(item)
 
     db.commit()
 
@@ -1073,8 +1095,9 @@ async def delete_competitor_price(
         competitor_score,
     )
 
-    # 竞品价格变更影响总分，重算落库供列表按总分排序
+    # 竞品价格变更影响总分，重算落库供列表按总分排序，并重算淘汰标记
     item.total_score = total_score
+    _reevaluate_eliminated_field(item)
 
     db.commit()
     print(f"[DEBUG] 删除成功，新排名: {competitor_rank}, 新得分: {competitor_score}")
@@ -1157,6 +1180,38 @@ async def remove_from_rating(
     return {
         "success": True,
         "message": f"已移出待评分队列 {len(items)} 条",
+        "data": {"count": len(items)}
+    }
+
+
+@router.post("/remove-eliminated")
+async def remove_eliminated(
+    request: SubmitRatingRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """移除已淘汰标记：eliminated 置 0 并清零全量评分次数（次数归零后条件自然不满足，
+    不会被自动重新标记；下次评分收官时从 0 重新累计）"""
+    if not request.ids:
+        return {"success": False, "message": "未选择任何数据"}
+
+    items = db.query(ProductPageInfo).filter(
+        ProductPageInfo.id.in_(request.ids),
+        ProductPageInfo.tenant_id == current_user.tenant_id
+    ).all()
+
+    if not items:
+        return {"success": False, "message": "未找到选中数据"}
+
+    db.query(ProductPageInfo).filter(
+        ProductPageInfo.id.in_(request.ids),
+        ProductPageInfo.tenant_id == current_user.tenant_id
+    ).update({"eliminated": 0, "full_rating_count": 0}, synchronize_session="fetch")
+    db.commit()
+
+    return {
+        "success": True,
+        "message": f"已移除 {len(items)} 条的已淘汰标记并清零评分次数",
         "data": {"count": len(items)}
     }
 
@@ -2361,6 +2416,8 @@ async def update_rating_status(
     # 全量评分次数：评分状态从未评分(0)变为已评分(1)时 +1
     if int(rating_status) == 1 and old_status != 1:
         item.full_rating_count = int(item.full_rating_count or 0) + 1
+    # 次数变化影响淘汰条件，重算标记
+    _reevaluate_eliminated_field(item)
     db.commit()
     return {"success": True, "message": "评分状态已更新",
             "data": {"full_rating_count": int(item.full_rating_count or 0)}}

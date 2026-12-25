@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { Card, Button, Input, Select, Space, Tag, message, Modal, Drawer, Spin, Row, Col, Pagination, Radio, Checkbox, Tooltip } from 'antd'
+import { Card, Button, Input, Select, Space, Tag, message, Modal, Drawer, Spin, Row, Col, Pagination, Radio, Checkbox, Tooltip, Popover } from 'antd'
 import {
   Search,
   RefreshCw,
@@ -209,6 +209,7 @@ const RatingOptimizationBot: React.FC = () => {
         low_score: ratingStatusFilter === 'low_score' ? true : undefined,
         rated_no_video: ratingStatusFilter === 'rated_no_video' ? true : undefined,
         pending: ratingStatusFilter === 'pending' ? true : undefined,
+        eliminated: ratingStatusFilter === 'eliminated' ? true : undefined,
       }
       console.log('[DEBUG] fetchData 请求参数:', JSON.stringify(params))
       const res = await productPageInfoApi.getList(params)
@@ -740,6 +741,38 @@ const RatingOptimizationBot: React.FC = () => {
     })
   }
 
+  const handleRemoveEliminated = async () => {
+    if (selectedIds.length === 0) {
+      message.warning('请先选择数据')
+      return
+    }
+
+    Modal.confirm({
+      title: '确认移除已淘汰标记',
+      content: `确定移除选中的 ${selectedIds.length} 条记录的已淘汰标记吗？（同时清零全量评分次数，下次评分从 0 重新累计）`,
+      okText: '确认移除',
+      onOk: async () => {
+        setLoading(true)
+        try {
+          const res = await productPageInfoApi.removeEliminated(selectedIds)
+          if (res.data.success) {
+            message.success(`已移除 ${res.data.data.count} 条的已淘汰标记`)
+            setSelectedIds([])
+            dataCache.current.clear()
+            fetchData(true)
+          } else {
+            message.error(res.data.message || '移除失败')
+          }
+          setLoading(false)
+        } catch (error: any) {
+          console.error('移除已淘汰标记失败:', error)
+          message.error(error?.response?.data?.message || '移除已淘汰标记失败')
+          setLoading(false)
+        }
+      },
+    })
+  }
+
   const handleDeleteRecords = async () => {
     if (selectedIds.length === 0) {
       message.warning('请先选择数据')
@@ -1003,7 +1036,7 @@ const RatingOptimizationBot: React.FC = () => {
               value={asinSearch}
               onChange={(e) => setAsinSearch(e.target.value)}
               onPressEnter={handleSearch}
-              style={{ width: 180 }}
+              style={{ width: 130 }}
             />
             <Input
               placeholder="搜索 SKU"
@@ -1012,7 +1045,7 @@ const RatingOptimizationBot: React.FC = () => {
               value={skuSearch}
               onChange={(e) => setSkuSearch(e.target.value)}
               onPressEnter={handleSearch}
-              style={{ width: 180 }}
+              style={{ width: 130 }}
             />
             <Select
               placeholder="选择店铺"
@@ -1020,15 +1053,15 @@ const RatingOptimizationBot: React.FC = () => {
               value={storeFilter}
               onChange={(v) => setStoreFilter(v)}
               options={storeList}
-              style={{ width: 180 }}
+              style={{ width: 140 }}
             />
             <Tooltip title="按月销量等级筛选（S 爆款 / A 热销 / B 稳定动销 / C 缓慢动销 / E 微量动销 / D 未动销）；等级池每月 3 号按上月销量更新">
               <Select
                 mode="multiple"
                 allowClear
-                maxTagCount={2}
+                maxTagCount={1}
                 placeholder="筛选等级"
-                style={{ minWidth: 150 }}
+                style={{ minWidth: 110 }}
                 value={gradeFilter}
                 disabled={loading}
                 options={GRADE_ORDER.map((g) => ({
@@ -1045,7 +1078,7 @@ const RatingOptimizationBot: React.FC = () => {
             <Tooltip title="按总分排序。默认从高到低（未评分的排最后）；后端按需全量计算后排序，与低分筛选同机制，不影响加载速度">
               <Select
                 placeholder="排序方式"
-                style={{ width: 150 }}
+                style={{ width: 130 }}
                 value={scoreSort}
                 disabled={loading}
                 options={[
@@ -1076,6 +1109,7 @@ const RatingOptimizationBot: React.FC = () => {
               <Radio.Button value="rated_no_video"><Tooltip title="已评分但无视频记录">无视频</Tooltip></Radio.Button>
               <Radio.Button value="unrated">未评分</Radio.Button>
               <Radio.Button value="pending"><Tooltip title="已提交到待评分队列的记录">待评分</Tooltip></Radio.Button>
+              <Radio.Button value="eliminated"><Tooltip title="全量评分次数≥2且总分低于80分的记录">已淘汰</Tooltip></Radio.Button>
             </Radio.Group>
             <Button type="primary" icon={<Search size={14} />} onClick={handleSearch}>
               搜索
@@ -1083,18 +1117,18 @@ const RatingOptimizationBot: React.FC = () => {
             <Button icon={<RefreshCw size={14} />} onClick={handleRefresh}>
               刷新
             </Button>
+            {hasPermission('robot:rating:import') && (
+              <Button
+                icon={<Database size={14} />}
+                onClick={handleRefreshInventory}
+                loading={refreshingInventory}
+                disabled={refreshingInventory}
+                title="根据库存机器人最新快照数据，比对补全ASIN和品名，并新增缺失的SKU"
+              >
+                刷新库存
+              </Button>
+            )}
           </Space>
-          {hasPermission('robot:rating:import') && (
-            <Button
-              icon={<Database size={14} />}
-              onClick={handleRefreshInventory}
-              loading={refreshingInventory}
-              disabled={refreshingInventory}
-              title="根据库存机器人最新快照数据，比对补全ASIN和品名，并新增缺失的SKU"
-            >
-              刷新库存
-            </Button>
-          )}
         </div>
       </Card>
 
@@ -1122,6 +1156,15 @@ const RatingOptimizationBot: React.FC = () => {
                 onClick={handleRemoveFromQueue}
               >
                 移出待评分队列
+              </Button>
+            ) : ratingStatusFilter === 'eliminated' ? (
+              /* 已淘汰筛选下：显示移除已淘汰标记按钮 */
+              <Button
+                danger
+                disabled={selectedIds.length === 0}
+                onClick={handleRemoveEliminated}
+              >
+                移除已淘汰
               </Button>
             ) : (
               <>
@@ -1157,7 +1200,8 @@ const RatingOptimizationBot: React.FC = () => {
             <Row gutter={[16, 16]}>
               {data.map((item) => {
                 // 评分分级：0-30 红（仅低分预警用红）/ 30-60 琥珀 / 60+ 绿
-                const scoreLevel = item.total_score <= 30 ? 'low' : item.total_score <= 60 ? 'medium' : 'high'
+                // 评分分级：<60 低于均值（红）/ 60~75 表现一般（琥珀）/ ≥75 表现良好（绿）
+                const scoreLevel = item.total_score < 60 ? 'low' : item.total_score < 75 ? 'medium' : 'high'
                 const scoreColor = scoreLevel === 'low' ? '#e5484d' : scoreLevel === 'medium' ? '#d97706' : '#059669'
                 const scoreText = scoreLevel === 'low' ? '低于均值' : scoreLevel === 'medium' ? '表现一般' : '表现良好'
                 return (
@@ -1563,10 +1607,16 @@ const RatingOptimizationBot: React.FC = () => {
                     .map(line => line.trim())
                     .filter(Boolean)
                     .map(line => {
-                      const sepIdx = Math.max(line.indexOf(':'), line.indexOf('：'))
+                      // 格式 "ASIN:价格[:图片URL]"；图片URL本身含":"，分隔符取最早出现的，价格取第一、二个分隔符之间
+                      const idxs1 = [line.indexOf(':'), line.indexOf('：')].filter(i => i >= 0)
+                      const sepIdx = idxs1.length > 0 ? Math.min(...idxs1) : -1
                       const asin = sepIdx > 0 ? line.substring(0, sepIdx).trim() : ''
-                      const price = sepIdx > 0 ? line.substring(sepIdx + 1).trim() : ''
-                      return { line, asin, price, url: asin && urlPrefix ? `${urlPrefix}${asin}` : '' }
+                      const rest = sepIdx > 0 ? line.substring(sepIdx + 1) : ''
+                      const idxs2 = [rest.indexOf(':'), rest.indexOf('：')].filter(i => i >= 0)
+                      const sep2 = idxs2.length > 0 ? Math.min(...idxs2) : -1
+                      const price = rest ? rest.substring(0, sep2 >= 0 ? sep2 : rest.length).trim() : ''
+                      const image = sep2 > 0 ? rest.substring(sep2 + 1).trim() : ''
+                      return { line, asin, price, image, url: asin && urlPrefix ? `${urlPrefix}${asin}` : '' }
                     })
 
                   return (
@@ -1651,11 +1701,33 @@ const RatingOptimizationBot: React.FC = () => {
                                 <div className="rating-competitor-list">
                                   {competitorRows.map((row, idx) => (
                                     <div key={idx} className="rating-competitor-item">
-                                      {row.url ? (
-                                        <a className="rating-competitor-asin" href={row.url} target="_blank" rel="noopener noreferrer">{row.asin}</a>
-                                      ) : (
-                                        <span style={{ color: row.asin ? '#1f2937' : '#6b7280' }}>{row.asin || row.line}</span>
-                                      )}
+                                      <Popover
+                                        placement="right"
+                                        mouseEnterDelay={0.3}
+                                        content={row.image ? (
+                                          <img
+                                            src={row.image}
+                                            alt={row.asin}
+                                            style={{ width: 180, height: 180, objectFit: 'cover', borderRadius: 6, display: 'block' }}
+                                            onError={(e) => {
+                                              // 图片加载失败时替换为占位文本
+                                              const img = e.currentTarget
+                                              const span = document.createElement('span')
+                                              span.style.color = '#9ca3af'
+                                              span.textContent = '图片加载失败'
+                                              img.replaceWith(span)
+                                            }}
+                                          />
+                                        ) : (
+                                          <span style={{ color: '#9ca3af' }}>无图片</span>
+                                        )}
+                                      >
+                                        {row.url ? (
+                                          <a className="rating-competitor-asin" href={row.url} target="_blank" rel="noopener noreferrer">{row.asin}</a>
+                                        ) : (
+                                          <span style={{ color: row.asin ? '#1f2937' : '#6b7280', cursor: 'default' }}>{row.asin || row.line}</span>
+                                        )}
+                                      </Popover>
                                       {row.price && <span className="rating-competitor-price">：{row.price}</span>}
                                       <button className="rating-del-btn" title="删除该竞品" onClick={() => handleDeleteCompetitor(row.line)}>×</button>
                                     </div>

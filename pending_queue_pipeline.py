@@ -133,6 +133,35 @@ def recalc_total_scores(ids: list) -> None:
         print(f"  [total_score] 重算总分落库 {len(params)} 条")
     finally:
         db.close()
+    reevaluate_eliminated(list(set(ids)))
+
+
+def reevaluate_eliminated(ids: list) -> None:
+    """重算淘汰标记：全量评分次数>=2 且 总分<80 → 已淘汰(1)，否则正常(0)"""
+    if not ids:
+        return
+    from database.database import SessionLocal
+    from sqlalchemy import bindparam, text
+    db = SessionLocal()
+    try:
+        stmt = text(
+            "SELECT id, full_rating_count, total_score, eliminated "
+            "FROM product_page_info WHERE id IN :ids"
+        ).bindparams(bindparam("ids", expanding=True))
+        rows = db.execute(stmt, {"ids": list(set(ids))}).mappings().fetchall()
+        updates = []
+        for r in rows:
+            meets = int(r["full_rating_count"] or 0) >= 2 and int(r["total_score"] or 0) < 80
+            new_val = 1 if meets else 0
+            if new_val != int(r["eliminated"] or 0):
+                updates.append({"e": new_val, "rid": r["id"]})
+        for p in updates:
+            db.execute(text("UPDATE product_page_info SET eliminated = :e WHERE id = :rid"), p)
+        db.commit()
+        if updates:
+            print(f"  [eliminated] 重算淘汰标记 {len(updates)} 条变更")
+    finally:
+        db.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -478,6 +507,8 @@ def stage_finalize_rating(ctx):
         _db_update(
             "UPDATE product_page_info SET rating_status = 1, pending_rating = 0, "
             "full_rating_count = :count WHERE id = :rid", updates)
+        # 全量评分次数变化影响淘汰条件，重算标记
+        reevaluate_eliminated([u["rid"] for u in updates])
     ctx["results"]["finalize_rating"] = len(updates)
     print(f"  [finalize_rating] 完成：{len(updates)} 条已填竞品价格的记录自动评分收官"
           f"（rating_status=1、pending_rating=0、全量评分次数+1），"
