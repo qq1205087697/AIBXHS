@@ -33,7 +33,15 @@ const MODE_OPTIONS = [
   { value: 'interval', label: '固定间隔' },
 ]
 
-const pad2 = (n?: number) => String(n ?? 0).padStart(2, '0')
+const pad2 = (n?: number | string) => String(n ?? 0).padStart(2, '0')
+
+// 小时为 cron 表达式（如 20-23,0-7）而非单个数字
+const isHourExpr = (h: unknown) => typeof h === 'string' && !/^\d+$/.test(h.trim())
+
+const hourExprText = (h: string) => h.split(',').map((tok) => {
+  const [a, b] = tok.trim().split('-')
+  return b !== undefined ? `${pad2(a)}-${pad2(b)}时` : `${pad2(a)}时`
+}).join('、')
 
 const toList = (v?: number | string | null): string[] => {
   if (v === undefined || v === null || v === '') return []
@@ -49,7 +57,9 @@ const triggerText = (job: SchedulerJobConfig) => {
     if (t.seconds) parts.push(`${t.seconds} 秒`)
     return parts.length ? `每 ${parts.join(' ')}` : '-'
   }
-  const time = `${pad2(t.hour)}:${pad2(t.minute)}`
+  const time = isHourExpr(t.hour)
+    ? `${hourExprText(String(t.hour))} 每小时第 ${Number(t.minute ?? 0)} 分`
+    : `${pad2(t.hour)}:${pad2(t.minute)}`
   const wds = toList(t.day_of_week).map((v) => WEEKDAYS.find((w) => w.value === v)?.label || v)
   if (wds.length) return `每${wds.join('、')} ${time}`
   const days = toList(t.day)
@@ -189,8 +199,12 @@ const ScheduledTasks: React.FC = () => {
         seconds: Number(v.seconds) || 0,
       }
     }
+    const rawHour = v.hour
+    const hour = typeof rawHour === 'string'
+      ? (/^\d+$/.test(rawHour.trim()) ? Number(rawHour.trim()) : rawHour.trim())
+      : (Number(rawHour) || 0)
     const trigger: SchedulerJobConfig['trigger'] = {
-      type: 'cron', hour: Number(v.hour) || 0, minute: Number(v.minute) || 0,
+      type: 'cron', hour, minute: Number(v.minute) || 0,
     }
     if (v.mode === 'weekly') trigger.day_of_week = (v.weekdays || []).join(',')
     if (v.mode === 'monthly') trigger.day = (v.days || []).join(',')
@@ -450,7 +464,9 @@ const ScheduledTasks: React.FC = () => {
                     )}
                     <Col span={12}>
                       <Form.Item name="hour" label="小时" rules={[{ required: true, message: '请填写小时' }]}>
-                        <InputNumber min={0} max={23} style={{ width: '100%' }} />
+                        {isHourExpr(editing?.trigger?.hour)
+                          ? <Input placeholder="小时表达式，如 20-23,0-7" />
+                          : <InputNumber min={0} max={23} style={{ width: '100%' }} />}
                       </Form.Item>
                     </Col>
                     <Col span={12}>

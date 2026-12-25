@@ -254,9 +254,10 @@ def _match_or_create_product_code(db: Session, tenant_id: int, item: AdProductIn
             code = _next_product_code(db, tenant_id)
             db.execute(text("""
                 INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute,
-                                      category, purchase_price, status, is_robot_monitored, no_accessory, local_quantity)
+                                      category, purchase_price, status, is_robot_monitored, no_accessory, local_quantity,
+                                      auto_media_enabled)
                 VALUES (:tid, :code, :name, :name_en, 'finished', 'general',
-                        :category, :price, 'active', 1, 0, 0)
+                        :category, :price, 'active', 1, 0, 0, 1)
             """), {
                 "tid": tenant_id, "code": code, "name": name,
                 "name_en": (item.title_en or "").strip()[:255] or None,
@@ -1259,10 +1260,10 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
         result = db.execute(text("""
             INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
                 purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
-                created_at, updated_at)
+                auto_media_enabled, created_at, updated_at)
             VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
                 :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
-                :created_at, :updated_at)
+                1, :created_at, :updated_at)
         """), {
             "tenant_id": tenant_id,
             "product_code": product_code,

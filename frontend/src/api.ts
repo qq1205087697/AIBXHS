@@ -3416,7 +3416,7 @@ export interface SchedulerJobConfig {
   enabled: boolean
   trigger: {
     type: "cron" | "interval"
-    hour?: number
+    hour?: number | string
     minute?: number
     day?: number | string
     day_of_week?: string

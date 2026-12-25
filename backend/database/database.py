@@ -414,6 +414,10 @@ def init_db():
                 # 花名册：飞书 Open ID（来自紫鸟终端/账号花名册多维表「填写人」）
                 ("oa_employee_profiles", "feishu_open_id",
                  "ALTER TABLE oa_employee_profiles ADD COLUMN feishu_open_id VARCHAR(64) NULL COMMENT '飞书Open ID（紫鸟花名册多维表填写人同步）'"),
+                # 开发新品自动媒体提报资格：仅开发机器人/选品审批自动新建的成品置1，老品默认0
+                ("products", "auto_media_enabled",
+                 "ALTER TABLE products ADD COLUMN auto_media_enabled TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否参与开发新品自动媒体提报（1=是，仅新品自动创建时置1）'"),
             ])
             conn.commit()
             # 首次新增「是否已上传平台」列：存量平台数据全部设为「是」
