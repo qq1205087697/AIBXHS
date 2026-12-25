@@ -658,6 +658,9 @@ export const productsApi = {
     product_type?: string | string[];
     product_attribute?: string;
     category?: string;
+    product_category?: string;
+    parent_code?: string;
+    parent_title?: string;
     brand?: string;
     purchase_price?: number;
     sale_price?: number;
@@ -689,6 +692,9 @@ export const productsApi = {
       product_type?: string;
       product_attribute?: string;
       category?: string;
+      product_category?: string;
+      parent_code?: string;
+      parent_title?: string;
       brand?: string;
       purchase_price?: number;
       sale_price?: number;
@@ -710,6 +716,10 @@ export const productsApi = {
     },
   ) => apiClient.put(`/products/${id}`, data),
   delete: (id: number) => apiClient.delete(`/products/${id}`),
+  mergeVariant: (data: {
+    items: { product_id: number; platform_product_id: number }[];
+    parent_title: string;
+  }) => apiClient.post("/products/merge-variant", data),
   getProfitMargins: (productId: number) =>
     apiClient.get(`/products/${productId}/profit-margins`),
   getProfitMarginsBatch: (productIds: number[]) =>
@@ -748,6 +758,7 @@ export const productsApi = {
       price?: number;
       cost_price?: number;
       status?: string;
+      is_uploaded_to_platform?: boolean;
     },
   ) => apiClient.post(`/products/${productId}/platform-products`, data),
   updatePlatformProduct: (
@@ -769,11 +780,18 @@ export const productsApi = {
       price?: number;
       cost_price?: number;
       status?: string;
+      is_uploaded_to_platform?: boolean;
       store_ids?: number[];
     },
   ) => apiClient.put(`/products/${productId}/platform-products/${ppId}`, data),
   deletePlatformProduct: (productId: number, ppId: number) =>
     apiClient.delete(`/products/${productId}/platform-products/${ppId}`),
+  /** 上品至平台（占位接口：勾选平台商品行后提交） */
+  listPlatformProductsToPlatform: (productId: number, platform_product_ids: number[]) =>
+    apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }),
+  /** 阶段4统一检查函数手动触发（开发/测试用） */
+  autoMediaCheck: (productId: number) =>
+    apiClient.post(`/products/${productId}/auto-media/check`),
   downloadTemplate: () =>
     apiClient.get("/products/template/download", {
       responseType: "blob",
@@ -957,7 +975,50 @@ export const notifyApi = {
   sendNodeNow: (id: number) => apiClient.post(`/notify-bots/nodes/${id}/send`),
   customSend: (data: { bot_ids: number[]; title?: string; content: string; content_type?: "text" | "html"; at_all?: Record<string, boolean> }) => apiClient.post("/notify-bots/custom-send", data),
   listLogs: () => apiClient.get("/notify-bots/logs"),
+  // 机器人飞书通知中心（应用私聊）
+  dmConfig: () => apiClient.get("/notify-bots/feishu-dm/config"),
+  dmTest: (appConfigId?: number) =>
+    apiClient.post("/notify-bots/feishu-dm/test", null, { params: appConfigId ? { app_config_id: appConfigId } : {} }),
+  // 页面可配置的飞书自建应用（类似放假通知的群机器人配置）
+  dmApps: () => apiClient.get("/notify-bots/feishu-dm/apps"),
+  dmCreateApp: (data: DmAppInput) => apiClient.post("/notify-bots/feishu-dm/apps", data),
+  dmUpdateApp: (id: number, data: DmAppInput) => apiClient.put(`/notify-bots/feishu-dm/apps/${id}`, data),
+  dmDeleteApp: (id: number) => apiClient.delete(`/notify-bots/feishu-dm/apps/${id}`),
+  dmTestApp: (id: number) => apiClient.post(`/notify-bots/feishu-dm/apps/${id}/test`),
+  dmImportEnvApp: () => apiClient.post("/notify-bots/feishu-dm/apps/import-env"),
+  dmOaUsers: () => apiClient.get("/notify-bots/feishu-dm/oa-users"),
+  dmContacts: () => apiClient.get("/notify-bots/feishu-dm/contacts"),
+  dmCreateContact: (data: DmContactInput) => apiClient.post("/notify-bots/feishu-dm/contacts", data),
+  dmUpdateContact: (id: number, data: DmContactInput) => apiClient.put(`/notify-bots/feishu-dm/contacts/${id}`, data),
+  dmDeleteContact: (id: number) => apiClient.delete(`/notify-bots/feishu-dm/contacts/${id}`),
+  dmResolve: (data: { mobile?: string; email?: string }) => apiClient.post("/notify-bots/feishu-dm/resolve", data),
+  dmSend: (data: { contact_ids?: number[]; oa_user_ids?: number[]; text: string; title?: string; scene?: string; app_config_id?: number }) =>
+    apiClient.post("/notify-bots/feishu-dm/send", data),
+  dmLogs: (scene?: string) => apiClient.get("/notify-bots/feishu-dm/logs", { params: scene ? { scene } : {} }),
 };
+
+/** 机器人飞书通知中心 - 飞书应用编辑入参（secret 编辑时留空表示不修改） */
+export interface DmAppInput {
+  name: string;
+  app_id: string;
+  app_secret?: string;
+  enabled?: boolean;
+  is_default?: boolean;
+  remark?: string;
+}
+
+/** 机器人飞书通知中心 - 联系人编辑入参 */
+export interface DmContactInput {
+  name: string;
+  oa_user_id?: number | null;
+  receive_id_type?: "open_id" | "user_id" | "union_id" | "email";
+  receive_id?: string;
+  open_id?: string;
+  email?: string;
+  mobile?: string;
+  remark?: string;
+  enabled?: boolean;
+}
 
 // ========== OA 独立系统 API ==========
 export const oaApi = {
@@ -969,6 +1030,9 @@ export const oaApi = {
     return apiClient.post("/oa-extra/staff/import", fd, { headers: { "Content-Type": "multipart/form-data" } });
   },
   staffProfiles: () => apiClient.get("/oa-extra/staff/list"),
+  // 从紫鸟终端/账号花名册多维表「填写人」同步飞书 ID 回填花名册
+  staffSyncFeishuId: (data?: { user_id_type?: "open_id" | "union_id" | "user_id"; dry_run?: boolean }) =>
+    apiClient.post("/oa-extra/staff/sync-feishu-id", data || {}),
   staffExport: () => apiClient.get("/oa-extra/staff/export", { responseType: "blob" }),
   staffProfileUpdate: (data: Record<string, string>) =>
     apiClient.post("/oa-extra/staff/profile-update", data),
@@ -989,8 +1053,10 @@ export const oaApi = {
   // 请假
   listLeaves: (scope: "mine" | "all" = "mine") =>
     apiClient.get("/oa/leaves", { params: { scope } }),
-  createLeave: (data: { leave_type: string; start_date: string; end_date: string; reason?: string }) =>
-    apiClient.post("/oa/leaves", data),
+  createLeave: (data: {
+    leave_type: string; start_date: string; end_date: string; reason?: string;
+    duration?: number; unit?: string; start_at?: string; end_at?: string;
+  }) => apiClient.post("/oa/leaves", data),
   reviewLeave: (id: number, data: { status: "已通过" | "已驳回"; approve_note?: string }) =>
     apiClient.patch(`/oa/leaves/${id}`, data),
   deleteLeave: (id: number) => apiClient.delete(`/oa/leaves/${id}`),
@@ -1143,6 +1209,28 @@ export const oaApi = {
       headers: { "Content-Type": "multipart/form-data" },
     });
   },
+  // 加班计算与角色加班费设置（考勤签退派生）
+  getOvertimeSettings: () =>
+    apiClient.get("/oa-extra/leave/overtime-settings"),
+  saveOvertimeSettings: (data: {
+    off_work_time: string;
+    grace_minutes: number;
+    rounding: string;
+    count_rest_day: boolean;
+    ot_offset_leave: boolean;
+    ot_offset_leave_types: string[];
+    rules: { role_id: number; eligible: boolean; hourly_rate: number | null }[];
+  }) => apiClient.put("/oa-extra/leave/overtime-settings", data),
+  exportOvertimeAttendance: (params: {
+    month?: string;
+    start_date?: string;
+    end_date?: string;
+    user_id?: number;
+  }) =>
+    apiClient.get("/oa-extra/leave/attendance/export-overtime", {
+      params,
+      responseType: "blob",
+    }),
   // 加班
   listOvertimes: (scope: "mine" | "all" = "mine") =>
     apiClient.get("/oa/overtimes", { params: { scope } }),
@@ -1172,8 +1260,12 @@ export const oaApi = {
     apiClient.post("/oa/tea-menus/import", data),
   importTeaMenuSmart: (data: { brand: string; url_list: string }) =>
     apiClient.post("/oa/tea-menus/import-smart", data),
-  listTeaOrders: (scope: "mine" | "all" = "mine") =>
-    apiClient.get("/oa/tea-orders", { params: { scope } }),
+  listTeaOrders: (scope: "mine" | "all" = "mine", date?: string) =>
+    apiClient.get("/oa/tea-orders", { params: { scope, date: date || undefined } }),
+  getTeaOverview: (date: string, includeSystem = false) =>
+    apiClient.get("/oa/tea-orders/overview", {
+      params: { date, include_system: includeSystem ? 1 : 0 },
+    }),
   submitTeaOrder: (data: Record<string, any>) => apiClient.post("/oa/tea-orders", data),
   cancelTeaOrder: (id: number) => apiClient.post(`/oa/tea-orders/${id}/cancel`),
   finishTeaOrder: (id: number) => apiClient.post(`/oa/tea-orders/${id}/finish`),
@@ -1780,6 +1872,125 @@ export const forbiddenWordsApi = {
   remove: (id: number) => apiClient.delete(`/forbidden-words/${id}`),
 };
 
+// ========== Listing Generation API ==========
+export interface ListingGenerationRecord {
+  id: number;
+  product_asin: string;
+  competitor_asins: string[];
+  marketplace: string;
+  mode: number; // 1=参考竞品写Listing 2=创建新品Listing
+  prompt: string;
+  images: string[];
+  title: string;
+  item_highlights: string;
+  bullet_points: string;
+  product_description: string;
+  search_terms: string;
+  subject_matter: string;
+  translation: string;
+  status: 'generating' | 'done' | 'failed';
+  error_message: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ListingGenerationPayload {
+  product_asin: string;
+  competitor_asins: string[];
+  marketplace: string;
+  product_details?: string;
+  competitor_details?: string;
+  extra_requirements?: string;
+  mode?: number;
+  prompt?: string;
+  images?: string[];
+  // 产品选择模式（mode=2 且 info_title/info_keywords 齐备时走信息生成链路）：
+  // 标题既定不重写，关键词直接作为后台搜索词，AI只生成其余部分
+  info_title?: string;
+  info_keywords?: string;
+  info_category?: string;
+  info_seasonality?: string;
+}
+
+export const listingGenerationApi = {
+  fetchAsins: (data: { asins: string[]; marketplace: string }) =>
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data: Array<{
+        asin: string;
+        success: boolean;
+        message: string;
+        info: Record<string, any> | null;
+        text: string;
+      }>;
+    }>("/listing-generation/fetch-asins", data),
+  generate: (data: ListingGenerationPayload) =>
+    // 异步生成：后端立即返回生成中记录，AI生成由后台任务执行；超时放宽仅作兜底
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data: {
+        record: ListingGenerationRecord;
+        bullet_list?: string[];
+        forbidden_hits?: string[];
+        translation?: string;
+      };
+    }>("/listing-generation/generate", data, { timeout: 600000 }),
+  getList: (params?: { mode?: number; page?: number; page_size?: number }) =>
+    // 分页可选：传page/page_size服务端分页并返回total；不传返回全量
+    apiClient.get<{
+      success: boolean;
+      data: ListingGenerationRecord[];
+      total?: number;
+    }>("/listing-generation", { params }),
+  getProductOptions: (params?: { keyword?: string; page?: number; page_size?: number }) =>
+    // 产品选择弹窗：ad_product_info中英文标题与关键词均不为空的记录，支持产品中文名模糊搜索
+    apiClient.get<{
+      success: boolean;
+      message?: string;
+      data: {
+        items: Array<{
+          id: number;
+          record_id: string;
+          product_name_zh: string;
+          title_en: string;
+          keywords_en: string;
+          category: string;
+          seasonality: string;
+          competitors: string;
+        }>;
+        total: number;
+        page: number;
+        page_size: number;
+      };
+    }>("/listing-generation/product-options", { params }),
+  getDetail: (id: number) =>
+    apiClient.get<{ success: boolean; data: ListingGenerationRecord }>(
+      `/listing-generation/${id}`,
+    ),
+  remove: (id: number) => apiClient.delete(`/listing-generation/${id}`),
+  optimizePrompt: (prompt: string, images?: string[]) =>
+    // AI提示词优化（有图时结合图片识别分析，单次AI调用），放宽到3分钟
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data: { prompt: string };
+    }>(
+      "/listing-generation/optimize-prompt",
+      { prompt, images: images || [] },
+      { timeout: 180000 },
+    ),
+  translate: (id: number) =>
+    // 历史记录无翻译时后端调用AI生成（耗时较长），单独放宽到5分钟
+    apiClient.post<{ success: boolean; message?: string; data: { translation: string } }>(
+      `/listing-generation/${id}/translate`,
+      {},
+      { timeout: 300000 },
+    ),
+};
+
 // ========== Product Bindings API ==========
 export const productBindingsApi = {
   getByFinished: (productId: number) =>
@@ -2240,6 +2451,8 @@ export interface ProductDevelopmentPayload {
   category?: string;
   developer?: string;
   urgency?: string;
+  /** 是否有变体：有变体/无变体（默认无变体） */
+  has_variant?: string;
   seasonality?: string;
   competitors?: string;
   purchase_price?: number;
@@ -2313,6 +2526,47 @@ export interface ProjectDocInfo {
   message?: string;
   /** 被屏蔽的采购链接数量（非采购部用户） */
   links_hidden?: number;
+}
+
+export interface LingxingImportPreview {
+  tenant_id: number;
+  on_sale_offers: number;
+  empty_name_offers: number;
+  distinct_names: number;
+  skipped_existing_names: number;
+  skipped_existing_offers: number;
+  new_names: number;
+  new_offers: number;
+  product_exact_match: number;
+  product_like_fallback_match: number;
+  product_would_create: number;
+  would_create_names_sample?: string[];
+  new_names_sample?: string[];
+}
+
+export interface LingxingImportResult {
+  tenant_id: number;
+  distinct_names: number;
+  skipped_existing_names: number;
+  candidate_new_names: number;
+  inserted: number;
+  product_linked: number;
+  product_created: number;
+  failed: number;
+  failed_names: string[];
+}
+
+export interface LingxingImportJob {
+  status: "running" | "done" | "error";
+  stage?: string;
+  processed?: number;
+  total?: number;
+  inserted?: number;
+  product_linked?: number;
+  product_created?: number;
+  failed?: number;
+  result?: LingxingImportResult;
+  error?: string;
 }
 
 export const developmentBotApi = {
@@ -2398,6 +2652,18 @@ export const developmentBotApi = {
   // 一键版（脚本用）：拉取 + 全部回传
   syncFeishu: () =>
     apiClient.post("/product-development/projects/feishu-sync", undefined, { timeout: 600000 }),
+  // 领星在售 Listing -> 开发机器人：预览、异步执行、任务轮询
+  lingxingImportPreview: (countLikeFallback = true) =>
+    apiClient.get("/product-development/projects/lingxing-import/preview", {
+      params: { count_like_fallback: countLikeFallback },
+      timeout: 120000,
+    }),
+  lingxingImportRunStart: (createProducts = true) =>
+    apiClient.post("/product-development/projects/lingxing-import/run/async", {
+      create_products: createProducts,
+    }, { timeout: 60000 }),
+  lingxingImportRunStatus: (jobId: string) =>
+    apiClient.get(`/product-development/projects/lingxing-import/jobs/${jobId}`, { timeout: 30000 }),
   // 美工图片批量迁移到 TOS（管理员，分批执行）
   migrateDesignerImages: (batch = 100) =>
     apiClient.post(`/product-development/designer-images/migrate-to-tos?batch=${batch}`),
@@ -3152,7 +3418,7 @@ export interface SchedulerJobConfig {
   enabled: boolean
   trigger: {
     type: "cron" | "interval"
-    hour?: number
+    hour?: number | string
     minute?: number
     day?: number | string
     day_of_week?: string

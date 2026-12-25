@@ -3,7 +3,6 @@ import {
   Alert,
   Button,
   Card,
-  Cascader,
   ConfigProvider,
   Col,
   DatePicker,
@@ -22,34 +21,48 @@ import {
   Upload,
   message,
 } from "antd";
-import { ArrowLeft, CopyPlus, Download, FileSpreadsheet, MinusCircle, Plus, PlusCircle, Save } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, CopyPlus, Download, FileSpreadsheet, MinusCircle, Plus, PlusCircle, Save } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import dayjs, { Dayjs } from "dayjs";
-import { developmentBotApi, storeGroupsApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
+import type { FormInstance } from "antd";
+import { developmentBotApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
+import StoreGroupPicker from "../components/StoreGroupPicker";
 
 const { Title, Text } = Typography;
 
-// 数据库 ad_product_info 商品类目真实取值
+// 商品类目选项（来源：业务「商品类型」清单截图，仅保留英文词组，一个词组一个选项）
 const CATEGORY_OPTIONS = [
-  "BALLOON",
-  "CAKE TOPPER",
-  "PARTY SUPPLIES",
-  "PARTY FAVOR",
   "DISHWARE PLATE",
-  "ADULT COSTUME",
-  "BANNER",
-  "BACKDROP",
-  "GIFT WRAP",
-  "DISPOSABLE NAPKIN",
-  "HANDBAG",
-  "FIGURINE",
-  "COSTUME HEADWEAR",
-  "PET SUPPLIES",
-  "ART CRAFT KIT",
-  "CARRIER BAG CASE",
   "COSTUME OUTFIT",
+  "DECORATIVE CUTOUT",
+  "PARTY FAVOR",
+  "HANGING ORNAMENT",
+  "DISPOSABLE NAPKIN",
+  "BALLOON",
+  "BANNER",
+  "COSTUME HEADWEAR",
+  "CAKE TOPPER",
+  "GIFT WRAP",
+  "PET APPAREL",
+  "FOOD PREPARATION MOLD",
+  "Necklace",
+  "PARTY SUPPLIES",
+  "GREETING CARD",
+  "Label",
+  "CARD STOCK",
+  "ART SUPPLIES",
+  "Skewer",
+  "Fork",
+  "BLANK BOOK",
+  "HANDBAG",
+  "BACKPACK",
+  "TOTE BAG",
+  "ANIMAL SHELTER",
+  "Small Animal Habitat Décor",
+  "TABLE RUNNER",
+  "Decorative Ribbon & Trim",
 ].map((value) => ({ label: value, value }));
 
 const URGENCY_OPTIONS = ["一般", "十分紧急"].map((value) => ({ label: value, value }));
@@ -76,13 +89,14 @@ interface PurchaseItem {
   info?: string;
 }
 
-// 关联店铺：[{path: [分组名, 店铺名], quantity: 采购数量}]
+// 关联店铺：每行单选一个具体店铺（StoreGroupPicker），多行可添加多个店铺分别填数量；
+// 兼容历史草稿：path 中也可能是旧版店铺分组名（面板归入「已选历史项」）
 interface StoreRow {
-  path?: string[];
+  path?: string;
   quantity?: number;
 }
 
-interface ProductFormRow {
+interface ProductBaseRow {
   title: string;
   product_title: string;
   product_name_zh: string;
@@ -103,28 +117,41 @@ interface ProductFormRow {
   warehouse_note?: string;
 }
 
+// 新品行 = 基础资料 + 若干子级变体（变体本身不再嵌套变体）
+interface ProductFormRow extends ProductBaseRow {
+  variants?: ProductBaseRow[];
+}
+
 interface FormValues {
   products: ProductFormRow[];
 }
 
-const toPayload = (row: ProductFormRow, developer?: string): ProductDevelopmentPayload => ({
+// 每行单选一个具体店铺，生成一条 {store, quantity}；多行即多个店铺。
+// 后端按店铺所属分组合并生成补货单，并把店铺绑定同步到产品管理。
+const rowStoreNames = (r: StoreRow): string[] => {
+  const name = (r.path || "").trim();
+  return name ? [name] : [];
+};
+
+const toPayload = (row: ProductBaseRow, developer?: string, hasVariant?: string): ProductDevelopmentPayload => {
+  const storeRows = row.store_rows || [];
+  const allStoreNames = Array.from(new Set(storeRows.flatMap(rowStoreNames)));
+  return {
   title: row.title?.trim() || "",
   product_title: row.product_title?.trim() || "",
   product_name_zh: row.product_name_zh?.trim() || "",
   category: row.category || "",
   developer: developer || "",
   urgency: row.urgency || "一般",
+  has_variant: hasVariant ?? "无变体",
   seasonality: row.seasonality || "",
   competitors: row.competitors?.trim() || "",
   purchase_price: row.purchase_price,
-  // 店铺分组一级选择：数量对应分组下所有店铺
-  related_store: (row.store_rows || [])
-    .map((r) => (r.path?.[0] || "").trim())
-    .filter(Boolean)
-    .join("，") || undefined,
-  store_quantities: (row.store_rows || [])
-    .map((r) => ({ store: (r.path?.[0] || "").trim(), quantity: r.quantity ?? 0 }))
-    .filter((s) => s.store),
+  // 勾选的具体店铺名（含兼容的历史分组名）去重后写入关联店铺
+  related_store: allStoreNames.length > 0 ? allStoreNames.join("，") : undefined,
+  store_quantities: storeRows.flatMap((r) =>
+    rowStoreNames(r).map((store) => ({ store, quantity: r.quantity ?? 0 })),
+  ),
   purchase_links: (row.purchase_items || [])
     .map((it) => (it.link || "").trim())
     .filter(Boolean),
@@ -140,9 +167,255 @@ const toPayload = (row: ProductFormRow, developer?: string): ProductDevelopmentP
   development_date: row.development_date ? dayjs(row.development_date).format("YYYY-MM-DD") : "",
   reference_images: [],
   warehouse_note: row.warehouse_note?.trim() || undefined,
-});
+  };
+};
 
 const requiredRule = (label: string) => [{ required: true, message: `请输入${label}` }];
+
+// 变体（子级）空行：与新品基础字段一致，但不再嵌套变体
+const emptyVariant = (): ProductBaseRow => ({
+  title: "",
+  product_title: "",
+  product_name_zh: "",
+  category: undefined as unknown as string,
+  store_rows: [{ path: undefined, quantity: undefined }],
+  purchase_items: [{ link: "", info: "" }],
+  purchase_info: "",
+  urgency: "一般",
+  seasonality: undefined,
+  competitors: "",
+  purchase_price: undefined,
+  selling_price: undefined,
+  de_keywords: "",
+  en_keywords: "",
+  au_keywords: "",
+  development_date: dayjs(),
+  reference_images: [],
+  warehouse_note: "",
+});
+
+// 复制内容时的深拷贝（避免复制出的行与源行共享数组/对象引用）
+const cloneRow = (r: any): any => {
+  const c: any = { ...r };
+  if (Array.isArray(c.store_rows)) {
+    c.store_rows = c.store_rows.map((s: any) => ({
+      path: typeof s.path === "string" ? s.path : (Array.isArray(s.path) ? s.path[0] : undefined),
+      quantity: s.quantity,
+    }));
+  }
+  if (Array.isArray(c.purchase_items)) {
+    c.purchase_items = c.purchase_items.map((it: any) => ({ link: it.link, info: it.info }));
+  }
+  if (Array.isArray(c.reference_images)) c.reference_images = [...c.reference_images];
+  return c;
+};
+
+const cloneProductRow = (row: any): any => {
+  const copy = cloneRow(row);
+  if (Array.isArray(row?.variants)) copy.variants = row.variants.map((v: any) => cloneRow(v));
+  return copy;
+};
+
+// 新品与变体共用的表单字段；namePath 为相对当前 Form.List 上下文的名称前缀
+const ProductFields: React.FC<{ namePath: (string | number)[] }> = ({ namePath }) => (
+  <>
+    <Row gutter={[16, 0]}>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "title"]} label="英文标题" rules={[...requiredRule("英文标题"), { max: 75, message: "英文标题不能超过 75 个字符" }]}>
+          <Input placeholder="只填英文" showCount maxLength={75} />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "product_title"]} label="英文标题关键词" rules={requiredRule("英文标题关键词")}>
+          <Input.TextArea rows={1} placeholder="只填英文，多个关键词用逗号分隔" />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "product_name_zh"]} label="产品中文名称" rules={requiredRule("产品中文名称")}>
+          <Input placeholder="产品中文名称" />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "category"]} label="类目" rules={[{ required: true, message: "请选择类目" }]}>
+          <Select showSearch optionFilterProp="label" placeholder="选择商品类目" options={CATEGORY_OPTIONS} />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "seasonality"]} label="产品季节性" rules={[{ required: true, message: "请选择产品季节性" }]}>
+          <Select showSearch optionFilterProp="label" placeholder="请选择季节性" options={SEASONALITY_OPTIONS} />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "urgency"]} label="产品紧急度" rules={[{ required: true, message: "请选择紧急度" }]}>
+          <Select options={URGENCY_OPTIONS} />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item name={[...namePath, "development_date"]} label="日期" rules={[{ required: true, message: "请选择日期" }]}>
+          <DatePicker style={{ width: "100%" }} />
+        </Form.Item>
+      </Col>
+    </Row>
+
+    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2 }}>
+      <Text strong style={{ display: "block", marginBottom: 12 }}>价格与市场</Text>
+      <Row gutter={[16, 0]}>
+        <Col xs={24} sm={8}><Form.Item name={[...namePath, "purchase_price"]} label="进货价"><InputNumber min={0} precision={2} addonBefore="¥" style={{ width: "100%" }} /></Form.Item></Col>
+        <Col xs={24} sm={8}><Form.Item name={[...namePath, "selling_price"]} label="售价"><InputNumber min={0} precision={2} addonBefore="¥" style={{ width: "100%" }} /></Form.Item></Col>
+        <Col xs={24} sm={8}><Form.Item name={[...namePath, "competitors"]} label="竞品ASIN"><Input placeholder="多个 ASIN 用逗号分隔" /></Form.Item></Col>
+      </Row>
+    </div>
+
+    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2 }}>
+      <Text strong style={{ display: "block", marginBottom: 12 }}>采购信息与关联店铺</Text>
+      <Row gutter={[20, 0]}>
+        <Col xs={24} md={14}>
+          <Form.List name={[...namePath, "purchase_items"]}>
+            {(itemFields, { add: addItem, remove: removeItem }) => (
+              <>
+                {itemFields.map((pf) => (
+                  <div
+                    key={pf.key}
+                    style={{
+                      border: "1px solid #f1f5f9",
+                      borderRadius: 8,
+                      padding: "12px 14px 4px",
+                      marginBottom: 10,
+                      background: "#fafbfc",
+                    }}
+                  >
+                    <Form.Item
+                      name={[pf.name, "link"]}
+                      label={<Text type="secondary" style={{ fontSize: 12 }}>采购链接 {pf.name + 1}</Text>}
+                      style={{ marginBottom: 10 }}
+                    >
+                      <Input placeholder="粘贴采购链接（1688/淘宝等）" allowClear />
+                    </Form.Item>
+                    <Form.Item
+                      name={[pf.name, "info"]}
+                      label={<Text type="secondary" style={{ fontSize: 12 }}>对应采购信息</Text>}
+                      style={{ marginBottom: 10 }}
+                    >
+                      <Input.TextArea rows={2} maxLength={2000} placeholder="该链接对应的供应商、交期、质量要求等信息" />
+                    </Form.Item>
+                    {itemFields.length > 1 && (
+                      <div style={{ textAlign: "right", paddingBottom: 6 }}>
+                        <Button type="text" danger size="small" icon={<MinusCircle size={15} />} onClick={() => removeItem(pf.name)}>
+                          删除该组
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <Button
+                  type="dashed"
+                  size="small"
+                  icon={<PlusCircle size={15} />}
+                  onClick={() => addItem({ link: "", info: "" })}
+                >
+                  添加链接
+                </Button>
+              </>
+            )}
+          </Form.List>
+          <Form.Item name={[...namePath, "purchase_info"]} label="采购信息" style={{ marginTop: 14 }}>
+            <Input.TextArea rows={3} maxLength={2000} showCount placeholder="供应商、交期、质量要求等采购信息" />
+          </Form.Item>
+        </Col>
+        <Col xs={24} md={10}>
+          <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
+            关联店铺与采购数量：每行按地区 / 沃尔玛 / 海外仓 / TSA 分类单选一个店铺管理中的具体店铺；需要多个店铺时点「添加店铺行」分别选择并填写数量。保存后自动同步产品管理的平台店铺，并按店铺所属分组生成补货单。
+          </Text>
+          <Form.List name={[...namePath, "store_rows"]}>
+            {(storeFields, { add: addStore, remove: removeStore }) => (
+              <>
+                {storeFields.map((sf) => (
+                  <div key={sf.key} style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
+                    <Form.Item
+                      name={[sf.name, "path"]}
+                      style={{ flex: 1, minWidth: 0, marginBottom: 0 }}
+                    >
+                      <StoreGroupPicker />
+                    </Form.Item>
+                    <Form.Item
+                      name={[sf.name, "quantity"]}
+                      style={{ width: 110, marginBottom: 0 }}
+                    >
+                      <InputNumber min={0} precision={0} placeholder="采购数量" style={{ width: "100%" }} />
+                    </Form.Item>
+                    {storeFields.length > 1 && (
+                      <Button type="text" danger icon={<MinusCircle size={15} />} onClick={() => removeStore(sf.name)} />
+                    )}
+                  </div>
+                ))}
+                <Button
+                  type="dashed"
+                  size="small"
+                  icon={<PlusCircle size={15} />}
+                  onClick={() => addStore({ path: undefined, quantity: undefined })}
+                >
+                  添加店铺行
+                </Button>
+              </>
+            )}
+          </Form.List>
+        </Col>
+      </Row>
+    </div>
+
+    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2 }}>
+      <Text strong style={{ display: "block", marginBottom: 12 }}>多语言资料</Text>
+      <Row gutter={[16, 0]}>
+        <Col xs={24} md={8}><Form.Item name={[...namePath, "de_keywords"]} label="德语关键词"><Input.TextArea rows={2} placeholder="德语关键词，用逗号分隔" /></Form.Item></Col>
+        <Col xs={24} md={8}><Form.Item name={[...namePath, "en_keywords"]} label="英语关键词"><Input.TextArea rows={2} placeholder="英语关键词，用逗号分隔" /></Form.Item></Col>
+        <Col xs={24} md={8}><Form.Item name={[...namePath, "au_keywords"]} label="澳洲关键词"><Input.TextArea rows={2} placeholder="澳洲关键词，用逗号分隔" /></Form.Item></Col>
+      </Row>
+    </div>
+
+    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16 }}>
+      <Form.Item name={[...namePath, "warehouse_note"]} label="仓库备注" style={{ marginBottom: 0 }}>
+        <Input.TextArea rows={2} placeholder="填写仓库备注（保存后仓库人员可在 KPI 提醒中跳转上传六面图）" />
+      </Form.Item>
+    </div>
+  </>
+);
+
+// 新品卡片标题：输入产品中文名后自动改为中文名，并在旁边显示变体数量
+const ProductCardTitle: React.FC<{ form: FormInstance; name: number; index: number }> = ({ form, name, index }) => {
+  const nameZh = Form.useWatch(["products", name, "product_name_zh"], form) as string | undefined;
+  const firstVariantNameZh = Form.useWatch(["products", name, "variants", 0, "product_name_zh"], form) as string | undefined;
+  const variants = Form.useWatch(["products", name, "variants"], form);
+  const count = Array.isArray(variants) ? variants.length : 0;
+  // 转为变体模式后主表单已卸载，标题跟随变体 1 的中文名
+  const title = (count > 0 ? firstVariantNameZh || "" : nameZh || "").trim() || `新品 ${index + 1}`;
+  return (
+    <Space>
+      <span style={{ color: "#1677ff", fontWeight: 600 }}>{title}</span>
+      <Tag color={count > 0 ? "purple" : "default"}>{count} 个变体</Tag>
+      <Text type="secondary">基础资料与上新信息</Text>
+    </Space>
+  );
+};
+
+// 变体标题旁显示变体自己的产品中文名（如已填写）
+const VariantNameWatcher: React.FC<{ form: FormInstance; path: (string | number)[] }> = ({ form, path }) => {
+  const nameZh = Form.useWatch([...path, "product_name_zh"], form) as string | undefined;
+  const text = (nameZh || "").trim();
+  return text ? <Text type="secondary">{text}</Text> : null;
+};
+
+// 新品主表单：仅在「还没有任何变体」时挂载。
+// 首次点「添加变体」后当前内容整体转入变体 1，主表单卸载避免重复填写与重复校验
+// （antd Form preserve 默认保留 store 中的值；删除最后一个变体时会把内容写回主表单）。
+const ParentProductFields: React.FC<{ form: FormInstance; name: number }> = ({ form, name }) => {
+  const variants = Form.useWatch(["products", name, "variants"], form);
+  if (Array.isArray(variants) && variants.length > 0) return null;
+  return (
+    <div style={{ order: 2 }}>
+      <ProductFields namePath={[name]} />
+    </div>
+  );
+};
 
 const ProductDevelopmentCreate: React.FC = () => {
   const navigate = useNavigate();
@@ -163,6 +436,8 @@ const ProductDevelopmentCreate: React.FC = () => {
   const [importOpen, setImportOpen] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const [importResult, setImportResult] = React.useState<{ created: number; failed?: number; errors: { row: number; msg: string }[] } | null>(null);
+  // 变体折叠状态：key = `${新品 field.key}-${变体 field.key}`
+  const [collapsedVariants, setCollapsedVariants] = React.useState<Record<string, boolean>>({});
 
   const handleDownloadTemplate = async () => {
     try {
@@ -202,7 +477,8 @@ const ProductDevelopmentCreate: React.FC = () => {
         product_title: r.product_title || "",
         product_name_zh: r.product_name_zh || "",
         category: r.category,
-        store_rows: (r.store_quantities || []).map((s: any) => ({ path: [s.store], quantity: s.quantity || undefined })),
+        variants: [],
+        store_rows: (r.store_quantities || []).map((s: any) => ({ path: s.store, quantity: s.quantity || undefined })),
         purchase_items: (r.purchase_items || []).map((it: any) => ({ link: it.link || "", images: [], info: it.info || "" })),
         purchase_info: "",
         urgency: r.urgency || "一般",
@@ -227,23 +503,6 @@ const ProductDevelopmentCreate: React.FC = () => {
     }
     return false; // 阻止 antd Upload 自动上传
   };
-  interface StoreNode { id: number; name: string; stores: { id: number; name: string; site?: string | null }[] }
-  // 店铺分组树（系统设置-店铺管理）
-  const [storeTree, setStoreTree] = React.useState<StoreNode[]>([]);
-
-  React.useEffect(() => {
-    storeGroupsApi
-      .getTree()
-      .then((res) => {
-        const d = res.data?.data;
-        if (d) setStoreTree(d.groups || []);
-      })
-      .catch(() => {});
-  }, []);
-
-  // 添加新品只需选择店铺分组一级；数量对应分组下所有店铺，保存时存分组名
-  const storeCascaderOptions = () =>
-    storeTree.map((g) => ({ label: g.name, value: g.name }));
 
   // 仓库回填模式：加载已有新品记录
   React.useEffect(() => {
@@ -267,26 +526,7 @@ const ProductDevelopmentCreate: React.FC = () => {
       .finally(() => setWarehouseLoading(false));
   }, [warehouseRecordId]);
 
-  const emptyRow = (): ProductFormRow => ({
-    title: "",
-    product_title: "",
-    product_name_zh: "",
-    category: undefined as unknown as string,
-    store_rows: [{ path: undefined, quantity: undefined }],
-    purchase_items: [{ link: "", info: "" }],
-    purchase_info: "",
-    urgency: "一般",
-    seasonality: undefined,
-    competitors: "",
-    purchase_price: undefined,
-    selling_price: undefined,
-    de_keywords: "",
-    en_keywords: "",
-    au_keywords: "",
-    development_date: dayjs(),
-    reference_images: [],
-    warehouse_note: "",
-  });
+  const emptyRow = (): ProductFormRow => ({ ...emptyVariant(), variants: [] });
 
   // 选品审批跳转：加载选品申请信息预填第一行（数量按拼团成员分组汇总，与审批生成补货单同口径）
   const [selectionInfo, setSelectionInfo] = React.useState<any>(null);
@@ -307,14 +547,15 @@ const ProductDevelopmentCreate: React.FC = () => {
           qtyByName[n] = (qtyByName[n] || 0) + (m.quantity || 0);
         });
         const storeRows: StoreRow[] = Object.keys(qtyByName).length > 0
-          ? Object.entries(qtyByName).map(([n, q]) => ({ path: [n], quantity: q }))
-          : ((it.store_group_names || []) as string[]).map((n) => ({ path: [n], quantity: it.purchase_quantity ?? undefined }));
+          ? Object.entries(qtyByName).map(([n, q]) => ({ path: n, quantity: q }))
+          : ((it.store_group_names || []) as string[]).map((n) => ({ path: n, quantity: it.purchase_quantity ?? undefined }));
         form.setFieldsValue({
           products: [{
             title: it.product_title || "",
             product_title: (Array.isArray(it.keywords) && it.keywords.length ? it.keywords.join("，") : it.product_title) || "",
             product_name_zh: "",
             category: undefined as unknown as string,
+            variants: [],
             store_rows: storeRows.length > 0 ? storeRows : [{ path: undefined, quantity: undefined }],
             purchase_items: [{
               link: it.ali_1688_url || (it.ali_1688_urls && it.ali_1688_urls[0]) || "",
@@ -374,7 +615,24 @@ const ProductDevelopmentCreate: React.FC = () => {
   };
 
   const handleSubmit = async (values: FormValues) => {
-    const payloads = (values.products || []).map((row) => toPayload(row, user?.nickname || undefined));
+    // 展开提交：未添加变体的卡片提交新品自身；添加变体后卡片内容已转入变体，只提交变体；
+    // 多变体时变体 1 标记 has_variant=有变体，其余记录标记为无变体。
+    const payloads: ProductDevelopmentPayload[] = [];
+    (values.products || []).forEach((row) => {
+      const variants = (Array.isArray(row.variants) ? row.variants : []).filter(Boolean);
+      if (variants.length === 0) {
+        // 未添加变体：提交新品自身
+        payloads.push(toPayload(row, user?.nickname || undefined, "无变体"));
+      } else {
+        // 已转为变体模式：主表单已收起，只提交各变体；
+        // 变体 1 作为该产品的主记录，存在 2 个及以上变体时标记「有变体」，其余变体标记「无变体」
+        variants.forEach((v, i) =>
+          payloads.push(
+            toPayload(v, user?.nickname || undefined, i === 0 && variants.length > 1 ? "有变体" : "无变体"),
+          ),
+        );
+      }
+    });
     // 选品审批联动：selection_id 只挂到第一条新品（审批只执行一次）
     if (selectionId && payloads.length > 0) payloads[0].selection_id = Number(selectionId);
     setSaving(true);
@@ -430,9 +688,15 @@ const ProductDevelopmentCreate: React.FC = () => {
                 <ImagesUpload maxCount={6} placeholder="上传六面图" value={sixFaceImages} onChange={setSixFaceImages} />
               </Form.Item>
               <Form.Item label="尺寸图（必传）" required style={{ marginBottom: 20 }}>
+                <Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
+                  需将尺子比量产品进行拍摄，并保证画面清晰、可看清尺子刻度。
+                </Text>
                 <ImagesUpload maxCount={0} placeholder="上传尺寸图" value={sizeImages} onChange={setSizeImages} />
               </Form.Item>
               <Form.Item label="平铺图（必传）" required style={{ marginBottom: 20 }}>
+                <Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
+                  请尽量拍摄清晰。
+                </Text>
                 <ImagesUpload maxCount={0} placeholder="上传平铺图" value={flatImages} onChange={setFlatImages} />
               </Form.Item>
               <Form.Item label="仓库备注" style={{ marginBottom: 24 }}>
@@ -466,10 +730,10 @@ const ProductDevelopmentCreate: React.FC = () => {
               message={`正在为选品「${selectionInfo.asin || selectionInfo.product_title || `#${selectionId}`}」创建新品，已带出申请信息；保存后将自动创建产品与补货单，并把选品标记为已审批`}
             />
           )}
-          <Text type="secondary">每个分组代表一条完整新品，保存后写入产品开发数据库（ad_product_info），并按部门推送采购/仓库/美工提醒。</Text>
+          <Text type="secondary">填写新品内容后点卡片右上角「添加变体」，当前内容会直接转为标题下方的「变体 1」，继续添加则自动复制变体 1；保存后各新品与变体均写入产品开发数据库（ad_product_info），并按部门推送采购/仓库/美工提醒。</Text>
         </Space>
 
-        <Form form={form} layout="vertical" onFinish={handleSubmit} initialValues={{ products: [emptyRow()] }}>
+        <Form form={form} layout="vertical" onFinish={handleSubmit} onFinishFailed={() => setCollapsedVariants({})} initialValues={{ products: [emptyRow()] }}>
           <Form.List name="products">
             {(fields, { add, remove }) => (
               <>
@@ -485,7 +749,7 @@ const ProductDevelopmentCreate: React.FC = () => {
                     key={field.key}
                     size="small"
                     bordered={false}
-                    title={<Space><span style={{ color: "#1677ff" }}>新品 {index + 1}</span><Text type="secondary">基础资料与上新信息</Text></Space>}
+                    title={<ProductCardTitle form={form} name={field.name} index={index} />}
                     extra={
                       <Space>
                         <Button
@@ -494,188 +758,147 @@ const ProductDevelopmentCreate: React.FC = () => {
                           onClick={() => {
                             const row: any = form.getFieldValue(["products", field.name]);
                             if (!row) return;
-                            const copy: any = { ...row };
-                            if (Array.isArray(copy.store_rows)) copy.store_rows = copy.store_rows.map((r: any) => ({ path: r.path ? [...r.path] : undefined, quantity: r.quantity }));
-                            if (Array.isArray(copy.purchase_items)) {
-                              copy.purchase_items = copy.purchase_items.map((it: any) => ({
-                                link: it.link,
-                                info: it.info,
-                              }));
-                            }
-                            if (Array.isArray(copy.reference_images)) copy.reference_images = [...copy.reference_images];
-                            add(copy, field.name + 1);
+                            add(cloneProductRow(row), field.name + 1);
                             message.success("已复制当前新品内容到新行");
                           }}
                         >
                           复制内容
                         </Button>
+                        <Button
+                          type="text"
+                          icon={<PlusCircle size={16} />}
+                          onClick={() => {
+                            const parent: any = form.getFieldValue(["products", field.name]) || {};
+                            const variants = form.getFieldValue(["products", field.name, "variants"]);
+                            const list = Array.isArray(variants) ? variants : [];
+                            // 首次添加：把新品主表单当前已填内容整体转为变体 1（主表单随之收起）；
+                            // 之后再添加：直接深拷贝变体 1，避免重复填写。
+                            let newVariant: any;
+                            if (list.length > 0) {
+                              newVariant = cloneRow(list[0]);
+                            } else {
+                              newVariant = cloneRow(parent);
+                              delete newVariant.variants;
+                            }
+                            const next = [...list, newVariant];
+                            form.setFieldValue(["products", field.name, "variants"], next);
+                            message.success(list.length === 0 ? "当前填写内容已转为变体 1" : `已复制变体 1，新增变体 ${next.length}`);
+                          }}
+                        >
+                          添加变体
+                        </Button>
                         <Button type="text" danger icon={<MinusCircle size={17} />} onClick={() => fields.length > 1 ? remove(field.name) : message.warning("至少保留一条新品记录")}>删除</Button>
                       </Space>
                     }
                     style={{ marginBottom: 16 }}
+                    bodyStyle={{ display: "flex", flexDirection: "column" }}
                   >
-                    <Row gutter={[16, 0]}>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "title"]} label="英文标题" rules={[...requiredRule("英文标题"), { max: 75, message: "英文标题不能超过 75 个字符" }]}>
-                          <Input placeholder="只填英文" showCount maxLength={75} />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "product_title"]} label="英文标题关键词" rules={requiredRule("英文标题关键词")}>
-                          <Input.TextArea rows={1} placeholder="只填英文，多个关键词用逗号分隔" />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "product_name_zh"]} label="产品中文名称" rules={requiredRule("产品中文名称")}>
-                          <Input placeholder="产品中文名称" />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "category"]} label="类目" rules={[{ required: true, message: "请选择类目" }]}>
-                          <Select showSearch optionFilterProp="label" placeholder="选择商品类目" options={CATEGORY_OPTIONS} />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "seasonality"]} label="产品季节性" rules={[{ required: true, message: "请选择产品季节性" }]}>
-                          <Select showSearch optionFilterProp="label" placeholder="请选择季节性" options={SEASONALITY_OPTIONS} />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "urgency"]} label="产品紧急度" rules={[{ required: true, message: "请选择紧急度" }]}>
-                          <Select options={URGENCY_OPTIONS} />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={8}>
-                        <Form.Item name={[field.name, "development_date"]} label="日期" rules={[{ required: true, message: "请选择日期" }]}>
-                          <DatePicker style={{ width: "100%" }} />
-                        </Form.Item>
-                      </Col>
-                    </Row>
-
-                    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2 }}>
-                      <Text strong style={{ display: "block", marginBottom: 12 }}>价格与市场</Text>
-                      <Row gutter={[16, 0]}>
-                        <Col xs={24} sm={8}><Form.Item name={[field.name, "purchase_price"]} label="进货价"><InputNumber min={0} precision={2} addonBefore="¥" style={{ width: "100%" }} /></Form.Item></Col>
-                        <Col xs={24} sm={8}><Form.Item name={[field.name, "selling_price"]} label="售价"><InputNumber min={0} precision={2} addonBefore="¥" style={{ width: "100%" }} /></Form.Item></Col>
-                        <Col xs={24} sm={8}><Form.Item name={[field.name, "competitors"]} label="竞品ASIN"><Input placeholder="多个 ASIN 用逗号分隔" /></Form.Item></Col>
-                      </Row>
-                    </div>
-
-                    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2 }}>
-                      <Text strong style={{ display: "block", marginBottom: 12 }}>采购信息与关联店铺</Text>
-                      <Row gutter={[20, 0]}>
-                        <Col xs={24} md={14}>
-                          <Form.List name={[field.name, "purchase_items"]}>
-                            {(itemFields, { add: addItem, remove: removeItem }) => (
-                              <>
-                                {itemFields.map((pf) => (
+                    <ParentProductFields form={form} name={field.name} />
+                    <div style={{ order: 1 }}>
+                    <Form.List name={[field.name, "variants"]}>
+                      {(variantFields, { remove: removeVariant }) => {
+                        if (variantFields.length === 0) return null;
+                        const variantKeys = variantFields.map((vf) => `${field.key}-${vf.key}`);
+                        const allCollapsed = variantKeys.every((k) => !!collapsedVariants[k]);
+                        return (
+                          <div>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                              <Text strong>变体（{variantFields.length} 个）</Text>
+                              <Button
+                                type="link"
+                                size="small"
+                                onClick={() =>
+                                  setCollapsedVariants((prev) => {
+                                    const next = { ...prev };
+                                    variantKeys.forEach((k) => { next[k] = !allCollapsed; });
+                                    return next;
+                                  })
+                                }
+                              >
+                                {allCollapsed ? "展开全部" : "折叠全部"}
+                              </Button>
+                            </div>
+                            {variantFields.map((vf, vIndex) => {
+                              const collapseKey = `${field.key}-${vf.key}`;
+                              const collapsed = !!collapsedVariants[collapseKey];
+                              return (
+                                <div
+                                  key={vf.key}
+                                  style={{
+                                    border: "1px solid #dbeafe",
+                                    borderRadius: 8,
+                                    marginBottom: 12,
+                                    background: "#f8fbff",
+                                    overflow: "hidden",
+                                  }}
+                                >
                                   <div
-                                    key={pf.key}
                                     style={{
-                                      border: "1px solid #f1f5f9",
-                                      borderRadius: 8,
-                                      padding: "12px 14px 4px",
-                                      marginBottom: 10,
-                                      background: "#fafbfc",
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      padding: "8px 12px",
+                                      cursor: "pointer",
+                                      background: "#eff6ff",
+                                      borderBottom: collapsed ? "none" : "1px solid #dbeafe",
                                     }}
+                                    onClick={() =>
+                                      setCollapsedVariants((prev) => ({ ...prev, [collapseKey]: !prev[collapseKey] }))
+                                    }
                                   >
-                                    <Form.Item
-                                      name={[pf.name, "link"]}
-                                      label={<Text type="secondary" style={{ fontSize: 12 }}>采购链接 {pf.name + 1}</Text>}
-                                      style={{ marginBottom: 10 }}
+                                    <Space>
+                                      {collapsed ? (
+                                        <ChevronRight size={16} color="#1677ff" />
+                                      ) : (
+                                        <ChevronDown size={16} color="#1677ff" />
+                                      )}
+                                      <span style={{ color: "#1677ff", fontWeight: 600 }}>变体 {vIndex + 1}</span>
+                                      <VariantNameWatcher form={form} path={["products", field.name, "variants", vf.name]} />
+                                    </Space>
+                                    <Button
+                                      type="text"
+                                      danger
+                                      size="small"
+                                      icon={<MinusCircle size={15} />}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const current = form.getFieldValue(["products", field.name, "variants"]);
+                                        const vList = Array.isArray(current) ? current : [];
+                                        if (vList.length <= 1) {
+                                          // 删除最后一个变体：把其当前内容恢复回新品主表单，回到普通新品录入模式
+                                          const restored = cloneRow(vList[0] || {});
+                                          delete restored.variants;
+                                          form.setFieldValue(
+                                            ["products", field.name],
+                                            { ...emptyVariant(), ...restored, variants: [] },
+                                          );
+                                          setCollapsedVariants((prev) => {
+                                            const nextState = { ...prev };
+                                            const prefix = `${field.key}-`;
+                                            Object.keys(nextState).forEach((k) => {
+                                              if (k.startsWith(prefix)) delete nextState[k];
+                                            });
+                                            return nextState;
+                                          });
+                                          message.info("已删除变体，内容恢复到新品表单");
+                                        } else {
+                                          removeVariant(vf.name);
+                                        }
+                                      }}
                                     >
-                                      <Input placeholder="粘贴采购链接（1688/淘宝等）" allowClear />
-                                    </Form.Item>
-                                    <Form.Item
-                                      name={[pf.name, "info"]}
-                                      label={<Text type="secondary" style={{ fontSize: 12 }}>对应采购信息</Text>}
-                                      style={{ marginBottom: 10 }}
-                                    >
-                                      <Input.TextArea rows={2} maxLength={2000} placeholder="该链接对应的供应商、交期、质量要求等信息" />
-                                    </Form.Item>
-                                    {itemFields.length > 1 && (
-                                      <div style={{ textAlign: "right", paddingBottom: 6 }}>
-                                        <Button type="text" danger size="small" icon={<MinusCircle size={15} />} onClick={() => removeItem(pf.name)}>
-                                          删除该组
-                                        </Button>
-                                      </div>
-                                    )}
+                                      删除变体
+                                    </Button>
                                   </div>
-                                ))}
-                                <Button
-                                  type="dashed"
-                                  size="small"
-                                  icon={<PlusCircle size={15} />}
-                                  onClick={() => addItem({ link: "", info: "" })}
-                                >
-                                  添加链接
-                                </Button>
-                              </>
-                            )}
-                          </Form.List>
-                          <Form.Item name={[field.name, "purchase_info"]} label="采购信息" style={{ marginTop: 14 }}>
-                            <Input.TextArea rows={3} maxLength={2000} showCount placeholder="供应商、交期、质量要求等采购信息" />
-                          </Form.Item>
-                        </Col>
-                        <Col xs={24} md={10}>
-                          <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
-                            关联店铺分组与采购数量（选择分组一级，数量对应分组下所有店铺）
-                          </Text>
-                          <Form.List name={[field.name, "store_rows"]}>
-                            {(storeFields, { add: addStore, remove: removeStore }) => (
-                              <>
-                                {storeFields.map((sf) => (
-                                  <div key={sf.key} style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
-                                    <Form.Item
-                                      name={[sf.name, "path"]}
-                                      style={{ flex: 1, minWidth: 0, marginBottom: 0 }}
-                                    >
-                                      <Cascader
-                                        options={storeCascaderOptions()}
-                                        showSearch
-                                        placeholder="店铺分组"
-                                        changeOnSelect={false}
-                                      />
-                                    </Form.Item>
-                                    <Form.Item
-                                      name={[sf.name, "quantity"]}
-                                      style={{ width: 110, marginBottom: 0 }}
-                                    >
-                                      <InputNumber min={0} precision={0} placeholder="采购数量" style={{ width: "100%" }} />
-                                    </Form.Item>
-                                    {storeFields.length > 1 && (
-                                      <Button type="text" danger icon={<MinusCircle size={15} />} onClick={() => removeStore(sf.name)} />
-                                    )}
+                                  <div style={{ padding: collapsed ? 0 : "12px 14px 4px", display: collapsed ? "none" : "block" }}>
+                                    <ProductFields namePath={[vf.name]} />
                                   </div>
-                                ))}
-                                <Button
-                                  type="dashed"
-                                  size="small"
-                                  icon={<PlusCircle size={15} />}
-                                  onClick={() => addStore({ path: undefined, quantity: undefined })}
-                                >
-                                  添加店铺
-                                </Button>
-                              </>
-                            )}
-                          </Form.List>
-                        </Col>
-                      </Row>
-                    </div>
-
-                    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2 }}>
-                      <Text strong style={{ display: "block", marginBottom: 12 }}>多语言资料</Text>
-                      <Row gutter={[16, 0]}>
-                        <Col xs={24} md={8}><Form.Item name={[field.name, "de_keywords"]} label="德语关键词"><Input.TextArea rows={2} placeholder="德语关键词，用逗号分隔" /></Form.Item></Col>
-                        <Col xs={24} md={8}><Form.Item name={[field.name, "en_keywords"]} label="英语关键词"><Input.TextArea rows={2} placeholder="英语关键词，用逗号分隔" /></Form.Item></Col>
-                        <Col xs={24} md={8}><Form.Item name={[field.name, "au_keywords"]} label="澳洲关键词"><Input.TextArea rows={2} placeholder="澳洲关键词，用逗号分隔" /></Form.Item></Col>
-                      </Row>
-                    </div>
-
-                    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16 }}>
-                      <Form.Item name={[field.name, "warehouse_note"]} label="仓库备注" style={{ marginBottom: 0 }}>
-                        <Input.TextArea rows={2} placeholder="填写仓库备注（保存后仓库人员可在 KPI 提醒中跳转上传六面图）" />
-                      </Form.Item>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      }}
+                    </Form.List>
                     </div>
                   </Card>
                 ))}

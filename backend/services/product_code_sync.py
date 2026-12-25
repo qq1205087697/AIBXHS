@@ -17,6 +17,18 @@ from sqlalchemy import text
 logger = logging.getLogger(__name__)
 
 PRODUCT_CODE_PREFIX = "BXHS-CP-"
+_STANDARD_PRODUCT_CODE_RE = re.compile(rf"{re.escape(PRODUCT_CODE_PREFIX)}(\d+)")
+
+
+def parse_standard_product_code(code: object) -> Optional[int]:
+    """仅解析完整匹配 BXHS-CP-<数字> 的标准编码。
+
+    BXHS-CP-05984-1 这类历史后缀/副本编码不能把多个数字段拼接成更大的序号。
+    """
+    if code is None:
+        return None
+    matched = _STANDARD_PRODUCT_CODE_RE.fullmatch(str(code).strip())
+    return int(matched.group(1)) if matched else None
 
 
 class ProductCodeIndex:
@@ -47,9 +59,9 @@ class ProductCodeIndex:
         for (code,) in code_rows:
             code = str(code).strip()
             self.known_codes.add(code)
-            digits = "".join(ch for ch in code[len(PRODUCT_CODE_PREFIX):] if ch.isdigit())
-            if digits:
-                max_num = max(max_num, int(digits))
+            code_num = parse_standard_product_code(code)
+            if code_num is not None:
+                max_num = max(max_num, code_num)
         self._next_num = max_num + 1
 
     def next_code(self) -> str:

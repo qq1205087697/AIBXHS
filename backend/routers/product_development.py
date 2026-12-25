@@ -54,6 +54,7 @@ class ProductDevelopmentPayload(BaseModel):
     category: Optional[str] = None
     developer: Optional[str] = None
     urgency: Optional[str] = None
+    has_variant: Optional[str] = None
     seasonality: Optional[str] = None
     competitors: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -146,6 +147,11 @@ def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[di
             qty = 0
         result.append({"store": store, "quantity": max(qty, 0)})
     return result or None
+
+
+def _normalize_has_variant(value: Optional[str]) -> str:
+    """是否有变体：仅允许「有变体」，其余（含空值/历史数据）统一为「无变体」"""
+    return "有变体" if str(value or "").strip() == "有变体" else "无变体"
 
 
 def _generate_record_id(db: Session) -> str:
@@ -248,9 +254,10 @@ def _match_or_create_product_code(db: Session, tenant_id: int, item: AdProductIn
             code = _next_product_code(db, tenant_id)
             db.execute(text("""
                 INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute,
-                                      category, purchase_price, status, is_robot_monitored, no_accessory, local_quantity)
+                                      category, purchase_price, status, is_robot_monitored, no_accessory, local_quantity,
+                                      auto_media_enabled)
                 VALUES (:tid, :code, :name, :name_en, 'finished', 'general',
-                        :category, :price, 'active', 1, 0, 0)
+                        :category, :price, 'active', 1, 0, 0, 1)
             """), {
                 "tid": tenant_id, "code": code, "name": name,
                 "name_en": (item.title_en or "").strip()[:255] or None,
@@ -466,6 +473,7 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "category": item.category,
         "developer": item.developer,
         "urgency": item.urgency,
+        "has_variant": _normalize_has_variant(item.has_variant),
         "seasonality": item.seasonality,
         "competitors": item.competitors,
         "purchase_price": item.purchase_cost,
@@ -657,6 +665,7 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         category=payload.category,
         developer=payload.developer,
         urgency=payload.urgency,
+        has_variant=_normalize_has_variant(payload.has_variant),
         seasonality=payload.seasonality,
         competitors=payload.competitors,
         purchase_cost=payload.purchase_price,
@@ -1251,10 +1260,10 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
         result = db.execute(text("""
             INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
                 purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
-                created_at, updated_at)
+                auto_media_enabled, created_at, updated_at)
             VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
                 :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
-                :created_at, :updated_at)
+                1, :created_at, :updated_at)
         """), {
             "tenant_id": tenant_id,
             "product_code": product_code,
@@ -1445,6 +1454,8 @@ async def update_project(
             item.developer = payload.developer
         if payload.urgency is not None:
             item.urgency = payload.urgency
+        if payload.has_variant is not None:
+            item.has_variant = _normalize_has_variant(payload.has_variant)
         if payload.seasonality is not None:
             item.seasonality = payload.seasonality
         if payload.competitors is not None:
@@ -1649,6 +1660,22 @@ async def update_warehouse(
     if payload.warehouse_note is not None:
         item.warehouse_note = payload.warehouse_note
     db.commit()
+    # 仓库传图事件：若对应产品平台行已有 ASIN，自动执行阶段4统一检查（阶段5自动提报）
+    try:
+        pc = (item.product_code or "").strip()
+        nm = (item.product_name_zh or "").strip()
+        if pc or nm:
+            prow = db.execute(text("""
+                SELECT id FROM products
+                WHERE tenant_id = :tid AND deleted_at IS NULL
+                  AND ((:pc <> '' AND product_code = :pc) OR (:nm <> '' AND name = :nm))
+                ORDER BY id LIMIT 1
+            """), {"tid": current_user.tenant_id, "pc": pc, "nm": nm}).first()
+            if prow:
+                from services.auto_media_service import trigger_auto_media_check
+                trigger_auto_media_check(current_user.tenant_id, int(prow[0]), getattr(current_user, "id", None))
+    except Exception as e:
+        logger.warning("仓库传图后触发自动媒体检查失败（不阻断上传）: %s", e)
     return {"success": True, "data": _serialize(item)}
 
 
@@ -2436,6 +2463,137 @@ async def feishu_sync_pull_status(
     job = _PULL_JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="同步任务不存在或已过期，请重新点击同步飞书")
+    return {"success": True, "data": job}
+
+
+# ==================== 领星在售 Listing -> 开发机器人导入 ====================
+
+from services.lingxing_dev_import import build_preview, run_import
+
+
+class LingxingImportRunRequest(BaseModel):
+    create_products: bool = True
+
+
+_LX_IMPORT_JOBS: dict = {}
+_LX_IMPORT_TASKS: dict = {}
+
+
+def _lx_import_job_worker(job_id: str, tenant_id: int, create_products: bool) -> None:
+    """在线程中执行批量导入，避免长事务/产品匹配阻塞 FastAPI 事件循环。"""
+    from database.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        def on_progress(p: dict) -> None:
+            job = _LX_IMPORT_JOBS.get(job_id)
+            if job is None:
+                return
+            job.update(p)
+            job["status"] = "running"
+            job["tenant_id"] = tenant_id
+            job["updated_at"] = time.time()
+
+        result = run_import(
+            db,
+            tenant_id,
+            create_products=create_products,
+            progress=None,
+            on_progress=on_progress,
+        )
+        _LX_IMPORT_JOBS[job_id] = {
+            "status": "done",
+            "tenant_id": tenant_id,
+            "progress": {
+                "stage": "done",
+                "processed": result.get("candidate_new_names", result.get("inserted", 0)),
+                "total": result.get("candidate_new_names", 0),
+                "inserted": result.get("inserted", 0),
+                "product_linked": result.get("product_linked", 0),
+                "product_created": result.get("product_created", 0),
+                "failed": result.get("failed", 0),
+            },
+            "result": result,
+            "finished_at": time.time(),
+        }
+    except Exception as e:
+        db.rollback()
+        logger.error(f"领星导入开发机器人后台任务失败({job_id}): {e}", exc_info=True)
+        _LX_IMPORT_JOBS[job_id] = {
+            "status": "error",
+            "tenant_id": tenant_id,
+            "error": str(e),
+            "finished_at": time.time(),
+        }
+    finally:
+        db.close()
+
+
+async def _run_lx_import_job(job_id: str, tenant_id: int, create_products: bool) -> None:
+    await asyncio.to_thread(_lx_import_job_worker, job_id, tenant_id, create_products)
+
+
+@router.get("/projects/lingxing-import/preview")
+def lingxing_import_preview(
+    count_like_fallback: bool = Query(True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """预览领星在售 Listing 按中文名折叠后，将新增/跳过/新建产品的数量。"""
+    _require_sync_permission(db, current_user)
+    data = build_preview(db, current_user.tenant_id, count_like_fallback=count_like_fallback)
+    return {"success": True, "data": data}
+
+
+@router.post("/projects/lingxing-import/run/async")
+async def lingxing_import_run_start(
+    payload: LingxingImportRunRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """启动领星 -> 开发机器人导入后台任务，返回 job_id 供轮询。"""
+    _require_sync_permission(db, current_user)
+
+    now = time.time()
+    for jid in [k for k, v in list(_LX_IMPORT_JOBS.items()) if now - (v.get("finished_at") or now) > 1800]:
+        _LX_IMPORT_JOBS.pop(jid, None)
+        _LX_IMPORT_TASKS.pop(jid, None)
+
+    if any(
+        j.get("status") == "running" and j.get("tenant_id") == current_user.tenant_id
+        for j in _LX_IMPORT_JOBS.values()
+    ):
+        raise HTTPException(status_code=409, detail="当前租户已有领星导入任务正在执行，请等待完成")
+
+    job_id = uuid.uuid4().hex
+    _LX_IMPORT_JOBS[job_id] = {
+        "status": "running",
+        "stage": "starting",
+        "processed": 0,
+        "total": 0,
+        "inserted": 0,
+        "product_linked": 0,
+        "product_created": 0,
+        "failed": 0,
+        "tenant_id": current_user.tenant_id,
+        "created_at": now,
+    }
+    _LX_IMPORT_TASKS[job_id] = asyncio.create_task(
+        _run_lx_import_job(job_id, current_user.tenant_id, payload.create_products)
+    )
+    return {"success": True, "data": {"job_id": job_id}}
+
+
+@router.get("/projects/lingxing-import/jobs/{job_id}")
+async def lingxing_import_run_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sync_permission(db, current_user)
+    job = _LX_IMPORT_JOBS.get(job_id)
+    if not job or job.get("tenant_id") != current_user.tenant_id:
+        raise HTTPException(status_code=404, detail="导入任务不存在或已过期，请重新打开领星导入")
     return {"success": True, "data": job}
 
 

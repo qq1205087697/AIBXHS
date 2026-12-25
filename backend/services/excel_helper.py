@@ -394,6 +394,9 @@ def create_product_excel_template() -> io.BytesIO:
         "产品类型": ["成品", "配件", "成品"],
         "产品属性": ["通货", "定制品", "通货"],
         "分类": ["电子产品", "配件类", "通用类"],
+        "类目": ["", "", ""],
+        "父体编码": ["", "", ""],
+        "父标题": ["", "", ""],
         "品牌": ["品牌A", "品牌B", "品牌A"],
         "采购价": [50.00, 25.50, 35.00],
         "建议售价": [99.00, 49.00, 68.00],
@@ -507,6 +510,15 @@ def parse_product_excel(file_bytes: bytes, db: Session, tenant_id: int) -> Dict[
             "产品属性（选填）": "product_attribute",
             "分类": "category",
             "分类（选填）": "category",
+            "类目": "product_category",
+            "类目（选填）": "product_category",
+            "*类目": "product_category",
+            "父体编码": "parent_code",
+            "父体编码（选填）": "parent_code",
+            "*父体编码": "parent_code",
+            "父标题": "parent_title",
+            "父标题（选填）": "parent_title",
+            "*父标题": "parent_title",
             "品牌": "brand",
             "品牌（选填）": "brand",
             "采购价": "purchase_price",
@@ -554,7 +566,7 @@ def parse_product_excel(file_bytes: bytes, db: Session, tenant_id: int) -> Dict[
             
             row_data = {"product_code": product_code, "name": name}
             
-            for field in ["name_en", "category", "brand", "main_image"]:
+            for field in ["name_en", "category", "product_category", "parent_code", "parent_title", "brand", "main_image"]:
                 val = row.get(field)
                 row_data[field] = str(val).strip() if pd.notna(val) and str(val).strip() != "nan" else None
             

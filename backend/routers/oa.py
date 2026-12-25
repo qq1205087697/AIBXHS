@@ -443,6 +443,11 @@ class LeaveCreate(BaseModel):
     start_date: date
     end_date: date
     reason: Optional[str] = None
+    # 请假时长（前端按工作时段自动计算，0.5h 单位）与具体起止时间，随假单一起落 oa_leave_ext
+    duration: Optional[float] = None
+    unit: Optional[str] = None
+    start_at: Optional[str] = None
+    end_at: Optional[str] = None
 
 
 class LeaveReview(BaseModel):
@@ -493,6 +498,28 @@ def create_leave(payload: LeaveCreate, db: Session = Depends(get_db), current_us
     )
     db.add(row)
     db.flush()
+    # 时长/时段随假单同事务落 oa_leave_ext（考勤导出的请假时长以此为准）
+    if payload.duration is not None or (payload.start_at and payload.end_at):
+        try:
+            from sqlalchemy import text as _text
+            dur = float(payload.duration or 0)
+            unit = "天" if payload.unit == "天" else "小时"
+            sa = (payload.start_at or "")[:16] or None
+            ea = (payload.end_at or "")[:16] or None
+            if dur <= 0 and sa and ea and len(sa) >= 16 and len(ea) >= 16:
+                from routers.oa_ext import _work_hours
+                dur = _work_hours(sa, ea)
+            db.execute(_text(
+                "INSERT INTO oa_leave_ext (tenant_id, leave_id, username, duration, unit, start_at, end_at) "
+                "VALUES (:t, :i, :u, :d, :unit, :sa, :ea) "
+                "ON DUPLICATE KEY UPDATE duration = VALUES(duration), unit = VALUES(unit), "
+                "start_at = VALUES(start_at), end_at = VALUES(end_at)"
+            ), {
+                "t": current_user.tenant_id, "i": row.id, "u": current_user.username,
+                "d": dur, "unit": unit, "sa": sa, "ea": ea,
+            })
+        except Exception as _e:
+            logger.warning("请假时长扩展保存跳过: %s", _e)
     create_instance(db, current_user, "leave", row.id,
                     title=f"{leave_type}申请（{row.start_date}~{row.end_date}）",
                     summary=(row.reason or "")[:200])
@@ -532,7 +559,8 @@ def delete_leave(leave_id: int, db: Session = Depends(get_db), current_user: Use
     before = {"status": row.status, "username": row.username, "leave_type": row.leave_type,
               "start_date": str(row.start_date), "end_date": str(row.end_date)}
     cancel_open_instance(db, current_user.tenant_id, "leave", leave_id, current_user, "请假单已删除")
-    if (row.status or "") == "已通过":
+    if (row.status or "") in ("已通过", "已销假"):
+        # 已通过：回退请假考勤标记与调休扣减；已销假：销假时通常已回退，此处兜底清理残留
         from routers.leave_extra import apply_leave_decision_effects
         apply_leave_decision_effects(db, row, "已删除")
     log_oa_action(db, current_user, "删除请假单", target_type="leave", target_id=row.id,
