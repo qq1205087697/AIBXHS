@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Alert,
+  AutoComplete,
   Button,
   Card,
   ConfigProvider,
@@ -17,15 +18,16 @@ import {
   Space,
   Spin,
   Tag,
+  Tooltip,
   Typography,
   Upload,
   message,
 } from "antd";
-import { ArrowLeft, ChevronDown, ChevronRight, CopyPlus, Download, FileSpreadsheet, MinusCircle, Plus, PlusCircle, Save } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, CopyPlus, Download, FileSpreadsheet, MinusCircle, Plus, PlusCircle, RefreshCw, Save } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import dayjs, { Dayjs } from "dayjs";
 import type { FormInstance } from "antd";
-import { developmentBotApi, listingGenerationApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
+import { developmentBotApi, listingGenerationApi, productSelectionApi, productsApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
 import StoreGroupPicker, { fetchAllStores, skuPrefixFromGroupName } from "../components/StoreGroupPicker";
@@ -83,6 +85,12 @@ const SEASONALITY_OPTIONS = [
   "独立日",
 ].map((value) => ({ label: value, value }));
 
+// 颜色下拉选项（业务给定清单与顺序）；同时供产品管理基本信息颜色字段复用
+export const COLOR_OPTIONS = [
+  "橘色", "粉黄", "裸色", "玫瑰金色", "多色", "黑色", "棕色", "白色",
+  "粉色", "红色", "绿色", "蓝色", "酒红色", "金色",
+];
+
 // 采购链接 + 采购信息按组对应（一组 = 链接框 + 信息框）
 interface PurchaseItem {
   link?: string;
@@ -108,6 +116,8 @@ interface ProductBaseRow {
   purchase_info?: string;
   urgency: string;
   seasonality?: string;
+  /** 颜色（主表单选填，变体行必填；可从色板选择或输入自定义颜色） */
+  color?: string;
   competitors?: string;
   purchase_price?: number;
   selling_price?: number; // 仅表单展示，数据库无对应列
@@ -131,6 +141,8 @@ interface ProductFormRow extends ProductBaseRow {
   variants?: ProductBaseRow[];
   /** 卡级父标题：标题旁输入，卡内所有变体共享，保存时同步产品管理 parent_title/parent_code */
   parent_title?: string;
+  /** 卡级父体编码：可选择/输入已有编码合并到同一父体；留空由后端按卡分配最新 BXHS-FT 序号 */
+  parent_code?: string;
 }
 
 interface FormValues {
@@ -148,11 +160,12 @@ const toPayload = (
   row: ProductBaseRow,
   developer?: string,
   hasVariant?: string,
-  parent?: { title?: string; groupKey?: string },
+  parent?: { title?: string; code?: string; groupKey?: string },
 ): ProductDevelopmentPayload => {
   const storeRows = row.store_rows || [];
   const allStoreNames = Array.from(new Set(storeRows.flatMap(rowStoreNames)));
   const parentTitle = parent?.title?.trim();
+  const parentCode = parent?.code?.trim();
   return {
   title: row.title?.trim() || "",
   product_title: row.product_title?.trim() || "",
@@ -160,6 +173,7 @@ const toPayload = (
   category: row.category || "",
   developer: developer || "",
   urgency: row.urgency || "一般",
+  color: row.color?.trim() || undefined,
   has_variant: hasVariant ?? "无变体",
   seasonality: row.seasonality || "",
   competitors: row.competitors?.trim() || "",
@@ -173,9 +187,12 @@ const toPayload = (
       sku: (r.sku || "").trim() || undefined,
     })),
   ),
-  // 卡级父标题与同卡归组键：后端为同一 groupKey 分配共享父体编码 BXHS-FT-xxxxx
+  // 卡级父标题/父体编码与同卡归组键：
+  // - 显式父体编码：整卡变体合并到产品管理同一父体（可为已有编码）
+  // - 父体编码留空：后端按 groupKey 为每张卡分配共享的最新 BXHS-FT-xxxxx
   parent_title: parentTitle || undefined,
-  parent_group_key: parentTitle ? parent?.groupKey : undefined,
+  parent_code: parentCode || undefined,
+  parent_group_key: parent?.groupKey,
   purchase_links: (row.purchase_items || [])
     .map((it) => (it.link || "").trim())
     .filter(Boolean),
@@ -213,6 +230,7 @@ const emptyVariant = (): ProductBaseRow => ({
   purchase_items: [{ link: "", info: "" }],
   purchase_info: "",
   urgency: "一般",
+  color: undefined,
   seasonality: undefined,
   competitors: "",
   purchase_price: undefined,
@@ -493,13 +511,115 @@ const ListingPanel: React.FC<{
   );
 };
 
+// ==================== 颜色下拉：基础色板 + 可新增自定义颜色 ====================
+// 新增的颜色在当前添加页的所有颜色下拉（含各变体行）间共享；
+// 已保存到记录的自定义颜色本身随 color 字段落库，回显时动态补入选项。
+let extraColors: string[] = [];
+const colorListeners = new Set<() => void>();
+const emitColorsChange = () => colorListeners.forEach((l) => l());
+
+const addCustomColor = (raw: string): string => {
+  const c = (raw || "").trim();
+  if (!c) return "";
+  if (![...COLOR_OPTIONS, ...extraColors].some((x) => x === c)) {
+    extraColors = [...extraColors, c];
+    emitColorsChange();
+  }
+  return c;
+};
+
+const useColorOptions = (): string[] => {
+  const extras = React.useSyncExternalStore(
+    (cb) => {
+      colorListeners.add(cb);
+      return () => { colorListeners.delete(cb); };
+    },
+    () => extraColors,
+  );
+  return React.useMemo(() => [...COLOR_OPTIONS, ...extras], [extras]);
+};
+
+const ColorSelect: React.FC<{
+  value?: string;
+  onChange?: (value?: string) => void;
+}> = ({ value, onChange }) => {
+  const allColors = useColorOptions();
+  const [keyword, setKeyword] = React.useState("");
+  const kw = keyword.trim();
+  const kwLower = kw.toLowerCase();
+
+  // 当前值若不在选项中（历史数据/其他入口写入），补一条保证回显
+  const options = React.useMemo(() => {
+    const list = allColors.map((c) => ({ label: c, value: c }));
+    const v = (value || "").trim();
+    if (v && !allColors.includes(v)) list.unshift({ label: v, value: v });
+    if (kwLower) return list.filter((o) => o.label.toLowerCase().includes(kwLower));
+    return list;
+  }, [allColors, value, kwLower]);
+
+  const canAdd = !!kw && ![...allColors, (value || "").trim()]
+    .some((c) => c.toLowerCase() === kwLower);
+
+  const applyAdd = () => {
+    const c = addCustomColor(kw);
+    if (c) {
+      onChange?.(c);
+      setKeyword("");
+    }
+  };
+
+  return (
+    <Select
+      allowClear
+      showSearch
+      searchValue={keyword}
+      filterOption={false}
+      placeholder="选择颜色，或输入新颜色"
+      value={value}
+      options={options}
+      onSearch={setKeyword}
+      onDropdownVisibleChange={(open) => { if (!open) setKeyword(""); }}
+      onChange={(v?: string) => {
+        onChange?.(v ?? undefined);
+        setKeyword("");
+      }}
+      onInputKeyDown={(e) => {
+        // 输入新颜色后直接回车等同于点「新增颜色」
+        if (e.key === "Enter" && canAdd) {
+          e.preventDefault();
+          applyAdd();
+        }
+      }}
+      dropdownRender={(menu) => (
+        <>
+          {menu}
+          {canAdd && (
+            <div
+              style={{ padding: "6px 12px", borderTop: "1px solid #f0f0f0", color: "#1677ff", cursor: "pointer", fontSize: 13 }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={applyAdd}
+            >
+              <Plus size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
+              新增颜色「{kw}」
+            </div>
+          )}
+        </>
+      )}
+    />
+  );
+};
+
 // 新品与变体共用的表单字段；namePath 为相对当前 Form.List 上下文的名称前缀；
 // rootPath 为相对表单根 products 的路径，供店铺行 SKU 单元格 watch/赋值使用
 const ProductFields: React.FC<{
   form: FormInstance;
   namePath: (string | number)[];
   rootPath: (string | number)[];
-}> = ({ form, namePath, rootPath }) => (
+}> = ({ form, namePath, rootPath }) => {
+  // 颜色条件必填的唯一判定：变体行（rootPath=['products', i, 'variants', j]）必填，
+  // 普通新品主表单（rootPath=['products', i]）选填。同一条件同时驱动必填星号与校验规则。
+  const isVariantRow = rootPath.length === 4 && rootPath[2] === "variants";
+  return (
   <>
     <Row gutter={[16, 0]}>
       <Col xs={24} md={8}>
@@ -520,6 +640,16 @@ const ProductFields: React.FC<{
       <Col xs={24} md={8}>
         <Form.Item name={[...namePath, "category"]} label="类目" rules={[{ required: true, message: "请选择类目" }]}>
           <Select showSearch optionFilterProp="label" placeholder="选择商品类目" options={CATEGORY_OPTIONS} />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={8}>
+        <Form.Item
+          name={[...namePath, "color"]}
+          label="颜色"
+          tooltip={isVariantRow ? "变体必须选择颜色；下拉中没有的颜色可直接输入并新增" : "选填；下拉中没有的颜色可直接输入并新增"}
+          rules={isVariantRow ? [{ required: true, message: "变体必须选择颜色" }] : []}
+        >
+          <ColorSelect />
         </Form.Item>
       </Col>
       <Col xs={24} md={8}>
@@ -667,9 +797,94 @@ const ProductFields: React.FC<{
 
     <ListingPanel form={form} namePath={namePath} rootPath={rootPath} />
   </>
-);
+  );
+};
 
 // 新品卡片标题：输入产品中文名后自动改为中文名，并在旁边显示变体数量
+// 父体编码下拉框：可选已有父体编码（整卡变体合并到产品管理相同父体编码下），
+// 也可直接输入任意编码；右侧刷新按钮复用产品管理编辑弹窗「填入最新」接口，取最新可用 BXHS-FT 序号。
+const ParentCodeSelect: React.FC<{
+  value?: string;
+  onChange?: (value?: string) => void;
+}> = ({ value, onChange }) => {
+  const [options, setOptions] = React.useState<{ value: string; label: React.ReactNode }[]>([]);
+  const [loading, setLoading] = React.useState(false);
+
+  const loadCodes = React.useCallback(async (keyword?: string) => {
+    setLoading(true);
+    try {
+      const res = await productsApi.getParentCodes(keyword);
+      const codes: { code: string; parent_title: string }[] = res.data?.codes || [];
+      setOptions(
+        codes.map((c) => ({
+          value: c.code,
+          label: (
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <span style={{ fontFamily: "ui-monospace, Consolas, monospace", fontSize: 12 }}>{c.code}</span>
+              {c.parent_title ? (
+                <span style={{ color: "#999", fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 170 }}>
+                  {c.parent_title}
+                </span>
+              ) : null}
+            </div>
+          ),
+        })),
+      );
+    } catch {
+      // 下拉数据加载失败不阻塞手动输入
+      setOptions([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    loadCodes();
+  }, [loadCodes]);
+
+  const fillLatest = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const res = await productsApi.getLatestParentCode();
+      const code = res.data?.code || "";
+      if (!code) {
+        message.warning("暂无可用父体编码");
+        return;
+      }
+      onChange?.(code);
+      message.success(`已填入最新父体编码 ${code}`);
+    } catch {
+      message.error("获取最新父体编码失败，请稍后重试");
+    }
+  };
+
+  return (
+    <Space.Compact style={{ width: 268 }} onClick={(e) => e.stopPropagation()}>
+      <AutoComplete
+        size="small"
+        style={{ width: 236 }}
+        value={value}
+        onChange={(v) => onChange?.(v ? v : undefined)}
+        options={options}
+        notFoundContent={loading ? <Spin size="small" /> : null}
+        allowClear
+        showSearch
+        placeholder="父体编码（选填，可输入）"
+        title="选择或输入父体编码：整卡新品（含全部变体）将合并到产品管理相同父体编码下；留空保存时自动分配最新 BXHS-FT 序号"
+        filterOption={(input, option) =>
+          String(option?.value ?? "").toLowerCase().includes(input.toLowerCase())
+        }
+        onDropdownVisibleChange={(open) => {
+          if (open) loadCodes(value);
+        }}
+      />
+      <Tooltip title="填入最新父体编码（下一个 BXHS-FT 序号，与产品管理编辑里的「填入最新」一致）">
+        <Button size="small" icon={<RefreshCw size={13} />} onClick={fillLatest} />
+      </Tooltip>
+    </Space.Compact>
+  );
+};
+
 const ProductCardTitle: React.FC<{ form: FormInstance; name: number; index: number }> = ({ form, name, index }) => {
   const nameZh = Form.useWatch(["products", name, "product_name_zh"], form) as string | undefined;
   const firstVariantNameZh = Form.useWatch(["products", name, "variants", 0, "product_name_zh"], form) as string | undefined;
@@ -680,16 +895,20 @@ const ProductCardTitle: React.FC<{ form: FormInstance; name: number; index: numb
   return (
     <Space size={8} wrap>
       <span style={{ color: "#1677ff", fontWeight: 600 }}>{title}</span>
-      {/* 卡级父标题：卡内所有变体共用，保存时写产品管理 parent_title 并自动分配共享父体编码 */}
+      {/* 卡级父标题：卡内所有变体共用，保存时写产品管理 parent_title */}
       <Form.Item name={[name, "parent_title"]} noStyle>
         <Input
           size="small"
           allowClear
-          style={{ width: 210 }}
+          style={{ width: 190 }}
           placeholder="父标题（变体共用，选填）"
-          title="填写后保存到产品管理的父标题，并自动分配同卡共享父体编码 BXHS-FT-xxxxx，同卡变体在产品管理中归属同一父体"
+          title="填写后保存到产品管理的父标题；若选择了已有父体编码，通常无需重复填写"
           onClick={(e) => e.stopPropagation()}
         />
+      </Form.Item>
+      {/* 卡级父体编码：选已有编码合并变体，或留空由后端按卡自动分配最新序号 */}
+      <Form.Item name={[name, "parent_code"]} noStyle>
+        <ParentCodeSelect />
       </Form.Item>
       <Tag color={count > 0 ? "purple" : "default"} style={{ marginInlineEnd: 0 }}>{count} 个变体</Tag>
       <Text type="secondary">基础资料与上新信息</Text>
@@ -919,12 +1138,17 @@ const ProductDevelopmentCreate: React.FC = () => {
     // 多变体时变体 1 标记 has_variant=有变体，其余记录标记为无变体。
     const payloads: ProductDevelopmentPayload[] = [];
     (values.products || []).forEach((row, cardIdx) => {
-      // 每张新品卡一个父标题与归组键：卡内展开的多条变体提交时共享，后端据此分配同一父体编码
       const parentTitle = (row.parent_title || "").trim();
-      const parent = parentTitle
-        ? { title: parentTitle, groupKey: `card-${cardIdx + 1}-${Date.now()}` }
-        : undefined;
+      const parentCode = (row.parent_code || "").trim();
       const variants = (Array.isArray(row.variants) ? row.variants : []).filter(Boolean);
+      // 父体编码规则：
+      // - 添加了变体的卡：父码留空时后端按 groupKey 为整卡变体自动分配最新 BXHS-FT 序号；
+      // - 未添加变体的卡：不自动分配，仅当用户显式选择/输入父体编码时透传合并到已有父体。
+      const parent = {
+        title: parentTitle || undefined,
+        code: parentCode || undefined,
+        groupKey: variants.length > 0 ? `card-${cardIdx + 1}-${Date.now()}` : undefined,
+      };
       if (variants.length === 0) {
         // 未添加变体：提交新品自身
         payloads.push(toPayload(row, user?.nickname || undefined, "无变体", parent));
@@ -1038,7 +1262,7 @@ const ProductDevelopmentCreate: React.FC = () => {
           <Text type="secondary">填写新品内容后点卡片右上角「添加变体」，当前内容会直接转为标题下方的「变体 1」，继续添加则自动复制变体 1；保存后各新品与变体均写入产品开发数据库（ad_product_info），并按部门推送采购/仓库/美工提醒。</Text>
         </Space>
 
-        <Form form={form} layout="vertical" onFinish={handleSubmit} onFinishFailed={() => setCollapsedVariants({})} initialValues={{ products: [emptyRow()] }}>
+        <Form form={form} layout="vertical" scrollToFirstError={{ behavior: "smooth", block: "center" }} onFinish={handleSubmit} onFinishFailed={() => setCollapsedVariants({})} initialValues={{ products: [emptyRow()] }}>
           <Form.List name="products">
             {(fields, { add, remove }) => (
               <>
@@ -1080,6 +1304,7 @@ const ProductDevelopmentCreate: React.FC = () => {
                             // 之后再添加：直接深拷贝变体 1，避免重复填写。
                             let newVariant: any;
                             if (list.length > 0) {
+                              // 后续变体深拷贝变体 1（颜色等内容原样复制，允许不同变体同色，不再追加数字）
                               newVariant = cloneRow(list[0]);
                             } else {
                               newVariant = cloneRow(parent);

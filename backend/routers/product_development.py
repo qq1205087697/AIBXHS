@@ -73,6 +73,8 @@ class ProductDevelopmentPayload(BaseModel):
     category: Optional[str] = None
     developer: Optional[str] = None
     urgency: Optional[str] = None
+    # 颜色（变体颜色；前端对同卡重复颜色自动追加序号：红色/红色1/红色2）
+    color: Optional[str] = None
     has_variant: Optional[str] = None
     seasonality: Optional[str] = None
     competitors: Optional[str] = None
@@ -199,10 +201,22 @@ def _merge_store_id_json(raw, extra_ids) -> list:
     return list(dict.fromkeys(merged))
 
 
-def _ensure_parent_codes(db: Session, tenant_id: int, payloads: List["ProductDevelopmentPayload"]) -> None:
-    """为填写了父标题的新品分配共享父体编码 BXHS-FT-000xx（与产品管理合并变体同一编码体系）。
-    同一 parent_group_key（前端同一张新品卡展开出的多条变体记录）复用同一编码；
-    已显式携带 parent_code 的记录沿用传入值。直接就地改写 payload。"""
+def _ensure_parent_codes(
+    db: Session,
+    tenant_id: int,
+    payloads: List["ProductDevelopmentPayload"],
+    allow_title_only: bool = True,
+) -> None:
+    """按新品卡分配/透传父体编码（与产品管理「填入最新」同一 BXHS-FT-000xx 编码体系）。
+
+    - 用户在标题旁父体编码下拉中显式选择/输入的编码（含历史非标准码如 bxhs-ft-01）原样沿用，
+      同一张卡（同一 parent_group_key）的所有变体共享该编码，从而在产品管理中合并到同一父体；
+    - 未显式填写但携带 parent_group_key 的卡片（添加新品页仅「含变体」的卡才带分组键），
+      按卡顺序分配下一个最新序号，同卡多条变体共享；
+    - allow_title_only=True 时，无 parent_group_key 但有 parent_title 的旧调用（如选品联动、
+      PUT 编辑）保持旧行为：分配新码；批量新品提交传 False，确保无变体卡不会被自动分配；
+    - 父体/标题/分组键均无的调用方不分配，避免污染其他入口创建的产品。
+    直接就地改写 payload。"""
     prefix = "BXHS-FT-"
     row = db.execute(text("""
         SELECT parent_code FROM products
@@ -215,24 +229,45 @@ def _ensure_parent_codes(db: Session, tenant_id: int, payloads: List["ProductDev
         digits = "".join(ch for ch in str(row[0])[len(prefix):] if ch.isdigit())
         if digits:
             next_num = int(digits) + 1
-    group_code: dict = {}
+
+    # 先规范化标题/编码，并收集每个分组内用户显式指定的编码
+    group_explicit: dict = {}
     for p in payloads:
-        title = (getattr(p, "parent_title", None) or "").strip()
-        if not title:
-            continue
-        p.parent_title = title[:500]
-        if (p.parent_code or "").strip():
-            p.parent_code = p.parent_code.strip()[:100]
-            continue
-        gk = (p.parent_group_key or "").strip()
-        if gk and gk in group_code:
-            p.parent_code = group_code[gk]
-            continue
+        p.parent_title = (getattr(p, "parent_title", None) or "").strip()[:500] or None
+        pc = (getattr(p, "parent_code", None) or "").strip()[:100]
+        p.parent_code = pc or None
+        gk = (getattr(p, "parent_group_key", None) or "").strip()
+        if gk:
+            if gk not in group_explicit:
+                group_explicit[gk] = None
+            if p.parent_code and not group_explicit[gk]:
+                group_explicit[gk] = p.parent_code
+
+    group_assigned: dict = {}
+
+    def _alloc() -> str:
+        nonlocal next_num
         code = f"{prefix}{next_num:05d}"
         next_num += 1
-        p.parent_code = code
+        return code
+
+    for p in payloads:
+        if p.parent_code:
+            continue
+        gk = (getattr(p, "parent_group_key", None) or "").strip()
         if gk:
-            group_code[gk] = code
+            explicit = group_explicit.get(gk)
+            if explicit:
+                # 同卡其他变体已带显式编码（正常前端会给每条都传，这里兜底）
+                p.parent_code = explicit
+            else:
+                if gk not in group_assigned:
+                    group_assigned[gk] = _alloc()
+                p.parent_code = group_assigned[gk]
+        elif allow_title_only and p.parent_title:
+            # 兼容旧入口：无分组键但有父标题的单条提交（批量新品页已关闭此兜底，
+            # 无变体卡即使填了父标题也不自动生成父体编码）
+            p.parent_code = _alloc()
 
 
 def _sync_product_parent(
@@ -241,14 +276,17 @@ def _sync_product_parent(
     product_code: Optional[str],
     parent_title: Optional[str],
     parent_code: Optional[str],
+    color: Optional[str] = None,
 ) -> None:
-    """把新品卡的父标题/父体编码同步到产品管理 products，使同卡变体在产品管理中归属同一父体。
+    """把新品卡的父标题/父体编码/颜色同步到产品管理 products，使同卡变体在产品管理中归属同一父体。
+    显式指定已有父体编码但未填父标题时，回填该父体已有的父标题（合并做变体口径一致）。
     不阻塞主流程：任何异常仅记录日志。"""
     if not product_code:
         return
     title = (parent_title or "").strip()[:500]
     code = (parent_code or "").strip()[:100]
-    if not title and not code:
+    clr = (color or "").strip()[:100]
+    if not title and not code and not clr:
         return
     try:
         prow = db.execute(text(
@@ -256,6 +294,16 @@ def _sync_product_parent(
         ), {"code": product_code, "tid": tenant_id}).fetchone()
         if not prow:
             return
+        # 合并到已有父体：未显式给父标题时沿用该父体编码下已有的父标题
+        if code and not title:
+            trow = db.execute(text("""
+                SELECT parent_title FROM products
+                WHERE tenant_id = :tid AND parent_code = :pc AND deleted_at IS NULL
+                  AND parent_title IS NOT NULL AND TRIM(parent_title) <> ''
+                ORDER BY updated_at DESC LIMIT 1
+            """), {"tid": tenant_id, "pc": code}).fetchone()
+            if trow and trow[0]:
+                title = str(trow[0]).strip()[:500]
         sets, params = [], {"pid": prow[0]}
         if title:
             sets.append("parent_title = :pt")
@@ -263,10 +311,14 @@ def _sync_product_parent(
         if code:
             sets.append("parent_code = :pc")
             params["pc"] = code
-        db.execute(text(f"UPDATE products SET {', '.join(sets)} WHERE id = :pid"), params)
-        logger.info(f"产品 {product_code} 已同步父标题/父体编码: {code or '(仅父标题)'}")
+        if clr:
+            sets.append("color = :color")
+            params["color"] = clr
+        if sets:
+            db.execute(text(f"UPDATE products SET {', '.join(sets)} WHERE id = :pid"), params)
+        logger.info(f"产品 {product_code} 已同步父标题/父体编码/颜色: {code or '(无编码)'} / {clr or '(无颜色)'}")
     except Exception as e:
-        logger.warning(f"同步父标题/父体编码失败（不阻塞新品创建）: {e}")
+        logger.warning(f"同步父标题/父体编码/颜色失败（不阻塞新品创建）: {e}")
 
 
 def _normalize_has_variant(value: Optional[str]) -> str:
@@ -630,6 +682,7 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "category": item.category,
         "developer": item.developer,
         "urgency": item.urgency,
+        "color": item.color,
         "has_variant": _normalize_has_variant(item.has_variant),
         "seasonality": item.seasonality,
         "competitors": item.competitors,
@@ -829,6 +882,7 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         category=payload.category,
         developer=payload.developer,
         urgency=payload.urgency,
+        color=(payload.color or "").strip()[:100] or None,
         has_variant=_normalize_has_variant(payload.has_variant),
         seasonality=payload.seasonality,
         competitors=payload.competitors,
@@ -866,7 +920,7 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         # 根据中文产品名称与现有商品匹配产品编码，未匹配到则生成新编码
         item.product_code = _match_or_create_product_code(db, tenant_id, item)
         # 同步卡级父标题/共享父体编码到产品管理（同卡变体在产品管理中归属同一父体）
-        _sync_product_parent(db, tenant_id, item.product_code, payload.parent_title, payload.parent_code)
+        _sync_product_parent(db, tenant_id, item.product_code, payload.parent_title, payload.parent_code, payload.color)
         # 将填写的店铺分组解析为具体店铺，同步建立产品-店铺/SKU 绑定（不阻塞创建）
         _sync_product_stores(db, tenant_id, item.product_code, item)
     else:
@@ -1533,7 +1587,9 @@ async def create_project(
     """新增一条开发新品记录"""
     try:
         logger.info(f"[选品联动] 创建新品：selection_id={payload.selection_id}，品名={payload.product_name_zh}")
-        _ensure_parent_codes(db, current_user.tenant_id, [payload])
+        # 新品创建入口与批量口径一致：仅显式父码或变体卡分组键才分配，不做仅父标题兜底
+        # （选品联动调用方不传 parent_* 字段，不受影响）
+        _ensure_parent_codes(db, current_user.tenant_id, [payload], allow_title_only=False)
         item = _create_one(db, current_user.tenant_id, payload)
         db.flush()
         selection_approved = False
@@ -1577,8 +1633,9 @@ async def create_projects_batch(
 ):
     """批量新增开发新品记录"""
     try:
-        # 同一张新品卡展开的多条变体共享同一父体编码（按 parent_group_key 归组）
-        _ensure_parent_codes(db, current_user.tenant_id, payload.projects)
+        # 同一张新品卡展开的多条变体共享同一父体编码（按 parent_group_key 归组）；
+        # 仅前端标记了分组键的「含变体卡」会自动分配，无变体卡不自动生成父码
+        _ensure_parent_codes(db, current_user.tenant_id, payload.projects, allow_title_only=False)
         items = [_create_one(db, current_user.tenant_id, p) for p in payload.projects]
         db.flush()
         auto_orders_map: dict = {}
@@ -1644,6 +1701,8 @@ async def update_project(
             item.developer = payload.developer
         if payload.urgency is not None:
             item.urgency = payload.urgency
+        if payload.color is not None:
+            item.color = payload.color.strip()[:100] or None
         if payload.has_variant is not None:
             item.has_variant = _normalize_has_variant(payload.has_variant)
         if payload.seasonality is not None:
@@ -1685,12 +1744,12 @@ async def update_project(
         if payload.purchase_items is not None:
             items = _normalize_purchase_items(payload.purchase_items)
             item.purchase_items_json = json.dumps(items, ensure_ascii=False) if items else None
-        if payload.parent_title is not None or payload.parent_code is not None:
+        if payload.parent_title is not None or payload.parent_code is not None or payload.color is not None:
             if (payload.parent_title or "").strip() and not (payload.parent_code or "").strip():
                 _ensure_parent_codes(db, current_user.tenant_id, [payload])
             _sync_product_parent(
                 db, current_user.tenant_id, item.product_code,
-                payload.parent_title, payload.parent_code,
+                payload.parent_title, payload.parent_code, payload.color,
             )
         if payload.store_quantities is not None:
             sqs = _normalize_store_quantities(payload.store_quantities)

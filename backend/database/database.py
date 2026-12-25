@@ -254,6 +254,10 @@ def init_db():
                 ("products", "parent_title",
                  "ALTER TABLE products ADD COLUMN parent_title VARCHAR(500) NULL "
                  "COMMENT '父标题'"),
+                # 产品管理：基本信息颜色字段（开发机器人新品颜色同步写入）
+                ("products", "color",
+                 "ALTER TABLE products ADD COLUMN color VARCHAR(100) NULL "
+                 "COMMENT '颜色（变体颜色）' AFTER parent_title"),
                 # 平台商品：是否已上传平台（新增默认否，存量数据首次建列时统一回填为是）
                 ("platform_products", "is_uploaded_to_platform",
                  "ALTER TABLE platform_products ADD COLUMN is_uploaded_to_platform TINYINT(1) NOT NULL DEFAULT 0 "
@@ -406,6 +410,10 @@ def init_db():
                 # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
                 ("ad_product_info", "feishu_record_id",
                  "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),
+                # 开发机器人添加新品：变体颜色（同卡重复颜色自动加序号 红色1/红色2）
+                ("ad_product_info", "color",
+                 "ALTER TABLE ad_product_info ADD COLUMN color VARCHAR(100) NULL "
+                 "COMMENT '颜色（变体颜色；同卡重复自动加序号如红色1）' AFTER urgency"),
                 # 花名册：紫鸟终端码、经常登录的紫鸟账号（来自紫鸟多维表）
                 ("oa_employee_profiles", "ziniao_terminal_code",
                  "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_terminal_code VARCHAR(255) NULL COMMENT '紫鸟终端码'"),

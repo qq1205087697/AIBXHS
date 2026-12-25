@@ -12,10 +12,14 @@ import { confirmLanguageMismatch, confirmLanguageUnknown, getLanguageMismatch, g
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { VideosUpload } from '../components/TosUpload'
+import { COLOR_OPTIONS } from './ProductDevelopmentCreate'
 import ImagesUpload from '../components/ImagesUpload'
 import ImageGallery from '../components/ImageGallery'
 import VideoGallery from '../components/VideoGallery'
 import { useResponsive } from '../hooks/useResponsive'
+
+// 产品基本信息-颜色下拉建议（与开发机器人添加新品页同一份色板，允许自由输入自定义颜色）
+const PRODUCT_COLOR_OPTIONS = COLOR_OPTIONS.map((c) => ({ label: c, value: c }))
 
 interface Product {
   id: number
@@ -28,6 +32,8 @@ interface Product {
   product_category?: string
   parent_code?: string
   parent_title?: string
+  /** 颜色（基本信息字段；开发机器人新品颜色会同步写入） */
+  color?: string
   brand: string
   supplier: string
   purchase_price: number | null
@@ -818,6 +824,7 @@ const productAttributeLabelMap: Record<string, string> = {
       product_category: product.product_category,
       parent_code: product.parent_code,
       parent_title: product.parent_title,
+      color: product.color,
       brand: product.brand,
       supplier: product.supplier,
       purchase_price: product.purchase_price,
@@ -3731,6 +3738,16 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="parent_title" label="父标题">
             <Input placeholder="请输入父标题" maxLength={500} allowClear />
           </Form.Item>
+          <Form.Item name="color" label="颜色" tooltip="产品基本信息颜色；开发机器人新品填写的颜色会自动同步到这里">
+            <AutoComplete
+              options={PRODUCT_COLOR_OPTIONS}
+              placeholder="请选择或输入颜色"
+              allowClear
+              filterOption={(inputValue, option) =>
+                String(option?.value ?? '').toLowerCase().includes(inputValue.toLowerCase())
+              }
+            />
+          </Form.Item>
           <Form.Item name="brand" label="品牌">
             <Input placeholder="请输入品牌" />
           </Form.Item>
@@ -4578,6 +4595,16 @@ const productAttributeLabelMap: Record<string, string> = {
                     <Form.Item name="parent_title" label="父标题">
                       <Input placeholder="请输入父标题" maxLength={500} allowClear />
                     </Form.Item>
+                    <Form.Item name="color" label="颜色">
+                      <AutoComplete
+                        options={PRODUCT_COLOR_OPTIONS}
+                        placeholder="请选择或输入颜色"
+                        allowClear
+                        filterOption={(inputValue, option) =>
+                          String(option?.value ?? '').toLowerCase().includes(inputValue.toLowerCase())
+                        }
+                      />
+                    </Form.Item>
                     <Form.Item name="brand" label="品牌">
                       <Input placeholder="请输入品牌" />
                     </Form.Item>
@@ -4654,6 +4681,7 @@ const productAttributeLabelMap: Record<string, string> = {
                         <div><strong>类目:</strong> {detailModalProduct.product_category || '-'}</div>
                         <div><strong>父体编码:</strong> {detailModalProduct.parent_code || '-'}</div>
                         <div><strong>父标题:</strong> {detailModalProduct.parent_title || '-'}</div>
+                        <div><strong>颜色:</strong> {detailModalProduct.color || '-'}</div>
                         <div><strong>品牌:</strong> {detailModalProduct.brand || '-'}</div>
                         <div><strong>供应商:</strong> {detailModalProduct.supplier || '-'}</div>
                         <div><strong>采购价:</strong> {detailModalProduct.purchase_price != null ? `¥${detailModalProduct.purchase_price.toFixed(2)}` : '-'}</div>

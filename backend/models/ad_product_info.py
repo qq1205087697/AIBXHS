@@ -38,6 +38,8 @@ class AdProductInfo(BaseModel):
     purchase_items_json = Column(Text, comment="采购链接/图片/信息分组对应（JSON数组）")
     store_quantity_json = Column(Text, comment="关联店铺采购数量对应（JSON数组[{store,quantity}]）")
     urgency = Column(String(255), comment="产品紧急程度")
+    color = Column(String(100), nullable=True,
+                   comment="颜色（变体颜色；同卡重复颜色自动加序号，如 红色/红色1/红色2）")
     has_variant = Column(String(20), nullable=True, default="无变体", server_default="无变体",
                          comment="是否有变体：有变体/无变体")
     seasonality = Column(Text, comment="产品季节性")

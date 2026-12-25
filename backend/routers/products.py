@@ -56,6 +56,7 @@ class ProductCreate(BaseModel):
     product_category: Optional[str] = None
     parent_code: Optional[str] = None
     parent_title: Optional[str] = None
+    color: Optional[str] = None
     brand: Optional[str] = None
     supplier: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -87,6 +88,7 @@ class ProductUpdate(BaseModel):
     product_category: Optional[str] = None
     parent_code: Optional[str] = None
     parent_title: Optional[str] = None
+    color: Optional[str] = None
     brand: Optional[str] = None
     supplier: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -241,6 +243,36 @@ async def get_latest_parent_code(
         if digits:
             next_num = int(digits) + 1
     return {"code": f"{prefix}{next_num:05d}"}
+
+
+@router.get("/parent-codes")
+async def list_parent_codes(
+    keyword: str = Query("", max_length=100, description="按父体编码/父标题模糊筛选"),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """已有父体编码下拉数据：返回本租户最近使用的父体编码（去重），供开发机器人合并变体选择。"""
+    params: dict = {"tid": current_user.tenant_id, "limit": limit}
+    where = "tenant_id = :tid AND parent_code IS NOT NULL AND TRIM(parent_code) <> ''"
+    kw = (keyword or "").strip()
+    if kw:
+        where += " AND (parent_code LIKE :kw OR parent_title LIKE :kw)"
+        params["kw"] = f"%{kw}%"
+    rows = db.execute(text(f"""
+        SELECT parent_code, MAX(parent_title) AS parent_title, MAX(updated_at) AS last_used
+        FROM products
+        WHERE {where} AND deleted_at IS NULL
+        GROUP BY parent_code
+        ORDER BY last_used DESC
+        LIMIT :limit
+    """), params).fetchall()
+    return {
+        "codes": [
+            {"code": (r[0] or "").strip(), "parent_title": r[1] or ""}
+            for r in rows if (r[0] or "").strip()
+        ]
+    }
 
 
 @router.get("/incomplete-list")
@@ -569,7 +601,7 @@ async def get_products(
                             p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                             COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                             COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
+                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title, p.color
                      FROM products p
                      WHERE {where_clause} AND p.product_code >= :around_code
                      ORDER BY p.product_code ASC
@@ -585,7 +617,7 @@ async def get_products(
                             p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                             COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                             COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
+                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title, p.color
                      FROM products p
                      WHERE {where_clause} AND p.product_code < :around_code
                      ORDER BY p.product_code DESC
@@ -635,7 +667,7 @@ async def get_products(
                        p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                        COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                        COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                       p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
+                       p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title, p.color
                 FROM products p
                 WHERE {where_clause}
                 {order_by_clause}
@@ -692,6 +724,7 @@ async def get_products(
                 "product_category": row[31] or "",
                 "parent_code": row[32] or "",
                 "parent_title": row[33] or "",
+                "color": row[34] or "",
             })
         
         # 计算筛选后所有数据的货值总合计
@@ -2468,7 +2501,7 @@ async def get_product(
                    p.status, p.is_robot_monitored, p.created_at, p.config,
                    COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0) as local_quantity,
                    p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos,
-                   p.aplus_images, p.product_category, p.parent_code, p.parent_title
+                   p.aplus_images, p.product_category, p.parent_code, p.parent_title, p.color
             FROM products p
             WHERE p.id = :product_id AND p.tenant_id = :tenant_id AND p.deleted_at IS NULL
         """)
@@ -2604,6 +2637,7 @@ async def get_product(
             "product_category": row[29] or "",
             "parent_code": row[30] or "",
             "parent_title": row[31] or "",
+            "color": row[32] or "",
             "platform_products": platform_products,
         }
         return {"success": True, "data": product}
@@ -2685,11 +2719,11 @@ async def create_product(
         _ensure_supplier(db, current_user.tenant_id, product_data.supplier)
 
         insert_sql = text("""
-            INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, product_category, parent_code, parent_title, brand, supplier,
+            INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, product_category, parent_code, parent_title, color, brand, supplier,
                                   purchase_price, sale_price, main_image, images, video_url, weight, length, width, height,
                                   status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
                                   aplus_images)
-            VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :product_category, :parent_code, :parent_title, :brand, :supplier,
+            VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :product_category, :parent_code, :parent_title, :color, :brand, :supplier,
                     :purchase_price, :sale_price, :main_image, :images, :video_url, :weight, :length, :width, :height,
                     :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age,
                     :aplus_images)
@@ -2705,6 +2739,7 @@ async def create_product(
             "product_category": product_data.product_category,
             "parent_code": product_data.parent_code,
             "parent_title": product_data.parent_title,
+            "color": (product_data.color or "").strip()[:100] or None,
             "brand": product_data.brand,
             "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
@@ -2738,6 +2773,7 @@ async def create_product(
             "product_category": product_data.product_category,
             "parent_code": product_data.parent_code,
             "parent_title": product_data.parent_title,
+            "color": product_data.color,
             "brand": product_data.brand,
             "purchase_price": product_data.purchase_price,
             "sale_price": product_data.sale_price,
@@ -2920,6 +2956,7 @@ async def update_product(
             "product_category": product_data.product_category,
             "parent_code": product_data.parent_code,
             "parent_title": product_data.parent_title,
+            "color": (product_data.color.strip()[:100] if isinstance(product_data.color, str) else product_data.color),
             "brand": product_data.brand,
             "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
@@ -2975,6 +3012,7 @@ async def update_product(
                 "product_category": product_row[27],
                 "parent_code": product_row[28],
                 "parent_title": product_row[29],
+                "color": product_row[30] if len(product_row) > 30 else None,
                 "brand": product_row[7],
                 "supplier": product_row[8],
                 "purchase_price": float(product_row[9]) if product_row[9] is not None else None,

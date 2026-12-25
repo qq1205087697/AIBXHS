@@ -659,6 +659,7 @@ export const productsApi = {
     product_category?: string;
     parent_code?: string;
     parent_title?: string;
+    color?: string;
     brand?: string;
     purchase_price?: number;
     sale_price?: number;
@@ -681,6 +682,11 @@ export const productsApi = {
   // 生成下一个产品编码（成品 BXHS-CP-##### / 配件 BXHS-PJ-#####）
   getNextCode: (productType: string = "finished") =>
     apiClient.get("/products/next-code", { params: { product_type: productType } }),
+  /** 下一个可用父体编码 BXHS-FT-000xx（与产品管理编辑弹窗「填入最新」同一接口） */
+  getLatestParentCode: () => apiClient.get("/products/latest-parent-code"),
+  /** 已有父体编码下拉（按最近使用去重，可按编码/父标题模糊搜索） */
+  getParentCodes: (keyword?: string) =>
+    apiClient.get("/products/parent-codes", { params: { keyword: keyword || "", limit: 50 } }),
   update: (
     id: number,
     data: {
@@ -693,6 +699,7 @@ export const productsApi = {
       product_category?: string;
       parent_code?: string;
       parent_title?: string;
+      color?: string;
       brand?: string;
       purchase_price?: number;
       sale_price?: number;
@@ -2480,6 +2487,8 @@ export interface ProductDevelopmentPayload {
   category?: string;
   developer?: string;
   urgency?: string;
+  /** 颜色（同卡变体重复颜色自动加序号，如 红色/红色1/红色2） */
+  color?: string;
   /** 是否有变体：有变体/无变体（默认无变体） */
   has_variant?: string;
   seasonality?: string;
@@ -2501,7 +2510,7 @@ export interface ProductDevelopmentPayload {
   store_quantities?: { store: string; quantity: number; sku?: string }[];
   /** 卡级父标题（同卡变体共享），保存同步 products.parent_title */
   parent_title?: string;
-  /** 父体编码（通常由后端按 parent_group_key 统一分配，无需前端传） */
+  /** 卡级父体编码：前端下拉可传已有/手输编码；留空时后端按 parent_group_key 分配最新 BXHS-FT 序号 */
   parent_code?: string;
   /** 同一张新品卡展开的多条记录共享的临时归组键，用于后端分配同一父体编码 */
   parent_group_key?: string;
