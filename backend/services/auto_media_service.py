@@ -2,11 +2,13 @@
 """开发机器人新品：阶段4 自动提报判定 + 阶段5 媒体任务自动建单/生成。
 
 阶段4：
+- 资格：仅 products.auto_media_enabled=1 的开发新品自动流程产品参与；老品/手工建档产品不参与自动提报；
 - 条件：平台商品已回传 ASIN + 仓库已传图（ad_product_info 六面图/尺寸图/平铺图）+ 尚未提报；
-- 跳过规则：产品已有对应媒体（老品）或任务中心已有同产品同类型任务；
+- 跳过规则：任务中心已有同产品同类型任务、产品已有对应媒体、自动提报历史含失败记录（不自动重试）；
   Listing图 / A+图 按「产品 + 站点」判重；视频（产品展示）按产品级判重（跨站点复用，仅提报一次）；
 - 幂等：auto_media_submissions 表 (tenant, product, kind, site) 唯一占位；
-- 触发：ASIN 回传/仓库传图事件、定时补偿扫描、手动检查接口。
+- 触发：ASIN 回传/仓库传图事件、定时补偿扫描（每晚 20:00-次日 08:00 每小时，默认关闭）、手动检查接口；
+- 护栏：单轮扫描候选/新建/错误上限、单租户进行中自动任务上限、全局图片/视频生成并发上限。
 
 阶段5：
 - 先自动创建 Listing 图任务（Listing 图片业务线），自动生成后进入「待确认」，并预选最终角色；
@@ -18,7 +20,6 @@ import hashlib
 import json
 import logging
 import ssl
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
@@ -65,6 +66,20 @@ LISTING_SLOTS = ["MAIN", "PT01", "PT02", "PT03", "PT04", "PT05", "PT06"]
 APLUS_SLOTS = ["BRAND_BANNER", "A+L02", "A+L03", "A+L04", "A+L05"]
 LISTING_IMAGE_COUNT = 7
 APLUS_IMAGE_COUNT = 5
+
+# 安全护栏（防止历史产品被批量补建任务 / 生成任务无限制并发压垮接口与数据库）
+SCAN_MAX_CANDIDATES = 20        # 单轮补偿扫描最多检查产品数
+SCAN_MAX_CREATED = 5            # 单轮补偿扫描最多新建任务数
+SCAN_MAX_ERRORS = 3             # 单轮扫描错误达到上限即中止本轮
+TENANT_MAX_ACTIVE_TASKS = 4     # 单租户同时进行中的自动媒体任务上限（待生成/生成中）
+IMAGE_MAX_CONCURRENCY = 2       # 全局自动图片生成并发任务数
+VIDEO_MAX_CONCURRENCY = 1       # 全局自动视频生成并发任务数
+
+# 全局有界线程池：所有自动生成任务共享，替代每单新开线程
+_IMAGE_GEN_EXECUTOR = ThreadPoolExecutor(max_workers=IMAGE_MAX_CONCURRENCY,
+                                         thread_name_prefix="auto-media-img")
+_VIDEO_GEN_EXECUTOR = ThreadPoolExecutor(max_workers=VIDEO_MAX_CONCURRENCY,
+                                         thread_name_prefix="auto-media-video")
 
 
 # ==================== 基础工具 ====================
@@ -154,11 +169,33 @@ def _log(db: Session, tenant_id: int, request_id: int, actor: Any, action: str, 
 
 def _load_product_info(db: Session, tenant_id: int, product_id: int) -> Optional[Dict[str, Any]]:
     row = db.execute(text("""
-        SELECT id, product_code, name, name_en, brand, main_image, images, aplus_images, videos, video_url
+        SELECT id, product_code, name, name_en, brand, main_image, images, aplus_images, videos, video_url,
+               auto_media_enabled
         FROM products
         WHERE id = :pid AND tenant_id = :tid AND deleted_at IS NULL
     """), {"pid": product_id, "tid": tenant_id}).mappings().first()
     return dict(row) if row else None
+
+
+def _is_auto_media_eligible(product: Dict[str, Any]) -> bool:
+    """是否具备开发新品自动媒体提报资格（仅新品自动创建时置 1，老品默认 0）。"""
+    try:
+        return int(product.get("auto_media_enabled") or 0) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _active_auto_jobs(db: Session, tenant_id: int) -> int:
+    """租户内进行中的自动媒体任务数（待生成且正在排队/生成中）。"""
+    return int(db.execute(text("""
+        SELECT COUNT(*) FROM media_requests mr
+        WHERE mr.tenant_id = :tid AND mr.deleted_at IS NULL
+          AND mr.stage = '待生成' AND COALESCE(mr.gen_status, '生成中') = '生成中'
+          AND EXISTS (
+              SELECT 1 FROM auto_media_submissions s
+              WHERE s.tenant_id = mr.tenant_id AND s.media_request_id = mr.id
+          )
+    """), {"tid": tenant_id}).scalar() or 0)
 
 
 def _load_platform_groups(db: Session, tenant_id: int, product_id: int):
@@ -381,19 +418,12 @@ def _listing_reference_urls(db: Session, tenant_id: int, product: Dict[str, Any]
 # ==================== 占位表 ====================
 
 def _claim(db: Session, tenant_id: int, product_id: int, kind: str, site_key: str) -> Tuple[bool, Optional[int]]:
+    """唯一占位：已有记录（含 failed）一律不再自动重试，失败需人工处理。"""
     existing = db.execute(text("""
         SELECT id, status FROM auto_media_submissions
         WHERE tenant_id = :tid AND product_id = :pid AND media_kind = :kind AND site_key = :site
     """), {"tid": tenant_id, "pid": product_id, "kind": kind, "site": site_key}).mappings().first()
     if existing:
-        if existing["status"] == "failed":
-            res = db.execute(text("""
-                UPDATE auto_media_submissions
-                SET status = 'processing', reason = NULL, updated_at = NOW()
-                WHERE id = :id AND status = 'failed'
-            """), {"id": existing["id"]})
-            db.commit()
-            return res.rowcount == 1, int(existing["id"])
         return False, int(existing["id"])
     try:
         res = db.execute(text("""
@@ -642,7 +672,7 @@ def _mark_task_failed(db: Session, tenant_id: int, request_id: int, error: str) 
     db.execute(text("""
         UPDATE auto_media_submissions
         SET status = 'failed', reason = :reason, updated_at = NOW()
-        WHERE tenant_id = :tid AND media_request_id = :rid AND status = 'processing'
+        WHERE tenant_id = :tid AND media_request_id = :rid
     """), {"tid": tenant_id, "rid": request_id, "reason": note[:500]})
     db.commit()
 
@@ -773,7 +803,8 @@ def _image_generation_worker(tenant_id: int, request_id: int, user_id: int) -> N
 
 
 def _schedule_image_generation(tenant_id: int, request_id: int, user_id: int) -> None:
-    threading.Thread(target=_image_generation_worker, args=(tenant_id, request_id, user_id), daemon=True).start()
+    # 提交到全局有界线程池：同时最多 IMAGE_MAX_CONCURRENCY 个图片生成任务
+    _IMAGE_GEN_EXECUTOR.submit(_image_generation_worker, tenant_id, request_id, user_id)
 
 
 # ==================== 自动生成：视频（产品展示） ====================
@@ -815,18 +846,27 @@ def _video_generation_worker(tenant_id: int, request_id: int, user_id: int) -> N
 
 
 def _schedule_video_generation(tenant_id: int, request_id: int, user_id: int) -> None:
-    threading.Thread(target=_video_generation_worker, args=(tenant_id, request_id, user_id), daemon=True).start()
+    # 提交到全局有界线程池：同时最多 VIDEO_MAX_CONCURRENCY 个视频生成任务
+    _VIDEO_GEN_EXECUTOR.submit(_video_generation_worker, tenant_id, request_id, user_id)
 
 
 # ==================== 阶段4：统一检查函数 ====================
 
 def check_and_auto_submit(db: Session, tenant_id: int, product_id: int,
-                          user: Any = None, schedule_generation: bool = True) -> Dict[str, Any]:
-    """统一检查函数：可重复执行、幂等。条件满足则自动创建 Listing 图任务并触发生成。"""
+                          user: Any = None, schedule_generation: bool = True,
+                          max_create: Optional[int] = None) -> Dict[str, Any]:
+    """统一检查函数：可重复执行、幂等。条件满足则自动创建 Listing 图任务并触发生成。
+
+    max_create: 本轮最多新建任务数（补偿扫描按单轮配额传入；None 表示不额外限制）。
+    """
     summary: Dict[str, Any] = {"product_id": product_id, "created": [], "skipped": [], "errors": []}
     product = _load_product_info(db, tenant_id, product_id)
     if not product:
         summary["errors"].append("产品不存在或已删除")
+        return summary
+    if not _is_auto_media_eligible(product):
+        # 老品/手工建档产品不参与开发新品自动媒体提报（业务资格与任务去重分离）
+        summary["skipped"].append("非开发新品自动媒体流程产品（未开启 auto_media_enabled），跳过")
         return summary
     actor = _resolve_actor(db, tenant_id, user)
     try:
@@ -851,15 +891,20 @@ def check_and_auto_submit(db: Session, tenant_id: int, product_id: int,
             continue
         if _has_existing_media(db, tenant_id, product, KIND_LISTING):
             summary["skipped"].append({"kind": KIND_LISTING, "site": site_key,
-                                       "reason": "产品已有 Listing 媒体（老品跳过）"})
-            # 老品已有 Listing 媒体：直接评估后续 A+ 与视频（跳过规则各自判断）
-            _ensure_followups(db, tenant_id, product, site_key, site_entries, all_entries,
-                              actor, schedule_generation, listing_request_id=None, summary=summary)
+                                       "reason": "产品已有 Listing 媒体，跳过（不再自动补建 A+/视频）"})
+            continue
+        if max_create is not None and len(summary["created"]) >= max_create:
+            summary["skipped"].append({"kind": KIND_LISTING, "site": site_key,
+                                       "reason": "本轮新建配额已用完，留待下次扫描"})
+            continue
+        if _active_auto_jobs(db, tenant_id) >= TENANT_MAX_ACTIVE_TASKS:
+            summary["skipped"].append({"kind": KIND_LISTING, "site": site_key,
+                                       "reason": f"租户进行中自动媒体任务已达上限 {TENANT_MAX_ACTIVE_TASKS}，留待下次扫描"})
             continue
         claimed, claim_id = _claim(db, tenant_id, product_id, KIND_LISTING, site_key)
         if not claimed:
             summary["skipped"].append({"kind": KIND_LISTING, "site": site_key,
-                                       "reason": "已自动提报过或正在处理中"})
+                                       "reason": "已自动提报过（含失败记录，不自动重试）"})
             continue
         try:
             title = _get_title(db, tenant_id, product)
@@ -890,8 +935,12 @@ def _ensure_followups(db: Session, tenant_id: int, product: Dict[str, Any], site
                       site_entries: List[dict], all_entries: List[dict], actor: SimpleNamespace,
                       schedule_generation: bool, listing_request_id: Optional[int],
                       summary: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Listing 图审核通过（或老品已有 Listing 媒体）后：补建并自动生成 A+ 图 + 产品展示视频。"""
+    """Listing 图审核通过后：补建并自动生成 A+ 图 + 产品展示视频（仅限具备资格的开发新品）。"""
     summary = summary if summary is not None else {"product_id": product["id"], "created": [], "skipped": [], "errors": []}
+    if not _is_auto_media_eligible(product):
+        summary["skipped"].append({"kind": "followup", "site": site_key,
+                                   "reason": "非开发新品自动媒体流程产品，跳过 A+/视频自动提报"})
+        return summary
     product_id = product["id"]
     warehouse = get_warehouse_images(db, tenant_id, product)
     listing_refs = _listing_reference_urls(db, tenant_id, product, listing_request_id, site_key)
@@ -909,7 +958,7 @@ def _ensure_followups(db: Session, tenant_id: int, product: Dict[str, Any], site
             claimed, claim_id = _claim(db, tenant_id, product_id, KIND_APLUS, site_key)
             if not claimed:
                 summary["skipped"].append({"kind": KIND_APLUS, "site": site_key,
-                                           "reason": "已自动提报过或正在处理中"})
+                                           "reason": "已自动提报过（含失败记录，不自动重试）"})
             else:
                 try:
                     refs = (listing_refs or warehouse)[:8]
@@ -952,7 +1001,7 @@ def _ensure_followups(db: Session, tenant_id: int, product: Dict[str, Any], site
             claimed, claim_id = _claim(db, tenant_id, product_id, KIND_VIDEO, "")
             if not claimed:
                 summary["skipped"].append({"kind": KIND_VIDEO, "site": "",
-                                           "reason": "已自动提报过或正在处理中"})
+                                           "reason": "已自动提报过（含失败记录，不自动重试）"})
             else:
                 try:
                     refs = (listing_refs or warehouse)[:9]
@@ -1099,13 +1148,17 @@ async def handle_auto_task_approved(db: Session, background_tasks: Any, user: An
 
 # ==================== 定时补偿扫描 / 事件触发 ====================
 
-def scan_auto_media_candidates(db: Session, limit: int = 300) -> Dict[str, Any]:
-    """扫描开发机器人新品（有仓库图 + 平台行已回传 ASIN），逐个执行统一检查函数。"""
+def scan_auto_media_candidates(db: Session, limit: int = SCAN_MAX_CANDIDATES) -> Dict[str, Any]:
+    """扫描具备资格的开发新品（auto_media_enabled=1 + 有仓库图 + 平台行已回传 ASIN）。
+
+    单轮限制：最多检查 limit 个候选、新建 SCAN_MAX_CREATED 个任务、错误达 SCAN_MAX_ERRORS 即中止。
+    """
     rows = db.execute(text("""
         SELECT DISTINCT p.tenant_id, p.id
         FROM ad_product_info d
         JOIN products p ON p.tenant_id = d.tenant_id AND p.product_code = d.product_code AND p.deleted_at IS NULL
         WHERE d.deleted_at IS NULL AND COALESCE(d.product_code, '') <> ''
+          AND p.auto_media_enabled = 1
           AND (COALESCE(d.six_face_image, '') <> '' OR COALESCE(d.size_image, '') <> '' OR COALESCE(d.flat_image, '') <> '')
           AND EXISTS (
               SELECT 1 FROM platform_products pp
@@ -1115,10 +1168,19 @@ def scan_auto_media_candidates(db: Session, limit: int = 300) -> Dict[str, Any]:
         ORDER BY p.id
         LIMIT :limit
     """), {"limit": limit}).fetchall()
-    result = {"candidates": len(rows), "created": 0, "errors": 0}
+    result = {"candidates": len(rows), "created": 0, "errors": 0, "stopped": ""}
     for tid, pid in rows:
+        if result["created"] >= SCAN_MAX_CREATED:
+            result["stopped"] = f"达到单轮新建上限 {SCAN_MAX_CREATED}"
+            break
+        if result["errors"] >= SCAN_MAX_ERRORS:
+            result["stopped"] = f"错误达到上限 {SCAN_MAX_ERRORS}"
+            break
         try:
-            summary = check_and_auto_submit(db, int(tid), int(pid), user=None, schedule_generation=True)
+            summary = check_and_auto_submit(
+                db, int(tid), int(pid), user=None, schedule_generation=True,
+                max_create=SCAN_MAX_CREATED - result["created"],
+            )
             result["created"] += len(summary.get("created") or [])
             result["errors"] += len(summary.get("errors") or [])
         except Exception as e:
@@ -1155,8 +1217,9 @@ def auto_media_scan_job() -> None:
     try:
         res = scan_auto_media_candidates(db)
         if res.get("candidates"):
-            logger.info("[自动媒体] 定时扫描完成：候选 %s，新建 %s，错误 %s",
-                        res.get("candidates"), res.get("created"), res.get("errors"))
+            logger.info("[自动媒体] 定时扫描完成：候选 %s，新建 %s，错误 %s%s",
+                        res.get("candidates"), res.get("created"), res.get("errors"),
+                        f"，中止原因：{res.get('stopped')}" if res.get("stopped") else "")
     except Exception:
         db.rollback()
         logger.exception("[自动媒体] 定时扫描异常")

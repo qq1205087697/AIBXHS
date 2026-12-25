@@ -2185,10 +2185,10 @@ async def approve_selection(
         result = db.execute(text("""
             INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
                 purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
-                created_at, updated_at)
+                auto_media_enabled, created_at, updated_at)
             VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
                 :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
-                :created_at, :updated_at)
+                1, :created_at, :updated_at)
         """), {
             "tenant_id": current_user.tenant_id,
             "product_code": product_code,
@@ -2410,10 +2410,10 @@ async def batch_approve_selections(
             result = db.execute(text("""
                 INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
                     purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
-                    created_at, updated_at)
+                    auto_media_enabled, created_at, updated_at)
                 VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
                     :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
-                    :created_at, :updated_at)
+                    1, :created_at, :updated_at)
             """), {
                 "tenant_id": current_user.tenant_id,
                 "product_code": product_code,
