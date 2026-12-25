@@ -46,6 +46,25 @@ router = APIRouter(prefix="/product-development", tags=["product-development"])
 FUNCTIONAL_DEPARTMENTS = {"TSA部门", "管理层", "采购部", "仓库部", "美工部"}
 
 
+# 新品 Listing 内容列（幂等补列）
+for _dev_listing_ddl in (
+    "ADD COLUMN listing_title TEXT NULL COMMENT 'Listing 标题'",
+    "ADD COLUMN listing_highlights TEXT NULL COMMENT 'Listing 产品亮点'",
+    "ADD COLUMN listing_bullets TEXT NULL COMMENT 'Listing 五点描述（换行分隔）'",
+    "ADD COLUMN listing_description TEXT NULL COMMENT 'Listing 产品描述'",
+    "ADD COLUMN listing_search_terms TEXT NULL COMMENT 'Listing 后台搜索词'",
+    "ADD COLUMN listing_updated_at VARCHAR(30) NULL COMMENT 'Listing 内容更新时间'",
+):
+    try:
+        from database.database import engine as _dev_engine
+        with _dev_engine.connect() as _dev_conn:
+            _dev_conn.execute(text(f"ALTER TABLE ad_product_info {_dev_listing_ddl}"))
+            _dev_conn.commit()
+    except Exception as _dev_e:
+        if "1060" not in str(_dev_e):
+            pass
+
+
 class ProductDevelopmentPayload(BaseModel):
     title: Optional[str] = None
     product_title: Optional[str] = None
@@ -79,6 +98,13 @@ class ProductDevelopmentPayload(BaseModel):
     parent_code: Optional[str] = None
     # 前端同一张新品卡（含其全部变体）共享的临时分组键，用于批量提交时分配同一父体编码
     parent_group_key: Optional[str] = None
+    # 新品 Listing 创作内容（添加新品时 AI 自动生成、可编辑后随新品一起保存）
+    listing_title: Optional[str] = None
+    listing_highlights: Optional[str] = None
+    listing_bullets: Optional[str] = None
+    listing_description: Optional[str] = None
+    listing_search_terms: Optional[str] = None
+    listing_updated_at: Optional[str] = None
 
 
 class BatchPayload(BaseModel):
@@ -632,6 +658,13 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "development_date": item.purchase_date,
         "doc_name": item.doc_name,
         "doc_link": item.doc_link,
+        # 新品 Listing 创作内容
+        "listing_title": item.listing_title,
+        "listing_highlights": item.listing_highlights,
+        "listing_bullets": item.listing_bullets,
+        "listing_description": item.listing_description,
+        "listing_search_terms": item.listing_search_terms,
+        "listing_updated_at": item.listing_updated_at,
     }
 
 
@@ -811,15 +844,36 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         warehouse_note=payload.warehouse_note,
         de_keywords=payload.de_keywords,
         purchase_date=payload.development_date,
+        listing_title=payload.listing_title,
+        listing_highlights=payload.listing_highlights,
+        listing_bullets=payload.listing_bullets,
+        listing_description=payload.listing_description,
+        listing_search_terms=payload.listing_search_terms,
+        listing_updated_at=payload.listing_updated_at,
     )
     db.add(item)
     db.flush()
-    # 根据中文产品名称与现有商品匹配产品编码，未匹配到则生成新编码
-    item.product_code = _match_or_create_product_code(db, tenant_id, item)
-    # 同步卡级父标题/共享父体编码到产品管理（同卡变体在产品管理中归属同一父体）
-    _sync_product_parent(db, tenant_id, item.product_code, payload.parent_title, payload.parent_code)
-    # 将填写的店铺分组解析为具体店铺，同步建立产品-店铺/SKU 绑定（不阻塞创建）
-    _sync_product_stores(db, tenant_id, item.product_code, item)
+    # 仅当 Listing 内容已生成/已填写时才在产品管理匹配或新建成品商品并同步店铺/SKU；
+    # 未生成 Listing 的新品不写入产品管理（不生成产品编码与平台商品绑定）
+    has_listing = bool(
+        (payload.listing_title or "").strip()
+        or (payload.listing_highlights or "").strip()
+        or (payload.listing_bullets or "").strip()
+        or (payload.listing_description or "").strip()
+        or (payload.listing_search_terms or "").strip()
+    )
+    if has_listing:
+        # 根据中文产品名称与现有商品匹配产品编码，未匹配到则生成新编码
+        item.product_code = _match_or_create_product_code(db, tenant_id, item)
+        # 同步卡级父标题/共享父体编码到产品管理（同卡变体在产品管理中归属同一父体）
+        _sync_product_parent(db, tenant_id, item.product_code, payload.parent_title, payload.parent_code)
+        # 将填写的店铺分组解析为具体店铺，同步建立产品-店铺/SKU 绑定（不阻塞创建）
+        _sync_product_stores(db, tenant_id, item.product_code, item)
+    else:
+        item.product_code = None
+        logger.info(
+            f"新品「{(payload.product_name_zh or '').strip()}」未生成 Listing，跳过产品管理成品商品创建"
+        )
     return item
 
 
@@ -1596,6 +1650,18 @@ async def update_project(
             item.seasonality = payload.seasonality
         if payload.competitors is not None:
             item.competitors = payload.competitors
+        if payload.listing_title is not None:
+            item.listing_title = payload.listing_title
+        if payload.listing_highlights is not None:
+            item.listing_highlights = payload.listing_highlights
+        if payload.listing_bullets is not None:
+            item.listing_bullets = payload.listing_bullets
+        if payload.listing_description is not None:
+            item.listing_description = payload.listing_description
+        if payload.listing_search_terms is not None:
+            item.listing_search_terms = payload.listing_search_terms
+        if payload.listing_updated_at is not None:
+            item.listing_updated_at = payload.listing_updated_at
         if payload.purchase_price is not None:
             item.purchase_cost = payload.purchase_price
         if payload.de_keywords is not None:

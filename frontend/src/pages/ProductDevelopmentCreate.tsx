@@ -25,7 +25,7 @@ import { ArrowLeft, ChevronDown, ChevronRight, CopyPlus, Download, FileSpreadshe
 import { useNavigate, useSearchParams } from "react-router-dom";
 import dayjs, { Dayjs } from "dayjs";
 import type { FormInstance } from "antd";
-import { developmentBotApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
+import { developmentBotApi, listingGenerationApi, productSelectionApi, type DevelopmentProject, type ProductDevelopmentPayload } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import ImagesUpload from "../components/ImagesUpload";
 import StoreGroupPicker, { fetchAllStores, skuPrefixFromGroupName } from "../components/StoreGroupPicker";
@@ -117,6 +117,13 @@ interface ProductBaseRow {
   development_date?: Dayjs | null;
   reference_images?: string[];
   warehouse_note?: string;
+  // 新品 Listing 内容（AI 自动生成、可修改）
+  listing_title?: string;
+  listing_highlights?: string;
+  listing_bullets?: string;
+  listing_description?: string;
+  listing_search_terms?: string;
+  listing_updated_at?: string;
 }
 
 // 新品行 = 基础资料 + 若干子级变体（变体本身不再嵌套变体）
@@ -184,6 +191,13 @@ const toPayload = (
   development_date: row.development_date ? dayjs(row.development_date).format("YYYY-MM-DD") : "",
   reference_images: [],
   warehouse_note: row.warehouse_note?.trim() || undefined,
+  // 新品 Listing 内容（可编辑）
+  listing_title: row.listing_title?.trim() || undefined,
+  listing_highlights: row.listing_highlights?.trim() || undefined,
+  listing_bullets: row.listing_bullets?.trim() || undefined,
+  listing_description: row.listing_description?.trim() || undefined,
+  listing_search_terms: row.listing_search_terms?.trim() || undefined,
+  listing_updated_at: row.listing_updated_at || undefined,
   };
 };
 
@@ -345,6 +359,137 @@ const StoreSkuCell: React.FC<{
         }}
       />
     </Form.Item>
+  );
+};
+
+// ==================== 新品 Listing 区域 ====================
+// 复用「Listing 创作 - 产品选择」的 generate-from-info 接口：
+// 英文标题 / 英文标题关键词 / 类目 / 产品季节性填写完整后自动生成 Listing（防抖），
+// 支持「刷新重新生成」与手动修改，生成结果随新品一起保存。
+const ListingPanel: React.FC<{
+  form: FormInstance;
+  namePath: (string | number)[];
+  rootPath: (string | number)[];
+}> = ({ form, namePath, rootPath }) => {
+  const title = Form.useWatch([...rootPath, "title"], form) as string | undefined;
+  const productTitle = Form.useWatch([...rootPath, "product_title"], form) as string | undefined;
+  const category = Form.useWatch([...rootPath, "category"], form) as string | undefined;
+  const seasonality = Form.useWatch([...rootPath, "seasonality"], form) as string | undefined;
+  const competitors = Form.useWatch([...rootPath, "competitors"], form) as string | undefined;
+  const [status, setStatus] = React.useState<"idle" | "generating" | "done" | "failed">("idle");
+  const [error, setError] = React.useState("");
+  const lastKeyRef = React.useRef("");
+  const busyRef = React.useRef(false);
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const inputKey = React.useMemo(() => JSON.stringify([
+    (title || "").trim(),
+    (productTitle || "").trim(),
+    (category || "").trim(),
+    (seasonality || "").trim(),
+    (competitors || "").trim().toUpperCase(),
+  ]), [title, productTitle, category, seasonality, competitors]);
+
+  const doGenerate = React.useCallback(async (force = false) => {
+    const t = (title || "").trim();
+    const kw = (productTitle || "").trim();
+    const cat = (category || "").trim();
+    const sea = (seasonality || "").trim();
+    if (!t || !kw || !cat || !sea) {
+      if (force) message.warning("请先填写完整：英文标题、英文标题关键词、类目、产品季节性");
+      return;
+    }
+    if (busyRef.current) return;
+    if (!force && lastKeyRef.current === inputKey) return;
+    busyRef.current = true;
+    setStatus("generating");
+    setError("");
+    try {
+      const resp = await listingGenerationApi.generateFromInfo({
+        title: t,
+        keywords: kw,
+        category: cat,
+        seasonality: sea,
+        competitors: (competitors || "").trim(),
+        site: "US",
+      });
+      if (!resp.data?.success) {
+        throw new Error(resp.data?.message || "Listing 生成失败");
+      }
+      const d: any = resp.data.data || {};
+      const bullets = Array.isArray(d.bullet_points) ? d.bullet_points.join("\n") : String(d.bullet_points || "");
+      const setv = (k: string, v: any) => form.setFieldValue([...rootPath, k], v);
+      setv("listing_title", t);
+      setv("listing_highlights", d.item_highlights || "");
+      setv("listing_bullets", bullets);
+      setv("listing_description", d.product_description || "");
+      setv("listing_search_terms", d.search_terms || kw);
+      setv("listing_updated_at", dayjs().format("YYYY-MM-DD HH:mm:ss"));
+      lastKeyRef.current = inputKey;
+      setStatus("done");
+    } catch (e: any) {
+      const msg = e?.response?.data?.message || e?.response?.data?.detail || e?.message || "Listing 生成失败";
+      setError(String(msg));
+      setStatus("failed");
+      if (force) message.error(String(msg));
+    } finally {
+      busyRef.current = false;
+    }
+  }, [title, productTitle, category, seasonality, competitors, inputKey, form, rootPath]);
+
+  // 必填参数填写完整后自动生成（防抖 1.2s）；源参数变更时重新生成
+  React.useEffect(() => {
+    if (!title?.trim() || !productTitle?.trim() || !category?.trim() || !seasonality?.trim()) return;
+    if (lastKeyRef.current === inputKey) return;
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => { doGenerate(false); }, 1200);
+    return () => { if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } };
+  }, [inputKey, title, productTitle, category, seasonality, doGenerate]);
+
+  const resolved = !!(title?.trim() && productTitle?.trim() && category?.trim() && seasonality?.trim());
+  return (
+    <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginTop: 2, marginBottom: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+        <Text strong>Listing 内容（AI 自动生成，可修改）</Text>
+        {status === "generating" && <Tag color="processing" style={{ margin: 0 }}>生成中…</Tag>}
+        {status === "done" && <Tag color="success" style={{ margin: 0 }}>已生成</Tag>}
+        {status === "failed" && <Tag color="error" style={{ margin: 0 }}>生成失败</Tag>}
+        {status === "idle" && !resolved && (
+          <Text type="secondary" style={{ fontSize: 12 }}>填完英文标题、英文标题关键词、类目、产品季节性后自动生成</Text>
+        )}
+        <Button size="small" loading={status === "generating"} onClick={() => doGenerate(true)} style={{ marginLeft: "auto" }}>
+          刷新重新生成
+        </Button>
+      </div>
+      {error && <Alert type="warning" showIcon message={`Listing 生成失败：${error}`} style={{ marginBottom: 8 }} />}
+      <Row gutter={[16, 0]}>
+        <Col span={24}>
+          <Form.Item name={[...namePath, "listing_title"]} label="Listing 标题 Title">
+            <Input placeholder="自动带入英文标题，可修改" />
+          </Form.Item>
+        </Col>
+        <Col span={24}>
+          <Form.Item name={[...namePath, "listing_highlights"]} label="产品亮点 Highlights">
+            <Input.TextArea rows={2} placeholder="AI 生成的产品亮点" />
+          </Form.Item>
+        </Col>
+        <Col span={24}>
+          <Form.Item name={[...namePath, "listing_bullets"]} label="五点描述 Bullet Points（每行一条）">
+            <Input.TextArea rows={5} placeholder="AI 生成，可修改" />
+          </Form.Item>
+        </Col>
+        <Col span={24}>
+          <Form.Item name={[...namePath, "listing_description"]} label="产品描述 Description">
+            <Input.TextArea rows={4} placeholder="AI 生成，可修改" />
+          </Form.Item>
+        </Col>
+        <Col span={24}>
+          <Form.Item name={[...namePath, "listing_search_terms"]} label="后台搜索词 Search Terms">
+            <Input.TextArea rows={2} placeholder="默认使用英文标题关键词，可修改" />
+          </Form.Item>
+        </Col>
+      </Row>
+    </div>
   );
 };
 
@@ -519,6 +664,8 @@ const ProductFields: React.FC<{
         <Input.TextArea rows={2} placeholder="填写仓库备注（保存后仓库人员可在 KPI 提醒中跳转上传六面图）" />
       </Form.Item>
     </div>
+
+    <ListingPanel form={form} namePath={namePath} rootPath={rootPath} />
   </>
 );
 

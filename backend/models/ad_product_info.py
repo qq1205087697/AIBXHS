@@ -67,3 +67,11 @@ class AdProductInfo(BaseModel):
                                comment="领星导入中文名归一化键（租户内幂等去重，同名只生成一条）")
     lingxing_data = Column(LONGTEXT, nullable=True,
                            comment="领星同中文名聚合 offers 快照 JSON（sid/MSKU/ASIN/价格/销量/库存等）")
+
+    # ===== 新品 Listing 创作内容（添加新品时自动生成、可编辑、刷新重生成）=====
+    listing_title = Column(Text, comment="Listing 标题")
+    listing_highlights = Column(Text, comment="Listing 产品亮点")
+    listing_bullets = Column(Text, comment="Listing 五点描述（换行分隔）")
+    listing_description = Column(Text, comment="Listing 产品描述")
+    listing_search_terms = Column(Text, comment="Listing 后台搜索词")
+    listing_updated_at = Column(String(30), comment="Listing 内容更新时间")

@@ -1941,6 +1941,20 @@ export const listingGenerationApi = {
         text: string;
       }>;
     }>("/listing-generation/fetch-asins", data),
+  generateFromInfo: (data: { title: string; keywords: string; category: string; seasonality: string; competitors?: string; site?: string }) =>
+    // 产品选择模式（不落库，同步返回）：供开发机器人添加新品 Listing 区域自动生成/刷新调用
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data?: {
+        item_highlights: string;
+        bullet_points: string[];
+        product_description: string;
+        search_terms: string;
+        subject_matter: string;
+        forbidden_hits: string[];
+      };
+    }>("/listing-generation/generate-from-info", data, { timeout: 180000 }),
   generate: (data: ListingGenerationPayload) =>
     // 异步生成：后端立即返回生成中记录，AI生成由后台任务执行；超时放宽仅作兜底
     apiClient.post<{
@@ -2493,6 +2507,13 @@ export interface ProductDevelopmentPayload {
   parent_group_key?: string;
   /** 选品审批联动：关联的选品申请 ID（保存后自动审批并创建补货单） */
   selection_id?: number;
+  /** 新品 Listing 创作内容（添加新品时自动生成、可修改、刷新重生成） */
+  listing_title?: string;
+  listing_highlights?: string;
+  listing_bullets?: string;
+  listing_description?: string;
+  listing_search_terms?: string;
+  listing_updated_at?: string;
 }
 
 export interface DevelopmentProject

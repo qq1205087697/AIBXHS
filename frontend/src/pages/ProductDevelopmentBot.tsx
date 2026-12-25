@@ -51,6 +51,7 @@ import dayjs from "dayjs";
 import {
   departmentsApi,
   developmentBotApi,
+  listingGenerationApi,
   type DevelopmentProject,
   type DevMyRoles,
   type LingxingImportJob,
@@ -518,7 +519,51 @@ const ProductDevelopmentBot: React.FC = () => {
   const [savingEdit, setSavingEdit] = useState(false);
   const [editForm] = Form.useForm();
   const [copyingId, setCopyingId] = useState<string | null>(null);
+  const [listingGenerating, setListingGenerating] = useState(false);
   const { user } = useAuth();
+
+  // 详情弹窗：重新调用 Listing 生成接口并保存到当前新品记录
+  const regenerateDetailListing = async () => {
+    if (!detailRecord || listingGenerating) return;
+    const rec: any = detailRecord;
+    const title = String(rec.title || "").trim();
+    const keywords = String(rec.keywords || "").trim();
+    const category = String(rec.category || "").trim();
+    const seasonality = String(rec.seasonality || "").trim();
+    if (!title || !keywords || !category || !seasonality) {
+      message.warning("该新品缺少英文标题 / 关键词 / 类目 / 产品季节性，无法生成 Listing");
+      return;
+    }
+    setListingGenerating(true);
+    try {
+      const resp = await listingGenerationApi.generateFromInfo({
+        title,
+        keywords,
+        category,
+        seasonality,
+        competitors: String(rec.competitors || "").trim(),
+        site: "US",
+      });
+      if (!resp.data?.success) throw new Error(resp.data?.message || "Listing 生成失败");
+      const d: any = resp.data.data || {};
+      const bullets = Array.isArray(d.bullet_points) ? d.bullet_points.join("\n") : String(d.bullet_points || "");
+      const patch = {
+        listing_title: title,
+        listing_highlights: d.item_highlights || "",
+        listing_bullets: bullets,
+        listing_description: d.product_description || "",
+        listing_search_terms: d.search_terms || keywords,
+        listing_updated_at: dayjs().format("YYYY-MM-DD HH:mm:ss"),
+      };
+      await developmentBotApi.update(rec.record_id, patch as any);
+      setDetailRecord({ ...(detailRecord as any), ...patch });
+      message.success("Listing 已重新生成并保存");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.response?.data?.message || e?.message || "Listing 生成失败");
+    } finally {
+      setListingGenerating(false);
+    }
+  };
 
   // 店铺选择统一使用 StoreGroupPicker（内部自行拉取店铺/分组数据）。
   // 注意：历史 store_quantities 中可能存的是店铺分组名（组级数量），编辑回填时保持原值，
@@ -1486,6 +1531,47 @@ const ProductDevelopmentBot: React.FC = () => {
                     <Descriptions.Item label="关联店铺">{detailRecord.related_store || "-"}</Descriptions.Item>
                     <Descriptions.Item label="产品编码">{detailRecord.product_code || "暂无"}</Descriptions.Item>
                   </Descriptions>
+                </DetailSection>
+
+                <DetailSection title="Listing 内容（新品创作）">
+                  <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+                    <Button
+                      size="small"
+                      icon={<RefreshCw size={13} />}
+                      loading={listingGenerating}
+                      onClick={regenerateDetailListing}
+                    >
+                      刷新生成
+                    </Button>
+                  </div>
+                  {((detailRecord as any).listing_title || (detailRecord as any).listing_highlights
+                    || (detailRecord as any).listing_bullets || (detailRecord as any).listing_description
+                    || (detailRecord as any).listing_search_terms) ? (
+                    <Descriptions column={1} size="small" bordered labelStyle={{ width: 120, color: "#64748b" }}>
+                      <Descriptions.Item label="标题 Title">{(detailRecord as any).listing_title || "-"}</Descriptions.Item>
+                      {(detailRecord as any).listing_highlights && (
+                        <Descriptions.Item label="产品亮点 Highlights">
+                          <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_highlights}</div>
+                        </Descriptions.Item>
+                      )}
+                      <Descriptions.Item label="五点描述 Bullet Points">
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_bullets || "-"}</div>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="产品描述 Description">
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_description || "-"}</div>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="后台搜索词 Search Terms">
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_search_terms || "-"}</div>
+                      </Descriptions.Item>
+                      {(detailRecord as any).listing_updated_at && (
+                        <Descriptions.Item label="Listing 更新时间">{(detailRecord as any).listing_updated_at}</Descriptions.Item>
+                      )}
+                    </Descriptions>
+                  ) : (
+                    <Text type="secondary" style={{ fontSize: 13 }}>
+                      暂无 Listing 内容。确认已填写英文标题、关键词、类目、产品季节性后，点击「刷新生成」自动生成并保存。
+                    </Text>
+                  )}
                 </DetailSection>
 
                 {(detailRecord.platform_items || []).length > 0 && (
