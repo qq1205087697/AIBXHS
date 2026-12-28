@@ -6,10 +6,12 @@ routers/oa 与 models/oa 以 pyc 形式运行（ORM 映射字段固定），
 """
 from datetime import datetime, timedelta
 
+import gzip
 import json
 import re
 import uuid
 import urllib.request
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -1733,6 +1735,9 @@ class TeaOrderItem(_BaseModel):
     spec: str = ""
     qty: int = 1
     unit_price: float = 0
+    sku_id: str = ""
+    spu_id: str = ""
+    spec_json: str = ""
 
 
 class TeaOrderCreate(_BaseModel):
@@ -1770,6 +1775,23 @@ try:
 except Exception as _e:
     if "1060" not in str(_e):
         print("创建 oa_tea_orders 表失败: ", _e)
+
+# 下午茶点单：补充美团 SKU/规格 JSON/批次/美团订单号列（历史数据为空）
+_TEA_ORDER_EXTRA_COLS = (
+    "ADD COLUMN sku_id VARCHAR(40) NULL COMMENT '美团SKU ID'",
+    "ADD COLUMN spu_id VARCHAR(40) NULL COMMENT '美团SPU ID'",
+    "ADD COLUMN spec_json TEXT NULL COMMENT '规格选择JSON'",
+    "ADD COLUMN batch_id INT NULL COMMENT '下单批次ID'",
+    "ADD COLUMN meituan_order_id VARCHAR(64) NULL COMMENT '美团订单号'",
+)
+for _col_sql in _TEA_ORDER_EXTRA_COLS:
+    try:
+        with _tea_engine.connect() as _conn:
+            _conn.execute(text(f"ALTER TABLE oa_tea_orders {_col_sql}"))
+            _conn.commit()
+    except Exception as _e:
+        if "1060" not in str(_e):
+            print("扩展 oa_tea_orders 列失败: ", _e)
 
 _TEA_COLS = "id, order_no, username, nickname, brand, item, spec, qty, unit_price, total, note, status, created_at"
 
@@ -2039,17 +2061,19 @@ def create_tea_orders(body: TeaOrderCreate, db: Session = Depends(get_db), curre
         price = round(float(it.unit_price or 0), 2)
         db.execute(text(
             "INSERT INTO oa_tea_orders (tenant_id, order_no, username, nickname, brand, item, spec, qty, "
-            "unit_price, total, note, status) VALUES (:t, :o, :u, :n, :b, :i, :s, :q, :p, :tt, :no, '已下单')"
+            "unit_price, total, note, status, sku_id, spu_id, spec_json) "
+            "VALUES (:t, :o, :u, :n, :b, :i, :s, :q, :p, :tt, :no, '已下单', :sku, :spu, :sj)"
         ), {"t": current_user.tenant_id, "o": order_no, "u": current_user.username, "n": name,
             "b": brand[:50], "i": item, "s": spec, "q": qty, "p": price,
-            "tt": round(qty * price, 2), "no": (body.note or "")[:255]})
+            "tt": round(qty * price, 2), "no": (body.note or "")[:255],
+            "sku": (it.sku_id or "")[:40], "spu": (it.spu_id or "")[:40], "sj": (it.spec_json or "")[:4000]})
     db.commit()
     return {"success": True, "data": {"order_no": order_no}, "message": "点单成功"}
 
 
 @router.post("/tea-orders/{order_id}/cancel")
 def cancel_tea_order(order_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    row = db.execute(text("SELECT id, status, username FROM oa_tea_orders WHERE id = :i AND tenant_id = :t"),
+    row = db.execute(text("SELECT id, status, username, batch_id FROM oa_tea_orders WHERE id = :i AND tenant_id = :t"),
                      {"i": order_id, "t": current_user.tenant_id}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="点单不存在")
@@ -2057,6 +2081,8 @@ def cancel_tea_order(order_id: int, db: Session = Depends(get_db), current_user=
         raise HTTPException(status_code=403, detail="只能取消自己的点单")
     if row[1] != "已下单":
         raise HTTPException(status_code=400, detail="该点单已处理，不可取消")
+    if row[3]:
+        raise HTTPException(status_code=400, detail="该点单已进入财务审批/美团下单批次，不可取消")
     db.execute(text("UPDATE oa_tea_orders SET status = '已取消' WHERE id = :i"), {"i": order_id})
     db.commit()
     return {"success": True, "message": "已取消该点单"}
@@ -2071,6 +2097,516 @@ def finish_tea_order(order_id: int, db: Session = Depends(get_db), current_user=
     ), {"i": order_id, "t": current_user.tenant_id})
     db.commit()
     return {"success": True, "message": "已标记完成"}
+
+
+# ==================== 下午茶统一下单批次（需财务审批） ====================
+
+_TEA_BATCH_COLS = (
+    "id, tenant_id, biz_date, brand, shop_id, batch_no, status, approval_status, approval_instance_id, "
+    "approver, approve_note, items_json, quote_json, oa_total, pay_total, order_id, pay_url, paid_amount, "
+    "paid_at, error, created_by, created_at, updated_at"
+)
+
+
+def _tea_batch_serialize(r) -> dict:
+    d = {k: r[k] for k in r.keys()}
+    for k in ("biz_date", "paid_at", "created_at", "updated_at"):
+        if d.get(k) is not None:
+            d[k] = str(d[k])
+    for k in ("oa_total", "pay_total", "paid_amount"):
+        if d.get(k) is not None:
+            d[k] = float(d[k])
+    for k, nk in (("items_json", "items"), ("quote_json", "quote")):
+        raw = d.pop(k, None)
+        try:
+            d[nk] = json.loads(raw) if raw else None
+        except Exception:
+            d[nk] = None
+    return d
+
+
+def _tea_order_spec_opts(spec_json, spec) -> list:
+    """从订单规格 JSON（[{group,value}]）或规格文本（中杯·少冰·半糖）解析美团规格选项名列表。"""
+    opts: list = []
+    if spec_json:
+        try:
+            sj = json.loads(spec_json)
+            if isinstance(sj, list):
+                for x in sj:
+                    v = (x.get("value") if isinstance(x, dict) else str(x)) or ""
+                    if v and v not in opts:
+                        opts.append(v)
+            elif isinstance(sj, dict):
+                for v in sj.values():
+                    if v and str(v) not in opts:
+                        opts.append(str(v))
+        except Exception:
+            pass
+    if not opts:
+        s = str(spec or "").strip()
+        if s and s != "标准":
+            for part in re.split(r"[·,，/、]+", s):
+                p = part.strip()
+                if p and p not in opts:
+                    opts.append(p)
+    return opts
+
+
+def _tea_brand_shop_id(db: Session, brand: str) -> str:
+    row = db.execute(text(
+        "SELECT shop_id FROM oa_tea_brand_shops WHERE brand=:b AND is_active=1 ORDER BY id DESC LIMIT 1"
+    ), {"b": brand[:50]}).fetchone()
+    return str(row[0]) if row and row[0] else ""
+
+
+def _tea_batch_get(db: Session, batch_id: int, tenant_id: int):
+    return db.execute(text(
+        "SELECT " + _TEA_BATCH_COLS + " FROM oa_tea_order_batches WHERE id=:i AND tenant_id=:t"
+    ), {"i": batch_id, "t": tenant_id}).mappings().first()
+
+
+class _TeaBatchReq(_BaseModel):
+    date: str = ""
+    brand: str = ""
+
+
+class _TeaBatchAction(_BaseModel):
+    status: str = ""
+    note: str = ""
+
+
+class _TeaBatchPaid(_BaseModel):
+    paid_amount: float | None = None
+
+
+@router.get("/tea-order-batches")
+def list_tea_order_batches(date: str = "", db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可查看下单批次")
+    d0 = _tea_parse_day(date)
+    d1 = d0 + timedelta(days=1)
+    rows = db.execute(text(
+        "SELECT " + _TEA_BATCH_COLS + " FROM oa_tea_order_batches "
+        "WHERE tenant_id=:t AND biz_date >= :d0 AND biz_date < :d1 ORDER BY id DESC"
+    ), {"t": current_user.tenant_id, "d0": d0.strftime("%Y-%m-%d"), "d1": d1.strftime("%Y-%m-%d")}).mappings().all()
+    return {"success": True, "data": [_tea_batch_serialize(r) for r in rows]}
+
+
+@router.post("/tea-order-batches/preview")
+def preview_tea_order_batch(body: _TeaBatchReq, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """按日期+品牌汇总员工订单 → 调 meituan-cli quote 生成报价预览（只读，不产生美团订单）。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可生成下单预览")
+    brand = (body.brand or "").strip()[:50]
+    if not brand:
+        raise HTTPException(status_code=400, detail="请选择品牌")
+    d0 = _tea_parse_day(body.date)
+    day = d0.strftime("%Y-%m-%d")
+    d1 = d0 + timedelta(days=1)
+    tenant = current_user.tenant_id
+    shop_id = _tea_brand_shop_id(db, brand)
+    if not shop_id:
+        raise HTTPException(status_code=400, detail=f"品牌「{brand}」尚未绑定美团门店，请先在「导入真实菜单」绑定门店链接")
+
+    existing = db.execute(text(
+        "SELECT " + _TEA_BATCH_COLS + " FROM oa_tea_order_batches "
+        "WHERE tenant_id=:t AND biz_date=:d AND brand=:b AND status <> '已取消' ORDER BY id DESC LIMIT 1"
+    ), {"t": tenant, "d": day, "b": brand}).mappings().first()
+    if existing and existing["status"] not in ("已报价", "已驳回"):
+        return {"success": True, "data": _tea_batch_serialize(existing),
+                "message": f"{brand} {day} 已有进行中批次（{existing['status']}），请先处理该批次"}
+
+    sql = (
+        "SELECT id, username, nickname, item, spec, qty, unit_price, sku_id, spu_id, spec_json "
+        "FROM oa_tea_orders WHERE tenant_id=:t AND brand=:b AND status <> '已取消' "
+        "AND created_at >= :d0 AND created_at < :d1 AND (batch_id IS NULL"
+        + (" OR batch_id = :bid" if existing else "") + ") ORDER BY id ASC"
+    )
+    params = {"t": tenant, "b": brand, "d0": d0, "d1": d1}
+    if existing:
+        params["bid"] = existing["id"]
+    rows = db.execute(text(sql), params).mappings().all()
+    if not rows:
+        raise HTTPException(status_code=400, detail=f"{day} {brand} 暂无可下单的有效点单")
+
+    menu_rows = db.execute(text(
+        "SELECT item, sku_id, sold_out, app_only FROM oa_tea_menus WHERE brand=:b"
+    ), {"b": brand}).mappings().all()
+    menu_map = {m["item"]: m for m in menu_rows}
+
+    lines_map: dict = {}
+    anomalies: list = []
+    oa_total = 0.0
+    included_ids: list = []
+    for r in rows:
+        m = menu_map.get(r["item"])
+        opts = _tea_order_spec_opts(r["spec_json"], r["spec"])
+        sku = (r["sku_id"] or "").strip() or ((m["sku_id"] or "") if m else "")
+        qty = max(int(r["qty"] or 1), 1)
+        reason = ""
+        if not m:
+            reason = "当前菜单无此商品（可能下架/换季）"
+        elif m["sold_out"]:
+            reason = "美团菜单显示已售罄"
+        elif m["app_only"]:
+            reason = "需美团 App 选择小料下单"
+        elif not sku:
+            reason = "缺少美团 SKU ID，请让员工重新点单"
+        if reason:
+            anomalies.append({
+                "order_id": r["id"], "username": r["username"], "nickname": r["nickname"] or r["username"],
+                "item": r["item"], "spec": r["spec"] or "标准", "qty": qty, "reason": reason,
+            })
+            continue
+        opt_str = ",".join(opts)
+        key = f"{sku}:{opt_str}" if opt_str else str(sku)
+        sub = round(float(r["unit_price"] or 0) * qty, 2)
+        oa_total = round(oa_total + sub, 2)
+        included_ids.append(r["id"])
+        if key in lines_map:
+            it = lines_map[key]
+            it["qty"] += qty
+            it["oa_total"] = round(it["oa_total"] + sub, 2)
+            it["line"] = f"{key}x{it['qty']}"
+            it["employees"].append(r["nickname"] or r["username"])
+        else:
+            lines_map[key] = {
+                "key": key, "sku": str(sku), "options": opts, "line": f"{key}x{qty}",
+                "qty": qty, "item": r["item"], "spec": r["spec"] or "标准",
+                "unit_price": float(r["unit_price"] or 0), "oa_total": sub,
+                "employees": [r["nickname"] or r["username"]],
+            }
+    lines = list(lines_map.values())
+    if not lines:
+        detail = "；".join(f"{a['nickname']} {a['item']}：{a['reason']}" for a in anomalies[:5])
+        raise HTTPException(status_code=400, detail=f"没有可推送到美团的商品行：{detail or '全部异常'}")
+
+    quote_err = ""
+    quote_raw_obj = None
+    try:
+        from services import meituan_order
+        quote_raw = meituan_order.quote(shop_id, [l["line"] for l in lines])
+        if isinstance(quote_raw, dict):
+            ex = quote_raw.get("exact")
+            q = ex.get("quote") if isinstance(ex, dict) else None
+            if quote_raw.get("app"):
+                quote_err = "存在美团仅支持 App 下单的商品，需人工在美团 App 处理"
+            if q:
+                quote_raw_obj = {
+                    "shop": q.get("shop") or shop_id, "name": q.get("name") or "",
+                    "deliverTo": q.get("deliverTo") or "", "eta": q.get("eta") or "",
+                    "delivery": q.get("delivery"), "packaging": q.get("packaging"),
+                    "discount": q.get("discount"), "total": q.get("total"),
+                    "warnings": q.get("warnings") or [], "lines": q.get("lines") or [],
+                }
+            elif not quote_err:
+                quote_err = "美团报价未返回可用结算结果"
+        else:
+            quote_err = "美团报价返回格式异常"
+    except Exception as e:
+        quote_err = str(e)
+
+    pay_total = round(float((quote_raw_obj or {}).get("total") or 0), 2)
+    quote_payload = {
+        "raw": quote_raw_obj, "total": pay_total,
+        "error": quote_err, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    items_payload = {
+        "lines": lines, "anomalies": anomalies,
+        "included_order_ids": included_ids, "order_count": len(rows),
+        "shop_name": (quote_raw_obj or {}).get("name") or "",
+    }
+    ij = json.dumps(items_payload, ensure_ascii=False)
+    qj = json.dumps(quote_payload, ensure_ascii=False)
+    if existing:
+        batch_id = existing["id"]
+        db.execute(text(
+            "UPDATE oa_tea_order_batches SET shop_id=:s, status='已报价', approval_status=NULL, "
+            "approval_instance_id=NULL, approver=NULL, approve_note=NULL, items_json=:ij, quote_json=:qj, "
+            "oa_total=:oa, pay_total=:pt, error=:err, updated_at=NOW() WHERE id=:i"
+        ), {"s": shop_id, "ij": ij, "qj": qj, "oa": oa_total, "pt": pay_total,
+            "err": quote_err[:480] if quote_err else None, "i": batch_id})
+    else:
+        batch_no = "TEA" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:4]
+        db.execute(text(
+            "INSERT INTO oa_tea_order_batches (tenant_id, biz_date, brand, shop_id, batch_no, status, "
+            "items_json, quote_json, oa_total, pay_total, error, created_by) "
+            "VALUES (:t, :d, :b, :s, :no, '已报价', :ij, :qj, :oa, :pt, :err, :cb)"
+        ), {"t": tenant, "d": day, "b": brand, "s": shop_id, "no": batch_no, "ij": ij, "qj": qj,
+            "oa": oa_total, "pt": pay_total,
+            "err": quote_err[:480] if quote_err else None, "cb": current_user.username})
+        batch_id = int(db.execute(text("SELECT LAST_INSERT_ID()")).scalar())
+    if included_ids:
+        ids_sql = ",".join(str(int(i)) for i in included_ids)
+        db.execute(text(
+            f"UPDATE oa_tea_orders SET batch_id=:bid WHERE tenant_id=:t AND id IN ({ids_sql})"
+        ), {"bid": batch_id, "t": tenant})
+    db.commit()
+    row = _tea_batch_get(db, batch_id, tenant)
+    msg = "已生成美团报价预览"
+    if quote_err:
+        msg += f"（报价异常：{quote_err}）"
+    else:
+        msg += f"：美团预计实付 ¥{pay_total:.2f}（OA 预估 ¥{oa_total:.2f}）"
+    if anomalies:
+        msg += f"；{len(anomalies)} 行异常未纳入"
+    return {"success": True, "data": _tea_batch_serialize(row), "message": msg}
+
+
+@router.post("/tea-order-batches/{batch_id}/submit-approval")
+def submit_tea_order_batch_approval(batch_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """提交财务审批；审批通过前不允许推送美团订单。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可提交下单审批")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if row["status"] != "已报价":
+        raise HTTPException(status_code=400, detail=f"当前批次状态为「{row['status']}」，仅「已报价」批次可提交财务审批")
+    quote = json.loads(row["quote_json"] or "{}") if row["quote_json"] else {}
+    if quote.get("error"):
+        raise HTTPException(status_code=400, detail=f"美团报价存在异常，无法提交：{quote.get('error')}")
+    pay_total = float(row["pay_total"] or 0)
+    if pay_total <= 0:
+        raise HTTPException(status_code=400, detail="美团报价金额无效，请重新生成预览")
+    items = json.loads(row["items_json"] or "{}") if row["items_json"] else {}
+    lines = items.get("lines") or []
+    cups = sum(int(l.get("qty") or 0) for l in lines)
+    anomalies = items.get("anomalies") or []
+    shop_name = (items.get("shop_name") or "") or ((quote.get("raw") or {}).get("name") or "") or row["shop_id"]
+    title = f"下午茶下单申请（{row['biz_date']} {row['brand']} 预计实付 ¥{pay_total:.2f}）"
+    summary = (
+        f"{row['biz_date']} {row['brand']}｜{shop_name}｜{len(lines)} 项 / {cups} 杯｜"
+        f"OA 预估 ¥{float(row['oa_total'] or 0):.2f}｜美团实付预估 ¥{pay_total:.2f}"
+        + (f"｜异常 {len(anomalies)} 行未纳入" if anomalies else "")
+    )
+    from services.approval_service import create_instance, notify_instance_approvers
+    inst_id = create_instance(db, current_user, "tea_order", batch_id, title=title[:255], summary=summary[:500])
+    notify_instance_approvers(db, inst_id)
+    db.execute(text(
+        "UPDATE oa_tea_order_batches SET status='审批中', approval_status='审批中', approval_instance_id=:inst, "
+        "approver=NULL, approve_note=NULL, error=NULL, updated_at=NOW() WHERE id=:i"
+    ), {"inst": inst_id, "i": batch_id})
+    log_oa_action(db, current_user, "提交下午茶下单审批", target_type="tea_order_batch", target_id=batch_id,
+                  target_name=f"{row['biz_date']} {row['brand']} ¥{pay_total:.2f}",
+                  summary=f"提交下午茶下单申请财务审批（{len(lines)} 项 / {cups} 杯，美团实付预估 ¥{pay_total:.2f}）")
+    db.commit()
+    return {"success": True, "data": _tea_batch_serialize(_tea_batch_get(db, batch_id, tenant)),
+            "message": "已提交财务审批，财务审核通过后才能推送美团订单"}
+
+
+@router.post("/tea-order-batches/{batch_id}/withdraw-approval")
+def withdraw_tea_order_batch_approval(batch_id: int, body: _TeaBatchAction = Body(default=None),
+                                      db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可操作")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if row["status"] != "审批中":
+        raise HTTPException(status_code=400, detail=f"当前批次状态为「{row['status']}」，无法撤回审批")
+    inst = db.execute(text(
+        "SELECT id FROM oa_approval_instances WHERE tenant_id=:t AND biz_type='tea_order' AND biz_id=:b "
+        "AND status='审批中' ORDER BY id DESC LIMIT 1"
+    ), {"t": tenant, "b": batch_id}).mappings().first()
+    if not inst:
+        raise HTTPException(status_code=400, detail="未找到审批中的审批实例")
+    from services.approval_service import withdraw_instance
+    withdraw_instance(db, inst["id"], current_user, (body.note if body else "") or "管理员撤回")
+    return {"success": True, "data": _tea_batch_serialize(_tea_batch_get(db, batch_id, tenant)),
+            "message": "已撤回财务审批，可修改后重新提交"}
+
+
+@router.post("/tea-order-batches/{batch_id}/review")
+def review_tea_order_batch(batch_id: int, body: _TeaBatchAction, db: Session = Depends(get_db),
+                           current_user=Depends(get_current_user)):
+    """财务/管理员审核下午茶下单申请。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅审批人可审核")
+    if body.status not in ("已通过", "已驳回"):
+        raise HTTPException(status_code=400, detail="无效的审批状态")
+    note = (body.note or "").strip()
+    if body.status == "已驳回" and not note:
+        raise HTTPException(status_code=400, detail="驳回必须填写审批意见")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if row["status"] != "审批中":
+        raise HTTPException(status_code=400, detail=f"当前批次状态为「{row['status']}」，不可审批")
+    from services.approval_service import review_via_approval
+    review_via_approval(db, "tea_order", batch_id, current_user, body.status, note)
+    return {"success": True, "data": _tea_batch_serialize(_tea_batch_get(db, batch_id, tenant)),
+            "message": f"该下午茶下单申请{body.status}"}
+
+
+@router.post("/tea-order-batches/{batch_id}/push-meituan")
+def push_tea_order_batch_to_meituan(batch_id: int, db: Session = Depends(get_db),
+                                    current_user=Depends(get_current_user)):
+    """强校验财务审批已通过后，调用 meituan-cli order 生成未支付美团订单。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可推送美团订单")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if row["order_id"]:
+        raise HTTPException(status_code=400, detail=f"该批次已推送美团订单（{row['order_id']}），不可重复下单")
+    if row["status"] != "已通过待推单":
+        raise HTTPException(status_code=400, detail=f"仅财务审批通过的批次可推送美团订单（当前状态：{row['status']}）")
+    inst = db.execute(text(
+        "SELECT id, status FROM oa_approval_instances WHERE tenant_id=:t AND biz_type='tea_order' AND biz_id=:b "
+        "ORDER BY id DESC LIMIT 1"
+    ), {"t": tenant, "b": batch_id}).mappings().first()
+    if not inst or inst["status"] != "已通过":
+        raise HTTPException(status_code=403, detail="财务审批尚未通过，不能推送美团订单")
+    if row["approval_instance_id"] and int(inst["id"]) != int(row["approval_instance_id"]):
+        raise HTTPException(status_code=403, detail="审批实例与批次不匹配，不能推送美团订单")
+    items = json.loads(row["items_json"] or "{}") if row["items_json"] else {}
+    lines = [l["line"] for l in (items.get("lines") or []) if l.get("line")]
+    if not lines:
+        raise HTTPException(status_code=400, detail="批次内无可下单商品行")
+    approved_total = round(float(row["pay_total"] or 0), 2)
+    try:
+        from services import meituan_order
+        quote_raw = meituan_order.quote(row["shop_id"], lines)
+        q = None
+        if isinstance(quote_raw, dict):
+            ex = quote_raw.get("exact")
+            q = ex.get("quote") if isinstance(ex, dict) else None
+            if quote_raw.get("app"):
+                raise RuntimeError("存在美团仅支持 App 下单的商品，请调整后重新生成预览并提交审批")
+        if not q:
+            raise RuntimeError("美团报价未返回可用结算结果")
+        new_total = round(float(q.get("total") or 0), 2)
+        diff = abs(new_total - approved_total)
+        if diff > max(5.0, approved_total * 0.02):
+            raise RuntimeError(
+                f"美团实付由审批金额 ¥{approved_total:.2f} 变为 ¥{new_total:.2f}，超出允许波动，"
+                "请取消当前批次后重新生成报价并重新提交财务审批"
+            )
+        out = meituan_order.place_order(row["shop_id"], lines, new_total, note=f"下午茶批次 {row['batch_no']}")
+        order_id = str((out or {}).get("orderId") or "")
+        if not order_id:
+            raise RuntimeError("美团未返回订单号")
+    except Exception as e:
+        db.execute(text("UPDATE oa_tea_order_batches SET error=:err, updated_at=NOW() WHERE id=:i"),
+                   {"err": str(e)[:480], "i": batch_id})
+        db.commit()
+        raise HTTPException(status_code=502, detail=str(e))
+    quote_snapshot = json.loads(row["quote_json"] or "{}") if row["quote_json"] else {}
+    quote_snapshot["pushed_quote"] = {
+        "total": new_total, "delivery": q.get("delivery"), "packaging": q.get("packaging"),
+        "discount": q.get("discount"), "eta": q.get("eta"), "warnings": q.get("warnings") or [],
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    db.execute(text(
+        "UPDATE oa_tea_order_batches SET order_id=:oid, status='已下单待支付', pay_total=:pt, "
+        "quote_json=:qj, error=NULL, updated_at=NOW() WHERE id=:i"
+    ), {"oid": order_id, "pt": new_total, "qj": json.dumps(quote_snapshot, ensure_ascii=False), "i": batch_id})
+    db.execute(text(
+        "UPDATE oa_tea_orders SET meituan_order_id=:oid WHERE tenant_id=:t AND batch_id=:b"
+    ), {"oid": order_id, "t": tenant, "b": batch_id})
+    log_oa_action(db, current_user, "推送美团订单", target_type="tea_order_batch", target_id=batch_id,
+                  target_name=f"{row['biz_date']} {row['brand']}",
+                  summary=f"财务审批通过后推送美团订单 {order_id}，预计实付 ¥{new_total:.2f}")
+    db.commit()
+    return {"success": True, "data": _tea_batch_serialize(_tea_batch_get(db, batch_id, tenant)),
+            "message": f"已生成美团订单 {order_id}（未支付），请获取支付码后由管理员在手机美团支付"}
+
+
+@router.post("/tea-order-batches/{batch_id}/pay-link")
+def get_tea_order_batch_pay_link(batch_id: int, db: Session = Depends(get_db),
+                                 current_user=Depends(get_current_user)):
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可获取支付码")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if not row["order_id"]:
+        raise HTTPException(status_code=400, detail="请先推送美团订单")
+    if row["status"] != "已下单待支付":
+        raise HTTPException(status_code=400, detail=f"当前批次状态为「{row['status']}」，不可获取支付码")
+    try:
+        from services import meituan_order
+        url = meituan_order.pay_link(row["order_id"])
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    if not url:
+        raise HTTPException(status_code=502, detail="美团未返回支付链接")
+    db.execute(text("UPDATE oa_tea_order_batches SET pay_url=:u, updated_at=NOW() WHERE id=:i"),
+               {"u": url[:1000], "i": batch_id})
+    db.commit()
+    return {"success": True,
+            "data": {"pay_url": url, "order_id": row["order_id"], "pay_total": float(row["pay_total"] or 0)},
+            "message": "已生成美团收银台支付链接，请用手机打开或美团 App 完成支付"}
+
+
+@router.post("/tea-order-batches/{batch_id}/confirm-paid")
+def confirm_tea_order_batch_paid(batch_id: int, body: _TeaBatchPaid = Body(default=None),
+                                 db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可确认支付")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if row["status"] == "已完成":
+        raise HTTPException(status_code=400, detail="该批次已完成，无需重复确认")
+    if row["status"] != "已下单待支付":
+        raise HTTPException(status_code=400, detail=f"当前批次状态为「{row['status']}」，不可确认支付")
+    paid = None
+    if body and body.paid_amount is not None:
+        try:
+            paid = round(float(body.paid_amount), 2)
+        except (TypeError, ValueError):
+            paid = None
+    if not paid or paid <= 0:
+        paid = round(float(row["pay_total"] or 0), 2)
+    db.execute(text(
+        "UPDATE oa_tea_order_batches SET status='已完成', paid_amount=:pa, paid_at=NOW(), updated_at=NOW() WHERE id=:i"
+    ), {"pa": paid, "i": batch_id})
+    db.execute(text(
+        "UPDATE oa_tea_orders SET status='已完成' WHERE tenant_id=:t AND batch_id=:b AND status='已下单'"
+    ), {"t": tenant, "b": batch_id})
+    log_oa_action(db, current_user, "确认下午茶美团订单已支付", target_type="tea_order_batch", target_id=batch_id,
+                  target_name=f"{row['biz_date']} {row['brand']}",
+                  summary=f"确认批次 {row['batch_no']} 美团订单 {row['order_id']} 已支付，实付 ¥{paid:.2f}")
+    db.commit()
+    return {"success": True, "data": _tea_batch_serialize(_tea_batch_get(db, batch_id, tenant)),
+            "message": f"已确认支付（实付 ¥{paid:.2f}），该批次已完成"}
+
+
+@router.post("/tea-order-batches/{batch_id}/cancel")
+def cancel_tea_order_batch(batch_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可取消批次")
+    tenant = current_user.tenant_id
+    row = _tea_batch_get(db, batch_id, tenant)
+    if not row:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if row["status"] in ("审批中",):
+        raise HTTPException(status_code=400, detail="审批中的批次请先撤回审批再取消")
+    if row["status"] in ("已完成", "已取消"):
+        raise HTTPException(status_code=400, detail=f"当前批次状态为「{row['status']}」，不可取消")
+    if row["order_id"]:
+        try:
+            from services import meituan_order
+            meituan_order.cancel_order(row["order_id"])
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"取消美团订单失败：{e}（若已支付请勿重复操作）")
+    db.execute(text("UPDATE oa_tea_order_batches SET status='已取消', updated_at=NOW() WHERE id=:i"), {"i": batch_id})
+    db.execute(text("UPDATE oa_tea_orders SET batch_id=NULL WHERE tenant_id=:t AND batch_id=:b"),
+               {"t": tenant, "b": batch_id})
+    log_oa_action(db, current_user, "取消下午茶下单批次", target_type="tea_order_batch", target_id=batch_id,
+                  target_name=f"{row['biz_date']} {row['brand']}",
+                  summary=f"取消批次 {row['batch_no']}（状态：{row['status']}）")
+    db.commit()
+    return {"success": True, "data": _tea_batch_serialize(_tea_batch_get(db, batch_id, tenant)),
+            "message": "已取消该批次，相关订单已释放可重新汇总"}
 
 
 # ==================== 奶茶菜单 ====================
@@ -2090,11 +2626,120 @@ CREATE TABLE IF NOT EXISTS oa_tea_menus (
 try:
     with engine.connect() as _conn:
         _conn.execute(text(_TEA_MENU_DDL))
-        _conn.execute(text("ALTER TABLE oa_tea_menus ADD COLUMN source VARCHAR(10) NOT NULL DEFAULT 'ai' COMMENT '来源: ai=AI参考 real=抓包校准'"))
+        _conn.execute(text("ALTER TABLE oa_tea_menus ADD COLUMN source VARCHAR(10) NOT NULL DEFAULT 'ai' COMMENT '来源: ai=AI参考 real=抓包校准 meituan=美团实时'"))
         _conn.commit()
 except Exception as _e:
     if "1060" not in str(_e):
         print("创建 oa_tea_menus 表失败: ", _e)
+
+# 美团实时菜单扩展列（meituan-cli 同步写入；历史 AI/抓包数据这些列为空）
+_TEA_MENU_EXTRA_COLS = (
+    "ADD COLUMN sku_id VARCHAR(40) NULL COMMENT '美团SKU ID'",
+    "ADD COLUMN spu_id VARCHAR(40) NULL COMMENT '美团SPU ID'",
+    "ADD COLUMN category VARCHAR(50) NULL COMMENT '美团菜单分类'",
+    "ADD COLUMN picture VARCHAR(500) NULL COMMENT '商品图片URL'",
+    "ADD COLUMN groups_json TEXT NULL COMMENT '规格组JSON（份量/温度/甜度等）'",
+    "ADD COLUMN sold_out TINYINT NOT NULL DEFAULT 0 COMMENT '是否售罄'",
+    "ADD COLUMN app_only TINYINT NOT NULL DEFAULT 0 COMMENT '需美团App下单'",
+    "ADD COLUMN shop_id VARCHAR(64) NULL COMMENT '美团门店ID'",
+)
+for _col_sql in _TEA_MENU_EXTRA_COLS:
+    try:
+        with engine.connect() as _conn:
+            _conn.execute(text(f"ALTER TABLE oa_tea_menus {_col_sql}"))
+            _conn.commit()
+    except Exception as _e:
+        if "1060" not in str(_e):
+            print("扩展 oa_tea_menus 列失败: ", _e)
+
+# 下午茶品牌 → 美团门店绑定（每日定时同步的配置来源；成功同步后自动写入/更新）
+_TEA_SHOP_DDL = """
+CREATE TABLE IF NOT EXISTS oa_tea_brand_shops (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  brand VARCHAR(50) NOT NULL COMMENT '下午茶品牌',
+  shop_id VARCHAR(64) NOT NULL COMMENT '美团门店 poi_id_str',
+  shop_name VARCHAR(120) NULL COMMENT '美团门店名称',
+  is_active TINYINT NOT NULL DEFAULT 1 COMMENT '是否参与每日同步',
+  last_sync_status VARCHAR(20) NULL COMMENT '最近同步结果 success/failed',
+  last_sync_message VARCHAR(255) NULL COMMENT '最近同步说明/错误',
+  last_sync_at DATETIME NULL COMMENT '最近同步时间',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_tea_shop_brand (brand)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='下午茶品牌→美团门店绑定'
+"""
+
+try:
+    with engine.begin() as _conn:
+        _conn.execute(text(_TEA_SHOP_DDL))
+        _conn.execute(text(
+            "INSERT IGNORE INTO oa_tea_brand_shops (brand, shop_id) "
+            "VALUES ('霸王茶姬', 'Ov9cVIkLSxReiMkgBgeQyQI')"
+        ))
+except Exception as _e:
+    print("创建 oa_tea_brand_shops 表失败: ", _e)
+
+# 下午茶统一下单批次（日期+品牌）；经财务审批通过后才可推送美团订单
+_TEA_BATCH_DDL = """
+CREATE TABLE IF NOT EXISTS oa_tea_order_batches (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  biz_date DATE NOT NULL COMMENT '业务日期',
+  brand VARCHAR(50) NOT NULL COMMENT '品牌',
+  shop_id VARCHAR(64) NOT NULL COMMENT '美团门店ID',
+  batch_no VARCHAR(40) NOT NULL COMMENT '批次号',
+  status VARCHAR(20) NOT NULL DEFAULT '已报价' COMMENT '已报价/审批中/已通过待推单/已驳回/已下单待支付/已完成/已取消',
+  approval_status VARCHAR(20) NULL COMMENT '审批状态',
+  approval_instance_id INT NULL COMMENT '审批实例ID',
+  approver VARCHAR(100) NULL COMMENT '审批人',
+  approve_note VARCHAR(255) NULL COMMENT '审批意见',
+  items_json LONGTEXT NULL COMMENT '下单商品行与异常行',
+  quote_json LONGTEXT NULL COMMENT '美团报价快照',
+  oa_total DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT 'OA预估合计',
+  pay_total DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '美团实付预估',
+  order_id VARCHAR(64) NULL COMMENT '美团订单号',
+  pay_url VARCHAR(1000) NULL COMMENT '美团收银台支付链接',
+  paid_amount DECIMAL(10,2) NULL COMMENT '确认实付金额',
+  paid_at DATETIME NULL COMMENT '确认支付时间',
+  error VARCHAR(500) NULL COMMENT '最近错误',
+  created_by VARCHAR(100) NOT NULL COMMENT '提交管理员',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_tea_batch_no (batch_no),
+  KEY idx_tea_batch_date (tenant_id, biz_date, brand)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='下午茶统一下单批次（财务审批后才可推美团）'
+"""
+
+try:
+    with engine.begin() as _conn:
+        _conn.execute(text(_TEA_BATCH_DDL))
+except Exception as _e:
+    print("创建 oa_tea_order_batches 表失败: ", _e)
+
+# 美团账号设置（手机号 + 验证码转发器），用于自动登录 meituan-cli
+_MEITUAN_ACCOUNT_DDL = """
+CREATE TABLE IF NOT EXISTS oa_meituan_account (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  phone VARCHAR(50) NOT NULL DEFAULT '' COMMENT '美团登录手机号',
+  forwarder_id INT NULL COMMENT '使用的验证码转发器ID',
+  forwarder_name VARCHAR(100) NULL COMMENT '转发器名称冗余',
+  platform_keyword VARCHAR(50) NOT NULL DEFAULT '美团' COMMENT '短信平台过滤关键词',
+  last_status VARCHAR(20) NULL COMMENT '最近登录结果 success/failed',
+  last_message VARCHAR(500) NULL COMMENT '最近登录说明/错误',
+  last_login_at DATETIME NULL COMMENT '最近成功登录时间',
+  updated_by VARCHAR(100) NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_meituan_account_tenant (tenant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='美团账号设置（自动登录）'
+"""
+
+try:
+    with engine.begin() as _conn:
+        _conn.execute(text(_MEITUAN_ACCOUNT_DDL))
+except Exception as _e:
+    print("创建 oa_meituan_account 表失败: ", _e)
 
 TEA_BRAND_ALL = ("霸王茶姬", "喜茶", "奈雪的茶", "古茗", "瑞幸咖啡", "茉莉奶白")
 
@@ -2165,17 +2810,30 @@ _seed_tea_menus_if_empty()
 @router.get("/tea-menus")
 def get_tea_menus(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     rows = db.execute(text(
-        "SELECT brand, item, price, descr, source, updated_at FROM oa_tea_menus ORDER BY brand, id"
+        "SELECT brand, item, price, descr, source, updated_at, sku_id, spu_id, category, picture, "
+        "groups_json, sold_out, app_only, shop_id FROM oa_tea_menus ORDER BY brand, id"
     )).mappings().all()
-    menus, sources, latest = {}, {}, {}
+    menus, sources, latest, shops = {}, {}, {}, {}
     for r in rows:
         brand = r["brand"]
+        try:
+            groups = json.loads(r["groups_json"]) if r["groups_json"] else []
+        except Exception:
+            groups = []
         menus.setdefault(brand, []).append({
             "name": r["item"], "price": float(r["price"] or 0), "desc": r["descr"] or "",
+            "sku_id": r["sku_id"] or "", "spu_id": r["spu_id"] or "",
+            "category": r["category"] or "", "picture": r["picture"] or "",
+            "groups": groups if isinstance(groups, list) else [],
+            "sold_out": bool(r["sold_out"]), "app_only": bool(r["app_only"]),
         })
         sources[brand] = r["source"] or "ai"
         latest[brand] = str(r["updated_at"]) if r["updated_at"] else None
-    return {"success": True, "data": {"menus": menus, "sources": sources, "updated_at": latest}}
+        if r["shop_id"]:
+            shops[brand] = r["shop_id"]
+    return {"success": True, "data": {
+        "menus": menus, "sources": sources, "updated_at": latest, "shops": shops,
+    }}
 
 
 def refresh_tea_menus_ai() -> dict:
@@ -2268,10 +2926,359 @@ def refresh_tea_menus(db: Session = Depends(get_db), current_user=Depends(get_cu
     return refresh_tea_menus_ai()
 
 
+# 下午茶品牌 → 默认美团门店 ID（oa_tea_brand_shops 无记录时兜底；后续扩展到更多品牌时在此追加）
+_TEA_MEITUAN_DEFAULT_SHOPS = {
+    "霸王茶姬": "Ov9cVIkLSxReiMkgBgeQyQI",
+}
+
+
+class _TeaMeituanSync(_BaseModel):
+    brand: str = ""
+    shop_id: str = ""
+
+
+@router.post("/tea-menus/sync-meituan")
+def sync_meituan_tea_menu(body: _TeaMeituanSync = Body(default=None),
+                          current_user=Depends(get_current_user)):
+    """管理员用 meituan-cli 同步美团真实菜单。
+
+    - 指定 brand（可附带门店链接/ID shop_id）→ 同步该品牌并（成功后）绑定门店；
+    - 不传 brand → 同步 oa_tea_brand_shops 中全部启用品牌（每日定时任务同款逻辑）。
+    """
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可同步美团菜单")
+    from services.meituan_menu import (
+        get_brand_shop_id, resolve_shop_ref, sync_all_brand_menus, sync_brand_menu,
+    )
+    brand = ((body.brand if body else "") or "").strip()[:50]
+    raw_shop = ((body.shop_id if body else "") or "").strip()
+    if not brand:
+        results = sync_all_brand_menus()
+        ok = sum(1 for r in results if r.get("success"))
+        if not results:
+            return {"success": False, "data": {"results": []},
+                    "message": "尚无已绑定的下午茶品牌门店，请先绑定门店链接/ID"}
+        return {
+            "success": ok > 0,
+            "data": {"results": results},
+            "message": f"美团菜单同步完成：成功 {ok}/{len(results)} 个品牌",
+        }
+    shop_id = resolve_shop_ref(raw_shop) if raw_shop else ""
+    if raw_shop and not shop_id:
+        raise HTTPException(status_code=400, detail="未能从门店链接/短链中解析出门店 ID，请检查链接")
+    if not shop_id:
+        shop_id = get_brand_shop_id(brand) or _TEA_MEITUAN_DEFAULT_SHOPS.get(brand, "")
+    if not shop_id:
+        raise HTTPException(status_code=400, detail=f"品牌「{brand}」尚未绑定美团门店，请粘贴门店链接或门店 ID")
+    try:
+        result = sync_brand_menu(brand, shop_id)
+    except Exception as _e:
+        raise HTTPException(status_code=502, detail=str(_e))
+    return {
+        "success": True,
+        "data": result,
+        "message": f"美团菜单已同步：{brand} · {result.get('shop_name') or shop_id}"
+                   f"（{result.get('items')} 款 / {result.get('categories')} 个分类）",
+    }
+
+
+class _TeaShopDiscover(_BaseModel):
+    brand: str = ""
+
+
+@router.post("/tea-menus/shops/discover")
+def discover_meituan_tea_shop(body: _TeaShopDiscover = Body(default=None),
+                              current_user=Depends(get_current_user)):
+    """管理员按当前配送地址搜索品牌门店（meituan-cli search），绑定并同步菜单。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可操作")
+    brand = ((body.brand if body else "") or "").strip()[:50]
+    if not brand:
+        raise HTTPException(status_code=400, detail="请先选择品牌")
+    from services.meituan_menu import discover_brand_shop_by_address, sync_brand_menu
+    try:
+        shop = discover_brand_shop_by_address(brand)
+        result = sync_brand_menu(brand, shop["shop_id"])
+    except Exception as _e:
+        raise HTTPException(status_code=502, detail=str(_e))
+    return {
+        "success": True,
+        "data": {**result, "match": shop},
+        "message": f"已按地址匹配门店：{shop.get('shop_name') or result.get('shop_name') or shop['shop_id']}"
+                   f"（{result.get('items')} 款）",
+    }
+
+
+class _TeaShopLinkItem(_BaseModel):
+    brand: str = ""
+    link: str = ""
+
+
+class _TeaShopBindBatch(_BaseModel):
+    items: list[_TeaShopLinkItem] = []
+
+
+@router.post("/tea-menus/shops/bind-links")
+def bind_meituan_tea_shops(body: _TeaShopBindBatch = Body(default=None),
+                           current_user=Depends(get_current_user)):
+    """管理员批量粘贴美团分享链接（支持 dpurl.cn 短链 / 门店链接 / 纯门店 ID）绑定并同步菜单。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可操作")
+    from services.meituan_menu import resolve_shop_ref, sync_brand_menu
+    items = (body.items if body else []) or []
+    results = []
+    for it in items:
+        brand = (it.brand or "").strip()[:50]
+        ref = (it.link or "").strip()
+        if not brand or not ref:
+            results.append({"brand": brand, "success": False, "error": "品牌或链接为空"})
+            continue
+        try:
+            shop_id = resolve_shop_ref(ref)
+            if not shop_id:
+                raise RuntimeError("未能从链接解析出门店 ID")
+            res = sync_brand_menu(brand, shop_id)
+            results.append({"brand": brand, "success": True, **res})
+        except Exception as _e:
+            results.append({"brand": brand, "success": False, "error": str(_e)})
+    ok = sum(1 for r in results if r.get("success"))
+    return {
+        "success": ok > 0,
+        "data": {"results": results},
+        "message": f"批量绑定同步完成：成功 {ok}/{len(results)} 个品牌",
+    }
+
+
+class _MeituanAccountReq(_BaseModel):
+    phone: str = ""
+    forwarder_id: int | None = None
+    platform_keyword: str = "美团"
+
+
+def _meituan_account_query(db: Session, tenant_id: int):
+    return db.execute(text(
+        "SELECT id, tenant_id, phone, forwarder_id, forwarder_name, platform_keyword, last_status, last_message, "
+        "last_login_at, updated_by, updated_at FROM oa_meituan_account WHERE tenant_id=:t"
+    ), {"t": tenant_id}).mappings().first()
+
+
+def _meituan_account_serialize(r) -> dict | None:
+    if not r:
+        return None
+    d = {k: r[k] for k in r.keys()}
+    for k in ("last_login_at", "updated_at"):
+        if d.get(k) is not None:
+            d[k] = str(d[k])
+    return d
+
+
+@router.get("/tea-menus/meituan-account")
+def get_meituan_account(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """获取美团账号设置与可选验证码转发器手机号列表。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可查看美团账号设置")
+    cfg = _meituan_account_query(db, current_user.tenant_id)
+    fws = db.execute(text(
+        "SELECT id, name, phone, enabled, remark FROM oa_sms_forwarders "
+        "WHERE tenant_id=:t AND deleted_at IS NULL ORDER BY id"
+    ), {"t": current_user.tenant_id}).mappings().all()
+    forwarders = [{
+        "id": f["id"], "name": f["name"], "phone": f["phone"] or "",
+        "enabled": bool(f["enabled"]), "remark": f["remark"] or "",
+    } for f in fws]
+    from services.meituan_login import session_exists
+    return {"success": True, "data": {
+        "config": _meituan_account_serialize(cfg),
+        "forwarders": forwarders,
+        "session_exists": session_exists(),
+    }}
+
+
+@router.put("/tea-menus/meituan-account")
+def save_meituan_account(body: _MeituanAccountReq, db: Session = Depends(get_db),
+                         current_user=Depends(get_current_user)):
+    """保存美团账号（选择验证码转发器里的手机号或手填手机号）。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可保存美团账号设置")
+    phone = (body.phone or "").strip()[:50]
+    fw = None
+    if body.forwarder_id:
+        fw = db.execute(text(
+            "SELECT id, name, phone, enabled FROM oa_sms_forwarders "
+            "WHERE id=:i AND tenant_id=:t AND deleted_at IS NULL"
+        ), {"i": int(body.forwarder_id), "t": current_user.tenant_id}).mappings().first()
+        if not fw:
+            raise HTTPException(status_code=404, detail="验证码转发器不存在")
+        if not fw["enabled"]:
+            raise HTTPException(status_code=400, detail="所选验证码转发器已停用")
+        if not phone:
+            phone = (fw["phone"] or "").strip()
+    if not phone:
+        raise HTTPException(status_code=400, detail="请选择验证码转发器手机号或填写美团登录手机号")
+    platform = (body.platform_keyword or "美团").strip()[:50] or "美团"
+    db.execute(text(
+        "INSERT INTO oa_meituan_account (tenant_id, phone, forwarder_id, forwarder_name, platform_keyword, updated_by) "
+        "VALUES (:t, :p, :fid, :fn, :pf, :ub) "
+        "ON DUPLICATE KEY UPDATE phone=VALUES(phone), forwarder_id=VALUES(forwarder_id), "
+        "forwarder_name=VALUES(forwarder_name), platform_keyword=VALUES(platform_keyword), "
+        "updated_by=VALUES(updated_by), updated_at=NOW()"
+    ), {"t": current_user.tenant_id, "p": phone, "fid": fw["id"] if fw else None,
+        "fn": (fw["name"] if fw else "") or None, "pf": platform, "ub": current_user.username})
+    db.commit()
+    cfg = _meituan_account_query(db, current_user.tenant_id)
+    log_oa_action(db, current_user, "保存美团账号设置", target_type="meituan_account",
+                  target_name=phone, summary=f"设置美团账号手机号 {phone}，使用转发器：{(fw['name'] if fw else '未选择')}")
+    db.commit()
+    return {"success": True, "data": {"config": _meituan_account_serialize(cfg)}, "message": "美团账号设置已保存"}
+
+
+@router.post("/tea-menus/meituan-account/login")
+def login_meituan_account(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """按已配置的手机号与验证码转发器自动登录美团（写入 meituan-cli session）。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可触发美团账号登录")
+    cfg = _meituan_account_query(db, current_user.tenant_id)
+    if not cfg:
+        raise HTTPException(status_code=400, detail="请先保存美团账号设置（选择验证码转发器手机号）")
+    phone = (cfg["phone"] or "").strip()
+    if not phone:
+        raise HTTPException(status_code=400, detail="美团账号未配置手机号")
+    fw = None
+    if cfg["forwarder_id"]:
+        fw = db.execute(text(
+            "SELECT id, name, phone, token, enabled FROM oa_sms_forwarders "
+            "WHERE id=:i AND tenant_id=:t AND deleted_at IS NULL"
+        ), {"i": cfg["forwarder_id"], "t": current_user.tenant_id}).mappings().first()
+        if fw and not fw["enabled"]:
+            raise HTTPException(status_code=400, detail="验证码转发器已停用，无法获取验证码")
+    if not fw:
+        fw = db.execute(text(
+            "SELECT id, name, phone, token, enabled FROM oa_sms_forwarders "
+            "WHERE tenant_id=:t AND deleted_at IS NULL AND enabled=1 ORDER BY id LIMIT 1"
+        ), {"t": current_user.tenant_id}).mappings().first()
+        if not fw:
+            raise HTTPException(status_code=400, detail="未找到启用的验证码转发器，请先在验证码中心配置转发器")
+    try:
+        from services.meituan_login import auto_login
+        res = auto_login(phone, fw["token"], cfg["platform_keyword"] or "美团")
+    except Exception as e:
+        db.execute(text(
+            "UPDATE oa_meituan_account SET last_status='failed', last_message=:m, updated_by=:ub WHERE tenant_id=:t"
+        ), {"m": str(e)[:480], "ub": current_user.username, "t": current_user.tenant_id})
+        db.commit()
+        raise HTTPException(status_code=502, detail=str(e))
+    db.execute(text(
+        "UPDATE oa_meituan_account SET last_status='success', last_message=:m, last_login_at=NOW(), updated_by=:ub "
+        "WHERE tenant_id=:t"
+    ), {"m": (res.get("message") or "登录成功")[:480], "ub": current_user.username, "t": current_user.tenant_id})
+    db.commit()
+    log_oa_action(db, current_user, "美团账号自动登录", target_type="meituan_account",
+                  target_name=phone, summary=f"美团账号 {phone} 自动登录成功（转发器：{fw['name']}）")
+    db.commit()
+    return {"success": True,
+            "data": {"config": _meituan_account_serialize(_meituan_account_query(db, current_user.tenant_id))},
+            "message": res.get("message") or "美团账号自动登录成功"}
+
+
+@router.get("/tea-menus/shops")
+def get_meituan_tea_shops(db: Session = Depends(get_db),
+                          current_user=Depends(get_current_user)):
+    """管理员查看下午茶品牌→美团门店绑定与最近同步状态。"""
+    if not _ot_is_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅管理员可查看门店绑定")
+    from services.meituan_menu import list_brand_shops
+    return {"success": True, "data": list_brand_shops()}
+
+
 class _TeaMenuImport(_BaseModel):
     brand: str = ""
     items: list = []
     url: str = ""
+    raw: str = ""
+
+
+def _parse_curl(raw: str):
+    """解析「Copy as cURL」命令 → (method, url, headers, body)"""
+    import shlex
+    s = raw.strip()
+    for nl in ("\\\r\n", "\\\n", "^\r\n", "^\n"):
+        s = s.replace(nl, " ")
+    try:
+        tokens = shlex.split(s, posix=True)
+    except ValueError:
+        tokens = s.split()
+    url, method, headers, body = "", "", {}, ""
+    i, n = 1, len(tokens)
+    while i < n:
+        t = tokens[i]
+        if t in ("-H", "--header") and i + 1 < n:
+            k, _, v = tokens[i + 1].partition(":")
+            k = k.strip()
+            if k and k.lower() not in ("content-length", "accept-encoding", "connection"):
+                headers[k] = v.strip()
+            i += 2
+            continue
+        if t in ("-X", "--request") and i + 1 < n:
+            method = tokens[i + 1].upper()
+            i += 2
+            continue
+        if t in ("-d", "--data", "--data-raw", "--data-binary", "--data-ascii") and i + 1 < n:
+            body = tokens[i + 1]
+            i += 2
+            continue
+        if t in ("-b", "--cookie") and i + 1 < n:
+            headers["Cookie"] = tokens[i + 1]
+            i += 2
+            continue
+        if t in ("-A", "--user-agent") and i + 1 < n:
+            headers["User-Agent"] = tokens[i + 1]
+            i += 2
+            continue
+        if t in ("--url",) and i + 1 < n:
+            url = tokens[i + 1]
+            i += 2
+            continue
+        if t.startswith("http://") or t.startswith("https://"):
+            url = t
+        i += 1
+    if not url:
+        raise ValueError("cURL 中未找到 URL")
+    if not method:
+        method = "POST" if body else "GET"
+    return method, url, headers, body
+
+
+def _parse_raw_http(raw: str):
+    """解析抓包复制的完整 HTTP 报文 → (method, url, headers, body)。
+    支持 Raw 报文（`POST /path HTTP/1.1` + Host 头 / `POST https://...`）及 Copy as cURL 命令。"""
+    if raw.strip().lower().startswith("curl "):
+        return _parse_curl(raw)
+    lines = raw.strip().replace("\r\n", "\n").split("\n")
+    first = lines[0].strip()
+    parts = first.split()
+    method = parts[0].upper() if parts and parts[0].upper() in ("GET", "POST", "PUT") else "GET"
+    target = parts[1] if len(parts) > 1 else first
+    headers = {}
+    body_start = 1
+    for i, ln in enumerate(lines[1:], start=1):
+        if not ln.strip():
+            body_start = i + 1
+            break
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            k = k.strip()
+            if k.lower() not in ("content-length", "accept-encoding", "connection"):
+                headers[k] = v.strip()
+            body_start = i + 1
+    body = "\n".join(lines[body_start:]).strip()
+    if target.startswith("/"):
+        host = headers.get("Host") or headers.get("host") or ""
+        if not host:
+            raise ValueError("报文缺少 Host 头，无法拼出完整 URL")
+        target = f"https://{host}{target}"
+    if not target.startswith("http"):
+        raise ValueError("无法从报文识别请求 URL")
+    return method, target, headers, body
 
 
 def _extract_products(obj, out: list) -> list:
@@ -2309,15 +3316,53 @@ def _extract_products(obj, out: list) -> list:
 
 @router.post("/tea-menus/import")
 def import_tea_menu(body: _TeaMenuImport, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """导入抓包得到的真实菜单（source='real'），该品牌后续 AI 更新将跳过"""
+    """导入抓包得到的真实菜单（source='real'），该品牌后续 AI 更新将跳过。
+    支持三种来源：url 直接抓取 / items 手填 / raw 完整抓包报文重放（含登录态头，适用于喜茶等需鉴权的小程序接口）。"""
     if not _ot_is_admin(current_user):
         raise HTTPException(status_code=403, detail="仅管理员可导入菜单")
     brand = (body.brand or "").strip()[:50]
     items = body.items
     url = (body.url or "").strip()
+    raw = None
+    if (body.raw or "").strip():
+        # 解析完整 HTTP 抓包报文（Fiddler/Charles/微信开发者工具/Reqable 可直接复制；支持 cURL）
+        try:
+            method, req_url, headers, payload = _parse_raw_http(body.raw)
+            req = Request(req_url, data=(payload.encode("utf-8") if payload else None), method=method)
+            for k, v in headers.items():
+                if k.lower() == "host":
+                    continue
+                req.add_header(k, v)
+            with urlopen(req, timeout=20) as _resp:
+                _rb = _resp.read()
+                if (_resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    try:
+                        _rb = gzip.decompress(_rb)
+                    except Exception:
+                        pass
+                raw = _rb.decode("utf-8", "ignore")
+        except HTTPError as e:
+            try:
+                _eb = e.read().decode("utf-8", "ignore")[:200]
+            except Exception:
+                _eb = ""
+            raise HTTPException(status_code=400, detail=f"抓包报文重放失败（HTTP {e.code}）：{_eb}")
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"抓包报文重放失败：{e}")
+        if raw and not items and "decrypt_failed" in raw:
+            raise HTTPException(
+                status_code=400,
+                detail="抓包报文重放被拒（decrypt_failed）：该接口请求体是加密的 secure_encrypted_c_data，密文与手机小程序会话/一次性票据绑定，服务端无法重放。"
+                       "请改为在抓包工具中复制该请求的【响应体】明文 JSON，粘贴到「方式三」导入。",
+            )
+        if raw and not items:
+            try:
+                _urljson = json.loads(raw)
+                items = _extract_products(_urljson, [])
+            except Exception:
+                items = []
     if url and not url.startswith("http"):
         raise HTTPException(status_code=400, detail="URL 需以 http(s) 开头")
-    raw = None
     if url:
         try:
             req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
@@ -2350,6 +3395,11 @@ def import_tea_menu(body: _TeaMenuImport, db: Session = Depends(get_db), current
                     items = _extract_products(_p, [])
             except Exception as _ai_err:
                 print("AI 解析菜单 JSON 失败: ", _ai_err)
+    if not items and raw and "secure_encrypted" in raw:
+        raise HTTPException(
+            status_code=400,
+            detail="接口响应为加密体（secure_encrypted），无法直接解析；请在抓包工具中查看/复制解密后的响应明文 JSON 再导入。",
+        )
     if not items:
         raise HTTPException(status_code=400, detail="未解析到任何饮品条目（需 name/price 字段）")
     _save_real_menu(brand, items)

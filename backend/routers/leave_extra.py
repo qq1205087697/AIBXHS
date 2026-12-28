@@ -159,6 +159,18 @@ def _hm_to_minutes(v) -> Optional[int]:
     return int(h) * 60 + int(mi)
 
 
+# 迟到窗口（公司考勤口径）：首签 09:01~09:30（含两端）记迟到；09:00 及以前为准时。
+# 考勤导入、删除请假单后的备注回退等所有链路必须共用此唯一判定。
+LATE_START_MIN = 9 * 60 + 1   # 09:01
+LATE_END_MIN = 9 * 60 + 30    # 09:30
+
+
+def _is_late_checkin(cin: Optional[str]) -> bool:
+    """首签时间落在 09:01~09:30（含端点，分钟精度）→ 迟到；无法解析返回 False。"""
+    mins = _hm_to_minutes(cin)
+    return mins is not None and LATE_START_MIN <= mins <= LATE_END_MIN
+
+
 def calc_overtime_minutes(check_out, off_work: str = "18:30",
                           grace: int = 0, rounding: str = "minute") -> int:
     """按签退时间计算单个加班分钟：max(0, 签退 - 下班时间 - 宽限)。
@@ -325,17 +337,10 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
         raw_json = _row_to_json(row)
         day_late_count = 0
 
-        # 迟到判定：考勤结果异常时，首个签到时间落在 09:00~09:30 → 迟到（不算异常）
-        def _is_late(cin: str) -> bool:
-            try:
-                t = datetime.strptime(cin.split(":")[0] + ":" + cin.split(":")[1], "%H:%M").time()
-                from datetime import time as time_cls
-                return time_cls(9, 0) <= t <= time_cls(9, 30)
-            except (ValueError, IndexError):
-                return False
+        # 迟到判定统一走模块级 _is_late_checkin：首签 09:01~09:30 → 迟到（不算异常）
 
         def _late_within_3h(cin: str) -> bool:
-            """晚到 3 小时以内：首签 09:30~12:00（30 分钟内算迟到，不算请假）"""
+            """晚到 3 小时以内：首签 09:30 之后~12:00（09:01~09:30 已算迟到）"""
             try:
                 t = datetime.strptime(cin.split(":")[0] + ":" + cin.split(":")[1], "%H:%M").time()
                 from datetime import time as time_cls
@@ -358,7 +363,7 @@ async def attendance_import(file: UploadFile = File(...), db: Session = Depends(
                 PerfAttendance.deleted_at.is_(None)).delete()
             rest_fixed += 1
             continue
-        elif result == "异常" and first_cin and _is_late(first_cin):
+        elif result == "异常" and first_cin and _is_late_checkin(first_cin):
             status, remark = "正常", f"迟到·{first_cin}"
             day_late_count = 1
             late_count += 1
@@ -603,15 +608,6 @@ def _apply_leave_to_attendance(db: Session, lv, month: Optional[str] = None) -> 
 
 # 这些状态意味着请假单不再是「已通过」有效单，需要回退其写入的考勤标记
 _LEAVE_REVERT_STATUSES = ("已删除", "已驳回", "已撤回", "已销假")
-
-
-def _is_late_checkin(cin: Optional[str]) -> bool:
-    """首签 09:00~09:30（含边界）→ 迟到，口径与 attendance_import 内嵌判定一致"""
-    try:
-        t = datetime.strptime((cin or "")[:5], "%H:%M").time()
-        return time_cls(9, 0) <= t <= time_cls(9, 30)
-    except ValueError:
-        return False
 
 
 def _late_within_3h_checkin(cin: Optional[str]) -> bool:

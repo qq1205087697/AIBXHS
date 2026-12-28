@@ -2676,7 +2676,38 @@ def generate_social_security_month(db, oa_ext, tenant_id: int, month: str):
     return {**res, "inserted": inserted}
 
 
-from services.auto_media_service import auto_media_scan_job as _auto_media_scan_job
+def oa_tea_menu_daily_sync_job():
+    """每日同步下午茶美团菜单：按 oa_tea_brand_shops 绑定的门店逐个拉取并更新 oa_tea_menus。"""
+    db = None
+    lock_key = "oa_tea_menu_daily_sync"
+    try:
+        from database.database import SessionLocal
+        from services.meituan_menu import sync_all_brand_menus
+
+        db = SessionLocal()
+        if not acquire_distributed_lock(db, lock_key, timeout_minutes=30):
+            return
+        results = sync_all_brand_menus()
+        if not results:
+            logger.info("[下午茶菜单每日同步] 无已绑定门店，跳过")
+        for r in results:
+            if r.get("success"):
+                logger.info(
+                    f"[下午茶菜单每日同步] {r.get('brand')} 成功: {r.get('shop_name')} "
+                    f"{r.get('items')} 款 / {r.get('categories')} 个分类"
+                )
+            else:
+                logger.warning(f"[下午茶菜单每日同步] {r.get('brand')} 失败: {r.get('error')}")
+    except Exception as e:
+        logger.error(f"[下午茶菜单每日同步] 任务执行失败: {e}", exc_info=True)
+    finally:
+        try:
+            if db is not None:
+                release_distributed_lock(db, lock_key)
+                db.close()
+        except Exception:
+            pass
+
 
 _JOB_FUNCS = {
     "inventory_check": check_inventory_job,
@@ -2702,7 +2733,7 @@ _JOB_FUNCS = {
     "media_gap_scan": media_gap_scan_job,
     "e_grade_page_info_push": push_e_grade_page_info_job,
     "oa_social_security_monthly": social_security_monthly_job,
-    "auto_media_scan": _auto_media_scan_job,
+    "oa_tea_menu_daily_sync": oa_tea_menu_daily_sync_job,
 }
 
 

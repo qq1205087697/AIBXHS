@@ -56,6 +56,7 @@ class ProductCreate(BaseModel):
     product_category: Optional[str] = None
     parent_code: Optional[str] = None
     parent_title: Optional[str] = None
+    color: Optional[str] = None
     brand: Optional[str] = None
     supplier: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -87,6 +88,7 @@ class ProductUpdate(BaseModel):
     product_category: Optional[str] = None
     parent_code: Optional[str] = None
     parent_title: Optional[str] = None
+    color: Optional[str] = None
     brand: Optional[str] = None
     supplier: Optional[str] = None
     purchase_price: Optional[float] = None
@@ -241,6 +243,36 @@ async def get_latest_parent_code(
         if digits:
             next_num = int(digits) + 1
     return {"code": f"{prefix}{next_num:05d}"}
+
+
+@router.get("/parent-codes")
+async def list_parent_codes(
+    keyword: str = Query("", max_length=100, description="按父体编码/父标题模糊筛选"),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """已有父体编码下拉数据：返回本租户最近使用的父体编码（去重），供开发机器人合并变体选择。"""
+    params: dict = {"tid": current_user.tenant_id, "limit": limit}
+    where = "tenant_id = :tid AND parent_code IS NOT NULL AND TRIM(parent_code) <> ''"
+    kw = (keyword or "").strip()
+    if kw:
+        where += " AND (parent_code LIKE :kw OR parent_title LIKE :kw)"
+        params["kw"] = f"%{kw}%"
+    rows = db.execute(text(f"""
+        SELECT parent_code, MAX(parent_title) AS parent_title, MAX(updated_at) AS last_used
+        FROM products
+        WHERE {where} AND deleted_at IS NULL
+        GROUP BY parent_code
+        ORDER BY last_used DESC
+        LIMIT :limit
+    """), params).fetchall()
+    return {
+        "codes": [
+            {"code": (r[0] or "").strip(), "parent_title": r[1] or ""}
+            for r in rows if (r[0] or "").strip()
+        ]
+    }
 
 
 @router.get("/incomplete-list")
@@ -569,7 +601,7 @@ async def get_products(
                             p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                             COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                             COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
+                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title, p.color
                      FROM products p
                      WHERE {where_clause} AND p.product_code >= :around_code
                      ORDER BY p.product_code ASC
@@ -585,7 +617,7 @@ async def get_products(
                             p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                             COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                             COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
+                            p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title, p.color
                      FROM products p
                      WHERE {where_clause} AND p.product_code < :around_code
                      ORDER BY p.product_code DESC
@@ -635,7 +667,7 @@ async def get_products(
                        p.local_warehouse, p.local_inbound_date, p.local_stock_age,
                        COALESCE((SELECT SUM(ri.quantity) FROM replenishment_items ri JOIN replenishment_orders ro ON ro.id = ri.replenishment_order_id WHERE ri.product_id = p.id AND ro.tenant_id = p.tenant_id AND ri.deleted_at IS NULL AND ro.deleted_at IS NULL AND ro.status IN ('pending','purchased')), 0) as replenishment_quantity,
                        COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id WHERE poi.product_id = p.id AND po.tenant_id = p.tenant_id AND poi.deleted_at IS NULL AND po.deleted_at IS NULL AND po.status != 'completed'), 0) as purchased_quantity,
-                       p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title
+                       p.no_accessory, p.videos, p.product_category, p.parent_code, p.parent_title, p.color
                 FROM products p
                 WHERE {where_clause}
                 {order_by_clause}
@@ -692,6 +724,7 @@ async def get_products(
                 "product_category": row[31] or "",
                 "parent_code": row[32] or "",
                 "parent_title": row[33] or "",
+                "color": row[34] or "",
             })
         
         # 计算筛选后所有数据的货值总合计
@@ -2468,7 +2501,7 @@ async def get_product(
                    p.status, p.is_robot_monitored, p.created_at, p.config,
                    COALESCE((SELECT SUM(ib.current_quantity) FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.tenant_id = p.tenant_id AND ib.status = 'active' AND ib.current_quantity > 0 AND ib.deleted_at IS NULL), 0) as local_quantity,
                    p.local_warehouse, p.local_inbound_date, p.local_stock_age, p.no_accessory, p.videos,
-                   p.aplus_images, p.product_category, p.parent_code, p.parent_title
+                   p.aplus_images, p.product_category, p.parent_code, p.parent_title, p.color
             FROM products p
             WHERE p.id = :product_id AND p.tenant_id = :tenant_id AND p.deleted_at IS NULL
         """)
@@ -2483,7 +2516,7 @@ async def get_product(
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
                    pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
-                   pp.is_uploaded_to_platform
+                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -2534,6 +2567,13 @@ async def get_product(
                     else:
                         store_names.append(f"店铺ID:{sid}")
 
+            try:
+                detail_extra = json.loads(pp[22]) if isinstance(pp[22], str) else (pp[22] or {})
+            except Exception:
+                detail_extra = {}
+            if not isinstance(detail_extra, dict):
+                detail_extra = {}
+
             platform_products.append({
                 "id": pp[0],
                 "platform": pp[1],
@@ -2557,6 +2597,14 @@ async def get_product(
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
                 "is_uploaded_to_platform": bool(pp[20]),
+                "highlight": pp[21] or "",
+                "lang": detail_extra.get("lang") or "",
+                "lang_label": detail_extra.get("lang_label") or "",
+                "site": detail_extra.get("site") or "",
+                "translate_status": detail_extra.get("translate_status") or "",
+                "manual_locked": bool(detail_extra.get("manual_locked")),
+                "translated_at": detail_extra.get("translated_at") or "",
+                "extra_data": detail_extra,
             })
 
         purchase_price = float(row[9]) if row[9] else None
@@ -2604,6 +2652,7 @@ async def get_product(
             "product_category": row[29] or "",
             "parent_code": row[30] or "",
             "parent_title": row[31] or "",
+            "color": row[32] or "",
             "platform_products": platform_products,
         }
         return {"success": True, "data": product}
@@ -2685,11 +2734,11 @@ async def create_product(
         _ensure_supplier(db, current_user.tenant_id, product_data.supplier)
 
         insert_sql = text("""
-            INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, product_category, parent_code, parent_title, brand, supplier,
+            INSERT INTO products (tenant_id, product_code, name, name_en, product_type, product_attribute, category, product_category, parent_code, parent_title, color, brand, supplier,
                                   purchase_price, sale_price, main_image, images, video_url, weight, length, width, height,
                                   status, is_robot_monitored, no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
                                   aplus_images)
-            VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :product_category, :parent_code, :parent_title, :brand, :supplier,
+            VALUES (:tenant_id, :product_code, :name, :name_en, :product_type, :product_attribute, :category, :product_category, :parent_code, :parent_title, :color, :brand, :supplier,
                     :purchase_price, :sale_price, :main_image, :images, :video_url, :weight, :length, :width, :height,
                     :status, :is_robot_monitored, :no_accessory, :local_quantity, :local_warehouse, :local_inbound_date, :local_stock_age,
                     :aplus_images)
@@ -2705,6 +2754,7 @@ async def create_product(
             "product_category": product_data.product_category,
             "parent_code": product_data.parent_code,
             "parent_title": product_data.parent_title,
+            "color": (product_data.color or "").strip()[:100] or None,
             "brand": product_data.brand,
             "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
@@ -2738,6 +2788,7 @@ async def create_product(
             "product_category": product_data.product_category,
             "parent_code": product_data.parent_code,
             "parent_title": product_data.parent_title,
+            "color": product_data.color,
             "brand": product_data.brand,
             "purchase_price": product_data.purchase_price,
             "sale_price": product_data.sale_price,
@@ -2920,6 +2971,7 @@ async def update_product(
             "product_category": product_data.product_category,
             "parent_code": product_data.parent_code,
             "parent_title": product_data.parent_title,
+            "color": (product_data.color.strip()[:100] if isinstance(product_data.color, str) else product_data.color),
             "brand": product_data.brand,
             "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
@@ -2975,6 +3027,7 @@ async def update_product(
                 "product_category": product_row[27],
                 "parent_code": product_row[28],
                 "parent_title": product_row[29],
+                "color": product_row[30] if len(product_row) > 30 else None,
                 "brand": product_row[7],
                 "supplier": product_row[8],
                 "purchase_price": float(product_row[9]) if product_row[9] is not None else None,
@@ -3780,7 +3833,7 @@ async def get_platform_products(
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
                    pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
-                   pp.is_uploaded_to_platform
+                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -3834,6 +3887,14 @@ async def get_platform_products(
                     else:
                         store_names.append(f"店铺ID:{sid}")
 
+            # 语言/翻译状态等扩展信息存于 extra_data（新品按站点翻译回传时写入）
+            try:
+                pp_extra = json.loads(pp[22]) if isinstance(pp[22], str) else (pp[22] or {})
+            except Exception:
+                pp_extra = {}
+            if not isinstance(pp_extra, dict):
+                pp_extra = {}
+
             items.append({
                 "id": pp[0],
                 "platform": pp[1],
@@ -3857,6 +3918,14 @@ async def get_platform_products(
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
                 "is_uploaded_to_platform": bool(pp[20]),
+                "highlight": pp[21] or "",
+                "lang": pp_extra.get("lang") or "",
+                "lang_label": pp_extra.get("lang_label") or "",
+                "site": pp_extra.get("site") or "",
+                "translate_status": pp_extra.get("translate_status") or "",
+                "manual_locked": bool(pp_extra.get("manual_locked")),
+                "translated_at": pp_extra.get("translated_at") or "",
+                "extra_data": pp_extra,
             })
         return {"success": True, "data": items}
     except HTTPException:
@@ -4053,8 +4122,8 @@ async def update_platform_product(
         # 先获取平台商品和产品信息用于日志
         pp_row = db.execute(
             text("""
-                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status, is_uploaded_to_platform
-                FROM platform_products 
+                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status, is_uploaded_to_platform, extra_data
+                FROM platform_products
                 WHERE id = :id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """),
             {"id": pp_id, "pid": product_id, "tid": current_user.tenant_id}
@@ -4102,10 +4171,24 @@ async def update_platform_product(
             updates.append("store_id = :store_id")
             params["store_id"] = json.dumps(data.store_ids)
 
-        if data.extra_data is not None:
-            import json
+        # 文案字段被人工保存 → 合并写入人工锁定标记，后续新品自动翻译跳过该行
+        content_edited = any(v is not None for v in (
+            data.title, data.title_en, data.description, data.bullet_points, data.keywords
+        ))
+        import json as _json_lock
+        try:
+            existing_extra = _json_lock.loads(pp_row[11]) if isinstance(pp_row[11], str) else (pp_row[11] or {})
+        except Exception:
+            existing_extra = {}
+        if not isinstance(existing_extra, dict):
+            existing_extra = {}
+        if data.extra_data is not None and isinstance(data.extra_data, dict):
+            existing_extra.update(data.extra_data)
+        if content_edited:
+            existing_extra["manual_locked"] = True
+        if data.extra_data is not None or content_edited:
             updates.append("extra_data = :extra_data")
-            params["extra_data"] = json.dumps(data.extra_data)
+            params["extra_data"] = _json_lock.dumps(existing_extra, ensure_ascii=False)
 
         if updates:
             # 准备日志的 before_data
@@ -4155,6 +4238,95 @@ async def update_platform_product(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"更新平台商品失败: {str(e)}")
+
+
+@router.post("/{product_id}/platform-products/{pp_id}/retranslate")
+def retranslate_platform_product(
+    product_id: int,
+    pp_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("platform:edit"))
+):
+    """按该行 extra_data.lang 与英文源快照重新翻译并覆盖文案（手动触发，忽略人工锁定）。"""
+    import json as _json
+    from datetime import datetime as _dt
+    from services.translate_service import translate_listing_fields
+
+    row = db.execute(
+        text("""
+            SELECT id, tenant_id, extra_data FROM platform_products
+            WHERE id = :id AND product_id = :pid AND deleted_at IS NULL
+        """),
+        {"id": pp_id, "pid": product_id},
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="平台商品不存在")
+    if row[1] != current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="无权操作该平台商品")
+
+    try:
+        extra = _json.loads(row[2]) if isinstance(row[2], str) else (row[2] or {})
+    except Exception:
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+
+    lang = (extra.get("lang") or "").strip()
+    label = (extra.get("lang_label") or lang).strip()
+    src = extra.get("source") if isinstance(extra.get("source"), dict) else None
+    if not lang:
+        raise HTTPException(status_code=400, detail="该平台信息行没有站点语言标记，无法按站点翻译")
+    if not src or not any(str(v or "").strip() for v in src.values()):
+        raise HTTPException(status_code=400, detail="缺少英文源文案快照，请在开发机器人编辑该新品并保存后再翻译")
+
+    if lang.lower().startswith("en-"):
+        translated = {
+            "title": str(src.get("title") or "").strip(),
+            "highlights": str(src.get("highlights") or "").strip(),
+            "bullets": str(src.get("bullets") or "").strip(),
+            "description": str(src.get("description") or "").strip(),
+            "search_terms": str(src.get("search_terms") or "").strip(),
+        }
+    else:
+        translated = translate_listing_fields(src, lang, label)
+    if not translated or not any(translated.values()):
+        extra["translate_status"] = "failed"
+        extra["error"] = "翻译服务返回为空"
+        extra["failed_at"] = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+        db.execute(text("UPDATE platform_products SET extra_data = :e, updated_at = NOW() WHERE id = :id"),
+                   {"e": _json.dumps(extra, ensure_ascii=False), "id": pp_id})
+        db.commit()
+        raise HTTPException(status_code=502, detail="AI 翻译失败，请稍后重试")
+
+    extra.update({
+        "translate_status": "success",
+        "manual_locked": False,
+        "translated_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "error": None,
+    })
+    db.execute(text("""
+        UPDATE platform_products SET
+            title = :title,
+            title_en = :title_en,
+            highlight = :highlight,
+            bullet_points = :bullets,
+            description = :description,
+            keywords = :keywords,
+            extra_data = :extra,
+            updated_at = NOW()
+        WHERE id = :id
+    """), {
+        "title": (translated.get("title") or "")[:500] or None,
+        "title_en": (str(src.get("title") or "").strip())[:500] or None,
+        "highlight": translated.get("highlights") or None,
+        "bullets": translated.get("bullets") or None,
+        "description": translated.get("description") or None,
+        "keywords": (translated.get("search_terms") or "")[:1000] or None,
+        "extra": _json.dumps(extra, ensure_ascii=False),
+        "id": pp_id,
+    })
+    db.commit()
+    return {"success": True, "message": "重新翻译成功"}
 
 
 @router.delete("/{product_id}/platform-products/{pp_id}")
