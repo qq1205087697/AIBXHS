@@ -62,7 +62,7 @@ def get_registry() -> List[Dict[str, Any]]:
         cron("daily_review_analysis", "差评", hour=7, desc="每日AI分析差评"),
         cron("daily_review_notifications", "差评", hour=8, desc="每日推送未处理差评通知"),
         interval("product_selection_recalc_polling", "选品", hours=2, desc="选品评分轮询计算"),
-        interval("product_selection_fees_rescrape", "选品", hours=2, desc="选品费用字段重抓"),
+        cron("product_selection_fees_rescrape", "选品", hour=1, desc="选品费用字段重抓"),
         cron("overdue_purchase_check", "采购", hour=9, desc="检查超期未入库采购单"),
         cron("fba_infill_notify", "采购", hour=9, minute=30, desc="检查FBA在途信息补填"),
         cron("grade_refresh", "产品", day=3, hour=6, minute=30, desc="月销量等级池更新"),

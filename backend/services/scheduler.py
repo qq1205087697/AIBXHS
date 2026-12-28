@@ -175,10 +175,13 @@ def init_scheduler():
         replace_existing=True
     )
 
-    # 选品费用字段重抓：佣金/头程/尾程/重量为空或0的记录自动调卖家精灵接口补抓（每2小时）
+    # 选品费用字段重抓：佣金/头程/尾程/重量为空或0的记录自动调卖家精灵接口补抓（每天 01:00 一次）
+    # 原为每2小时一次，对接口过于频繁（易触发出口IP风控），且命中假数据熔断后当天仍会反复空跑
     scheduler.add_job(
         product_selection_fees_rescrape_job,
-        trigger=IntervalTrigger(hours=2),
+        trigger="cron",
+        hour=1,
+        minute=0,
         id="product_selection_fees_rescrape",
         name="选品费用字段重抓（佣金/头程/尾程/重量）",
         replace_existing=True
@@ -1603,6 +1606,9 @@ WEIGHT_UNIT_TO_KG = {
 # 假数据检测阈值：接口按出口IP风控时，不同ASIN会返回同一产品的同一组费用（曾致全库被假值覆盖）
 FAKE_FEE_SIG_ASIN_LIMIT = 20   # 同站点同一费用组合(佣金/尾程/重量)出现在 >=N 个不同ASIN上 → 判假
 FAKE_FEE_SIG_STREAK_LIMIT = 6  # 连续N个不同ASIN返回完全相同费用组合 → 判假
+# 假数据熔断后的冷却：命中假数据的当天，定时补缺不再重复触发（次日定时自动恢复；
+# 手动「重新计算FBA利润」全量与勾选重算不受冷却限制，便于更换网络后立即验证）
+_fba_fake_abort_day = None  # date：最近一次因假数据中止的日期
 
 
 # ========== FBA利润重抓实时进度（内存态） ==========
@@ -1752,6 +1758,7 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
     假数据自动熔断：接口按出口IP风控时会对不同ASIN返回同一产品的相同费用，
     检测到同一费用组合出现在多个不同ASIN（或连续命中）即自动报错中止本次抓取，
     回滚未提交写入，并写站内小铃铛告警通知管理员与触发人。"""
+    global _fba_fake_abort_day
     import requests
     from database.database import SessionLocal
     from sqlalchemy import text
@@ -1770,6 +1777,17 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
             )
             return
         locked = True
+
+        # 假数据冷却：当天已因假数据中止过，定时补缺不再重复触发（次日定时自动恢复）。
+        # 手动「重新计算FBA利润」（full）与勾选重算（ids）不受限，便于更换网络后立即验证
+        if not full and not ids and _fba_fake_abort_day == datetime.now().date():
+            _fba_rescrape_progress_set(
+                running=False,
+                note="上次因接口返回假数据已中止，今日冷却中，明日定时再重试",
+                finished_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            logger.info("选品FBA利润重抓：假数据冷却中（今日已中止过），本次定时补缺跳过")
+            return
 
         # 目标集：ids 指定=仅重算勾选记录（强制，仅可见记录）；
         # full=全部记录刷新；常规=费用不完整记录补抓
@@ -2008,6 +2026,7 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
 
         if aborted_fake is not None:
             # 检测到假数据 -> 自动报错中止，并发站内小铃铛通知（受影响租户管理员 + 触发人）
+            _fba_fake_abort_day = datetime.now().date()  # 当天冷却：定时补缺不再重复触发
             note = (
                 f"检测到接口返回假数据（疑似IP被风控）：{aborted_fake['count']} 个不同ASIN返回同一组费用"
                 f"（佣金{aborted_fake['commission']}/尾程{aborted_fake['last_mile_cost']}/"
