@@ -16,26 +16,30 @@
 - development_date -> 采购日期
 """
 import asyncio
+import hashlib
 import json
 import logging
 import random
+import re
 import string
 import time
 import uuid
 from datetime import date, datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import and_, bindparam, or_, text
 from sqlalchemy.orm import Session
 
-from database.database import get_db
+from database.database import SessionLocal, get_db
 from dependencies import get_current_user, get_current_admin_user
 from models.ad_product_info import AdProductInfo
 from models.user import User
 from services.operation_log import log_order_create, log_product_create
+from services.site_language_service import resolve_named_stores
+from services.translate_service import translate_listing_fields
 from utils.order_number import generate_replenishment_order_number
 
 logger = logging.getLogger(__name__)
@@ -184,6 +188,70 @@ def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[di
             entry["sku"] = sku[:100]
         result.append(entry)
     return result or None
+
+
+# 与前端 StoreGroupPicker.skuPrefixFromGroupName 保持一致：分组字母 + 国家中文 -> SKU 前缀
+# 北美洲（美/加）与大洋洲（澳）统一使用 USA 开头，其余仍为 UK / EU
+_SKU_GROUP_COUNTRY = {"美": "USA", "英": "UK", "欧": "EU", "加": "USA", "澳": "USA"}
+_SKU_START_SEQ = 2000
+
+
+def _sku_prefix_from_group_name(name: Optional[str]) -> str:
+    g = (name or "").strip()
+    m = re.match(r"^([A-Z])\s*([美英欧加澳])$", g)
+    if m:
+        return f"{_SKU_GROUP_COUNTRY[m.group(2)]}-{m.group(1)}"
+    # 沃尔玛分组（如 沃尔玛G）：北美美国站点，统一 USA 开头
+    wm = re.match(r"^沃尔玛\s*([A-Z])$", g)
+    if wm:
+        return f"USA-{wm.group(1)}"
+    return ""
+
+
+def _fallback_group_platform_lang(name: Optional[str]) -> Optional[dict]:
+    """店铺分组/名称在 stores 表中解析不到具体店铺时的平台与语言兜底。
+
+    - 沃尔玛X：walmart + 美国站（美式英语）
+    - 标准分组 字母+美/英/欧/加/澳：amazon + 对应国家站点语言
+      （北美/大洋洲统一 USA 前缀，但翻译语言仍按站点：美 en-US、加 en-CA、澳 en-AU、英 en-GB、欧 de-DE）
+    """
+    g = (name or "").strip()
+    if re.match(r"^沃尔玛\s*[A-Z]$", g):
+        return {"platform": "walmart", "site": "美国", "lang_code": "en-US", "lang_label": "美式英语", "english": True}
+    m = re.match(r"^([A-Z])\s*([美英欧加澳])$", g)
+    if not m:
+        return None
+    suffix = m.group(2)
+    mapping = {
+        "美": ("美国", "en-US", "美式英语", True),
+        "加": ("加拿大", "en-CA", "英语（加拿大）", True),
+        "澳": ("澳大利亚", "en-AU", "英语（澳大利亚）", True),
+        "英": ("英国", "en-GB", "英式英语", True),
+        "欧": ("德国", "de-DE", "德语（德国）", False),
+    }
+    site, code, label, english = mapping[suffix]
+    return {"platform": "amazon", "site": site, "lang_code": code, "lang_label": label, "english": english}
+
+
+def _fill_auto_skus(rows: Optional[List[dict]]) -> Optional[List[dict]]:
+    """按「国家缩写-分组字母-序号(2000起)」为未填写 SKU 的店铺行自动补全 SKU。
+
+    与添加新品页前端 StoreSkuCell 规则一致；沃尔玛/TSA/海外仓等非标准分组不自动编号。
+    已有 sku 的行保持不变（允许手动修改）。
+    """
+    if not rows:
+        return rows
+    counters: dict = {}
+    for r in rows:
+        if not isinstance(r, dict) or r.get("sku"):
+            continue
+        prefix = _sku_prefix_from_group_name(r.get("store"))
+        if not prefix:
+            continue
+        seq = counters.get(prefix, _SKU_START_SEQ)
+        r["sku"] = f"{prefix}-{seq}"
+        counters[prefix] = seq + 1
+    return rows
 
 
 def _merge_store_id_json(raw, extra_ids) -> list:
@@ -445,14 +513,17 @@ def _match_or_create_product_code(db: Session, tenant_id: int, item: AdProductIn
 
 
 def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str], item: AdProductInfo) -> None:
-    """新品创建后，将填写的店铺分组解析为具体店铺，自动建立产品-店铺绑定（写入 platform_products）。
-    - 带 SKU 的店铺行：按 (产品, 平台, SKU) 维度 upsert，store_id 合并到同一 SKU 行并写入 sku；
-    - 不带 SKU 的店铺名与 related_store：沿用按平台合并到无 SKU 绑定行的旧逻辑。
+    """新品创建/编辑后，将填写的店铺分组解析为具体店铺，自动建立产品-店铺绑定（写入 platform_products）。
+
+    分组口径与 _plan_listing_translations 保持一致：按 (平台, SKU, 站点语言) 拆行，同一语言的多个店铺
+    合并到一行（store_id 为 JSON 数字数组）；站点为空或未配置语言映射的店铺退回旧的 (平台, SKU)
+    无语言合并行。同时收敛本次保存范围内的旧版「跨语言集合行」：已被语言行承载的店铺从旧行移除，
+    旧行店铺被清空且不含任何文案/扩展数据时软删除，避免产品管理里集合行与语言拆分行并存。
     不阻塞主流程：任何异常仅记录日志。"""
     if not product_code:
         return
     try:
-        # 解析店铺行：(店铺/分组名, sku)；related_store 中的名称没有 SKU，走旧逻辑
+        # 1) 解析店铺行：(店铺/分组名, sku)；related_store 中的名称没有 SKU，走无 SKU 维度
         sku_entries: list = []
         plain_names: set = set()
         if item.store_quantity_json:
@@ -469,14 +540,21 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
                         plain_names.add(name)
             except Exception:
                 pass
+        sku_names = {n for n, _ in sku_entries}
         for part in re.split(r"[,，、]", item.related_store or ""):
             name = part.strip()
-            if name:
+            # 已按 SKU 维度绑定的店铺/分组不再重复建无 SKU 绑定行
+            if name and name not in sku_names:
                 plain_names.add(name)
-        if not sku_entries and not plain_names:
+
+        # 统一成 (名称, sku|None) 目标列表
+        targets: List[tuple] = [(n, sku) for n, sku in sku_entries]
+        for n in plain_names:
+            targets.append((n, None))
+        if not targets:
             return
 
-        # 定位产品
+        # 2) 定位产品
         prow = db.execute(text(
             "SELECT id FROM products WHERE product_code = :code AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
         ), {"code": product_code, "tid": tenant_id}).fetchone()
@@ -484,87 +562,573 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
             return
         product_id = prow[0]
 
-        # 店铺名/分组名 -> 具体店铺列表 [(store_id, platform)]，分别按 s.name 与 sg.name 精确命中
-        def resolve_store_names(name_list: List[str]) -> dict:
-            result: dict = {n: [] for n in name_list}
-            if not name_list:
-                return result
-            placeholders = ",".join([f":n{i}" for i in range(len(name_list))])
-            params: dict = {"tid": tenant_id}
-            for i, n in enumerate(name_list):
-                params[f"n{i}"] = n
-            for sid, platform, sname in db.execute(text(f"""
-                SELECT s.id, s.platform, s.name FROM stores s
-                WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND s.name IN ({placeholders})
-            """), params).fetchall():
-                pf = (platform or "").strip()
-                if pf:
-                    result.setdefault(sname, []).append((int(sid), pf))
-            for sid, platform, gname in db.execute(text(f"""
-                SELECT s.id, s.platform, sg.name FROM stores s
-                JOIN store_groups sg ON sg.id = s.group_id AND sg.deleted_at IS NULL
-                WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND sg.name IN ({placeholders})
-            """), params).fetchall():
-                pf = (platform or "").strip()
-                if pf:
-                    result.setdefault(gname, []).append((int(sid), pf))
-            return result
-
-        # 1) 带 SKU 的店铺行：同一 (平台, SKU) 的店铺合并到一行 platform_products
-        if sku_entries:
-            resolved = resolve_store_names(list({n for n, _ in sku_entries}))
-            for store_name, sku in sku_entries:
-                by_platform: dict = {}
-                for sid, pf in resolved.get(store_name, []):
-                    by_platform.setdefault(pf, set()).add(sid)
-                for platform, sids in by_platform.items():
-                    existing = db.execute(text("""
-                        SELECT id, store_id FROM platform_products
-                        WHERE product_id = :pid AND platform = :pf AND sku = :sku
-                          AND tenant_id = :tid AND deleted_at IS NULL
-                        ORDER BY id LIMIT 1
-                    """), {"pid": product_id, "pf": platform, "sku": sku, "tid": tenant_id}).fetchone()
-                    if existing:
-                        merged = _merge_store_id_json(existing[1], sids)
-                        db.execute(text(
-                            "UPDATE platform_products SET store_id = :sids WHERE id = :id"
-                        ), {"sids": json.dumps(merged), "id": existing[0]})
-                    else:
-                        db.execute(text("""
-                            INSERT INTO platform_products (tenant_id, product_id, platform, sku, store_id, status, created_at, updated_at)
-                            VALUES (:tid, :pid, :pf, :sku, :sids, 'active', NOW(), NOW())
-                        """), {
-                            "tid": tenant_id, "pid": product_id, "pf": platform,
-                            "sku": sku, "sids": json.dumps(sorted(sids)),
-                        })
-
-        # 2) 不带 SKU 的店铺/分组：沿用按平台合并（只合并到 sku 为空的绑定行，避免混入 SKU 维度行）
-        if plain_names:
-            resolved = resolve_store_names(list(plain_names))
-            by_platform = {}
-            for name in plain_names:
-                for sid, pf in resolved.get(name, []):
-                    by_platform.setdefault(pf, set()).add(sid)
-            for platform, sids in by_platform.items():
-                existing = db.execute(text("""
-                    SELECT id, store_id FROM platform_products
-                    WHERE product_id = :pid AND platform = :pf AND tenant_id = :tid
-                      AND deleted_at IS NULL AND (sku IS NULL OR sku = '')
-                    ORDER BY id LIMIT 1
-                """), {"pid": product_id, "pf": platform, "tid": tenant_id}).fetchone()
-                if existing:
-                    merged = _merge_store_id_json(existing[1], sids)
-                    db.execute(text(
-                        "UPDATE platform_products SET store_id = :sids WHERE id = :id"
-                    ), {"sids": json.dumps(merged), "id": existing[0]})
+        # 3) 名称 -> 具体店铺（含站点语言），按 (平台, SKU, 语言) 分组；
+        #    无语言映射的店铺进 plain_groups，沿用旧的跨站点合并逻辑
+        all_names = sorted({n for n, _ in targets})
+        resolved = resolve_named_stores(db, tenant_id, all_names)
+        lang_groups: dict = {}
+        plain_groups: dict = {}
+        covered_by_lang: dict = {}
+        for name, sku in targets:
+            sku_key = sku or ""
+            matched_store = False
+            for st in resolved.get(name, []):
+                platform = (st.get("platform") or "").strip()
+                if not platform:
+                    continue
+                matched_store = True
+                sid = int(st["id"])
+                lang_code = (st.get("lang_code") or "").strip()
+                if lang_code:
+                    g = lang_groups.setdefault((platform, sku_key, lang_code), {
+                        "sids": set(),
+                        "site": st.get("site") or "",
+                        "lang_label": st.get("lang_label") or lang_code,
+                    })
+                    g["sids"].add(sid)
+                    covered_by_lang.setdefault((platform, sku_key), set()).add(sid)
                 else:
+                    plain_groups.setdefault((platform, sku_key), {"sids": set()})["sids"].add(sid)
+            if not matched_store:
+                # 分组下暂无具体店铺（旧标准分组/分组调整后）：按分组规则兜底建平台语言行，保证 SKU 与 Listing 可回传
+                fb = _fallback_group_platform_lang(name)
+                if fb:
+                    g = lang_groups.setdefault((fb["platform"], sku_key, fb["lang_code"]), {
+                        "sids": set(),
+                        "site": fb["site"],
+                        "lang_label": fb["lang_label"],
+                    })
+
+        def _scope_rows(platform: str, sku_key: str):
+            """同 (产品, 平台, SKU) 维度的全部未删行（含语言行与旧合并行），语言区分在 Python 侧做。"""
+            cols = ("id, store_id, extra_data, title, title_en, highlight, "
+                    "bullet_points, description, keywords")
+            if sku_key:
+                return db.execute(text(f"""
+                    SELECT {cols} FROM platform_products
+                    WHERE product_id = :pid AND platform = :pf AND sku = :sku
+                      AND tenant_id = :tid AND deleted_at IS NULL
+                    ORDER BY id
+                """), {"pid": product_id, "pf": platform, "sku": sku_key, "tid": tenant_id}).fetchall()
+            return db.execute(text(f"""
+                SELECT {cols} FROM platform_products
+                WHERE product_id = :pid AND platform = :pf AND tenant_id = :tid
+                  AND deleted_at IS NULL AND (sku IS NULL OR sku = '')
+                ORDER BY id
+            """), {"pid": product_id, "pf": platform, "tid": tenant_id}).fetchall()
+
+        def _parse_extra(raw) -> dict:
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+
+        def _parse_sids(raw) -> list:
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else (raw or [])
+                return [int(x) for x in data] if isinstance(data, (list, tuple)) else []
+            except Exception:
+                return []
+
+        # 4) 语言维度行 upsert：与 _plan_listing_translations 共享 extra_data.lang 身份；
+        #    已存在（含翻译规划器/历史同步创建）则只合并店铺并补齐语言元数据，保留译文/锁定状态
+        for (platform, sku_key, lang_code), g in lang_groups.items():
+            sids = sorted(g["sids"])
+            existed = None
+            for row in _scope_rows(platform, sku_key):
+                if _parse_extra(row[2]).get("lang") == lang_code:
+                    existed = row
+                    break
+            if existed:
+                pp_id, store_raw, extra_raw = existed[0], existed[1], existed[2]
+                extra = _parse_extra(extra_raw)
+                merged_sids = _merge_store_id_json(store_raw, sids)
+                extra.update({
+                    "lang": lang_code,
+                    "lang_label": g["lang_label"],
+                    "site": g["site"],
+                })
+                db.execute(text("""
+                    UPDATE platform_products
+                    SET store_id = :sids, extra_data = :extra, updated_at = NOW()
+                    WHERE id = :id AND tenant_id = :tid
+                """), {
+                    "sids": json.dumps(merged_sids),
+                    "extra": json.dumps(extra, ensure_ascii=False),
+                    "id": pp_id, "tid": tenant_id,
+                })
+            else:
+                extra = {
+                    "lang": lang_code,
+                    "lang_label": g["lang_label"],
+                    "site": g["site"],
+                    "manual_locked": False,
+                    "created_from": "store_sync",
+                }
+                db.execute(text("""
+                    INSERT INTO platform_products
+                        (tenant_id, product_id, platform, sku, store_id, status, sync_status,
+                         extra_data, created_at, updated_at)
+                    VALUES
+                        (:tid, :pid, :pf, :sku, :sids, 'active', 'idle', :extra, NOW(), NOW())
+                """), {
+                    "tid": tenant_id, "pid": product_id, "pf": platform,
+                    "sku": sku_key or None, "sids": json.dumps(sids),
+                    "extra": json.dumps(extra, ensure_ascii=False),
+                })
+
+        # 5) 无语言映射的店铺：保持旧的 (平台, SKU) 合并行（显式跳过带 lang 的语言行）
+        for (platform, sku_key), g in plain_groups.items():
+            sids = sorted(g["sids"])
+            target = None
+            for row in _scope_rows(platform, sku_key):
+                if not _parse_extra(row[2]).get("lang"):
+                    target = row
+                    break
+            if target:
+                merged_sids = _merge_store_id_json(target[1], sids)
+                db.execute(text("""
+                    UPDATE platform_products SET store_id = :sids, updated_at = NOW()
+                    WHERE id = :id AND tenant_id = :tid
+                """), {"sids": json.dumps(merged_sids), "id": target[0], "tid": tenant_id})
+            else:
+                db.execute(text("""
+                    INSERT INTO platform_products (tenant_id, product_id, platform, sku, store_id, status, created_at, updated_at)
+                    VALUES (:tid, :pid, :pf, :sku, :sids, 'active', NOW(), NOW())
+                """), {
+                    "tid": tenant_id, "pid": product_id, "pf": platform,
+                    "sku": sku_key or None, "sids": json.dumps(sids),
+                })
+
+        # 6) 收敛旧版跨语言集合行：本次进入语言组的店铺若仍挂在无语言旧行上，则从旧行移除；
+        #    旧行店铺全部迁出后，无任何文案/扩展数据的纯绑定行软删除，有内容的保留并记日志待人工确认
+        for (platform, sku_key), covered in covered_by_lang.items():
+            for row in _scope_rows(platform, sku_key):
+                pp_id, store_raw, extra_raw = row[0], row[1], row[2]
+                extra = _parse_extra(extra_raw)
+                if extra.get("lang"):
+                    continue
+                old_sids = _parse_sids(store_raw)
+                remain = [sid for sid in old_sids if sid not in covered]
+                if len(remain) == len(old_sids):
+                    continue
+                if remain:
                     db.execute(text("""
-                        INSERT INTO platform_products (tenant_id, product_id, platform, store_id, status, created_at, updated_at)
-                        VALUES (:tid, :pid, :pf, :sids, 'active', NOW(), NOW())
-                    """), {"tid": tenant_id, "pid": product_id, "pf": platform, "sids": json.dumps(sorted(sids))})
+                        UPDATE platform_products SET store_id = :sids, updated_at = NOW()
+                        WHERE id = :id AND tenant_id = :tid
+                    """), {"sids": json.dumps(remain), "id": pp_id, "tid": tenant_id})
+                    continue
+                has_content = any(v not in (None, "") for v in row[3:9])
+                if has_content or extra:
+                    logger.info(
+                        f"[店铺同步] 旧集合行 id={pp_id} 的店铺已全部改由语言行承载，但行内含文案/扩展数据，保留待人工确认"
+                    )
+                    continue
+                db.execute(text("""
+                    UPDATE platform_products
+                    SET deleted_at = NOW(), updated_at = NOW()
+                    WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+                """), {"id": pp_id, "tid": tenant_id})
+                logger.info(f"[店铺同步] 旧跨语言集合行 id={pp_id} 已被语言拆分行完全覆盖，软删除")
+
         logger.info(f"新品「{item.product_name_zh}」已同步店铺/SKU绑定到产品管理: {product_code}")
     except Exception as e:
         logger.warning(f"同步新品店铺绑定失败（不阻塞新品创建）: {e}")
+
+
+# ==================== 保存新品后按店铺站点翻译 Listing 并回传平台信息 ====================
+
+async def _auto_generate_listing_for_item(
+    item: AdProductInfo, tenant_id: int, keywords_text: Optional[str] = None
+) -> bool:
+    """选品联动创建新品后，由开发机器人自动调用 Listing 生成服务补齐 listing_* 内容。
+
+    选品机器人不填写 Listing 内容；此处复用 /listing-generation/generate-from-info 同一套生成逻辑
+    （含违禁词库），失败时仅记录警告、不阻塞新品保存（后续仍可人工刷新生成）。
+    """
+    title = (item.title_en or "").strip()
+    keywords = (keywords_text or item.keywords_en or title or "").strip()
+    category = (item.category or "").strip()
+    seasonality = (item.seasonality or "").strip() or "日常"
+    if not title or not keywords or not category:
+        logger.warning(
+            f"新品「{item.product_name_zh or title or item.record_id}」缺少英文标题/关键词/类目，跳过自动生成 Listing"
+        )
+        return False
+    try:
+        from types import SimpleNamespace
+        from routers import listing_generation as listing_gen
+
+        payload = listing_gen.ProductInfoPayload(
+            title=title,
+            keywords=keywords,
+            category=category,
+            seasonality=seasonality,
+            competitors=(item.competitors or "").strip(),
+            site="US",
+        )
+        fake_user = SimpleNamespace(tenant_id=tenant_id, id=0, role_id=None)
+        res = await listing_gen.generate_from_info(payload, current_user=fake_user)
+        if not res or not res.get("success"):
+            logger.warning(
+                f"新品「{item.product_name_zh or title}」自动生成 Listing 失败: {(res or {}).get('message')}"
+            )
+            return False
+        data = res.get("data") or {}
+        raw_bullets = data.get("bullet_points") or []
+        if isinstance(raw_bullets, str):
+            raw_bullets = [raw_bullets]
+        bullets = "\n".join(str(b).strip() for b in raw_bullets if str(b).strip())
+        description = str(data.get("product_description") or "").strip()
+        if not bullets or not description:
+            logger.warning(
+                f"新品「{item.product_name_zh or title}」自动生成 Listing 内容不完整，跳过回填"
+            )
+            return False
+        item.listing_title = title
+        item.listing_highlights = str(data.get("item_highlights") or "").strip() or None
+        item.listing_bullets = bullets
+        item.listing_description = description
+        item.listing_search_terms = str(data.get("search_terms") or "").strip() or keywords
+        item.listing_updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        hits = data.get("forbidden_hits") or []
+        if hits:
+            logger.warning(
+                f"新品「{item.product_name_zh or title}」自动 Listing 命中违禁词: {', '.join(map(str, hits[:10]))}"
+            )
+        logger.info(f"新品「{item.product_name_zh or title}」已由开发机器人自动生成 Listing 内容")
+        return True
+    except Exception as e:
+        logger.warning(
+            f"新品「{item.product_name_zh or title}」自动生成 Listing 异常（不阻塞新品创建）: {e}"
+        )
+        return False
+
+
+def _listing_source_from_item(item: AdProductInfo) -> dict:
+    """从新品记录取出英文 Listing 五段作为翻译源（与添加页 ListingPanel 字段一致）。"""
+    return {
+        "title": (getattr(item, "listing_title", None) or "").strip(),
+        "highlights": (getattr(item, "listing_highlights", None) or "").strip(),
+        "bullets": (getattr(item, "listing_bullets", None) or "").strip(),
+        "description": (getattr(item, "listing_description", None) or "").strip(),
+        "search_terms": (getattr(item, "listing_search_terms", None) or "").strip(),
+    }
+
+
+def _listing_source_hash(src: dict) -> str:
+    raw = json.dumps(src, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _plan_listing_translations(db: Session, tenant_id: int, product_code: Optional[str], item: AdProductInfo) -> List[int]:
+    """按本次选择的店铺/站点规划语言维度的 platform_products 翻译行（同事务写入 pending 占位行）。
+
+    - 店铺行来自 store_quantity_json（[{store,quantity,sku?}]）与 related_store（无 SKU 旧口径）；
+    - 店铺分组展开为具体店铺，按 (平台, SKU, 语言) 分组，同语言店铺合并到一行 store_id；
+    - 已存在的语言行：人工锁定(manual_locked)跳过；源 hash 未变且已成功的跳过 AI；否则置 pending 重新翻译；
+    - 返回需要后台翻译的 platform_products.id 列表。任何异常不阻塞新品保存。
+    """
+    pp_ids: List[int] = []
+    if not product_code:
+        return pp_ids
+    src = _listing_source_from_item(item)
+    if not any(src.values()):
+        return pp_ids
+
+    # 1) 收集 (店铺/分组名, sku) 目标
+    targets: List[tuple] = []
+    seen_targets = set()
+
+    def _add_target(name: str, sku: Optional[str]):
+        name = (name or "").strip()
+        if not name:
+            return
+        sku = (sku or "").strip() or None
+        key = (name, sku or "")
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append((name, sku))
+
+    sq_names = set()
+    for sq in _parse_purchase_items(getattr(item, "store_quantity_json", None)):
+        if isinstance(sq, dict):
+            nm = str(sq.get("store") or "").strip()
+            if nm:
+                sq_names.add(nm)
+            _add_target(nm, str(sq.get("sku") or ""))
+    for part in re.split(r"[,，、]", item.related_store or ""):
+        part = part.strip()
+        # 已在 store_quantity 中（带 SKU）的店铺/分组不重复按无 SKU 规划，避免多建无 SKU 语言行
+        if part and part not in sq_names:
+            _add_target(part, None)
+    if not targets:
+        return pp_ids
+
+    # 2) 定位产品
+    prow = db.execute(text(
+        "SELECT id FROM products WHERE product_code = :code AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
+    ), {"code": product_code, "tid": tenant_id}).fetchone()
+    if not prow:
+        return pp_ids
+    product_id = prow[0]
+
+    # 3) 名称 -> 具体店铺（含站点语言），按 (平台, SKU, 语言) 分组
+    resolved = resolve_named_stores(db, tenant_id, [n for n, _ in targets])
+    groups: dict = {}
+    for name, sku in targets:
+        matched_any = False
+        for st in resolved.get(name, []):
+            platform = st.get("platform") or ""
+            lang_code = st.get("lang_code") or ""
+            if not platform or not lang_code:
+                if platform and not st.get("supported"):
+                    logger.info(f"[Listing翻译] 店铺「{st.get('name')}」站点「{st.get('site')}」暂无语言映射，跳过")
+                continue
+            matched_any = True
+            key = (platform, sku or "", lang_code)
+            g = groups.setdefault(key, {
+                "sids": set(), "site": st.get("site") or "",
+                "lang_label": st.get("lang_label") or lang_code,
+                "english": bool(st.get("english")),
+            })
+            g["sids"].add(st["id"])
+        if not matched_any:
+            # 旧标准分组暂无具体店铺：按分组规则兜底生成平台/语言行，保证翻译规划不落空
+            fb = _fallback_group_platform_lang(name)
+            if fb:
+                key = (fb["platform"], sku or "", fb["lang_code"])
+                groups.setdefault(key, {
+                    "sids": set(), "site": fb["site"],
+                    "lang_label": fb["lang_label"],
+                    "english": bool(fb["english"]),
+                })
+
+    if not groups:
+        return pp_ids
+
+    source_hash = _listing_source_hash(src)
+
+    # 4) 逐组 upsert 语言行
+    for (platform, sku_key, lang_code), g in groups.items():
+        sids = sorted(g["sids"])
+        sku_val = sku_key or None
+        try:
+            if sku_val:
+                candidates = db.execute(text("""
+                    SELECT id, store_id, extra_data FROM platform_products
+                    WHERE product_id = :pid AND platform = :pf AND sku = :sku
+                      AND tenant_id = :tid AND deleted_at IS NULL
+                """), {"pid": product_id, "pf": platform, "sku": sku_val, "tid": tenant_id}).fetchall()
+            else:
+                candidates = db.execute(text("""
+                    SELECT id, store_id, extra_data FROM platform_products
+                    WHERE product_id = :pid AND platform = :pf AND tenant_id = :tid AND deleted_at IS NULL
+                      AND (sku IS NULL OR sku = '')
+                """), {"pid": product_id, "pf": platform, "tid": tenant_id}).fetchall()
+
+            existed = None
+            for cid, store_raw, extra_raw in candidates:
+                try:
+                    extra = json.loads(extra_raw) if isinstance(extra_raw, str) else (extra_raw or {})
+                except Exception:
+                    extra = {}
+                if isinstance(extra, dict) and extra.get("lang") == lang_code:
+                    existed = (cid, store_raw, extra)
+                    break
+
+            if existed:
+                pp_id, store_raw, extra = existed
+                try:
+                    old_sids = json.loads(store_raw) if isinstance(store_raw, str) else (store_raw or [])
+                    if not isinstance(old_sids, list):
+                        old_sids = []
+                except Exception:
+                    old_sids = []
+                merged_sids = list(dict.fromkeys([int(x) for x in old_sids if x is not None] + sids))
+
+                if isinstance(extra, dict) and extra.get("manual_locked"):
+                    # 人工锁定行：仅补店铺绑定，不改动译文/状态
+                    db.execute(text(
+                        "UPDATE platform_products SET store_id = :sids, updated_at = NOW() WHERE id = :id"
+                    ), {"sids": json.dumps(merged_sids), "id": pp_id})
+                    continue
+
+                same_source = isinstance(extra, dict) and extra.get("source_hash") == source_hash
+                already_success = isinstance(extra, dict) and extra.get("translate_status") == "success"
+                extra = extra if isinstance(extra, dict) else {}
+                extra.update({
+                    "lang": lang_code,
+                    "lang_label": g["lang_label"],
+                    "site": g["site"],
+                    "source_hash": source_hash,
+                    "source": src,
+                    "translate_status": "success" if (same_source and already_success) else "pending",
+                })
+                db.execute(text("""
+                    UPDATE platform_products
+                    SET store_id = :sids, extra_data = :extra, updated_at = NOW()
+                    WHERE id = :id
+                """), {"sids": json.dumps(merged_sids), "extra": json.dumps(extra, ensure_ascii=False), "id": pp_id})
+                if not (same_source and already_success):
+                    if g.get("english"):
+                        # 英语站点直接回填英文源文案，无需等待后台任务
+                        extra.update({
+                            "translate_status": "success",
+                            "translated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "error": None,
+                        })
+                        db.execute(text("""
+                            UPDATE platform_products SET
+                                title = :title, title_en = :title_en, highlight = :highlight,
+                                bullet_points = :bullets, description = :description, keywords = :keywords,
+                                extra_data = :extra, updated_at = NOW()
+                            WHERE id = :id
+                        """), {
+                            "title": (src.get("title") or "")[:500] or None,
+                            "title_en": (src.get("title") or "")[:500] or None,
+                            "highlight": src.get("highlights") or None,
+                            "bullets": src.get("bullets") or None,
+                            "description": src.get("description") or None,
+                            "keywords": (src.get("search_terms") or "")[:1000] or None,
+                            "extra": json.dumps(extra, ensure_ascii=False),
+                            "id": pp_id,
+                        })
+                    else:
+                        pp_ids.append(pp_id)
+            else:
+                extra = {
+                    "lang": lang_code,
+                    "lang_label": g["lang_label"],
+                    "site": g["site"],
+                    "source_hash": source_hash,
+                    "source": src,
+                    "translate_status": "pending",
+                    "manual_locked": False,
+                    "created_from": "development_save",
+                }
+                cur = db.execute(text("""
+                    INSERT INTO platform_products
+                        (tenant_id, product_id, platform, sku, store_id, status, sync_status,
+                         extra_data, created_at, updated_at)
+                    VALUES
+                        (:tid, :pid, :pf, :sku, :sids, 'active', 'idle', :extra, NOW(), NOW())
+                """), {
+                    "tid": tenant_id, "pid": product_id, "pf": platform, "sku": sku_val,
+                    "sids": json.dumps(sids), "extra": json.dumps(extra, ensure_ascii=False),
+                })
+                new_pp_id = int(cur.lastrowid)
+                if g.get("english"):
+                    extra.update({
+                        "translate_status": "success",
+                        "translated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "error": None,
+                    })
+                    db.execute(text("""
+                        UPDATE platform_products SET
+                            title = :title, title_en = :title_en, highlight = :highlight,
+                            bullet_points = :bullets, description = :description, keywords = :keywords,
+                            extra_data = :extra, updated_at = NOW()
+                        WHERE id = :id
+                    """), {
+                        "title": (src.get("title") or "")[:500] or None,
+                        "title_en": (src.get("title") or "")[:500] or None,
+                        "highlight": src.get("highlights") or None,
+                        "bullets": src.get("bullets") or None,
+                        "description": src.get("description") or None,
+                        "keywords": (src.get("search_terms") or "")[:1000] or None,
+                        "extra": json.dumps(extra, ensure_ascii=False),
+                        "id": new_pp_id,
+                    })
+                else:
+                    pp_ids.append(new_pp_id)
+        except Exception as ge:
+            logger.warning(f"[Listing翻译] 规划语言行失败 product={product_code} lang={lang_code}: {ge}")
+    return pp_ids
+
+
+def _run_listing_translation_job(tenant_id: int, pp_ids: List[int]) -> None:
+    """后台任务：独立 DB 会话逐行翻译并回写；单行失败只标记该行 failed，不影响其他行。"""
+    if not pp_ids:
+        return
+    db = SessionLocal()
+    try:
+        for pp_id in pp_ids:
+            row = db.execute(text("""
+                SELECT id, extra_data FROM platform_products
+                WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
+            """), {"id": pp_id, "tid": tenant_id}).fetchone()
+            if not row:
+                continue
+            try:
+                extra = json.loads(row[1]) if isinstance(row[1], str) else (row[1] or {})
+            except Exception:
+                extra = {}
+            if not isinstance(extra, dict):
+                extra = {}
+            lang = (extra.get("lang") or "").strip()
+            label = (extra.get("lang_label") or lang).strip()
+            src = extra.get("source") if isinstance(extra.get("source"), dict) else None
+            if not lang or not src or not any(str(v or "").strip() for v in src.values()):
+                continue
+            try:
+                if lang.lower().startswith("en-"):
+                    # 英语站点直接复用英文源，不消耗 AI 调用
+                    translated = {
+                        "title": str(src.get("title") or "").strip(),
+                        "highlights": str(src.get("highlights") or "").strip(),
+                        "bullets": str(src.get("bullets") or "").strip(),
+                        "description": str(src.get("description") or "").strip(),
+                        "search_terms": str(src.get("search_terms") or "").strip(),
+                    }
+                else:
+                    translated = translate_listing_fields(src, lang, label)
+                if not translated or not any(translated.values()):
+                    raise RuntimeError("翻译服务返回为空")
+
+                extra.update({
+                    "translate_status": "success",
+                    "translated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": None,
+                })
+                db.execute(text("""
+                    UPDATE platform_products SET
+                        title = :title,
+                        title_en = :title_en,
+                        highlight = :highlight,
+                        bullet_points = :bullets,
+                        description = :description,
+                        keywords = :keywords,
+                        extra_data = :extra,
+                        updated_at = NOW()
+                    WHERE id = :id
+                """), {
+                    "title": (translated.get("title") or "")[:500] or None,
+                    "title_en": (str(src.get("title") or "").strip())[:500] or None,
+                    "highlight": translated.get("highlights") or None,
+                    "bullets": translated.get("bullets") or None,
+                    "description": translated.get("description") or None,
+                    "keywords": (translated.get("search_terms") or "")[:1000] or None,
+                    "extra": json.dumps(extra, ensure_ascii=False),
+                    "id": pp_id,
+                })
+                db.commit()
+            except Exception as e:
+                db.rollback()
+                logger.warning(f"[Listing翻译] 平台信息行 {pp_id} 翻译失败: {e}")
+                try:
+                    extra["translate_status"] = "failed"
+                    extra["error"] = str(e)[:500]
+                    extra["failed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    db.execute(text(
+                        "UPDATE platform_products SET extra_data = :extra, updated_at = NOW() WHERE id = :id"
+                    ), {"extra": json.dumps(extra, ensure_ascii=False), "id": pp_id})
+                    db.commit()
+                except Exception:
+                    db.rollback()
+    finally:
+        db.close()
 
 
 def _sync_designer_images_to_product(db: Session, item: AdProductInfo) -> None:
@@ -895,7 +1459,8 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         purchase_links="\n".join([l.strip() for l in (payload.purchase_links or []) if l and l.strip()]) or None,
         purchase_info=(payload.purchase_info or "").strip() or None,
         purchase_items_json=json.dumps(items, ensure_ascii=False) if items else None,
-        store_quantity_json=json.dumps(sqs, ensure_ascii=False) if (sqs := _normalize_store_quantities(payload.store_quantities)) else None,
+        store_quantity_json=json.dumps(sqs, ensure_ascii=False)
+        if (sqs := _fill_auto_skus(_normalize_store_quantities(payload.store_quantities))) else None,
         warehouse_note=payload.warehouse_note,
         de_keywords=payload.de_keywords,
         purchase_date=payload.development_date,
@@ -908,8 +1473,8 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
     )
     db.add(item)
     db.flush()
-    # 仅当 Listing 内容已生成/已填写时才在产品管理匹配或新建成品商品并同步店铺/SKU；
-    # 未生成 Listing 的新品不写入产品管理（不生成产品编码与平台商品绑定）
+    # 生成/手填 Listing 内容时走完整产品管理建档链路；选品审批联动入口（selection_id）
+    # 即使 Listing 尚未生成也需创建/匹配产品并同步店铺/SKU，否则审批联动会再建重复产品且新品无编码。
     has_listing = bool(
         (payload.listing_title or "").strip()
         or (payload.listing_highlights or "").strip()
@@ -917,13 +1482,26 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         or (payload.listing_description or "").strip()
         or (payload.listing_search_terms or "").strip()
     )
-    if has_listing:
+    allow_product_create = has_listing or bool(getattr(payload, "selection_id", None))
+    item._translation_pp_ids = []
+    if allow_product_create:
         # 根据中文产品名称与现有商品匹配产品编码，未匹配到则生成新编码
         item.product_code = _match_or_create_product_code(db, tenant_id, item)
         # 同步卡级父标题/共享父体编码到产品管理（同卡变体在产品管理中归属同一父体）
         _sync_product_parent(db, tenant_id, item.product_code, payload.parent_title, payload.parent_code, payload.color)
-        # 将填写的店铺分组解析为具体店铺，同步建立产品-店铺/SKU 绑定（不阻塞创建）
+        # 将填写的店铺/分组解析为具体店铺，同步建立产品-店铺/SKU 绑定（不阻塞创建）
         _sync_product_stores(db, tenant_id, item.product_code, item)
+        # 按店铺站点规划 Listing 译文平台信息行（同事务写 pending），端点提交后由后台任务翻译
+        if has_listing:
+            try:
+                item._translation_pp_ids = _plan_listing_translations(db, tenant_id, item.product_code, item)
+            except Exception as _te:
+                logger.warning(f"规划 Listing 翻译行失败（不阻塞新品创建）: {_te}")
+                item._translation_pp_ids = []
+        else:
+            logger.info(
+                f"新品「{(payload.product_name_zh or '').strip()}」无 Listing 内容，跳过 Listing 翻译规划"
+            )
     else:
         item.product_code = None
         logger.info(
@@ -1429,11 +2007,11 @@ async def import_projects_parse(
 def _approve_selection_from_development(db: Session, tenant_id: int, operator: User,
                                         selection_id: int, product_name: str,
                                         purchase_price, main_image,
-                                        existing_product_code: Optional[str] = None) -> bool:
+                                        existing_product_code: Optional[str] = None) -> Tuple[bool, Optional[str]]:
     """开发机器人保存新品后联动选品审批：
     复用新品已匹配/创建的产品（无则创建成品 BXHS-CP-#####）+ 按拼团成员分组汇总数量生成补货单，
     并将选品标记为已审批。整体在同一事务中，失败随新品一起回滚。
-    返回是否执行了联动审批：选品已审批/不存在时跳过（防止重复建品），新品本身正常保存"""
+    返回 (是否执行了联动审批, 关联的产品编码)：选品已审批/不存在时跳过（防止重复建品），新品本身正常保存"""
     from routers.product_selection import _resolve_group_quantities
 
     row = db.execute(text(
@@ -1443,11 +2021,11 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
     ), {"id": selection_id, "tid": tenant_id}).fetchone()
     if not row:
         logger.warning(f"选品审批联动：选品 {selection_id} 不存在，跳过联动")
-        return False
+        return False, existing_product_code
     status = row[0] or ""
     if status not in ("pending", "grouping"):
         logger.warning(f"选品审批联动：选品 {selection_id} 状态为 {status}（已审批过），跳过联动防止重复创建")
-        return False
+        return False, existing_product_code
 
     _, product_title, sel_image, asin, sel_price, purchase_quantity, applicant_id, \
         store_group_id, sg_ids_raw, members_raw, sg_qty_raw = row
@@ -1576,12 +2154,13 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
     db.execute(text(
         "UPDATE product_selections SET status = 'approved', updated_at = NOW() WHERE id = :id"
     ), {"id": selection_id})
-    return True
+    return True, product_code
 
 
 @router.post("/projects")
 async def create_project(
     payload: ProductDevelopmentPayload,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1596,15 +2175,38 @@ async def create_project(
         selection_approved = False
         auto_replenishment_orders: List[dict] = []
         if payload.selection_id:
+            # 选品机器人不填 Listing：由开发机器人联动保存后自动调用 Listing 生成服务
+            listing_generated = await _auto_generate_listing_for_item(
+                item, current_user.tenant_id, payload.product_title or payload.keywords
+            )
+            if listing_generated:
+                db.flush()
             # 选品审批联动：保存新品后自动创建产品与补货单，选品置为已审批
             # 选品已审批过时跳过联动（防止重复建品），新品本身正常保存
-            selection_approved = _approve_selection_from_development(
+            selection_approved, linked_code = _approve_selection_from_development(
                 db, current_user.tenant_id, current_user, payload.selection_id,
                 payload.product_name_zh or "", payload.purchase_price,
                 (payload.reference_images or [None])[0] if payload.reference_images else None,
                 existing_product_code=item.product_code,
             )
-            logger.info(f"[选品联动] 联动结果 selection_approved={selection_approved}")
+            if linked_code and (item.product_code or "") != linked_code:
+                # 联动审批兜底创建了产品（_create_one 未建品时）：回写新品产品编码并补同步店铺/SKU 绑定
+                item.product_code = linked_code
+                db.flush()
+                _sync_product_stores(db, current_user.tenant_id, linked_code, item)
+            # 自动生成的 Listing 内容规划店铺站点翻译行，提交后由后台任务翻译
+            if item.product_code:
+                try:
+                    item._translation_pp_ids = _plan_listing_translations(
+                        db, current_user.tenant_id, item.product_code, item
+                    )
+                except Exception as _te:
+                    logger.warning(f"选品联动规划 Listing 翻译行失败（不阻塞新品创建）: {_te}")
+                    item._translation_pp_ids = []
+            logger.info(
+                f"[选品联动] 联动结果 selection_approved={selection_approved}, product_code={item.product_code}, "
+                f"translation_rows={len(getattr(item, '_translation_pp_ids', []) or [])}"
+            )
         else:
             # 手动添加新品：按新品的店铺采购数量自动生成待审批补货单
             auto_replenishment_orders = _auto_create_replenishment_for_item(
@@ -1614,6 +2216,10 @@ async def create_project(
         db.refresh(item)
         _notify_new_product(db, current_user.tenant_id, item)
         db.commit()
+        # 事务提交后再执行 AI 翻译后台任务（独立会话读取 pending 语言行）
+        _pp_ids = list(getattr(item, "_translation_pp_ids", []) or [])
+        if _pp_ids:
+            background_tasks.add_task(_run_listing_translation_job, current_user.tenant_id, _pp_ids)
         data = _serialize(item)
         data["selection_approved"] = selection_approved
         data["auto_replenishment_orders"] = auto_replenishment_orders
@@ -1629,6 +2235,7 @@ async def create_project(
 @router.post("/projects/batch")
 async def create_projects_batch(
     payload: BatchPayload,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1643,13 +2250,32 @@ async def create_projects_batch(
         selection_approved = False
         for p, item in zip(payload.projects, items):
             if p.selection_id:
+                # 选品机器人不填 Listing：批量联动同样由开发机器人自动生成 Listing
+                listing_generated = await _auto_generate_listing_for_item(
+                    item, current_user.tenant_id, p.product_title or p.keywords
+                )
+                if listing_generated:
+                    db.flush()
                 # 选品审批联动（批量时只挂在第一条）：复用已创建产品并生成补货单
-                selection_approved = _approve_selection_from_development(
+                approved, linked_code = _approve_selection_from_development(
                     db, current_user.tenant_id, current_user, p.selection_id,
                     p.product_name_zh or "", p.purchase_price,
                     (p.reference_images or [None])[0] if p.reference_images else None,
                     existing_product_code=item.product_code,
-                ) or selection_approved
+                )
+                selection_approved = selection_approved or approved
+                if linked_code and (item.product_code or "") != linked_code:
+                    item.product_code = linked_code
+                    db.flush()
+                    _sync_product_stores(db, current_user.tenant_id, linked_code, item)
+                if item.product_code:
+                    try:
+                        item._translation_pp_ids = _plan_listing_translations(
+                            db, current_user.tenant_id, item.product_code, item
+                        )
+                    except Exception as _te:
+                        logger.warning(f"选品联动规划 Listing 翻译行失败（不阻塞新品创建）: {_te}")
+                        item._translation_pp_ids = []
             else:
                 auto_orders_map[item.record_id] = _auto_create_replenishment_for_item(
                     db, current_user.tenant_id, current_user, item,
@@ -1658,6 +2284,12 @@ async def create_projects_batch(
         for i in items:
             _notify_new_product(db, current_user.tenant_id, i)
         db.commit()
+        # 汇总各新品卡的语言翻译行，提交后统一由后台任务翻译
+        _all_pp_ids: List[int] = []
+        for i in items:
+            _all_pp_ids.extend(getattr(i, "_translation_pp_ids", []) or [])
+        if _all_pp_ids:
+            background_tasks.add_task(_run_listing_translation_job, current_user.tenant_id, _all_pp_ids)
         result = []
         for p, i in zip(payload.projects, items):
             data = _serialize(i)
@@ -1676,10 +2308,12 @@ async def create_projects_batch(
 async def update_project(
     record_id: str,
     payload: ProductDevelopmentPayload,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """更新开发新品记录（仅更新传入的字段）"""
+    translation_pp_ids: List[int] = []
     try:
         item = _get_by_record_id(db, record_id, current_user.tenant_id)
         if not item:
@@ -1746,8 +2380,9 @@ async def update_project(
             items = _normalize_purchase_items(payload.purchase_items)
             item.purchase_items_json = json.dumps(items, ensure_ascii=False) if items else None
         if payload.parent_title is not None or payload.parent_code is not None or payload.color is not None:
+            # 编辑页与新增页同口径：不做「仅父标题」自动分配，父码留空即清空/保持，自动分配只发生在含变体卡新建
             if (payload.parent_title or "").strip() and not (payload.parent_code or "").strip():
-                _ensure_parent_codes(db, current_user.tenant_id, [payload])
+                _ensure_parent_codes(db, current_user.tenant_id, [payload], allow_title_only=False)
             _sync_product_parent(
                 db, current_user.tenant_id, item.product_code,
                 payload.parent_title, payload.parent_code, payload.color,
@@ -1757,8 +2392,19 @@ async def update_project(
             item.store_quantity_json = json.dumps(sqs, ensure_ascii=False) if sqs else None
             # 编辑保存后同样把店铺/SKU 绑定增量同步到产品管理（仅合并不删除）
             _sync_product_stores(db, current_user.tenant_id, item.product_code, item)
+            # 与新建同口径：按店铺站点规划/刷新 Listing 译文行，提交后后台翻译（人工锁定行自动跳过）
+            if item.product_code:
+                try:
+                    translation_pp_ids = _plan_listing_translations(
+                        db, current_user.tenant_id, item.product_code, item
+                    )
+                except Exception as _te:
+                    logger.warning(f"编辑保存规划 Listing 翻译行失败（不阻塞保存）: {_te}")
+                    translation_pp_ids = []
 
         db.commit()
+        if translation_pp_ids:
+            background_tasks.add_task(_run_listing_translation_job, current_user.tenant_id, translation_pp_ids)
         return {"success": True, "data": _serialize(item)}
     except HTTPException:
         raise
@@ -1854,7 +2500,17 @@ async def get_project_detail(
     item = query.filter(AdProductInfo.record_id == record_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="记录不存在或无权查看")
-    return {"success": True, "data": _serialize(item)}
+    data = _serialize(item)
+    # 父标题/父体编码归属于 products 表（保存时由 _sync_product_parent 同步），编辑页回填需要
+    if item.product_code:
+        prow = db.execute(text("""
+            SELECT parent_code, parent_title FROM products
+            WHERE product_code = :code AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1
+        """), {"code": item.product_code, "tid": current_user.tenant_id}).fetchone()
+        if prow:
+            data["parent_code"] = prow[0] or ""
+            data["parent_title"] = prow[1] or ""
+    return {"success": True, "data": data}
 
 
 class PurchasePayload(BaseModel):

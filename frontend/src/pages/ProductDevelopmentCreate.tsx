@@ -737,6 +737,7 @@ const ProductFields: React.FC<{
         <Col xs={24} md={10}>
           <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
             关联店铺、SKU 与采购数量：每行单选一个具体店铺（如 E-US 属「E美」分组），选择后按「国家缩写-分组字母-序号」自动生成 SKU（如 USA-E-2000，序号从 2000 起，可手动修改）；需要多个店铺时点「添加店铺行」。保存后店铺与 SKU 自动同步到产品管理的平台商品，并按店铺所属分组生成补货单。
+            <Text strong style={{ color: "#1677ff" }}>同时会按每个店铺的站点（德/法/意/西/日等）把英文 Listing 自动翻译成对应语言，回传到产品管理该店铺对应的平台信息行；人工编辑过的译文不会被自动覆盖。</Text>
           </Text>
           <Form.List name={[...namePath, "store_rows"]}>
             {(storeFields, { add: addStore, remove: removeStore }) => (
@@ -941,6 +942,7 @@ const ProductDevelopmentCreate: React.FC = () => {
   const [searchParams] = useSearchParams();
   const warehouseRecordId = searchParams.get("record"); // KPI 通知跳转：仓库针对已有新品上传六面图
   const selectionId = searchParams.get("selection"); // 选品审批跳转：预填选品申请信息，保存后自动创建产品与补货单
+  const editRecordId = searchParams.get("edit"); // 开发机器人列表「编辑商品信息」：复用本页整页表单编辑单条记录
   const { user } = useAuth();
   const [form] = Form.useForm<FormValues>();
   const [saving, setSaving] = React.useState(false);
@@ -957,6 +959,11 @@ const ProductDevelopmentCreate: React.FC = () => {
   const [importResult, setImportResult] = React.useState<{ created: number; failed?: number; errors: { row: number; msg: string }[] } | null>(null);
   // 变体折叠状态：key = `${新品 field.key}-${变体 field.key}`
   const [collapsedVariants, setCollapsedVariants] = React.useState<Record<string, boolean>>({});
+  // 编辑商品信息模式：详情加载完成后用 initialValues 挂载整张表单（与新增页完全相同的字段与布局）
+  const [editLoading, setEditLoading] = React.useState(false);
+  const [editNotFound, setEditNotFound] = React.useState(false);
+  const [editInitialRow, setEditInitialRow] = React.useState<ProductFormRow | null>(null);
+  const [editOrigin, setEditOrigin] = React.useState<DevelopmentProject | null>(null);
 
   const handleDownloadTemplate = async () => {
     try {
@@ -1099,6 +1106,98 @@ const ProductDevelopmentCreate: React.FC = () => {
       })
       .catch(() => message.warning("加载选品申请信息失败，可手动填写"));
   }, [selectionId]);
+
+  // 编辑商品信息模式：拉取开发新品详情，映射为添加页同构的单卡表单行
+  React.useEffect(() => {
+    if (!editRecordId) return;
+    setEditLoading(true);
+    developmentBotApi
+      .getDetail(editRecordId)
+      .then((res) => {
+        const item = res.data?.success ? res.data.data : null;
+        if (!item) {
+          setEditNotFound(true);
+          return;
+        }
+        setEditOrigin(item);
+        const storeRows: StoreRow[] = [];
+        const sqs: any[] = Array.isArray(item.store_quantities) ? item.store_quantities : [];
+        sqs.forEach((s) => {
+          if (s && s.store) storeRows.push({ path: String(s.store), quantity: s.quantity ?? undefined, sku: s.sku ? String(s.sku) : undefined });
+        });
+        if (storeRows.length === 0 && item.related_store) {
+          String(item.related_store).split(/[,，、]/).map((s) => s.trim()).filter(Boolean)
+            .forEach((n) => storeRows.push({ path: n, quantity: undefined }));
+        }
+        if (storeRows.length === 0) storeRows.push({ path: undefined, quantity: undefined });
+
+        const purchaseItems: PurchaseItem[] = Array.isArray(item.purchase_items) && item.purchase_items.length > 0
+          ? item.purchase_items.map((it: any) => ({ link: it?.link || "", info: it?.info || "" }))
+          : [{ link: "", info: "" }];
+
+        const row: ProductFormRow = {
+          ...emptyVariant(),
+          title: item.title || "",
+          product_title: item.keywords || "",
+          product_name_zh: item.product_name_zh || "",
+          category: (item.category as string) || (undefined as unknown as string),
+          color: item.color || undefined,
+          urgency: item.urgency || "一般",
+          seasonality: item.seasonality || undefined,
+          competitors: item.competitors || "",
+          purchase_price: item.purchase_price ?? undefined,
+          de_keywords: item.de_keywords || "",
+          en_keywords: item.en_keywords || "",
+          au_keywords: item.au_keywords || "",
+          development_date: item.development_date ? dayjs(item.development_date) : dayjs(),
+          warehouse_note: item.warehouse_note || "",
+          purchase_info: item.purchase_info || "",
+          listing_title: item.listing_title || "",
+          listing_highlights: item.listing_highlights || "",
+          listing_bullets: item.listing_bullets || "",
+          listing_description: item.listing_description || "",
+          listing_search_terms: item.listing_search_terms || "",
+          listing_updated_at: item.listing_updated_at || undefined,
+          parent_title: (item as any).parent_title || "",
+          parent_code: (item as any).parent_code || "",
+          store_rows: storeRows,
+          purchase_items: purchaseItems,
+          variants: [],
+        };
+        setEditInitialRow(row);
+      })
+      .catch(() => setEditNotFound(true))
+      .finally(() => setEditLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editRecordId]);
+
+  const handleEditSubmit = async (values: FormValues) => {
+    const row = values.products?.[0];
+    if (!row || !editRecordId) return;
+    const parent = {
+      title: (row.parent_title || "").trim() || undefined,
+      code: (row.parent_code || "").trim() || undefined,
+      // 编辑单条记录不做按卡自动分配：父码留空就保持原状（后端 PUT 仅在显式传值时更新）
+      groupKey: undefined,
+    };
+    const payload = toPayload(row, user?.nickname || undefined, editOrigin?.has_variant || "无变体", parent) as ProductDevelopmentPayload & {
+      parent_title?: string; parent_code?: string; color?: string | null;
+    };
+    // 编辑页所见即所得：输入框清空时显式提交空串/null，使后端同步清空 products 对应字段
+    payload.parent_title = (row.parent_title || "").trim();
+    payload.parent_code = (row.parent_code || "").trim();
+    payload.color = (row.color || "").trim() ? (row.color || "").trim() : null;
+    setSaving(true);
+    try {
+      await developmentBotApi.update(editRecordId, payload);
+      message.success("商品信息已更新");
+      navigate("/development");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleWarehouseSave = async () => {
     if (!warehouseRecord) return;
@@ -1243,6 +1342,26 @@ const ProductDevelopmentCreate: React.FC = () => {
     );
   }
 
+  // ============ 编辑商品信息模式：复用添加新品整页表单（单条记录） ============
+  if (editRecordId && (editLoading || editNotFound || !editInitialRow)) {
+    return (
+      <div style={{ height: "100%", overflowY: "auto", background: "#f5f7fb" }}>
+        <div style={{ padding: "24px 32px 40px", maxWidth: 1200, margin: "0 auto" }}>
+          <Button type="link" icon={<ArrowLeft size={16} />} onClick={() => navigate("/development")} style={{ padding: 0 }}>返回新品记录</Button>
+          <Card bordered={false} style={{ marginTop: 12 }}>
+            {editNotFound ? (
+              <Result status="warning" title="未找到对应新品记录" subTitle="记录可能已删除或无权查看" extra={<Button type="primary" onClick={() => navigate("/development")}>返回列表</Button>} />
+            ) : (
+              <div style={{ display: "flex", justifyContent: "center", padding: 40 }}><Spin tip="正在加载商品信息…" /></div>
+            )}
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
+  const isEditMode = !!editRecordId && !!editInitialRow;
+
   // ============ 批量添加新品模式 ============
   return (
     <ConfigProvider theme={{ token: { fontSize: 15 } }}>
@@ -1250,7 +1369,22 @@ const ProductDevelopmentCreate: React.FC = () => {
       <div style={{ padding: "24px 32px 40px", maxWidth: 1800, margin: "0 auto", fontSize: 15 }}>
         <Space direction="vertical" size={4} style={{ marginBottom: 20 }}>
           <Button type="link" icon={<ArrowLeft size={16} />} onClick={() => navigate("/development")} style={{ padding: 0 }}>返回新品记录</Button>
-          <Title level={2} style={{ margin: 0 }}>批量添加新品</Title>
+          <Title level={2} style={{ margin: 0 }}>{isEditMode ? "编辑商品信息" : "批量添加新品"}</Title>
+          {isEditMode && editOrigin && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginTop: 8 }}
+              message={
+                <Space size={8} wrap>
+                  <span>正在编辑记录 <b>{editOrigin.record_id}</b>{editOrigin.product_code ? `（产品编码 ${editOrigin.product_code}）` : ""}</span>
+                  <Tag color="blue">{editOrigin.has_variant || "无变体"}</Tag>
+                  {editOrigin.product_name_zh && <span>{editOrigin.product_name_zh}</span>}
+                </Space>
+              }
+              description="表单内容与「添加新品」页完全一致；保存后更新该条开发记录，并按当前店铺站点刷新产品管理平台信息的翻译回传。变体是独立记录，如需修改变体请在列表中编辑对应变体记录。"
+            />
+          )}
           {selectionId && selectionInfo && (
             <Alert
               type="info"
@@ -1259,13 +1393,16 @@ const ProductDevelopmentCreate: React.FC = () => {
               message={`正在为选品「${selectionInfo.asin || selectionInfo.product_title || `#${selectionId}`}」创建新品，已带出申请信息；保存后将自动创建产品与补货单，并把选品标记为已审批`}
             />
           )}
-          <Text type="secondary">填写新品内容后点卡片右上角「添加变体」，当前内容会直接转为标题下方的「变体 1」，继续添加则自动复制变体 1；保存后各新品与变体均写入产品开发数据库（ad_product_info），并按部门推送采购/仓库/美工提醒。</Text>
+          {!isEditMode && (
+            <Text type="secondary">填写新品内容后点卡片右上角「添加变体」，当前内容会直接转为标题下方的「变体 1」，继续添加则自动复制变体 1；保存后各新品与变体均写入产品开发数据库（ad_product_info），并按部门推送采购/仓库/美工提醒。</Text>
+          )}
         </Space>
 
-        <Form form={form} layout="vertical" scrollToFirstError={{ behavior: "smooth", block: "center" }} onFinish={handleSubmit} onFinishFailed={() => setCollapsedVariants({})} initialValues={{ products: [emptyRow()] }}>
+        <Form form={form} layout="vertical" scrollToFirstError={{ behavior: "smooth", block: "center" }} onFinish={isEditMode ? handleEditSubmit : handleSubmit} onFinishFailed={() => setCollapsedVariants({})} initialValues={isEditMode ? { products: [editInitialRow] } : { products: [emptyRow()] }}>
           <Form.List name="products">
             {(fields, { add, remove }) => (
               <>
+                {!isEditMode && (
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
                   <Space><Tag color="blue">批量录入</Tag><Text type="secondary">共 {fields.length} 条新品</Text></Space>
                   <Space>
@@ -1273,6 +1410,7 @@ const ProductDevelopmentCreate: React.FC = () => {
                     <Button type="primary" icon={<Plus size={16} />} onClick={() => add(emptyRow())}>新增一行</Button>
                   </Space>
                 </div>
+                )}
                 {fields.map((field, index) => (
                   <Card
                     key={field.key}
@@ -1280,6 +1418,7 @@ const ProductDevelopmentCreate: React.FC = () => {
                     bordered={false}
                     title={<ProductCardTitle form={form} name={field.name} index={index} />}
                     extra={
+                      isEditMode ? <Tag color="geekblue" style={{ marginInlineEnd: 4 }}>单条编辑</Tag> : (
                       <Space>
                         <Button
                           type="text"
@@ -1319,6 +1458,7 @@ const ProductDevelopmentCreate: React.FC = () => {
                         </Button>
                         <Button type="text" danger icon={<MinusCircle size={17} />} onClick={() => fields.length > 1 ? remove(field.name) : message.warning("至少保留一条新品记录")}>删除</Button>
                       </Space>
+                      )
                     }
                     style={{ marginBottom: 16 }}
                     bodyStyle={{ display: "flex", flexDirection: "column" }}
@@ -1505,8 +1645,8 @@ const ProductDevelopmentCreate: React.FC = () => {
           </Modal>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
-            <Button onClick={() => navigate("/development")}>取消</Button>
-            <Button type="primary" htmlType="submit" icon={<Save size={16} />} loading={saving}>保存批量新品</Button>
+            <Button onClick={() => navigate("/development")}>{isEditMode ? "返回" : "取消"}</Button>
+            <Button type="primary" htmlType="submit" icon={<Save size={16} />} loading={saving}>{isEditMode ? "保存修改" : "保存批量新品"}</Button>
           </div>
         </Form>
       </div>

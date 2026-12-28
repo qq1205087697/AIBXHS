@@ -791,6 +791,9 @@ export const productsApi = {
   ) => apiClient.put(`/products/${productId}/platform-products/${ppId}`, data),
   deletePlatformProduct: (productId: number, ppId: number) =>
     apiClient.delete(`/products/${productId}/platform-products/${ppId}`),
+  /** 按平台信息行的站点语言与英文源快照重新 AI 翻译并覆盖（手动，忽略人工锁定） */
+  retranslatePlatformProduct: (productId: number, ppId: number) =>
+    apiClient.post(`/products/${productId}/platform-products/${ppId}/retranslate`),
   /** 上品至平台（占位接口：勾选平台商品行后提交） */
   listPlatformProductsToPlatform: (productId: number, platform_product_ids: number[]) =>
     apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }),

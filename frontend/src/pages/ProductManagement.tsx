@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, Switch, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, Switch, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty, Alert } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined, GlobalOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { Resizable, ResizeCallbackData } from 'react-resizable'
 import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
@@ -34,6 +34,8 @@ interface Product {
   parent_title?: string
   /** 颜色（基本信息字段；开发机器人新品颜色会同步写入） */
   color?: string
+  /** 详情接口返回的平台信息行（含站点语言/翻译状态） */
+  platform_products?: PlatformProduct[]
   brand: string
   supplier: string
   purchase_price: number | null
@@ -86,6 +88,14 @@ interface PlatformProduct {
   sync_status: string
   created_at: string
   is_uploaded_to_platform: boolean
+  highlight?: string
+  lang?: string
+  lang_label?: string
+  site?: string
+  translate_status?: '' | 'pending' | 'success' | 'failed' | string
+  manual_locked?: boolean
+  translated_at?: string
+  extra_data?: Record<string, any>
 }
 
 interface MergeVariantRow {
@@ -481,6 +491,7 @@ const ProductManagement: React.FC = () => {
   const [ppLoading, setPpLoading] = useState(false)
   const [ppSelectedRowKeys, setPpSelectedRowKeys] = useState<React.Key[]>([])
   const [ppListToPlatformLoading, setPpListToPlatformLoading] = useState(false)
+  const [ppRetranslatingId, setPpRetranslatingId] = useState<number | null>(null)
   const [ppDrawerOpen, setPpDrawerOpen] = useState(false)
   const [ppForm] = Form.useForm()
   const watchPpPlatform = Form.useWatch('platform', ppForm)
@@ -1880,9 +1891,97 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
-  // 平台商品操作列下拉菜单：编辑 / 删除
+  // 平台信息行的站点语言 + AI 翻译状态单元格
+  const renderPpLangCell = (_: any, record: PlatformProduct) => {
+    if (!record.lang) return <span style={{ color: '#bbb' }}>-</span>
+    const statusMap: Record<string, { color: string; text: string }> = {
+      pending: { color: 'processing', text: '翻译中' },
+      success: { color: 'success', text: '已翻译' },
+      failed: { color: 'error', text: '翻译失败' },
+    }
+    const st = record.translate_status ? statusMap[record.translate_status] : undefined
+    return (
+      <Space size={4} direction="vertical" style={{ lineHeight: 1.4 }}>
+        <Space size={4}>
+          <GlobalOutlined style={{ color: '#1677ff' }} />
+          <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+            {record.lang_label || record.lang}
+          </Tag>
+          {record.manual_locked && (
+            <Tooltip title="该译文已被人工编辑锁定，保存新品时不会自动覆盖；可用「重新翻译」强制刷新">
+              <Tag color="orange" style={{ marginInlineEnd: 0 }}>已锁定</Tag>
+            </Tooltip>
+          )}
+        </Space>
+        {st && <Tag color={st.color} style={{ marginInlineEnd: 0 }}>{st.text}</Tag>}
+      </Space>
+    )
+  }
+
+  const refreshPpList = async (productId: number) => {
+    const res = await productsApi.getPlatformProducts(productId)
+    if (res.data.success) {
+      setPpList(res.data.data)
+      // 同步详情抽屉内产品对象的平台信息，避免抽屉标签页数据陈旧
+      setDetailModalProduct((prev: Product | null) =>
+        prev && prev.id === productId ? { ...prev, platform_products: res.data.data } : prev
+      )
+    }
+  }
+
+  const handlePpRetranslate = async (record: PlatformProduct) => {
+    const productId = ppCurrentProductId || detailModalProduct?.id
+    if (!productId) {
+      message.error('未找到所属产品，请重新打开产品详情')
+      return
+    }
+    if (!record.lang) {
+      message.warning('该行没有站点语言标记，仅新品按站点生成的语言行支持翻译')
+      return
+    }
+    const run = async () => {
+      setPpRetranslatingId(record.id)
+      try {
+        const res = await productsApi.retranslatePlatformProduct(productId, record.id)
+        if (res.data?.success) {
+          message.success(`已重新翻译为${record.lang_label || record.lang}`)
+          await refreshPpList(productId)
+        } else {
+          message.error(res.data?.detail || '重新翻译失败')
+        }
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || e?.message || '重新翻译失败')
+        await refreshPpList(productId)
+      } finally {
+        setPpRetranslatingId(null)
+      }
+    }
+    if (record.manual_locked) {
+      Modal.confirm({
+        title: '该行译文已被人工编辑锁定',
+        content: `重新翻译将用 AI 结果覆盖当前「${record.lang_label || record.lang}」文案并解除锁定，是否继续？`,
+        okText: '覆盖并重新翻译',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        zIndex: 1060,
+        onOk: run,
+      })
+    } else {
+      await run()
+    }
+  }
+
   const getPpActionMenuItems = (record: PlatformProduct): MenuProps['items'] => {
     const items: NonNullable<MenuProps['items']> = []
+    if (hasPermission('platform:edit') && record.lang) {
+      items.push({
+        key: 'retranslate',
+        label: ppRetranslatingId === record.id ? '翻译中…' : '重新翻译',
+        icon: ppRetranslatingId === record.id ? <LoadingOutlined /> : <GlobalOutlined />,
+        disabled: ppRetranslatingId !== null,
+        onClick: () => handlePpRetranslate(record),
+      })
+    }
     if (hasPermission('platform:edit')) {
       items.push({
         key: 'edit',
@@ -3892,6 +3991,13 @@ const productAttributeLabelMap: Record<string, string> = {
                 return column
               }).concat([
                 {
+                  title: '语言/翻译',
+                  key: 'lang',
+                  width: 130,
+                  fixed: 'right' as const,
+                  render: renderPpLangCell,
+                },
+                {
                   title: '操作',
                   key: 'actions',
                   width: 100,
@@ -4011,10 +4117,35 @@ const productAttributeLabelMap: Record<string, string> = {
           paddingRight: 8
         } }}
       >
-        <Form 
-          form={ppForm} 
+        <Form
+          form={ppForm}
           layout="vertical"
         >
+          {ppEditingItem?.lang && (
+            <Alert
+              type={ppEditingItem.manual_locked ? 'warning' : 'info'}
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={
+                <Space size={6} wrap>
+                  <GlobalOutlined />
+                  <span>
+                    站点语言：<b>{ppEditingItem.lang_label || ppEditingItem.lang}</b>
+                    {ppEditingItem.site ? `（${ppEditingItem.site}）` : ''}
+                  </span>
+                  <Tag color={ppEditingItem.translate_status === 'success' ? 'success' : ppEditingItem.translate_status === 'failed' ? 'error' : 'processing'} style={{ marginInlineEnd: 0 }}>
+                    {ppEditingItem.translate_status === 'success' ? 'AI 已翻译' : ppEditingItem.translate_status === 'failed' ? '翻译失败' : ppEditingItem.translate_status === 'pending' ? '翻译中' : '语言行'}
+                  </Tag>
+                  {ppEditingItem.manual_locked && <Tag color="orange" style={{ marginInlineEnd: 0 }}>人工已锁定</Tag>}
+                </Space>
+              }
+              description={
+                ppEditingItem.manual_locked
+                  ? '该平台信息已被人工编辑，新品保存时的自动翻译会跳过本行；本次保存文案将继续保持锁定。如需 AI 覆盖，请关闭弹窗后在操作菜单点「重新翻译」。'
+                  : '修改并保存任意文案字段后，该行将被标记为人工锁定，后续自动翻译不再覆盖；可在操作菜单点「重新翻译」强制刷新。'
+              }
+            />
+          )}
           <Form.Item
             name="platform"
             label="平台"
@@ -4875,6 +5006,7 @@ const productAttributeLabelMap: Record<string, string> = {
                       { title: 'SKU', dataIndex: 'sku', key: 'sku', width: 120, ellipsis: true },
                       { title: 'ASIN', dataIndex: 'asin', key: 'asin', width: 120, ellipsis: true },
                       { title: '标题', dataIndex: 'title', key: 'title', width: 220, render: (text: string) => text || '-' },
+                      { title: '语言/翻译', key: 'lang', width: 130, render: renderPpLangCell },
                       { title: '价格', dataIndex: 'price', key: 'price', width: 100, render: (price: number | null, row: PlatformProduct) => formatCurrencyPrice(price, row.currency) },
                       { title: '状态', dataIndex: 'status', key: 'status', width: 80, render: (s: string) => <Tag color={platformStatusColorMap[s] || 'default'}>{platformStatusLabelMap[s] || s}</Tag> },
                       { title: '是否已上传平台', dataIndex: 'is_uploaded_to_platform', key: 'is_uploaded_to_platform', width: 130, render: (v: boolean) => <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag> },

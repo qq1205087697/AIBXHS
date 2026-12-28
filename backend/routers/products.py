@@ -2516,7 +2516,7 @@ async def get_product(
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
                    pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
-                   pp.is_uploaded_to_platform
+                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -2567,6 +2567,13 @@ async def get_product(
                     else:
                         store_names.append(f"店铺ID:{sid}")
 
+            try:
+                detail_extra = json.loads(pp[22]) if isinstance(pp[22], str) else (pp[22] or {})
+            except Exception:
+                detail_extra = {}
+            if not isinstance(detail_extra, dict):
+                detail_extra = {}
+
             platform_products.append({
                 "id": pp[0],
                 "platform": pp[1],
@@ -2590,6 +2597,14 @@ async def get_product(
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
                 "is_uploaded_to_platform": bool(pp[20]),
+                "highlight": pp[21] or "",
+                "lang": detail_extra.get("lang") or "",
+                "lang_label": detail_extra.get("lang_label") or "",
+                "site": detail_extra.get("site") or "",
+                "translate_status": detail_extra.get("translate_status") or "",
+                "manual_locked": bool(detail_extra.get("manual_locked")),
+                "translated_at": detail_extra.get("translated_at") or "",
+                "extra_data": detail_extra,
             })
 
         purchase_price = float(row[9]) if row[9] else None
@@ -3818,7 +3833,7 @@ async def get_platform_products(
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
                    pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
-                   pp.is_uploaded_to_platform
+                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -3872,6 +3887,14 @@ async def get_platform_products(
                     else:
                         store_names.append(f"店铺ID:{sid}")
 
+            # 语言/翻译状态等扩展信息存于 extra_data（新品按站点翻译回传时写入）
+            try:
+                pp_extra = json.loads(pp[22]) if isinstance(pp[22], str) else (pp[22] or {})
+            except Exception:
+                pp_extra = {}
+            if not isinstance(pp_extra, dict):
+                pp_extra = {}
+
             items.append({
                 "id": pp[0],
                 "platform": pp[1],
@@ -3895,6 +3918,14 @@ async def get_platform_products(
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
                 "is_uploaded_to_platform": bool(pp[20]),
+                "highlight": pp[21] or "",
+                "lang": pp_extra.get("lang") or "",
+                "lang_label": pp_extra.get("lang_label") or "",
+                "site": pp_extra.get("site") or "",
+                "translate_status": pp_extra.get("translate_status") or "",
+                "manual_locked": bool(pp_extra.get("manual_locked")),
+                "translated_at": pp_extra.get("translated_at") or "",
+                "extra_data": pp_extra,
             })
         return {"success": True, "data": items}
     except HTTPException:
@@ -4091,8 +4122,8 @@ async def update_platform_product(
         # 先获取平台商品和产品信息用于日志
         pp_row = db.execute(
             text("""
-                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status, is_uploaded_to_platform
-                FROM platform_products 
+                SELECT id, platform, sku, asin, spu, title, currency, price, cost_price, status, is_uploaded_to_platform, extra_data
+                FROM platform_products
                 WHERE id = :id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """),
             {"id": pp_id, "pid": product_id, "tid": current_user.tenant_id}
@@ -4140,10 +4171,24 @@ async def update_platform_product(
             updates.append("store_id = :store_id")
             params["store_id"] = json.dumps(data.store_ids)
 
-        if data.extra_data is not None:
-            import json
+        # 文案字段被人工保存 → 合并写入人工锁定标记，后续新品自动翻译跳过该行
+        content_edited = any(v is not None for v in (
+            data.title, data.title_en, data.description, data.bullet_points, data.keywords
+        ))
+        import json as _json_lock
+        try:
+            existing_extra = _json_lock.loads(pp_row[11]) if isinstance(pp_row[11], str) else (pp_row[11] or {})
+        except Exception:
+            existing_extra = {}
+        if not isinstance(existing_extra, dict):
+            existing_extra = {}
+        if data.extra_data is not None and isinstance(data.extra_data, dict):
+            existing_extra.update(data.extra_data)
+        if content_edited:
+            existing_extra["manual_locked"] = True
+        if data.extra_data is not None or content_edited:
             updates.append("extra_data = :extra_data")
-            params["extra_data"] = json.dumps(data.extra_data)
+            params["extra_data"] = _json_lock.dumps(existing_extra, ensure_ascii=False)
 
         if updates:
             # 准备日志的 before_data
@@ -4193,6 +4238,95 @@ async def update_platform_product(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"更新平台商品失败: {str(e)}")
+
+
+@router.post("/{product_id}/platform-products/{pp_id}/retranslate")
+def retranslate_platform_product(
+    product_id: int,
+    pp_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("platform:edit"))
+):
+    """按该行 extra_data.lang 与英文源快照重新翻译并覆盖文案（手动触发，忽略人工锁定）。"""
+    import json as _json
+    from datetime import datetime as _dt
+    from services.translate_service import translate_listing_fields
+
+    row = db.execute(
+        text("""
+            SELECT id, tenant_id, extra_data FROM platform_products
+            WHERE id = :id AND product_id = :pid AND deleted_at IS NULL
+        """),
+        {"id": pp_id, "pid": product_id},
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="平台商品不存在")
+    if row[1] != current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="无权操作该平台商品")
+
+    try:
+        extra = _json.loads(row[2]) if isinstance(row[2], str) else (row[2] or {})
+    except Exception:
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+
+    lang = (extra.get("lang") or "").strip()
+    label = (extra.get("lang_label") or lang).strip()
+    src = extra.get("source") if isinstance(extra.get("source"), dict) else None
+    if not lang:
+        raise HTTPException(status_code=400, detail="该平台信息行没有站点语言标记，无法按站点翻译")
+    if not src or not any(str(v or "").strip() for v in src.values()):
+        raise HTTPException(status_code=400, detail="缺少英文源文案快照，请在开发机器人编辑该新品并保存后再翻译")
+
+    if lang.lower().startswith("en-"):
+        translated = {
+            "title": str(src.get("title") or "").strip(),
+            "highlights": str(src.get("highlights") or "").strip(),
+            "bullets": str(src.get("bullets") or "").strip(),
+            "description": str(src.get("description") or "").strip(),
+            "search_terms": str(src.get("search_terms") or "").strip(),
+        }
+    else:
+        translated = translate_listing_fields(src, lang, label)
+    if not translated or not any(translated.values()):
+        extra["translate_status"] = "failed"
+        extra["error"] = "翻译服务返回为空"
+        extra["failed_at"] = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+        db.execute(text("UPDATE platform_products SET extra_data = :e, updated_at = NOW() WHERE id = :id"),
+                   {"e": _json.dumps(extra, ensure_ascii=False), "id": pp_id})
+        db.commit()
+        raise HTTPException(status_code=502, detail="AI 翻译失败，请稍后重试")
+
+    extra.update({
+        "translate_status": "success",
+        "manual_locked": False,
+        "translated_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "error": None,
+    })
+    db.execute(text("""
+        UPDATE platform_products SET
+            title = :title,
+            title_en = :title_en,
+            highlight = :highlight,
+            bullet_points = :bullets,
+            description = :description,
+            keywords = :keywords,
+            extra_data = :extra,
+            updated_at = NOW()
+        WHERE id = :id
+    """), {
+        "title": (translated.get("title") or "")[:500] or None,
+        "title_en": (str(src.get("title") or "").strip())[:500] or None,
+        "highlight": translated.get("highlights") or None,
+        "bullets": translated.get("bullets") or None,
+        "description": translated.get("description") or None,
+        "keywords": (translated.get("search_terms") or "")[:1000] or None,
+        "extra": _json.dumps(extra, ensure_ascii=False),
+        "id": pp_id,
+    })
+    db.commit()
+    return {"success": True, "message": "重新翻译成功"}
 
 
 @router.delete("/{product_id}/platform-products/{pp_id}")
