@@ -25,7 +25,7 @@ import string
 import time
 import uuid
 from datetime import date, datetime
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
