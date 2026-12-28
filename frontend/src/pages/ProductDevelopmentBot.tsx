@@ -1441,6 +1441,7 @@ const ProductDevelopmentBot: React.FC = () => {
                     <Descriptions.Item label="开发人员">{detailRecord.developer || "-"}</Descriptions.Item>
                     <Descriptions.Item label="关联店铺">{detailRecord.related_store || "-"}</Descriptions.Item>
                     <Descriptions.Item label="产品编码">{detailRecord.product_code || "暂无"}</Descriptions.Item>
+                    <Descriptions.Item label="售价">{detailRecord.selling_price || "-"}</Descriptions.Item>
                   </Descriptions>
                 </DetailSection>
 

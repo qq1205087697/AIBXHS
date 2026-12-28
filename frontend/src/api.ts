@@ -2497,6 +2497,8 @@ export interface ProductDevelopmentPayload {
   seasonality?: string;
   competitors?: string;
   purchase_price?: number;
+  /** 售价（含价格符号，如 $14.99；添加新品页为 ¥xx.xx） */
+  selling_price?: number | string;
   de_keywords?: string;
   en_keywords?: string;
   au_keywords?: string;

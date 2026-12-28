@@ -45,6 +45,7 @@ class AdProductInfo(BaseModel):
     seasonality = Column(Text, comment="产品季节性")
     competitors = Column(Text, comment="竞品ASIN")
     purchase_cost = Column(Float, comment="进货成本价格（采购填）")
+    selling_price = Column(String(50), comment="售价（含价格符号，如 $14.99）")
     purchased = Column(String(20), default="未采购", comment="是否采购：未采购/已采购")
     purchase_note = Column(Text, comment="采购备注（采购填）")
     warehouse_note = Column(String(500), comment="仓库备注（仓库填）")

@@ -407,6 +407,9 @@ def init_db():
                  "ALTER TABLE ad_product_info ADD COLUMN size_image TEXT NULL COMMENT '尺寸图（仓库上传，URL文本）'"),
                 ("ad_product_info", "flat_image",
                  "ALTER TABLE ad_product_info ADD COLUMN flat_image TEXT NULL COMMENT '平铺图（仓库上传，URL文本）'"),
+                # 开发机器人售价（选品价格回传，含价格符号如 $14.99）
+                ("ad_product_info", "selling_price",
+                 "ALTER TABLE ad_product_info ADD COLUMN selling_price VARCHAR(50) NULL COMMENT '售价（含价格符号，如 $14.99）'"),
                 # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
                 ("ad_product_info", "feishu_record_id",
                  "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),

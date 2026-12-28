@@ -25,7 +25,7 @@ import string
 import time
 import uuid
 from datetime import date, datetime
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
@@ -83,6 +83,8 @@ class ProductDevelopmentPayload(BaseModel):
     seasonality: Optional[str] = None
     competitors: Optional[str] = None
     purchase_price: Optional[float] = None
+    # 售价（选品机器人价格回传/添加新品页售价，含价格符号如 $14.99）
+    selling_price: Optional[Union[float, str]] = None
     de_keywords: Optional[str] = None
     en_keywords: Optional[str] = None
     au_keywords: Optional[str] = None
@@ -165,6 +167,83 @@ def _parse_purchase_items(raw) -> List[dict]:
         return data if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def _currency_symbol_for_site(site: Optional[str]) -> str:
+    """按选品站点返回货币符号：德/欧→€，英/UK→£，其余默认 $"""
+    s = (site or "").strip().lower()
+    if "德" in s or "de" in s or "欧" in s:
+        return "€"
+    if "英" in s or "uk" in s or "gb" in s:
+        return "£"
+    return "$"
+
+
+def _format_selling_price(value, site: Optional[str] = None) -> Optional[str]:
+    """售价格式化为含货币符号的字符串，如 $14.99 / €19.99 / ¥88.00；已带符号原样保留。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if any(sym in text for sym in ("$", "€", "£", "¥", "￥")):
+            return text[:50]
+        try:
+            num = float(text.replace(",", ""))
+        except ValueError:
+            return text[:50]
+    else:
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+    symbol = _currency_symbol_for_site(site)
+    return f"{symbol}{num:.2f}"[:50]
+
+
+def _parse_price_number(value) -> Optional[float]:
+    """从含/不含货币符号的售价中提取数值（用于 products.sale_price / platform_products.price）。"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.search(r"-?\d+(?:\.\d+)?", str(value).replace(",", ""))
+    return float(m.group(0)) if m else None
+
+
+# 站点（中文名）/语言码 -> 平台商品币种（platform_products.currency）
+_SITE_CURRENCY_MAP = {
+    "美国": "USD", "加拿大": "CAD", "澳大利亚": "AUD", "新西兰": "NZD",
+    "英国": "GBP",
+    "德国": "EUR", "法国": "EUR", "意大利": "EUR", "西班牙": "EUR", "荷兰": "EUR",
+    "比利时": "EUR", "爱尔兰": "EUR", "奥地利": "EUR", "葡萄牙": "EUR", "芬兰": "EUR",
+    "波兰": "PLN", "瑞典": "SEK",
+    "日本": "JPY", "新加坡": "SGD", "阿联酋": "AED", "土耳其": "TRY",
+    "墨西哥": "MXN", "巴西": "BRL", "印度": "INR", "沙特": "SAR",
+}
+_LANG_CURRENCY_MAP = {
+    "en-US": "USD", "en-CA": "CAD", "en-AU": "AUD", "en-GB": "GBP", "en-IE": "EUR", "en-SG": "SGD",
+    "de-DE": "EUR", "de-AT": "EUR", "fr-FR": "EUR", "fr-BE": "EUR", "it-IT": "EUR",
+    "es-ES": "EUR", "nl-NL": "EUR", "es-MX": "MXN", "pt-BR": "BRL",
+    "pl-PL": "PLN", "sv-SE": "SEK", "ja-JP": "JPY", "ar-AE": "AED", "tr-TR": "TRY",
+}
+
+
+def _currency_for_site(site: Optional[str], lang_code: Optional[str] = None) -> str:
+    """按站点名称优先、语言码兜底返回币种代码（默认 USD）。"""
+    s = (site or "").strip()
+    if s in _SITE_CURRENCY_MAP:
+        return _SITE_CURRENCY_MAP[s]
+    lc = (lang_code or "").strip()
+    if lc in _LANG_CURRENCY_MAP:
+        return _LANG_CURRENCY_MAP[lc]
+    low = f"{s} {lc}".lower()
+    if "英" in low or "uk" in low or "gb" in low:
+        return "GBP"
+    if "德" in low or "欧" in low or "de" in low:
+        return "EUR"
+    return "USD"
 
 
 def _normalize_store_quantities(items: Optional[List[dict]]) -> Optional[List[dict]]:
@@ -566,6 +645,8 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
         #    无语言映射的店铺进 plain_groups，沿用旧的跨站点合并逻辑
         all_names = sorted({n for n, _ in targets})
         resolved = resolve_named_stores(db, tenant_id, all_names)
+        # 开发机器人售价回传平台商品行：数值写 price，币种按站点/语言推导
+        selling_price_num = _parse_price_number(getattr(item, "selling_price", None))
         lang_groups: dict = {}
         plain_groups: dict = {}
         covered_by_lang: dict = {}
@@ -584,6 +665,7 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
                         "sids": set(),
                         "site": st.get("site") or "",
                         "lang_label": st.get("lang_label") or lang_code,
+                        "currency": _currency_for_site(st.get("site"), lang_code),
                     })
                     g["sids"].add(sid)
                     covered_by_lang.setdefault((platform, sku_key), set()).add(sid)
@@ -597,6 +679,7 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
                         "sids": set(),
                         "site": fb["site"],
                         "lang_label": fb["lang_label"],
+                        "currency": _currency_for_site(fb["site"], fb["lang_code"]),
                     })
 
         def _scope_rows(platform: str, sku_key: str):
@@ -649,15 +732,23 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
                     "lang_label": g["lang_label"],
                     "site": g["site"],
                 })
-                db.execute(text("""
-                    UPDATE platform_products
-                    SET store_id = :sids, extra_data = :extra, updated_at = NOW()
-                    WHERE id = :id AND tenant_id = :tid
-                """), {
+                set_clauses = ["store_id = :sids", "extra_data = :extra", "updated_at = NOW()"]
+                params = {
                     "sids": json.dumps(merged_sids),
                     "extra": json.dumps(extra, ensure_ascii=False),
                     "id": pp_id, "tid": tenant_id,
-                })
+                }
+                # 人工锁定行保留人工改过的币种/售价；其余行按开发机器人售价同步
+                if selling_price_num is not None and not extra.get("manual_locked"):
+                    set_clauses.insert(1, "currency = :currency")
+                    set_clauses.insert(2, "price = :price")
+                    params["currency"] = g.get("currency") or _currency_for_site(g.get("site"), lang_code)
+                    params["price"] = selling_price_num
+                db.execute(text(f"""
+                    UPDATE platform_products
+                    SET {', '.join(set_clauses)}
+                    WHERE id = :id AND tenant_id = :tid
+                """), params)
             else:
                 extra = {
                     "lang": lang_code,
@@ -668,13 +759,15 @@ def _sync_product_stores(db: Session, tenant_id: int, product_code: Optional[str
                 }
                 db.execute(text("""
                     INSERT INTO platform_products
-                        (tenant_id, product_id, platform, sku, store_id, status, sync_status,
+                        (tenant_id, product_id, platform, sku, store_id, currency, price, status, sync_status,
                          extra_data, created_at, updated_at)
                     VALUES
-                        (:tid, :pid, :pf, :sku, :sids, 'active', 'idle', :extra, NOW(), NOW())
+                        (:tid, :pid, :pf, :sku, :sids, :currency, :price, 'active', 'idle', :extra, NOW(), NOW())
                 """), {
                     "tid": tenant_id, "pid": product_id, "pf": platform,
                     "sku": sku_key or None, "sids": json.dumps(sids),
+                    "currency": g.get("currency") or _currency_for_site(g.get("site"), lang_code),
+                    "price": selling_price_num,
                     "extra": json.dumps(extra, ensure_ascii=False),
                 })
 
@@ -892,6 +985,7 @@ def _plan_listing_translations(db: Session, tenant_id: int, product_code: Option
                 "sids": set(), "site": st.get("site") or "",
                 "lang_label": st.get("lang_label") or lang_code,
                 "english": bool(st.get("english")),
+                "currency": _currency_for_site(st.get("site"), lang_code),
             })
             g["sids"].add(st["id"])
         if not matched_any:
@@ -903,12 +997,15 @@ def _plan_listing_translations(db: Session, tenant_id: int, product_code: Option
                     "sids": set(), "site": fb["site"],
                     "lang_label": fb["lang_label"],
                     "english": bool(fb["english"]),
+                    "currency": _currency_for_site(fb["site"], fb["lang_code"]),
                 })
 
     if not groups:
         return pp_ids
 
     source_hash = _listing_source_hash(src)
+    # 开发机器人售价回传平台商品行（price 数值 + 站点币种）
+    selling_price_num = _parse_price_number(getattr(item, "selling_price", None))
 
     # 4) 逐组 upsert 语言行
     for (platform, sku_key, lang_code), g in groups.items():
@@ -966,11 +1063,22 @@ def _plan_listing_translations(db: Session, tenant_id: int, product_code: Option
                     "source": src,
                     "translate_status": "success" if (same_source and already_success) else "pending",
                 })
-                db.execute(text("""
+                set_clauses = ["store_id = :sids", "extra_data = :extra", "updated_at = NOW()"]
+                update_params = {
+                    "sids": json.dumps(merged_sids),
+                    "extra": json.dumps(extra, ensure_ascii=False),
+                    "id": pp_id,
+                }
+                if selling_price_num is not None:
+                    set_clauses.insert(1, "currency = :currency")
+                    set_clauses.insert(2, "price = :price")
+                    update_params["currency"] = g.get("currency") or _currency_for_site(g.get("site"), lang_code)
+                    update_params["price"] = selling_price_num
+                db.execute(text(f"""
                     UPDATE platform_products
-                    SET store_id = :sids, extra_data = :extra, updated_at = NOW()
+                    SET {', '.join(set_clauses)}
                     WHERE id = :id
-                """), {"sids": json.dumps(merged_sids), "extra": json.dumps(extra, ensure_ascii=False), "id": pp_id})
+                """), update_params)
                 if not (same_source and already_success):
                     if g.get("english"):
                         # 英语站点直接回填英文源文案，无需等待后台任务
@@ -1010,13 +1118,16 @@ def _plan_listing_translations(db: Session, tenant_id: int, product_code: Option
                 }
                 cur = db.execute(text("""
                     INSERT INTO platform_products
-                        (tenant_id, product_id, platform, sku, store_id, status, sync_status,
+                        (tenant_id, product_id, platform, sku, store_id, currency, price, status, sync_status,
                          extra_data, created_at, updated_at)
                     VALUES
-                        (:tid, :pid, :pf, :sku, :sids, 'active', 'idle', :extra, NOW(), NOW())
+                        (:tid, :pid, :pf, :sku, :sids, :currency, :price, 'active', 'idle', :extra, NOW(), NOW())
                 """), {
                     "tid": tenant_id, "pid": product_id, "pf": platform, "sku": sku_val,
-                    "sids": json.dumps(sids), "extra": json.dumps(extra, ensure_ascii=False),
+                    "sids": json.dumps(sids),
+                    "currency": g.get("currency") or _currency_for_site(g.get("site"), lang_code),
+                    "price": selling_price_num,
+                    "extra": json.dumps(extra, ensure_ascii=False),
                 })
                 new_pp_id = int(cur.lastrowid)
                 if g.get("english"):
@@ -1252,6 +1363,7 @@ def _serialize(item: AdProductInfo, platform_items: Optional[List[dict]] = None)
         "seasonality": item.seasonality,
         "competitors": item.competitors,
         "purchase_price": item.purchase_cost,
+        "selling_price": item.selling_price,
         "purchased": item.purchased or "未采购",
         "purchase_note": item.purchase_note,
         "product_code": item.product_code,
@@ -1452,6 +1564,7 @@ def _create_one(db: Session, tenant_id: int, payload: ProductDevelopmentPayload)
         seasonality=payload.seasonality,
         competitors=payload.competitors,
         purchase_cost=payload.purchase_price,
+        selling_price=_format_selling_price(payload.selling_price) if payload.selling_price is not None else None,
         purchased="已采购" if payload.purchase_price else "未采购",
         product_code=None,
         site_owners=payload.site_owners,
@@ -2007,32 +2120,38 @@ async def import_projects_parse(
 def _approve_selection_from_development(db: Session, tenant_id: int, operator: User,
                                         selection_id: int, product_name: str,
                                         purchase_price, main_image,
-                                        existing_product_code: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+                                        existing_product_code: Optional[str] = None,
+                                        selling_price=None) -> Tuple[bool, Optional[str], Optional[str]]:
     """开发机器人保存新品后联动选品审批：
     复用新品已匹配/创建的产品（无则创建成品 BXHS-CP-#####）+ 按拼团成员分组汇总数量生成补货单，
     并将选品标记为已审批。整体在同一事务中，失败随新品一起回滚。
-    返回 (是否执行了联动审批, 关联的产品编码)：选品已审批/不存在时跳过（防止重复建品），新品本身正常保存"""
+    返回 (是否执行了联动审批, 关联的产品编码, 含货币符号的售价字符串)：选品已审批/不存在时跳过。"""
     from routers.product_selection import _resolve_group_quantities
 
     row = db.execute(text(
         "SELECT status, product_title, image_url, asin, purchase_price, purchase_quantity, applicant_id, "
-        "store_group_id, store_group_ids, group_members, store_group_quantities FROM product_selections "
+        "store_group_id, store_group_ids, group_members, store_group_quantities, site, price FROM product_selections "
         "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
     ), {"id": selection_id, "tid": tenant_id}).fetchone()
     if not row:
         logger.warning(f"选品审批联动：选品 {selection_id} 不存在，跳过联动")
-        return False, existing_product_code
+        return False, existing_product_code, None
     status = row[0] or ""
     if status not in ("pending", "grouping"):
         logger.warning(f"选品审批联动：选品 {selection_id} 状态为 {status}（已审批过），跳过联动防止重复创建")
-        return False, existing_product_code
+        return False, existing_product_code, None
 
     _, product_title, sel_image, asin, sel_price, purchase_quantity, applicant_id, \
-        store_group_id, sg_ids_raw, members_raw, sg_qty_raw = row
+        store_group_id, sg_ids_raw, members_raw, sg_qty_raw, sel_site, sel_selling_price = row
 
     name = (product_name or "").strip() or (product_title or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="请填写产品中文名称（联动审批时用于创建成品）")
+
+    # 售价回传（含货币符号，如 $14.99 / €19.99 / £14.99）；优先使用弹窗中修改后的售价
+    selling_raw = selling_price if selling_price is not None else sel_selling_price
+    formatted_selling_price = _format_selling_price(selling_raw, sel_site) if selling_raw is not None else None
+    sale_price_num = _parse_price_number(selling_raw)
 
     now = datetime.now()
     product_id = None
@@ -2053,12 +2172,14 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
                 SET main_image = COALESCE(main_image, :main_image),
                     asin = COALESCE(asin, :asin),
                     purchase_price = COALESCE(purchase_price, :price),
+                    sale_price = COALESCE(sale_price, :sale_price),
                     updated_at = NOW()
                 WHERE id = :pid
             """), {
                 "main_image": main_image or sel_image,
                 "asin": asin,
                 "price": corp_price,
+                "sale_price": sale_price_num,
                 "pid": product_id,
             })
 
@@ -2079,16 +2200,17 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
 
         result = db.execute(text("""
             INSERT INTO products (tenant_id, product_code, name, product_type, product_attribute,
-                purchase_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
+                purchase_price, sale_price, main_image, asin, status, is_robot_monitored, no_accessory, local_quantity,
                 auto_media_enabled, created_at, updated_at)
             VALUES (:tenant_id, :product_code, :name, 'finished', 'general',
-                :purchase_price, :main_image, :asin, 'active', 1, 0, 0,
+                :purchase_price, :sale_price, :main_image, :asin, 'active', 1, 0, 0,
                 1, :created_at, :updated_at)
         """), {
             "tenant_id": tenant_id,
             "product_code": product_code,
             "name": name,
             "purchase_price": purchase_price if purchase_price is not None else sel_price,
+            "sale_price": sale_price_num,
             "main_image": main_image or sel_image,
             "asin": asin,
             "created_at": now,
@@ -2154,7 +2276,7 @@ def _approve_selection_from_development(db: Session, tenant_id: int, operator: U
     db.execute(text(
         "UPDATE product_selections SET status = 'approved', updated_at = NOW() WHERE id = :id"
     ), {"id": selection_id})
-    return True, product_code
+    return True, product_code, formatted_selling_price
 
 
 @router.post("/projects")
@@ -2183,12 +2305,15 @@ async def create_project(
                 db.flush()
             # 选品审批联动：保存新品后自动创建产品与补货单，选品置为已审批
             # 选品已审批过时跳过联动（防止重复建品），新品本身正常保存
-            selection_approved, linked_code = _approve_selection_from_development(
+            selection_approved, linked_code, linked_selling_price = _approve_selection_from_development(
                 db, current_user.tenant_id, current_user, payload.selection_id,
                 payload.product_name_zh or "", payload.purchase_price,
                 (payload.reference_images or [None])[0] if payload.reference_images else None,
                 existing_product_code=item.product_code,
+                selling_price=payload.selling_price,
             )
+            if linked_selling_price:
+                item.selling_price = linked_selling_price
             if linked_code and (item.product_code or "") != linked_code:
                 # 联动审批兜底创建了产品（_create_one 未建品时）：回写新品产品编码并补同步店铺/SKU 绑定
                 item.product_code = linked_code
@@ -2257,13 +2382,16 @@ async def create_projects_batch(
                 if listing_generated:
                     db.flush()
                 # 选品审批联动（批量时只挂在第一条）：复用已创建产品并生成补货单
-                approved, linked_code = _approve_selection_from_development(
+                approved, linked_code, linked_selling_price = _approve_selection_from_development(
                     db, current_user.tenant_id, current_user, p.selection_id,
                     p.product_name_zh or "", p.purchase_price,
                     (p.reference_images or [None])[0] if p.reference_images else None,
                     existing_product_code=item.product_code,
+                    selling_price=p.selling_price,
                 )
                 selection_approved = selection_approved or approved
+                if linked_selling_price:
+                    item.selling_price = linked_selling_price
                 if linked_code and (item.product_code or "") != linked_code:
                     item.product_code = linked_code
                     db.flush()
@@ -2358,6 +2486,16 @@ async def update_project(
             item.listing_updated_at = payload.listing_updated_at
         if payload.purchase_price is not None:
             item.purchase_cost = payload.purchase_price
+        if payload.selling_price is not None:
+            item.selling_price = _format_selling_price(payload.selling_price)
+            # 售价同步到产品管理「建议售价」
+            if item.product_code:
+                sale_price_num = _parse_price_number(item.selling_price)
+                if sale_price_num is not None:
+                    db.execute(text("""
+                        UPDATE products SET sale_price = :sp, updated_at = NOW()
+                        WHERE product_code = :code AND tenant_id = :tid AND deleted_at IS NULL
+                    """), {"sp": sale_price_num, "code": item.product_code, "tid": current_user.tenant_id})
         if payload.de_keywords is not None:
             item.de_keywords = payload.de_keywords
         if payload.en_keywords is not None:

@@ -120,7 +120,7 @@ interface ProductBaseRow {
   color?: string;
   competitors?: string;
   purchase_price?: number;
-  selling_price?: number; // 仅表单展示，数据库无对应列
+  selling_price?: number; // 售价（保存为含价格符号字符串，如 ¥99.00）
   de_keywords?: string;
   en_keywords?: string;
   au_keywords?: string;
@@ -156,16 +156,45 @@ const rowStoreNames = (r: StoreRow): string[] => {
   return name ? [name] : [];
 };
 
+// 售价货币符号：带符号字符串保留原符号；否则按店铺分组/名称推断（欧→€、英→£、美/加/澳→$），默认 ¥
+const PRICE_SYMBOLS = ["$", "€", "£", "¥", "￥"];
+
+const currencySymbolFromStoreName = (name?: string): string | undefined => {
+  const s = (name || "").trim();
+  if (!s) return undefined;
+  if (/欧/.test(s) || /(^|[^A-Za-z])(DE|EU)([^A-Za-z]|$)/i.test(s)) return "€";
+  if (/英/.test(s) || /(^|[^A-Za-z])(UK|GB)([^A-Za-z]|$)/i.test(s)) return "£";
+  if (/[美加澳]/.test(s) || /(^|[^A-Za-z])(US|USA|CA|AU)([^A-Za-z]|$)/i.test(s)) return "$";
+  return undefined;
+};
+
+// 解析历史售价字符串（如 "€12.99" / "$14.99"）为数值 + 符号
+const parseSellingPriceRaw = (raw: unknown): { value?: number; symbol?: string } => {
+  if (raw == null || raw === "") return {};
+  const text = String(raw).trim();
+  if (!text) return {};
+  const m = text.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+  return {
+    value: m ? Number(m[0]) : undefined,
+    symbol: PRICE_SYMBOLS.find((s) => text.includes(s)),
+  };
+};
+
 const toPayload = (
   row: ProductBaseRow,
   developer?: string,
   hasVariant?: string,
   parent?: { title?: string; code?: string; groupKey?: string },
+  sellingSymbol?: string,
 ): ProductDevelopmentPayload => {
   const storeRows = row.store_rows || [];
   const allStoreNames = Array.from(new Set(storeRows.flatMap(rowStoreNames)));
   const parentTitle = parent?.title?.trim();
   const parentCode = parent?.code?.trim();
+  // 售价符号优先级：显式传入（编辑页沿用记录原符号） > 店铺分组推断 > ¥
+  const priceSymbol = sellingSymbol
+    || currencySymbolFromStoreName(storeRows.find((r) => (r.path || "").trim())?.path)
+    || "¥";
   return {
   title: row.title?.trim() || "",
   product_title: row.product_title?.trim() || "",
@@ -178,6 +207,7 @@ const toPayload = (
   seasonality: row.seasonality || "",
   competitors: row.competitors?.trim() || "",
   purchase_price: row.purchase_price,
+  selling_price: row.selling_price != null ? `${priceSymbol}${Number(row.selling_price).toFixed(2)}` : undefined,
   // 勾选的具体店铺名（含兼容的历史分组名）去重后写入关联店铺
   related_store: allStoreNames.length > 0 ? allStoreNames.join("，") : undefined,
   store_quantities: storeRows.flatMap((r) =>
@@ -615,10 +645,17 @@ const ProductFields: React.FC<{
   form: FormInstance;
   namePath: (string | number)[];
   rootPath: (string | number)[];
-}> = ({ form, namePath, rootPath }) => {
+  /** 售价货币符号覆盖（编辑商品时沿用记录原符号，如 € / $） */
+  sellingSymbol?: string;
+}> = ({ form, namePath, rootPath, sellingSymbol }) => {
   // 颜色条件必填的唯一判定：变体行（rootPath=['products', i, 'variants', j]）必填，
   // 普通新品主表单（rootPath=['products', i]）选填。同一条件同时驱动必填星号与校验规则。
   const isVariantRow = rootPath.length === 4 && rootPath[2] === "variants";
+  // 售价输入框符号：覆盖值 > 按已选店铺分组推断 > ¥
+  const watchedStoreRows = Form.useWatch([...rootPath, "store_rows"], form) as StoreRow[] | undefined;
+  const priceSymbol = sellingSymbol
+    || currencySymbolFromStoreName((watchedStoreRows || []).find((r) => (r?.path || "").trim())?.path)
+    || "¥";
   return (
   <>
     <Row gutter={[16, 0]}>
@@ -673,7 +710,7 @@ const ProductFields: React.FC<{
       <Text strong style={{ display: "block", marginBottom: 12 }}>价格与市场</Text>
       <Row gutter={[16, 0]}>
         <Col xs={24} sm={8}><Form.Item name={[...namePath, "purchase_price"]} label="进货价"><InputNumber min={0} precision={2} addonBefore="¥" style={{ width: "100%" }} /></Form.Item></Col>
-        <Col xs={24} sm={8}><Form.Item name={[...namePath, "selling_price"]} label="售价"><InputNumber min={0} precision={2} addonBefore="¥" style={{ width: "100%" }} /></Form.Item></Col>
+        <Col xs={24} sm={8}><Form.Item name={[...namePath, "selling_price"]} label="售价"><InputNumber min={0} precision={2} addonBefore={priceSymbol} style={{ width: "100%" }} /></Form.Item></Col>
         <Col xs={24} sm={8}><Form.Item name={[...namePath, "competitors"]} label="竞品ASIN"><Input placeholder="多个 ASIN 用逗号分隔" /></Form.Item></Col>
       </Row>
     </div>
@@ -927,12 +964,12 @@ const VariantNameWatcher: React.FC<{ form: FormInstance; path: (string | number)
 // 新品主表单：仅在「还没有任何变体」时挂载。
 // 首次点「添加变体」后当前内容整体转入变体 1，主表单卸载避免重复填写与重复校验
 // （antd Form preserve 默认保留 store 中的值；删除最后一个变体时会把内容写回主表单）。
-const ParentProductFields: React.FC<{ form: FormInstance; name: number }> = ({ form, name }) => {
+const ParentProductFields: React.FC<{ form: FormInstance; name: number; sellingSymbol?: string }> = ({ form, name, sellingSymbol }) => {
   const variants = Form.useWatch(["products", name, "variants"], form);
   if (Array.isArray(variants) && variants.length > 0) return null;
   return (
     <div style={{ order: 2 }}>
-      <ProductFields form={form} namePath={[name]} rootPath={["products", name]} />
+      <ProductFields form={form} namePath={[name]} rootPath={["products", name]} sellingSymbol={sellingSymbol} />
     </div>
   );
 };
@@ -964,6 +1001,8 @@ const ProductDevelopmentCreate: React.FC = () => {
   const [editNotFound, setEditNotFound] = React.useState(false);
   const [editInitialRow, setEditInitialRow] = React.useState<ProductFormRow | null>(null);
   const [editOrigin, setEditOrigin] = React.useState<DevelopmentProject | null>(null);
+  // 编辑记录原售价的货币符号（如 € / $），保存时沿用，避免被覆盖成 ¥
+  const [editSellingSymbol, setEditSellingSymbol] = React.useState<string | undefined>(undefined);
 
   const handleDownloadTemplate = async () => {
     try {
@@ -1135,6 +1174,9 @@ const ProductDevelopmentCreate: React.FC = () => {
           ? item.purchase_items.map((it: any) => ({ link: it?.link || "", info: it?.info || "" }))
           : [{ link: "", info: "" }];
 
+        const parsedSelling = parseSellingPriceRaw((item as any).selling_price);
+        setEditSellingSymbol(parsedSelling.symbol);
+
         const row: ProductFormRow = {
           ...emptyVariant(),
           title: item.title || "",
@@ -1146,6 +1188,7 @@ const ProductDevelopmentCreate: React.FC = () => {
           seasonality: item.seasonality || undefined,
           competitors: item.competitors || "",
           purchase_price: item.purchase_price ?? undefined,
+          selling_price: parsedSelling.value,
           de_keywords: item.de_keywords || "",
           en_keywords: item.en_keywords || "",
           au_keywords: item.au_keywords || "",
@@ -1180,7 +1223,7 @@ const ProductDevelopmentCreate: React.FC = () => {
       // 编辑单条记录不做按卡自动分配：父码留空就保持原状（后端 PUT 仅在显式传值时更新）
       groupKey: undefined,
     };
-    const payload = toPayload(row, user?.nickname || undefined, editOrigin?.has_variant || "无变体", parent) as ProductDevelopmentPayload & {
+    const payload = toPayload(row, user?.nickname || undefined, editOrigin?.has_variant || "无变体", parent, editSellingSymbol) as ProductDevelopmentPayload & {
       parent_title?: string; parent_code?: string; color?: string | null;
     };
     // 编辑页所见即所得：输入框清空时显式提交空串/null，使后端同步清空 products 对应字段
@@ -1463,7 +1506,7 @@ const ProductDevelopmentCreate: React.FC = () => {
                     style={{ marginBottom: 16 }}
                     bodyStyle={{ display: "flex", flexDirection: "column" }}
                   >
-                    <ParentProductFields form={form} name={field.name} />
+                    <ParentProductFields form={form} name={field.name} sellingSymbol={isEditMode ? editSellingSymbol : undefined} />
                     <div style={{ order: 1 }}>
                     <Form.List name={[field.name, "variants"]}>
                       {(variantFields, { remove: removeVariant }) => {

@@ -1738,7 +1738,6 @@ const productAttributeLabelMap: Record<string, string> = {
       keywords: item.keywords,
       currency: item.currency,
       price: item.price,
-      cost_price: item.cost_price,
       status: item.status,
       is_uploaded_to_platform: !!item.is_uploaded_to_platform,
     })
@@ -4240,7 +4239,7 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="keywords" label="关键词" tooltip="多个关键词用逗号分隔">
             <Input placeholder="多个关键词用逗号分隔" />
           </Form.Item>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <Form.Item name="currency" label="货币">
               <Select
                 placeholder="请选择货币"
@@ -4251,9 +4250,6 @@ const productAttributeLabelMap: Record<string, string> = {
               />
             </Form.Item>
             <Form.Item name="price" label="售价">
-              <InputNumber style={{ width: '100%' }} min={0} precision={2} />
-            </Form.Item>
-            <Form.Item name="cost_price" label="成本价">
               <InputNumber style={{ width: '100%' }} min={0} precision={2} />
             </Form.Item>
           </div>
