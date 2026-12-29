@@ -171,8 +171,12 @@ def calc_competitor_price_score(current_price_str: str, competitor_str: Optional
     if not competitor_str or competitor_str.strip() == "":
         return (0, 0)
 
+    if not current_price_str or not str(current_price_str).strip():
+        # 当前价格字段为空（None/空白），无法比较排名，不计分
+        return (0, 0)
+
     try:
-        current_price = float(current_price_str.replace('$', '').replace(',', '').strip())
+        current_price = float(str(current_price_str).replace('$', '').replace(',', '').strip())
     except ValueError:
         return (0, 0)
 

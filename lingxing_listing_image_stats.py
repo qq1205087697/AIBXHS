@@ -35,7 +35,11 @@ from lingxing_api import BASE_URL, APP_ID, get_access_token, get_amazon_sellers,
 
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 TENANT_ID = int(os.getenv("IMAGE_STATS_TENANT_ID", "1"))   # 默认租户 1，可用环境变量覆盖
-SAMPLE_LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+# 独立运行时可用首个命令行参数控制抽样上限；被流水线等带参调用时安全回退默认值
+try:
+    SAMPLE_LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+except ValueError:
+    SAMPLE_LIMIT = 10
 CSV_PATH = os.path.join(OUT_DIR, "listing_image_stats_result.csv")
 
 SEARCH_PATH = "/listing/publish/openapi/amazon/product/search"   # 查询已有商品信息
@@ -122,6 +126,44 @@ def count_listing_images(info: dict) -> dict:
             else:
                 other_cnt += 1
     return {"main": main_cnt, "other": other_cnt, "total": main_cnt + other_cnt, "urls": urls}
+
+
+def extract_listing_fields(info: dict) -> dict:
+    """从在线商品 info（SP-API 原始结构）提取 Listing 内容字段。
+
+    title ← summaries[0].itemName（回退 attributes.item_name）
+    五点 ← attributes.bullet_point（换行拼接）
+    产品描述 ← attributes.product_description
+    后台关键词 ← attributes.generic_keyword（空格拼接）
+    价格 ← offers[*].price.amount（回退 attributes.list_price.value_with_tax）
+    """
+    attrs = (info or {}).get("attributes") or {}
+
+    def _vals(key):
+        return [str((it or {}).get("value") or "").strip()
+                for it in attrs.get(key) or [] if (it or {}).get("value")]
+
+    summaries = (info or {}).get("summaries") or []
+    title = str(summaries[0].get("itemName") or "").strip() if summaries else ""
+    if not title:
+        title = " ".join(v for v in _vals("item_name") if v).strip()
+    bullets = "\n".join(v for v in _vals("bullet_point") if v)
+    description = "\n".join(v for v in _vals("product_description") if v)
+    keywords = " ".join(v for v in _vals("generic_keyword") if v).strip()
+
+    price = ""
+    for o in (info or {}).get("offers") or []:
+        amt = ((o or {}).get("price") or {}).get("amount")
+        if amt not in (None, ""):
+            price = str(amt)
+            break
+    if not price:
+        lp = attrs.get("list_price") or []
+        if lp and lp[0].get("value_with_tax") is not None:
+            price = str(lp[0]["value_with_tax"])
+
+    return {"title": title, "bullet_points": bullets, "product_description": description,
+            "keywords": keywords, "price": price}
 
 
 def search_products(store_sid: int, skus: list) -> list:
