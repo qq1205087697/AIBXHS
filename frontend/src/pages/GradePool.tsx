@@ -18,7 +18,7 @@ import {
   message,
 } from "antd";
 import { ReloadOutlined, SearchOutlined } from "@ant-design/icons";
-import { gradeApi, GradePoolItem, GradePoolResult } from "../api";
+import { gradeApi, GradePoolItem, GradePoolResult, GradeRecomputeStatus } from "../api";
 import { useAuth } from "../contexts/AuthContext";
 import GradeBadge, {
   GRADE_LABEL,
@@ -55,15 +55,15 @@ const GRADE_SHORT: Record<string, string> = {
   B: "稳定动销",
   C: "缓慢动销",
   E: "微量动销",
-  D: "未动销",
+  D: "新品保护",
 };
 const GRADE_RANGE: Record<string, string> = {
   S: "月销 301+",
   A: "101 ~ 300",
   B: "31 ~ 100",
   C: "11 ~ 30",
-  E: "1 ~ 10",
-  D: "0 / 无销量",
+  E: "0 ~ 10",
+  D: "新品 ≤10",
 };
 
 /**
@@ -204,6 +204,7 @@ const GradePool: React.FC = () => {
   const [sortField, setSortField] = useState<string | undefined>("grade");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
   const [recomputing, setRecomputing] = useState(false);
+  const [recomputeStep, setRecomputeStep] = useState("");
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const gradeParam = gradeFilter.join(",");
@@ -240,38 +241,108 @@ const GradePool: React.FC = () => {
     fetchPool();
   }, [fetchPool]);
 
+  // 筛选/分页可能变化：轮询完成时通过 ref 取最新 fetchPool，避免旧闭包刷新错数据
+  const fetchPoolRef = useRef(fetchPool);
+  useEffect(() => {
+    fetchPoolRef.current = fetchPool;
+  }, [fetchPool]);
+
+  // 进入页面时若已有后台重算在跑（其他管理员已点击 / 刷新页面），自动接入进度轮询
+  useEffect(() => {
+    let active = true;
+    gradeApi
+      .getRecomputeStatus()
+      .then((res) => {
+        const st: GradeRecomputeStatus = res.data || {};
+        if (active && st.is_running) {
+          setRecomputeStep(st.step || "后台重算中…");
+          setRecomputing(true);
+        }
+      })
+      .catch(() => {
+        // 状态接口异常不影响等级池正常浏览
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 重算进行中：轮询状态直到完成/失败；完成后静默刷新列表并提示
+  useEffect(() => {
+    if (!recomputing) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      try {
+        const res = await gradeApi.getRecomputeStatus();
+        if (cancelled) return;
+        const st: GradeRecomputeStatus = res.data || {};
+        if (st.is_running) {
+          if (st.step) setRecomputeStep(st.step);
+          timer = setTimeout(tick, 1500);
+          return;
+        }
+        setRecomputing(false);
+        setRecomputeStep("");
+        if (st.error) {
+          message.error(`等级池重算失败：${st.error}`);
+          return;
+        }
+        const result = st.result || {};
+        if (result.ok) {
+          message.success(
+            `等级池重算完成：${result.rows ?? 0} 行，耗时 ${Math.round((result.elapsed_ms || 0) / 1000)} 秒`,
+          );
+          await fetchPoolRef.current(true);
+        } else if (result.error) {
+          message.error(`等级池重算失败：${result.error}`);
+        }
+      } catch {
+        // 网络抖动/接口临时失败不中断轮询
+        if (!cancelled) timer = setTimeout(tick, 3000);
+      }
+    };
+
+    timer = setTimeout(tick, 800);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [recomputing]);
+
   // 筛选候选一律来自等级池接口（池口径：可见范围 + 排除父行/排除国家），
   // 不再拉库存全量表 —— 避免下拉里出现池中并不存在的国家（巴西/墨西哥/欧洲小国等）。
   const countryOptions = (data?.countries || []).map((c) => ({ value: c, label: c }));
   const accountOptions = (data?.accounts || []).map((a) => ({ value: a, label: a }));
 
   const handleRecompute = () => {
+    if (recomputing) return;
     Modal.confirm({
       title: "手动重算等级池",
       content:
-        "将按上月销量重新计算全部产品等级（约 30 秒），期间页面数据保持可用。确定执行？",
+        "将按上月销量在后台重新计算全部产品等级（约 30 秒），期间可继续操作页面，完成后自动刷新。确定执行？",
       okText: "开始重算",
       cancelText: "取消",
       centered: true,
       onOk: async () => {
-        setRecomputing(true);
-        const hide = message.loading("正在重算等级池…", 0);
         try {
           const res = await gradeApi.recompute();
-          const r: any = res.data;
-          if (r?.ok) {
-            message.success(
-              `重算完成：${r.rows} 行，耗时 ${Math.round((r.elapsed_ms || 0) / 1000)} 秒`,
-            );
-            await fetchPool();
+          const r = res.data || {};
+          if (r.started) {
+            message.info("已提交后台重算，完成后自动刷新");
+            setRecomputeStep(r.status?.step || "任务已提交，等待后台执行…");
+            setRecomputing(true);
+          } else if (r.reason === "running") {
+            // 多人同时点击/其他管理员已在重算：不重复触发，直接接入同一任务的进度轮询
+            message.info("已有重算任务在后台运行中，已接入进度");
+            setRecomputeStep(r.status?.step || "后台重算中…");
+            setRecomputing(true);
           } else {
-            message.error(r?.error || "重算失败");
+            message.error(r.message || "启动重算失败");
           }
         } catch (err: any) {
-          message.error(err?.response?.data?.detail || "重算失败");
-        } finally {
-          hide();
-          setRecomputing(false);
+          message.error(err?.response?.data?.detail || "启动重算失败");
         }
       },
     });
@@ -289,10 +360,7 @@ const GradePool: React.FC = () => {
   /** 首次进入（还没有任何数据）才用整页骨架；后续筛选/翻页走表格内 loading */
   const firstLoading = loading && !data;
   const dist = data?.distribution || {};
-  const distNew = data?.distribution_new || {};
   const totalGrades = GRADE_ORDER.reduce((a, g) => a + (dist[g] || 0), 0);
-  /** D 档新品数（保护期内 + 销量 1~10 升为 D 的行）；v3 下新品 A/B/C 不计入 */
-  const newD = distNew.D || 0;
 
   /** 分布堆叠带分段（按数量占比）：一档一段，D 整段统一紫色 */
   const segments = GRADE_ORDER.map((g) => ({
@@ -449,7 +517,7 @@ const GradePool: React.FC = () => {
                     数据期 {period}
                   </Tag>
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    每月 3 号按上月销量自动更新 · 规则 S/A/B/C/D/E
+                    每月 3 号按上月销量自动更新 · S/A/B/C 按销量 · E 0~10 · D 新品保护
                   </Text>
                 </Space>
               ) : (
@@ -462,14 +530,37 @@ const GradePool: React.FC = () => {
             </div>
           </div>
           <Space size={8}>
-            <Tooltip title={isAdmin ? "按上月销量重新计算全部等级" : "仅管理员可手动重算"}>
+            {recomputing ? (
+              <Text
+                type="secondary"
+                style={{
+                  fontSize: 12,
+                  maxWidth: 260,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={recomputeStep}
+              >
+                {recomputeStep || "后台重算中…"}
+              </Text>
+            ) : null}
+            <Tooltip
+              title={
+                recomputing
+                  ? recomputeStep || "后台重算进行中，完成后自动刷新"
+                  : isAdmin
+                    ? "按上月销量在后台重新计算全部等级（不阻塞页面）"
+                    : "仅管理员可手动重算"
+              }
+            >
               <Button
                 icon={<ReloadOutlined />}
                 onClick={handleRecompute}
                 loading={recomputing}
                 disabled={!isAdmin}
               >
-                手动重算
+                {recomputing ? "重算中…" : "手动重算"}
               </Button>
             </Tooltip>
             <Button icon={<ReloadOutlined />} onClick={() => fetchPool()}>
@@ -499,11 +590,6 @@ const GradePool: React.FC = () => {
               等级分布
             </Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              {newD > 0 ? (
-                <span style={{ color: "#722ED1", fontWeight: 600, marginRight: 10 }}>
-                  新品 {newD.toLocaleString()} 行
-                </span>
-              ) : null}
               共 {totalGrades.toLocaleString()} 行
             </Text>
           </div>
@@ -553,9 +639,10 @@ const GradePool: React.FC = () => {
             const main = GRADE_MAIN_COLOR[g];
             const count = dist[g] || 0;
             const pct = totalGrades ? (count / totalGrades) * 100 : 0;
-            // 只有 D 档有「新品」语义（保护期内 + 微量动销被升为 D）
-            const nw = g === "D" ? distNew.D || 0 : 0;
-            const hasNew = nw > 0;
+            const cardTitle =
+              g === "D"
+                ? `新品保护等级：创建 3 个月内无销量，或首单 3 个月内月销 1~10 件（0~10 不掉落 E） · 点击${selected ? "取消" : ""}筛选该档`
+                : `${GRADE_LABEL[g]} · 点击${selected ? "取消" : ""}筛选该档`;
             return (
               <div
                 key={g}
@@ -575,11 +662,10 @@ const GradePool: React.FC = () => {
                   transition: "all 0.18s ease",
                   overflow: "hidden",
                 }}
-                title={`${GRADE_LABEL[g]}${hasNew ? ` · 其中新品 ${nw.toLocaleString()} 行（上架≤3个月，一律 D）` : ""} · 点击${selected ? "取消" : ""}筛选该档`}
+                title={cardTitle}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {/* 含新品时徽章用紫色，与普通 D 的灰色区分 */}
-                  <GradeBadge grade={g} isNew={hasNew} />
+                  <GradeBadge grade={g} />
                   <span
                     style={{
                       fontSize: 12,
@@ -600,25 +686,8 @@ const GradePool: React.FC = () => {
                   <span style={{ fontSize: 12, color: "#8c8c8c" }}>
                     {pct.toFixed(1)}%
                   </span>
-                  {hasNew ? (
-                    <span
-                      style={{
-                        marginLeft: "auto",
-                        fontSize: 11,
-                        fontWeight: 600,
-                        color: "#722ED1",
-                        background: "#F9F0FF",
-                        border: "1px solid #D3ADF7",
-                        borderRadius: 8,
-                        padding: "0 6px",
-                        lineHeight: "16px",
-                      }}
-                    >
-                      新品 {nw.toLocaleString()}
-                    </span>
-                  ) : null}
                 </div>
-                {/* 占比色条：含新品时紫→灰渐变，体现构成 */}
+                {/* 占比色条 */}
                 <div
                   style={{
                     position: "absolute",

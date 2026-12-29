@@ -1888,7 +1888,8 @@ def search_inventory(db: Session, tenant_id: int, keyword: str = None, risk_leve
             "risk_level": risk_map_r.get(dec.risk_level, "green") if dec else "green",
             "summary_flag": snap.summary_flag,
             "local_inventory": local_qty,
-            # 海外仓库存：飞书多维表按 (SKU, 品名) 回写到主行，子行恒为 0
+            # 海外仓库存：飞书多维表按 (SKU, 品名)+站点国家回写到对应国家行（含子行）；
+            # 父汇总行 = 自己名下共享子行合计
             "overseas_inventory": snap.overseas_inventory or 0,
             "overseas_max_age": snap.overseas_max_age,
             # 产品库覆盖度三态（status：未收录 / 已收录 / 空；issue+action 仅未收录行有值）
@@ -2276,6 +2277,8 @@ def get_summary_children(db: Session, tenant_id: int, asin: str, parent_account:
             "replenishment_reason": None,
             "inspection_quantity": c.inspection_quantity or 0,
             "local_inventory": c.local_inventory or 0,
+            "overseas_inventory": c.overseas_inventory or 0,
+            "overseas_max_age": c.overseas_max_age,
             "gross_margin": c.gross_margin,
             "return_rate_30d": c.return_rate_30d,
             "return_rate_60d": c.return_rate_60d,

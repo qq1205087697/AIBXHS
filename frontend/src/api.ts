@@ -753,6 +753,7 @@ export const productsApi = {
       spu?: string;
       sku?: string;
       title?: string;
+      highlight?: string;
       title_en?: string;
       image_url?: string;
       images?: string[];
@@ -775,6 +776,7 @@ export const productsApi = {
       spu?: string;
       sku?: string;
       title?: string;
+      highlight?: string;
       title_en?: string;
       image_url?: string;
       images?: string[];
@@ -794,9 +796,9 @@ export const productsApi = {
   /** 按平台信息行的站点语言与英文源快照重新 AI 翻译并覆盖（手动，忽略人工锁定） */
   retranslatePlatformProduct: (productId: number, ppId: number) =>
     apiClient.post(`/products/${productId}/platform-products/${ppId}/retranslate`),
-  /** 上品至平台（占位接口：勾选平台商品行后提交） */
+  /** 上品成功回执（上品至平台）：标记「是否已上传平台=是」并立即只同步一次 ASIN */
   listPlatformProductsToPlatform: (productId: number, platform_product_ids: number[]) =>
-    apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }),
+    apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }, { timeout: 180000 }),
   /** 阶段4统一检查函数手动触发（开发/测试用） */
   autoMediaCheck: (productId: number) =>
     apiClient.post(`/products/${productId}/auto-media/check`),
@@ -829,6 +831,14 @@ export const productsApi = {
     apiClient.get("/products/sync-platform-info/batches", { params: { limit } }),
   rollbackPlatformSyncBatch: (batchId: string) =>
     apiClient.post(`/products/sync-platform-info/batches/${batchId}/rollback`),
+  previewLingxingInfoSync: (body: { product_ids: number[] }) =>
+    apiClient.post("/products/sync-lingxing-info/preview", body),
+  executeLingxingInfoSync: (body: { product_ids: number[]; selected_row_ids: number[] }) =>
+    apiClient.post("/products/sync-lingxing-info/execute", body),
+  getLingxingInfoSyncStatus: () =>
+    apiClient.get("/products/sync-lingxing-info/status"),
+  getFullLingxingInfoSyncProgress: () =>
+    apiClient.get("/products/sync-lingxing-info/full-progress"),
   batchSyncLingxingImages: (body: { product_ids: number[]; overwrite?: boolean }) =>
     apiClient.post("/products/sync-product-images", body),
   batchSyncLingxingImagesStatus: () =>
@@ -4612,7 +4622,7 @@ export interface GradePoolItem {
   sales_source?: string | null;
   prev_grade?: string | null;
   computed_at?: string | null;
-  /** 新品（上架≤3个月，销量不参与评级，一律 D；合并行按四国最早首单） */
+  /** 新品保护标记（锚定首单/创建日期在 3 个月内；月销 0~10 时等级为 D 新品保护；合并行按四国最早锚点） */
   is_new?: boolean;
   /** Listing 首单时间（合并行=四国最早） */
   listing_first_order_at?: string | null;
@@ -4631,7 +4641,7 @@ export interface GradePoolResult {
   page_size: number;
   period?: string | null;
   distribution: Record<string, number>;
-  /** 各档中「新品」的计数（用于把 D 的新品/普通分开着色） */
+  /** 各档中「新品」的计数（D 档为新品保护等级） */
   distribution_new?: Record<string, number>;
   new_total?: number;
   /** 筛选候选：当前池口径内真实存在的国家（已排除父行与 GRADE_EXCLUDED_COUNTRIES） */
@@ -4650,6 +4660,33 @@ export interface GradeSummary {
   fallback_ratio: number;
   integrity_warning?: string | null;
 }
+
+export interface GradeRecomputeStatus {
+  is_running: boolean;
+  period?: string | null;
+  progress?: number;
+  step?: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  started_by?: string | null;
+  result?: {
+    ok?: boolean;
+    rows?: number;
+    elapsed_ms?: number;
+    error?: string;
+    [k: string]: unknown;
+  } | null;
+  error?: string | null;
+}
+
+export interface GradeRecomputeStartResult {
+  started: boolean;
+  reason?: "running" | "thread_failed" | null;
+  message?: string;
+  period?: string | null;
+  status?: GradeRecomputeStatus;
+}
+
 export const gradeApi = {
   /** 等级池列表（可见性=库存页同口径；grade 逗号分隔多选） */
   getPool: (params: {
@@ -4671,9 +4708,12 @@ export const gradeApi = {
     country?: string[];
     holiday_filter?: string;
   }) => apiClient.get<GradeSummary>("/grades/summary", { params }),
-  /** 手动重算（仅 admin，同步执行） */
+  /** 启动后台重算（仅 admin，非阻塞；同租户运行中再次调用返回 started=false, reason=running） */
   recompute: (period?: string) =>
-    apiClient.post<{ ok: boolean; [k: string]: unknown }>("/grades/recompute", period ? { period } : undefined, { timeout: 180000 }),
+    apiClient.post<GradeRecomputeStartResult>("/grades/recompute", period ? { period } : undefined),
+  /** 等级池后台重算状态（前端轮询） */
+  getRecomputeStatus: () =>
+    apiClient.get<GradeRecomputeStatus>("/grades/recompute-status"),
   /** 当前等级期与生成时间 */
   getPeriod: () => apiClient.get<{ period: string | null; computed_at: string | null }>("/grades/period"),
 };
