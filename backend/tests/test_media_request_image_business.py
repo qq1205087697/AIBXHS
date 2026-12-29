@@ -1120,14 +1120,22 @@ class TestInlineDemandSelection:
                                  {"id": rid}).scalar()
         assert raw is not None
 
-    def test_legacy_image_demand_types_removed(self, client, db_session, auth_headers, seed_catalog):
-        """旧 AI 生图类型（白底图等）不再可选：行内保存时被过滤，提交时 400"""
+    def test_legacy_image_demand_types_supported_again(self, client, db_session, auth_headers, seed_catalog):
+        """旧 AI 生图类型（白底图/卖点图等）恢复可选：行内保存保留，提交时按类型拆单进入待生成"""
         rid = self._create_and_pick(client, auth_headers, seed_catalog, ["白底图", "卖点图"])
-        resp = client.post(f"/api/media-requests/{rid}/submit", headers=auth_headers)
-        assert resp.status_code == 400
-        assert "需求类型" in resp.json()["detail"]
         row = next(r for r in _list_rows(db_session, seed_catalog["tenant_id"]) if r["id"] == rid)
-        assert json.loads(row["demand_types"]) == []
+        assert json.loads(row["demand_types"]) == ["白底图", "卖点图"]
+        resp = client.post(f"/api/media-requests/{rid}/submit", headers=auth_headers)
+        assert resp.status_code == 200, resp.text
+        # 多类型提交拆成两条待生成子单，原单软删除
+        rows = _list_rows(db_session, seed_catalog["tenant_id"])
+        assert len(rows) == 2
+        by_type = {r["demand_type"]: r for r in rows}
+        assert set(by_type) == {"白底图", "卖点图"}
+        assert all(r["stage"] == "待生成" for r in rows)
+        raw = db_session.execute(text("SELECT deleted_at FROM media_requests WHERE id=:id"),
+                                 {"id": rid}).scalar()
+        assert raw is not None
 
     def test_aplus_standard_inline_demand_maps_to_ibt(self, client, db_session, auth_headers, seed_catalog):
         """行内选「普通 A+ 图片」→ image_business_type=aplus_standard"""
@@ -1367,14 +1375,14 @@ class TestConfirmImageBusiness:
     """最终确认：图片业务线跳过自动绑定与高清"""
 
     def test_confirm_image_business_goes_to_upload_without_bind(self, client, db_session, test_user, auth_headers, seed_catalog):
-        """工作台生成归集 → 选 MAIN/SIZE → gen-review 通过 → confirm 通过 → 待上传（不写产品图集、不进待高清）
+        """工作台生成归集（直接进入待确认）→ 选 MAIN/SIZE → confirm 通过 → 待上传（不写产品图集、不进待高清）
 
         V1.1 P4 起 confirm 前强校验最终角色（§8.5），本用例走真实链路：
-        complete 回调归集资产（替代旧版手动 UPDATE stage='已生成'）+ 最终角色选择。
+        complete 回调归集资产（上游 4bba134 起成片审核取消，完成后直接进入「待确认」）+ 最终角色选择。
         """
         tid = seed_catalog["tenant_id"]
         rid = _create_pending_image_request(client, auth_headers, seed_catalog)
-        # 生成在 Image Studio 工作台完成：complete 回调归集资产并进入「已生成」
+        # 生成在 Image Studio 工作台完成：complete 回调归集资产并进入「待确认」
         _seed_workbench_output(db_session, tid, test_user.id, rid, "wb-c-main", "key-c-main", "MAIN")
         _seed_workbench_output(db_session, tid, test_user.id, rid, "wb-c-size", "key-c-size", "SIZE")
         _seed_workbench_output(db_session, tid, test_user.id, rid, "wb-c-pt1", "key-c-pt1", "PT01")
@@ -1413,9 +1421,6 @@ class TestConfirmImageBusiness:
             assert client.post(f"/api/media-requests/{rid}/final-images",
                                json={"role_code": "UPLOAD", "asset_id": _aid(key)},
                                headers=auth_headers).status_code == 200
-        resp = client.post(f"/api/media-requests/{rid}/gen-review", json={"passed": True},
-                           headers=auth_headers)
-        assert resp.status_code == 200, resp.text
         row = next(r for r in _list_rows(db_session, tid) if r["id"] == rid)
         assert row["stage"] == "待确认"
         resp = client.post(f"/api/media-requests/{rid}/confirm", json={"passed": True},
@@ -1496,7 +1501,7 @@ class TestWorkbenchCallback:
         assert len(logs) == 1
 
     def test_complete_writes_media_urls_and_advances(self, client, db_session, auth_headers, seed_catalog):
-        """start → complete：media_urls/media_url 落库、stage=已生成，衔接 gen-review 审核"""
+        """start → complete：media_urls/media_url 落库、直接进入「待确认」（成片审核环节已取消）"""
         rid = self._create_pending_request(client, auth_headers, seed_catalog)
         assert client.post(f"/api/media-requests/{rid}/workbench-callback",
                            json={"event": "start"}, headers=auth_headers).status_code == 200
@@ -1505,15 +1510,16 @@ class TestWorkbenchCallback:
                            json={"event": "complete", "media_urls": urls}, headers=auth_headers)
         assert resp.status_code == 200, resp.text
         row = self._row(db_session, seed_catalog["tenant_id"], rid)
-        assert row["stage"] == "已生成"
+        assert row["stage"] == "待确认"
         assert row["gen_status"] is None
         assert row["media_url"] == urls[0]
         assert json.loads(row["media_urls"]) == urls
         assert row["gen_time"] is not None
-        # 衔接既有审核链路：美工审核通过 → 待确认
+        # 成片审核接口保留但明确拒绝：生成完成后直接到「待确认」一次审批
         resp = client.post(f"/api/media-requests/{rid}/gen-review", json={"passed": True},
                            headers=auth_headers)
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 400
+        assert "成片审核环节已取消" in resp.json()["detail"]
         assert self._row(db_session, seed_catalog["tenant_id"], rid)["stage"] == "待确认"
 
     def test_fail_keeps_request_regeneratable(self, client, db_session, auth_headers, seed_catalog):
@@ -1799,7 +1805,7 @@ class TestFinalImageConfirm:
 
     def _setup_generated(self, client, db_session, test_user, auth_headers, seed_catalog,
                          business_type: str = "listing") -> int:
-        """建单 → 工作台生成完毕（complete 归集资产）→ 已生成，返回单据 ID"""
+        """建单 → 工作台生成完毕（complete 归集资产）→ 待确认，返回单据 ID"""
         rid = _create_pending_image_request(client, auth_headers, seed_catalog, business_type)
         uid = test_user.id
         tid = seed_catalog["tenant_id"]
@@ -1850,7 +1856,7 @@ class TestFinalImageConfirm:
 
     def test_save_main_size_then_confirm_passes_to_upload(
             self, client, db_session, test_user, auth_headers, seed_catalog):
-        """Listing：选 MAIN+SIZE+待上传池(≥5) → 审核通过 → confirm → 待上传（不写产品图集）"""
+        """Listing：选 MAIN+SIZE+待上传池(≥5) → confirm → 待上传（不写产品图集）"""
         tid = seed_catalog["tenant_id"]
         rid = self._setup_generated(client, db_session, test_user, auth_headers, seed_catalog)
         aid_main = self._asset_id_by_key(db_session, tid, "key-main")
@@ -1870,9 +1876,7 @@ class TestFinalImageConfirm:
             assert resp.json()["data"]["action"] == "added"
         rows = _final_rows(db_session, tid, rid)
         assert len([r for r in rows if r["role_code"] == "UPLOAD" and r["is_current"] == 1]) == 5
-        # 审核通过 → 待确认 → confirm
-        assert client.post(f"/api/media-requests/{rid}/gen-review", json={"passed": True},
-                           headers=auth_headers).status_code == 200
+        # 工作台 complete 后单据直接处于待确认 → confirm
         resp = client.post(f"/api/media-requests/{rid}/confirm", json={"passed": True},
                            headers=auth_headers)
         assert resp.status_code == 200, resp.text
@@ -1898,8 +1902,6 @@ class TestFinalImageConfirm:
             assert client.post(f"/api/media-requests/{rid}/final-images",
                                json={"role_code": "UPLOAD", "asset_id": aid},
                                headers=auth_headers).status_code == 200
-        assert client.post(f"/api/media-requests/{rid}/gen-review", json={"passed": True},
-                           headers=auth_headers).status_code == 200
         resp = client.post(f"/api/media-requests/{rid}/confirm", json={"passed": True},
                            headers=auth_headers)
         assert resp.status_code == 400
@@ -1958,8 +1960,6 @@ class TestFinalImageConfirm:
         """缺 MAIN / 缺 SIZE 时 confirm 被拒，不流转"""
         tid = seed_catalog["tenant_id"]
         rid = self._setup_generated(client, db_session, test_user, auth_headers, seed_catalog)
-        assert client.post(f"/api/media-requests/{rid}/gen-review", json={"passed": True},
-                           headers=auth_headers).status_code == 200
         resp = client.post(f"/api/media-requests/{rid}/confirm", json={"passed": True},
                            headers=auth_headers)
         assert resp.status_code == 400
@@ -2028,8 +2028,6 @@ class TestFinalImageConfirm:
         tid = seed_catalog["tenant_id"]
         rid = self._setup_generated(client, db_session, test_user, auth_headers, seed_catalog,
                                     business_type="aplus_standard")
-        assert client.post(f"/api/media-requests/{rid}/gen-review", json={"passed": True},
-                           headers=auth_headers).status_code == 200
         resp = client.post(f"/api/media-requests/{rid}/confirm", json={"passed": True},
                            headers=auth_headers)
         assert resp.status_code == 400
@@ -2158,11 +2156,11 @@ def _seed_request_asset_row(db_session: Session, tenant_id: int, user_id: int,
 
 
 class TestSkipGenerateAndReject:
-    """待生成已有图片资产跳过生成（直接进入成片审核）+ 待确认驳回退回已生成"""
+    """待生成已有图片资产跳过生成（直接进入待确认）+ 待确认驳回退回待生成"""
 
-    def test_listing_skip_generate_with_assets_enters_generated(
+    def test_listing_skip_generate_with_assets_enters_confirm(
             self, client, db_session, test_user, auth_headers, seed_catalog):
-        """Listing：待生成有 Listing 图资产 → 列表/详情 has_image_assets=true → 跳过生成 → 已生成"""
+        """Listing：待生成有 Listing 图资产 → 列表/详情 has_image_assets=true → 跳过生成 → 待确认"""
         tid = seed_catalog["tenant_id"]
         rid = _create_pending_image_request(client, auth_headers, seed_catalog, "listing")
         _seed_request_asset_row(db_session, tid, test_user.id, rid, "key-skip-l1", "PT01")
@@ -2174,12 +2172,12 @@ class TestSkipGenerateAndReject:
         # 详情字段
         detail = client.get(f"/api/media-requests/{rid}", headers=auth_headers).json()["data"]
         assert detail.get("has_image_assets") is True
-        # 跳过生成 → 已生成（进入下一审批：成片审核）
+        # 跳过生成 → 待确认（直接进入一次审批）
         resp = client.post(f"/api/media-requests/{rid}/skip-generate", headers=auth_headers)
         assert resp.status_code == 200, resp.text
-        assert "已生成" in resp.json()["message"]
+        assert "待确认" in resp.json()["message"]
         row = next(r for r in _list_rows(db_session, tid) if r["id"] == rid)
-        assert row["stage"] == "已生成"
+        assert row["stage"] == "待确认"
         # 跳过生成同样补齐生成时间与成片地址：生成时间列与成片预览不受影响
         assert row["gen_time"] is not None
         assert row["media_url"] == "https://tos.test/key-skip-l1.png"
@@ -2218,7 +2216,7 @@ class TestSkipGenerateAndReject:
         _seed_request_asset_row(db_session, tid, test_user.id, rid, "key-skip-a-l1", "A+L1")
         resp = client.post(f"/api/media-requests/{rid}/skip-generate", headers=auth_headers)
         assert resp.status_code == 200, resp.text
-        assert next(r for r in _list_rows(db_session, tid) if r["id"] == rid)["stage"] == "已生成"
+        assert next(r for r in _list_rows(db_session, tid) if r["id"] == rid)["stage"] == "待确认"
 
     def test_listing_skip_ignores_aplus_slot_assets(
             self, client, db_session, test_user, auth_headers, seed_catalog):
@@ -2241,9 +2239,9 @@ class TestSkipGenerateAndReject:
         assert resp.status_code == 400
         assert "仅新版图片业务线" in resp.json()["detail"]
 
-    def test_image_business_confirm_reject_returns_to_generated(
+    def test_image_business_confirm_reject_returns_to_pending_generate(
             self, client, db_session, test_user, auth_headers, seed_catalog):
-        """图片业务线：待确认不通过 → 退回「已生成」重新审核（不是待生成）"""
+        """图片业务线：待确认不通过 → 退回「待生成」重新生成"""
         tid = seed_catalog["tenant_id"]
         rid = _create_pending_image_request(client, auth_headers, seed_catalog, "listing")
         db_session.execute(text(
@@ -2253,9 +2251,9 @@ class TestSkipGenerateAndReject:
         resp = client.post(f"/api/media-requests/{rid}/confirm",
                            json={"passed": False, "reason": "画面需重审"}, headers=auth_headers)
         assert resp.status_code == 200, resp.text
-        assert "已生成" in resp.json()["message"]
+        assert "待生成" in resp.json()["message"]
         row = next(r for r in _list_rows(db_session, tid) if r["id"] == rid)
-        assert row["stage"] == "已生成"
+        assert row["stage"] == "待生成"
 
     def test_old_flow_confirm_reject_returns_to_pending_generate(
             self, client, db_session, auth_headers, seed_catalog):
@@ -2287,9 +2285,9 @@ class TestRemoveUploadedAsset:
         assert resp.status_code == 200, resp.text
         row_id = resp.json()["data"]["id"]
         asset_id = resp.json()["data"]["asset_id"]
-        # 进入「已生成」阶段后才能选最终角色/待上传池，且该阶段仍允许移除
+        # 进入「待确认」阶段后才能选最终角色/待上传池，且该阶段仍允许移除
         db_session.execute(text(
-            "UPDATE media_requests SET stage='已生成' WHERE tenant_id=:tid AND id=:id"
+            "UPDATE media_requests SET stage='待确认' WHERE tenant_id=:tid AND id=:id"
         ), {"tid": tid, "id": rid})
         db_session.commit()
         # 选进待上传池
@@ -2320,7 +2318,7 @@ class TestRemoveUploadedAsset:
 
     def test_remove_asset_cross_request_and_stage_guards(
             self, client, db_session, test_user, auth_headers, seed_catalog, patched_tos):
-        """跨单据 404；非待生成/已生成阶段 400"""
+        """跨单据 404；非待生成/待确认阶段（待上传）400"""
         tid = seed_catalog["tenant_id"]
         rid = _create_pending_image_request(client, auth_headers, seed_catalog)
         resp = client.post(f"/api/media-requests/{rid}/assets/upload",
@@ -2331,12 +2329,12 @@ class TestRemoveUploadedAsset:
         resp = client.delete(f"/api/media-requests/{rid_b}/assets/{row_id}", headers=auth_headers)
         assert resp.status_code == 404
         db_session.execute(text(
-            "UPDATE media_requests SET stage='待确认' WHERE tenant_id=:tid AND id=:id"
+            "UPDATE media_requests SET stage='待上传' WHERE tenant_id=:tid AND id=:id"
         ), {"tid": tid, "id": rid})
         db_session.commit()
         resp = client.delete(f"/api/media-requests/{rid}/assets/{row_id}", headers=auth_headers)
         assert resp.status_code == 400
-        assert "待生成/已生成" in resp.json()["detail"]
+        assert "待生成/待确认" in resp.json()["detail"]
 
 
 class TestImageBusinessUploadToFeishu:
@@ -2558,8 +2556,8 @@ class TestImageBusinessUploadToFeishu:
         assert next(r for r in _list_rows(db_session, tid) if r["id"] == rid)["upload_status"] is None
 
 
-def test_create_final_images_sku_records_fields_and_multiselect(monkeypatch):
-    """飞书建记录字段契约：「站点」多选必须传数组（否则 MultiSelectFieldConvFail），附件按命名挂载"""
+def test_create_final_images_sku_records_fields_and_site_string(monkeypatch):
+    """飞书建记录字段契约：「站点」按当前字段类型传字符串（兼容单选/多选），附件按命名挂载"""
     import asyncio
     from services import feishu_image_sku_service as fsvc
 
@@ -2614,7 +2612,7 @@ def test_create_final_images_sku_records_fields_and_multiselect(monkeypatch):
     ))
     assert result["success"] == 1 and result["failed"] == 0
     fields = posted[0]["json"]["fields"]
-    assert fields["站点"] == ["美国"]
+    assert fields["站点"] == "美国"
     # 「SKU」字段写平台 SKU，不是 ASIN
     assert fields["SKU"] == "S1"
     assert fields["紫鸟账号"] == "泽通"

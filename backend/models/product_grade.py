@@ -21,14 +21,14 @@ class ProductSalesGrade(BaseModel):
     asin = Column(String(100), nullable=False, comment="ASIN")
     # 快照行 account 原值（父汇总行为「店A、店B、店C」拼接串）
     account = Column(String(500), nullable=False, default="", comment="店铺（快照行 account 原值）")
-    grade = Column(String(1), nullable=False, comment="等级 S/A/B/C/D/E（父行=合并口径）")
+    grade = Column(String(1), nullable=False, comment="等级 S/A/B/C/D/E（D=新品保护，父行=合并口径）")
     monthly_sales = Column(Integer, nullable=False, default=0, comment="行级月销量（父行=ASIN合计）")
     # product_sales / fallback_30d / no_data
     sales_source = Column(String(20), nullable=False, default="product_sales", comment="销量口径来源")
-    grade_rule_version = Column(String(10), nullable=False, default="v2", comment="规则版本号")
-    # 新品标记（2026-12-07 规则 v2）：首单时间在 3 个自然月内 → 一律判 D，不再按销量评级；
-    # 首单时间为空 → 常驻 D（无法锚定上架时间，is_new=0）
-    is_new_product = Column(Boolean, nullable=False, default=False, comment="新品（上架≤3个月，强制 D）")
+    grade_rule_version = Column(String(10), nullable=False, default="v4", comment="规则版本号")
+    # 新品保护标记（v4，2026-12-21）：锚定上架时间（首单优先，缺失回退创建日期）在 3 个自然月内；
+    # 锚定 3 个月内且月销 0~10 → D 新品保护；3 个月以上 0 销量归 E（不再进 D）
+    is_new_product = Column(Boolean, nullable=False, default=False, comment="新品（锚定上架≤3个月；月销≤10 为 D 新品保护）")
     prev_grade = Column(String(1), nullable=True, comment="上期等级（计算时快照）")
     computed_at = Column(DateTime, nullable=False, comment="本次计算时间")
     computed_by = Column(String(50), nullable=False, default="scheduler", comment="scheduler / manual:用户名")

@@ -275,9 +275,12 @@ export const fetchAllStores = (): Promise<StoreOption[]> => {
     const groups = ((treeRes as any)?.data?.data?.groups || []) as Array<{
       id?: number;
       name: string;
+      rule_type?: string | null;
       stores?: Array<{ id: number; name: string; site?: string | null }>;
     }>;
     groups.forEach((g) => {
+      // 动态分组（全部 Amazon 店铺）不是店铺归属分组，不参与选择器分组
+      if (g.rule_type === 'all_amazon') return;
       (g.stores || []).forEach((s) => {
         const existing = byId.get(s.id);
         if (existing) {

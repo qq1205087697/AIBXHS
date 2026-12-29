@@ -262,6 +262,10 @@ def init_db():
                 ("platform_products", "is_uploaded_to_platform",
                  "ALTER TABLE platform_products ADD COLUMN is_uploaded_to_platform TINYINT(1) NOT NULL DEFAULT 0 "
                  "COMMENT '是否已上传平台（1=是 0=否）'"),
+                # 平台商品：亮点（领星 title_differentiation）
+                ("platform_products", "highlight",
+                 "ALTER TABLE platform_products ADD COLUMN highlight TEXT NULL "
+                 "COMMENT '亮点（领星 title_differentiation）'"),
                 # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
                 ("products", "base_table_remark",
                  "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),

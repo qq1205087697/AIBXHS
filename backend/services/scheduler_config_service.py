@@ -24,6 +24,13 @@ _MEDIA_PARAMS = [
     {"key": "auto_create", "label": "检测后自动建单", "type": "boolean", "default": True},
 ]
 
+# 新品 ASIN 自动同步：只轮询最近 N 天创建的 platform_products 行（0 = 不限），
+# 避免历史无数据行每小时重复调用领星
+_ASIN_SYNC_PARAMS = [
+    {"key": "recent_days", "label": "仅处理最近 N 天创建的平台行（0=不限）", "type": "number",
+     "default": 30, "min": 0, "max": 365},
+]
+
 
 def get_registry() -> List[Dict[str, Any]]:
     """全部定时任务元数据（默认配置 + 可编辑字段）。"""
@@ -45,14 +52,14 @@ def get_registry() -> List[Dict[str, Any]]:
         return {"id": name, "name": desc or name, "group": group, "trigger": trigger,
                 "params": params or [], "desc": "", "default_enabled": default_enabled}
 
-    def interval(name, group, hours=0, minutes=0, desc="", default_enabled=True):
+    def interval(name, group, hours=0, minutes=0, desc="", params=None, default_enabled=True):
         trigger = {"type": "interval"}
         if hours:
             trigger["hours"] = hours
         if minutes:
             trigger["minutes"] = minutes
         return {"id": name, "name": desc or name, "group": group, "trigger": trigger,
-                "params": [], "desc": "", "default_enabled": default_enabled}
+                "params": params or [], "desc": "", "default_enabled": default_enabled}
 
     registry = [
         interval("inventory_check", "库存", hours=1, desc="库存检查"),
@@ -71,6 +78,10 @@ def get_registry() -> List[Dict[str, Any]]:
         cron("low_star_stats_daily", "差评", hour=3, minute=30, desc="低分产品统计"),
         cron("startop_word_pull", "选品", hour=startop_hour, desc="星拓搜索词拉取与自动打标"),
         cron("product_sales_name_backfill", "产品", hour=9, desc="商品销量品名回填"),
+        cron("lingxing_full_sync", "产品", day_of_week="sun", hour=1, minute=0,
+             desc="全量同步领星信息（亚马逊平台商品）"),
+        interval("lingxing_asin_sync", "产品", hours=1,
+                 desc="已上传平台新品ASIN自动同步", params=_ASIN_SYNC_PARAMS),
         cron("overseas_inventory_sync", "库存", hour=overseas_hour, desc="海外仓库存每日同步"),
         interval("overseas_inventory_backfill", "库存", minutes=60, desc="海外仓库存快照补写"),
         interval("product_selection_group_expire", "选品", hours=1, desc="选品拼团超期处理"),
@@ -107,6 +118,8 @@ def get_registry() -> List[Dict[str, Any]]:
         "low_star_stats_daily": "统计近 7/30 天低分（≤3 星）产品数量与占比",
         "startop_word_pull": "拉取星拓搜索词报告，并自动打标到相关产品",
         "product_sales_name_backfill": "回填商品销量报表中的标准品名，修正展示口径",
+        "lingxing_full_sync": "全量同步平台商品的领星信息（标题/亮点/描述/五点/关键词/ASIN/价格/币种/成本价/状态），按主店铺分组流水线执行，单次约 40~70 分钟，进度在产品管理页进度条查看，按店铺批次可在同步记录撤回；仅服务器启用调度（ENABLE_SCHEDULER=true），本地不执行",
+        "lingxing_asin_sync": "每小时轮询「是否已上传平台=是 且 ASIN 为空」的 Amazon 平台商品行，只查领星补全 ASIN（不覆盖已有 ASIN、不改其他字段，写入可在同步记录按批次撤回）；默认只处理最近 30 天创建的行，可在编辑里改天数（0=不限）",
         "overseas_inventory_sync": "每日定时同步海外仓库存到本地库存表",
         "overseas_inventory_backfill": "补写缺失时段的海外仓库存快照，保证曲线完整",
         "product_selection_group_expire": "处理超期未完成的选品拼团任务并释放资源",
@@ -344,12 +357,19 @@ def save_job_config(db: Session, tenant_id: int, job_id: str,
         for k, v in payload["params"].items():
             if k in allowed:
                 merged["params"][k] = v
-        # 数值参数类型收敛
-        if "workers" in merged["params"]:
+        # 数值参数类型收敛：按 param_defs 的 min/max 夹取，非法值回落默认值
+        defs_by_key = {p["key"]: p for p in meta["params"]}
+        for k in list(merged["params"].keys()):
+            pdef = defs_by_key.get(k)
+            if not pdef or pdef.get("type") != "number":
+                continue
             try:
-                merged["params"]["workers"] = max(1, min(20, int(merged["params"]["workers"])))
+                val = int(merged["params"][k])
             except (TypeError, ValueError):
-                merged["params"]["workers"] = 6
+                val = int(pdef.get("default") or 0)
+            lo = int(pdef.get("min", 0))
+            hi = int(pdef.get("max", 10**6))
+            merged["params"][k] = max(lo, min(hi, val))
 
     store[job_id] = {
         "enabled": merged["enabled"],

@@ -10,7 +10,10 @@
     源表是「按日快照」结构：同一 (SKU, SKU名称) 每天产生一条记录，
     21251 条历史记录实际只有 499 个 SKU（每个 SKU 约 40+ 天的历史），
     因此：
-      1. 去重口径 —— 以 (SKU, SKU名称) 为唯一键，取「日期」最大的一条；
+      1. 去重口径 —— 只保留源表「最新日期（当天）」的记录：当天没有数据的产品直接丢弃
+         （不留旧日期兜底，快照显示随之清零）；同一（品名 + 站点）视为同一产品，
+         当日多条记录（不同 SKU/分仓/重复录入）合并 —— 可售数量求和、最大库龄取最大值、
+         SKU 合并记录；
       2. 拉取范围 —— 按「日期」逐天精确过滤只取最近 RECENT_DAYS(默认2) 天
          （每天 1 个请求），既快又能兜底「当日尚未写全」的 SKU（自动回退到前一天的值）；
       3. 落库口径 —— 先清空本租户 overseas_inventories，再写入本次去重结果；
@@ -18,9 +21,11 @@
       4. 不累计历史 —— 历史上某天的旧库存对补货决策无业务价值，
          若追加写入会以每天 499 条的规模无限膨胀。
 
-二、展示口径
-    按 (sku, product_name) 回写到 inventory_snapshots 最新快照的「主行」
-    （summary_flag != '共享库存'），子行不落值，避免展开子行后重复计数。
+二、展示口径（2026-12-25 最终口径）
+    海外仓只同步「当天（源表最新日期）」数据：旧日期没有当天记录的产品清零。
+    显示统一按「飞书 SKU + SKU名称」匹配快照 SKU/品名（不区分国家/站点、父子行统一）：
+    同一产品所有匹配行（父汇总行、共享子行、普通行，含巴西等）都显示该海外仓可售数；
+    顶部「可售合计」统计当天飞书表总数（同一产品只算一次，可售之和）。
 """
 
 import time
@@ -87,9 +92,24 @@ class OverseasSyncError(Exception):
     """海外仓同步业务异常（配置缺失、飞书返回错误等）"""
 
 
+def missing_config_keys() -> List[str]:
+    """返回缺失的海外仓同步配置项键名（仅键名，不返回值）。
+
+    复用 FBA 同步应用凭据：FEISHU_SYNC_APP_ID / FEISHU_SYNC_APP_SECRET，
+    外加海外仓表 FEISHU_OVERSEAS_BASE_TOKEN / FEISHU_OVERSEAS_TABLE_ID。
+    """
+    pairs = (
+        ("FEISHU_SYNC_APP_ID", APP_ID),
+        ("FEISHU_SYNC_APP_SECRET", APP_SECRET),
+        ("FEISHU_OVERSEAS_BASE_TOKEN", BASE_TOKEN),
+        ("FEISHU_OVERSEAS_TABLE_ID", TABLE_ID),
+    )
+    return [k for k, v in pairs if not str(v or "").strip()]
+
+
 def is_configured() -> bool:
     """是否已配置海外仓多维表与飞书应用凭据"""
-    return bool(APP_ID and APP_SECRET and BASE_TOKEN and TABLE_ID)
+    return not missing_config_keys()
 
 
 def get_feishu_token(force_refresh: bool = False) -> str:
@@ -360,96 +380,178 @@ def fetch_overseas_records(progress_cb=None, latest_only: bool = True) -> List[d
 
 
 def dedupe_latest(rows: List[dict]) -> Tuple[List[dict], Optional[date]]:
-    """以 (SKU, 品名) 为唯一键去重，保留「日期」最大的一条
+    """只保留源表「最新日期（当天）」的记录，再按「同一产品（品名）+ 站点」合并：
+    - 取全部源行里的全局最大 record_date（当天）；旧日期没有当天记录的产品直接丢弃；
+    - 当天同一 (品名, 站点) 多条记录（不同 SKU / 分仓 / 重复录入）合并：
+      可售求和、最大库龄取非空最大、SKU 合并为「A、B」；
+    - 同一产品在不同站点（美国 / 欧洲）分别保留。
 
-    返回 (最新全量列表, 本次同步的源数据日期)
+    返回 (当天产品列表, 本次同步的源数据日期)
     """
-    latest: Dict[Tuple[str, str], dict] = {}
-    for row in rows:
-        key = (row["sku"], row["product_name"])
-        current = latest.get(key)
-        if current is None:
-            latest[key] = row
-            continue
-        cur_date = current.get("record_date")
-        new_date = row.get("record_date")
-        # 缺日期的记录排在最后（视为最旧）
-        if new_date and (cur_date is None or new_date >= cur_date):
-            latest[key] = row
+    dated = [r.get("record_date") for r in rows if r.get("record_date") is not None]
+    latest_date = max(dated) if dated else None
+    if latest_date is not None:
+        # 只取当天：确定当天没有数据的产品不被旧日期记录兜底，后续回写会清零
+        rows = [r for r in rows if r.get("record_date") == latest_date]
 
-    result = list(latest.values())
-    dates = [r["record_date"] for r in result if r.get("record_date")]
-    return result, (max(dates) if dates else None)
+    def _key(row: dict):
+        name = (row.get("product_name") or row.get("sku") or "").strip()
+        return (name, (row.get("site") or "").strip())
+
+    groups: Dict[tuple, dict] = {}
+    for row in rows:
+        key = _key(row)
+        g = groups.get(key)
+        if g is None:
+            g = dict(row)
+            g["_skus"] = set()
+            g["available_qty"] = 0.0
+            g["max_age"] = None
+            g["feishu_record_id"] = row.get("feishu_record_id") or ""
+            g["record_date"] = latest_date
+            groups[key] = g
+        sku = (row.get("sku") or "").strip()
+        if sku:
+            g["_skus"].add(sku)
+        g["available_qty"] += float(row.get("available_qty") or 0)
+        age = row.get("max_age")
+        if age is not None:
+            g["max_age"] = age if g["max_age"] is None else max(g["max_age"], age)
+        if not g.get("feishu_record_id") and row.get("feishu_record_id"):
+            g["feishu_record_id"] = row["feishu_record_id"]
+
+    result = []
+    for g in groups.values():
+        skus = sorted(g.pop("_skus"))
+        if skus:
+            g["sku"] = "、".join(skus)
+        result.append(g)
+    return result, latest_date
+
+
+def _batch_update_snapshot_overseas(db, tenant_id: int, snapshot_date, updates: List[tuple]):
+    """批量回写 (snapshot_id, qty, max_age) —— 分块 CASE WHEN 单语句，避免逐行往返。"""
+    if not updates:
+        return
+    for start in range(0, len(updates), 150):
+        chunk = updates[start:start + 150]
+        qty_cases, age_cases, id_params, params = [], [], [], {
+            "tid": tenant_id, "sdate": snapshot_date,
+        }
+        for idx, (rid, qty, age) in enumerate(chunk):
+            qty_cases.append(f"WHEN :id{idx} THEN :q{idx}")
+            age_cases.append(f"WHEN :id{idx} THEN :a{idx}")
+            id_params.append(f":id{idx}")
+            params[f"id{idx}"] = rid
+            params[f"q{idx}"] = qty
+            params[f"a{idx}"] = age
+        db.execute(
+            text(
+                "UPDATE inventory_snapshots SET "
+                "overseas_inventory = CASE id " + " ".join(qty_cases) + " END, "
+                "overseas_max_age = CASE id " + " ".join(age_cases) + " END "
+                "WHERE tenant_id = :tid AND snapshot_date = :sdate AND deleted_at IS NULL "
+                "AND id IN (" + ", ".join(id_params) + ")"
+            ),
+            params,
+        )
 
 
 def apply_overseas_to_snapshot(db, tenant_id: int, snapshot_date) -> int:
-    """把 overseas_inventories 的最新值回写到指定快照日期的主行
+    """把 overseas_inventories 最新值回写到指定快照日期（调用方负责 commit）。
 
-    步骤：主行清零 → 强匹配(SKU+品名) → 弱匹配(品名为空时按 SKU) → COUNT 统计命中行数。
-    调用方负责 commit。子行不落值，避免展开子行后重复计数。
+    2026-12-25 最终口径（欧洲/美国统一，不区分站点国家）：
+    1. 快照所有行先清零（父汇总行、共享子行、普通行都清零）；
+    2. 只取海外仓表最新源数据日期（当天）的记录，按「飞书 SKU + SKU名称」匹配快照
+       SKU/品名（源表品名缺失=SKU 时按 SKU 弱匹配），不区分国家/店铺：
+       同一产品所有匹配行（含美国/欧洲/巴西等）都显示该海外仓可售数，父子行一致；
+    3. 当天源表没有记录的产品（只有旧日期数据）快照值保持 0。
+
+    返回本次回写的快照行数。
     """
-    # 只清主行（子行从不落值，无需参与写入，可减少一半写放大）
+    # 1. 全量清零（含子行/父行/普通行）
     db.execute(
         text("""
             UPDATE inventory_snapshots
             SET overseas_inventory = 0, overseas_max_age = NULL
             WHERE tenant_id = :tid AND snapshot_date = :sdate AND deleted_at IS NULL
-              AND (summary_flag IS NULL OR summary_flag <> '共享库存')
         """),
         {"tid": tenant_id, "sdate": snapshot_date},
     )
 
-    # 主行 = 非「共享库存」子行（含汇总行「是」与普通行「0」）
-    base_where = """
-        s.tenant_id = :tid AND s.snapshot_date = :sdate AND s.deleted_at IS NULL
-        AND (s.summary_flag IS NULL OR s.summary_flag <> '共享库存')
-    """
-    primary = {"tid": tenant_id, "sdate": snapshot_date}
-
-    # 强约束：SKU + 品名 双键精确匹配（一条 JOIN UPDATE 完成，避免逐条 UPDATE）
-    db.execute(
-        text(f"""
-            UPDATE inventory_snapshots s
-            JOIN overseas_inventories o
-              ON o.tenant_id = s.tenant_id
-             AND o.sku = s.sku
-             AND o.product_name = s.product_name
-            SET s.overseas_inventory = o.available_qty,
-                s.overseas_max_age = o.max_age
-            WHERE {base_where}
+    # 2. 只取当天（源表最新日期）的海外仓记录
+    max_date = db.execute(
+        text("SELECT MAX(record_date) FROM overseas_inventories WHERE tenant_id = :tid"),
+        {"tid": tenant_id},
+    ).scalar()
+    if max_date is None:
+        return 0
+    overseas_rows = db.execute(
+        text("""
+            SELECT id, sku, product_name, site, available_qty, max_age
+            FROM overseas_inventories
+            WHERE tenant_id = :tid AND record_date = :md
         """),
-        primary,
-    )
+        {"tid": tenant_id, "md": max_date},
+    ).mappings().all()
+    if not overseas_rows:
+        return 0
 
-    # 弱约束：源表品名缺失（名称列直接填了 SKU）时降级为 SKU 单键匹配
-    db.execute(
-        text(f"""
-            UPDATE inventory_snapshots s
-            JOIN overseas_inventories o
-              ON o.tenant_id = s.tenant_id
-             AND o.sku = s.sku
-             AND o.product_name = o.sku
-            SET s.overseas_inventory = o.available_qty,
-                s.overseas_max_age = o.max_age
-            WHERE {base_where}
-        """),
-        primary,
-    )
+    by_sku: Dict[str, List[dict]] = {}
+    all_skus = set()
+    for row in overseas_rows:
+        o = dict(row)
+        o["product_name"] = (o.get("product_name") or "").strip()
+        skus = [s.strip() for s in str(o.get("sku") or "").split("、") if s.strip()]
+        o["_skus"] = set(skus)
+        for sku in skus:
+            all_skus.add(sku)
+            by_sku.setdefault(sku, []).append(o)
+    if not all_skus:
+        return 0
 
-    # 命中行数用 COUNT 精确统计：UPDATE 的 rowcount 只统计「值发生变化的行」，
-    # 会把 可售=0 的命中行与值未变的行漏掉，导致状态文案偏小。
-    return db.execute(
-        text(f"""
-            SELECT COUNT(DISTINCT s.id)
-            FROM inventory_snapshots s
-            JOIN overseas_inventories o
-              ON o.tenant_id = s.tenant_id
-             AND o.sku = s.sku
-             AND (o.product_name = s.product_name OR o.product_name = o.sku)
-            WHERE {base_where}
-        """),
-        primary,
-    ).scalar() or 0
+    # 3. 读取快照中 SKU 命中的全部行（不限 summary_flag / 国家）
+    skus = sorted(all_skus)
+    snap_rows: List[dict] = []
+    for start in range(0, len(skus), 400):
+        chunk = skus[start:start + 400]
+        ph = ", ".join(f":s{i}" for i in range(len(chunk)))
+        params = {"tid": tenant_id, "sdate": snapshot_date}
+        params.update({f"s{i}": v for i, v in enumerate(chunk)})
+        rows = db.execute(
+            text(f"""
+                SELECT id, sku, product_name
+                FROM inventory_snapshots
+                WHERE tenant_id = :tid AND snapshot_date = :sdate AND deleted_at IS NULL
+                  AND sku IN ({ph})
+            """),
+            params,
+        ).mappings().all()
+        snap_rows.extend(dict(r) for r in rows)
+
+    # 4. 按 SKU + 品名强匹配（源表品名=SKU 时按 SKU 弱匹配），不区分国家/父子行
+    updates: List[tuple] = []
+    for r in snap_rows:
+        row_sku = (r.get("sku") or "").strip()
+        row_name = (r.get("product_name") or "").strip()
+        cands = by_sku.get(row_sku)
+        if not cands:
+            continue
+        hits = [
+            o for o in cands
+            if o["product_name"] == row_name
+            or o["product_name"] == row_sku
+            or o["product_name"] in o["_skus"]
+        ]
+        if not hits:
+            continue
+        qty = sum(float(o.get("available_qty") or 0) for o in hits)
+        ages = [float(o["max_age"]) for o in hits if o.get("max_age") is not None]
+        age = max(ages) if ages else None
+        updates.append((r["id"], qty, age))
+
+    _batch_update_snapshot_overseas(db, tenant_id, snapshot_date, updates)
+    return len(updates)
 
 
 def ensure_latest_snapshot_backfilled(db, tenant_id: int = 1) -> Optional[int]:
@@ -605,12 +707,12 @@ def _do_sync(tenant_id: int):
             _update_status(is_running=False, progress=100, step="飞书表无数据，未做任何写入")
             return
 
-        _update_status(progress=62, total=len(raw_rows), step="按 SKU+品名 去重取最新日期...")
+        _update_status(progress=62, total=len(raw_rows), step="按 产品+站点 去重取当天数据...")
         latest_rows, record_date = dedupe_latest(raw_rows)
 
         _update_status(
             progress=70,
-            step=f"去重完成：{len(raw_rows)} 条 → {len(latest_rows)} 个 SKU，写入数据库...",
+            step=f"去重完成：{len(raw_rows)} 条 → {len(latest_rows)} 个产品，写入数据库...",
         )
 
         result = write_to_db(db, tenant_id, latest_rows, record_date)
@@ -636,8 +738,8 @@ def _do_sync(tenant_id: int):
             snapshot_date=result["snapshot_date"],
             finished_at=datetime.now().isoformat(),
             step=(
-                f"同步完成！源数据日期 {record_date or '-'}，去重后 {result['inserted']} 个 SKU，"
-                f"主行写入 {result['snapshot_matched']} 行"
+                f"同步完成！源数据日期 {record_date or '-'}，去重后 {result['inserted']} 个产品，"
+                f"快照回写 {result['snapshot_matched']} 行"
             ),
         )
 
@@ -665,10 +767,14 @@ def start_sync_async(tenant_id: int = 1, force: bool = False) -> dict:
     reason 供前端判断：running 表示可直接接入轮询，其余表示无需等待。
     """
     if not is_configured():
+        missing = missing_config_keys()
         return {
             "started": False,
             "reason": "not_configured",
-            "message": "未配置海外仓多维表，请在 .env 设置 FEISHU_OVERSEAS_BASE_TOKEN / FEISHU_OVERSEAS_TABLE_ID",
+            "message": (
+                "未配置海外仓同步所需环境变量：" + "、".join(missing)
+                + "（请在 backend/.env 配置后重启后端）"
+            ),
         }
 
     # 检查与置位原子化，避免两个请求（手动点击 + 定时任务）同时通过检查各起一个线程
@@ -694,23 +800,40 @@ def start_sync_async(tenant_id: int = 1, force: bool = False) -> dict:
 
 
 def get_overseas_summary(db, tenant_id: int = 1) -> dict:
-    """海外仓数据汇总（前端 KPI / 提示用）"""
-    row = db.execute(
-        text("""
-            SELECT COUNT(*) AS total_sku,
-                   COALESCE(SUM(available_qty), 0) AS total_qty,
-                   MAX(record_date) AS latest_record_date,
-                   MAX(updated_at) AS last_synced_at
-            FROM overseas_inventories
-            WHERE tenant_id = :tid
-        """),
+    """海外仓数据汇总（前端 KPI / 提示用）
+
+    2026-12-25 最终口径：只统计当天（源表最新日期）的飞书表数据 ——
+    total_sku 为当天去重产品数，total_qty 为当天可售之和（旧日期数据不参与计数）。
+    """
+    max_date = db.execute(
+        text("SELECT MAX(record_date) FROM overseas_inventories WHERE tenant_id = :tid"),
         {"tid": tenant_id},
-    ).fetchone()
+    ).scalar()
+    if max_date is None:
+        row = None
+    else:
+        row = db.execute(
+            text("""
+                SELECT COUNT(DISTINCT product_name) AS total_sku,
+                       COALESCE(SUM(available_qty), 0) AS total_qty,
+                       MAX(record_date) AS latest_record_date,
+                       MAX(updated_at) AS last_synced_at
+                FROM overseas_inventories
+                WHERE tenant_id = :tid AND record_date = :md
+            """),
+            {"tid": tenant_id, "md": max_date},
+        ).fetchone()
+    missing = missing_config_keys()
+    config_info = {"configured": not missing, "missing_config": missing}
     if not row:
-        return {"total_sku": 0, "total_qty": 0, "latest_record_date": None, "last_synced_at": None}
+        return {
+            "total_sku": 0, "total_qty": 0, "latest_record_date": None,
+            "last_synced_at": None, **config_info,
+        }
     return {
         "total_sku": int(row[0] or 0),
         "total_qty": float(row[1] or 0),
-        "latest_record_date": row[2].isoformat() if row[2] else None,
-        "last_synced_at": row[3].isoformat() if row[3] else None,
+        "latest_record_date": (row[2].isoformat() if hasattr(row[2], "isoformat") else row[2]) if row[2] else None,
+        "last_synced_at": (row[3].isoformat() if hasattr(row[3], "isoformat") else row[3]) if row[3] else None,
+        **config_info,
     }
