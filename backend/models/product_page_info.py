@@ -48,5 +48,6 @@ class ProductPageInfo(BaseModel):
     total_score = Column(Integer, nullable=False, default=0, comment="总分（9个评分字段+竞品价格得分，变更时重算落库）")
     full_rating_count = Column(Integer, nullable=False, default=0, comment="全量评分次数：评分状态从未评分变为已评分的累计次数")
     feishu_pushed = Column(Integer, nullable=False, default=0, comment="飞书推送标记 0=未推送 1=已推送（防全量流水线重复推送）")
+    eliminated = Column(Integer, nullable=False, default=0, comment="淘汰标记 0=正常 1=已淘汰（全量评分次数>=2且总分<80，移除时次数清零）")
     ai_listing_content = Column(Text, nullable=True, comment="AI生成的Listing内容（JSON：generated_at生成时间 + fields各字段内容与得分）")
     traffic_keywords = Column(String(2000), nullable=True, comment="参考流量词")

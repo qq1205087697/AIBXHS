@@ -986,6 +986,34 @@ def init_db():
             """
             conn.execute(text(create_lock_table_sql))
 
+            # 创建 startop_gateway_credentials 表（星拓网页版网关凭证，反查流量词）
+            create_startop_cred_table_sql = """
+                CREATE TABLE IF NOT EXISTS startop_gateway_credentials (
+                    id INT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+                    auth_token TEXT NOT NULL COMMENT 'Bearer JWT（不含Bearer前缀，约30天有效期）',
+                    user_code VARCHAR(64) NOT NULL DEFAULT '' COMMENT '账号userCode，参与yignite-sign签名',
+                    expires_at DATETIME NULL COMMENT 'token过期时间（可空，调用方可自查JWT exp）',
+                    tenant_id INT NOT NULL DEFAULT 1 COMMENT '租户ID（凭证按租户隔离）',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+                    INDEX idx_startop_cred_tenant (tenant_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='星拓网页版网关凭证表';
+            """
+            conn.execute(text(create_startop_cred_table_sql))
+            # 为已存在的表补 tenant_id 列与索引
+            try:
+                conn.execute(text(
+                    "ALTER TABLE startop_gateway_credentials "
+                    "ADD COLUMN tenant_id INT NOT NULL DEFAULT 1 COMMENT '租户ID（凭证按租户隔离）'"
+                ))
+                conn.execute(text(
+                    "ALTER TABLE startop_gateway_credentials "
+                    "ADD INDEX idx_startop_cred_tenant (tenant_id)"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 列已存在则忽略
+
             # 创建 product_selections 表（作为备份，以防 ORM 创建失败）
             create_product_selection_table_sql = """
                 CREATE TABLE IF NOT EXISTS product_selections (

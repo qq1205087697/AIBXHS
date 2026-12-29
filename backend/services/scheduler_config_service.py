@@ -91,7 +91,7 @@ def get_registry() -> List[Dict[str, Any]]:
         cron("media_gap_scan", "媒体", day_of_week="sun", hour=2, minute=0,
              desc="每周媒体缺失检测", params=_MEDIA_PARAMS),
         cron("e_grade_page_info_push", "产品", day=3, hour=0,
-             desc="每月E等级推送待评分队列"),
+             desc="每月E等级推送待评分队列（排除已淘汰、全量评分次数>2的记录）"),
         cron("pending_queue_pipeline_weekly", "产品", day_of_week="sun", hour=4, minute=30,
              desc="页面优化机器人全量评分流水线（每周日4:30）"),
         cron("oa_social_security_monthly", "OA", day=10, hour=9, minute=0,

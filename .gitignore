@@ -82,3 +82,6 @@ backend/data/meituan-cli/
 
 # 媒体检测扫描缓存/浏览器配置（运行时生成，不入库）
 media_gap_cache/
+
+# 流水线运行时缓存（领星拉取结果按天缓存）
+_pipeline_cache/

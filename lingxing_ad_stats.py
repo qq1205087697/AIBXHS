@@ -30,7 +30,11 @@ from lingxing_api import BASE_URL, APP_ID, get_access_token, get_amazon_sellers,
 
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 TENANT_ID = int(os.getenv("AD_STATS_TENANT_ID", "1"))
-SAMPLE_LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+# 独立运行时可用首个命令行参数控制抽样上限；被流水线等带参调用时安全回退默认值
+try:
+    SAMPLE_LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+except ValueError:
+    SAMPLE_LIMIT = 20
 CSV_PATH = os.path.join(OUT_DIR, "ad_stats_result.csv")
 
 ADS_PATH = "/pb/openapi/newad/spCampaigns"
