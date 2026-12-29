@@ -661,6 +661,7 @@ export const productsApi = {
     product_category?: string;
     parent_code?: string;
     parent_title?: string;
+    color?: string;
     brand?: string;
     purchase_price?: number;
     sale_price?: number;
@@ -683,6 +684,11 @@ export const productsApi = {
   // 生成下一个产品编码（成品 BXHS-CP-##### / 配件 BXHS-PJ-#####）
   getNextCode: (productType: string = "finished") =>
     apiClient.get("/products/next-code", { params: { product_type: productType } }),
+  /** 下一个可用父体编码 BXHS-FT-000xx（与产品管理编辑弹窗「填入最新」同一接口） */
+  getLatestParentCode: () => apiClient.get("/products/latest-parent-code"),
+  /** 已有父体编码下拉（按最近使用去重，可按编码/父标题模糊搜索） */
+  getParentCodes: (keyword?: string) =>
+    apiClient.get("/products/parent-codes", { params: { keyword: keyword || "", limit: 50 } }),
   update: (
     id: number,
     data: {
@@ -695,6 +701,7 @@ export const productsApi = {
       product_category?: string;
       parent_code?: string;
       parent_title?: string;
+      color?: string;
       brand?: string;
       purchase_price?: number;
       sale_price?: number;
@@ -748,6 +755,7 @@ export const productsApi = {
       spu?: string;
       sku?: string;
       title?: string;
+      highlight?: string;
       title_en?: string;
       image_url?: string;
       images?: string[];
@@ -770,6 +778,7 @@ export const productsApi = {
       spu?: string;
       sku?: string;
       title?: string;
+      highlight?: string;
       title_en?: string;
       image_url?: string;
       images?: string[];
@@ -786,9 +795,12 @@ export const productsApi = {
   ) => apiClient.put(`/products/${productId}/platform-products/${ppId}`, data),
   deletePlatformProduct: (productId: number, ppId: number) =>
     apiClient.delete(`/products/${productId}/platform-products/${ppId}`),
-  /** 上品至平台（占位接口：勾选平台商品行后提交） */
+  /** 按平台信息行的站点语言与英文源快照重新 AI 翻译并覆盖（手动，忽略人工锁定） */
+  retranslatePlatformProduct: (productId: number, ppId: number) =>
+    apiClient.post(`/products/${productId}/platform-products/${ppId}/retranslate`),
+  /** 上品成功回执（上品至平台）：标记「是否已上传平台=是」并立即只同步一次 ASIN */
   listPlatformProductsToPlatform: (productId: number, platform_product_ids: number[]) =>
-    apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }),
+    apiClient.post(`/products/${productId}/platform-products/list-to-platform`, { platform_product_ids }, { timeout: 180000 }),
   /** 阶段4统一检查函数手动触发（开发/测试用） */
   autoMediaCheck: (productId: number) =>
     apiClient.post(`/products/${productId}/auto-media/check`),
@@ -821,6 +833,14 @@ export const productsApi = {
     apiClient.get("/products/sync-platform-info/batches", { params: { limit } }),
   rollbackPlatformSyncBatch: (batchId: string) =>
     apiClient.post(`/products/sync-platform-info/batches/${batchId}/rollback`),
+  previewLingxingInfoSync: (body: { product_ids: number[] }) =>
+    apiClient.post("/products/sync-lingxing-info/preview", body),
+  executeLingxingInfoSync: (body: { product_ids: number[]; selected_row_ids: number[] }) =>
+    apiClient.post("/products/sync-lingxing-info/execute", body),
+  getLingxingInfoSyncStatus: () =>
+    apiClient.get("/products/sync-lingxing-info/status"),
+  getFullLingxingInfoSyncProgress: () =>
+    apiClient.get("/products/sync-lingxing-info/full-progress"),
   batchSyncLingxingImages: (body: { product_ids: number[]; overwrite?: boolean }) =>
     apiClient.post("/products/sync-product-images", body),
   batchSyncLingxingImagesStatus: () =>
@@ -1256,7 +1276,10 @@ export const oaApi = {
   // 下午茶：菜单与点单
   loadTeaMenus: () => apiClient.get("/oa/tea-menus"),
   refreshTeaMenus: () => apiClient.post("/oa/tea-menus/refresh"),
-  importTeaMenu: (data: { brand: string; url?: string; items?: { name: string; price: number; description?: string }[] }) =>
+  syncMeituanTeaMenu: (data: Record<string, any>) => apiClient.post("/oa/tea-menus/sync-meituan", data),
+  discoverTeaBrandShop: (data: Record<string, any>) => apiClient.post("/oa/tea-menus/shops/discover", data),
+  listTeaBrandShops: () => apiClient.get("/oa/tea-menus/shops"),
+  importTeaMenu: (data: { brand: string; url?: string; raw?: string; items?: { name: string; price: number; description?: string }[] }) =>
     apiClient.post("/oa/tea-menus/import", data),
   importTeaMenuSmart: (data: { brand: string; url_list: string }) =>
     apiClient.post("/oa/tea-menus/import-smart", data),
@@ -1269,6 +1292,20 @@ export const oaApi = {
   submitTeaOrder: (data: Record<string, any>) => apiClient.post("/oa/tea-orders", data),
   cancelTeaOrder: (id: number) => apiClient.post(`/oa/tea-orders/${id}/cancel`),
   finishTeaOrder: (id: number) => apiClient.post(`/oa/tea-orders/${id}/finish`),
+  // 下午茶统一下单批次（财务审批后推送美团）
+  listTeaOrderBatches: (date: string) => apiClient.get("/oa/tea-order-batches", { params: { date } }),
+  previewTeaOrderBatch: (data: { date: string; brand: string }) => apiClient.post("/oa/tea-order-batches/preview", data),
+  submitTeaBatchApproval: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/submit-approval`),
+  withdrawTeaBatchApproval: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/withdraw-approval`, {}),
+  reviewTeaBatch: (id: number, data: { status: "已通过" | "已驳回"; note?: string }) => apiClient.post(`/oa/tea-order-batches/${id}/review`, data),
+  pushTeaBatchMeituan: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/push-meituan`),
+  getTeaBatchPayLink: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/pay-link`),
+  confirmTeaBatchPaid: (id: number, data?: { paid_amount?: number }) => apiClient.post(`/oa/tea-order-batches/${id}/confirm-paid`, data || {}),
+  cancelTeaBatch: (id: number) => apiClient.post(`/oa/tea-order-batches/${id}/cancel`),
+  // 美团账号设置与自动登录
+  getMeituanAccount: () => apiClient.get("/oa/tea-menus/meituan-account"),
+  saveMeituanAccount: (data: Record<string, any>) => apiClient.put("/oa/tea-menus/meituan-account", data),
+  loginMeituanAccount: () => apiClient.post("/oa/tea-menus/meituan-account/login", {}, { timeout: 240000 }),
 };
 
 // ========== OA 候选人池 / 社保 ==========
@@ -1926,6 +1963,20 @@ export const listingGenerationApi = {
         text: string;
       }>;
     }>("/listing-generation/fetch-asins", data),
+  generateFromInfo: (data: { title: string; keywords: string; category: string; seasonality: string; competitors?: string; site?: string }) =>
+    // 产品选择模式（不落库，同步返回）：供开发机器人添加新品 Listing 区域自动生成/刷新调用
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      data?: {
+        item_highlights: string;
+        bullet_points: string[];
+        product_description: string;
+        search_terms: string;
+        subject_matter: string;
+        forbidden_hits: string[];
+      };
+    }>("/listing-generation/generate-from-info", data, { timeout: 180000 }),
   generate: (data: ListingGenerationPayload) =>
     // 异步生成：后端立即返回生成中记录，AI生成由后台任务执行；超时放宽仅作兜底
     apiClient.post<{
@@ -2451,11 +2502,15 @@ export interface ProductDevelopmentPayload {
   category?: string;
   developer?: string;
   urgency?: string;
+  /** 颜色（同卡变体重复颜色自动加序号，如 红色/红色1/红色2） */
+  color?: string;
   /** 是否有变体：有变体/无变体（默认无变体） */
   has_variant?: string;
   seasonality?: string;
   competitors?: string;
   purchase_price?: number;
+  /** 售价（含价格符号，如 $14.99；添加新品页为 ¥xx.xx） */
+  selling_price?: number | string;
   de_keywords?: string;
   en_keywords?: string;
   au_keywords?: string;
@@ -2468,8 +2523,23 @@ export interface ProductDevelopmentPayload {
   purchase_info?: string;
   // 采购分组对应：[{link, images[], info}]
   purchase_items?: { link?: string; images?: string[]; info?: string }[];
-  // 关联店铺采购数量对应：[{store, quantity}]
-  store_quantities?: { store: string; quantity: number }[];
+  // 关联店铺采购数量对应：[{store, quantity, sku?}]，sku 为按分组自动生成/手填的店铺 SKU
+  store_quantities?: { store: string; quantity: number; sku?: string }[];
+  /** 卡级父标题（同卡变体共享），保存同步 products.parent_title */
+  parent_title?: string;
+  /** 卡级父体编码：前端下拉可传已有/手输编码；留空时后端按 parent_group_key 分配最新 BXHS-FT 序号 */
+  parent_code?: string;
+  /** 同一张新品卡展开的多条记录共享的临时归组键，用于后端分配同一父体编码 */
+  parent_group_key?: string;
+  /** 选品审批联动：关联的选品申请 ID（保存后自动审批并创建补货单） */
+  selection_id?: number;
+  /** 新品 Listing 创作内容（添加新品时自动生成、可修改、刷新重生成） */
+  listing_title?: string;
+  listing_highlights?: string;
+  listing_bullets?: string;
+  listing_description?: string;
+  listing_search_terms?: string;
+  listing_updated_at?: string;
 }
 
 export interface DevelopmentProject
@@ -4554,7 +4624,7 @@ export interface GradePoolItem {
   sales_source?: string | null;
   prev_grade?: string | null;
   computed_at?: string | null;
-  /** 新品（上架≤3个月，销量不参与评级，一律 D；合并行按四国最早首单） */
+  /** 新品保护标记（锚定首单/创建日期在 3 个月内；月销 0~10 时等级为 D 新品保护；合并行按四国最早锚点） */
   is_new?: boolean;
   /** Listing 首单时间（合并行=四国最早） */
   listing_first_order_at?: string | null;
@@ -4573,7 +4643,7 @@ export interface GradePoolResult {
   page_size: number;
   period?: string | null;
   distribution: Record<string, number>;
-  /** 各档中「新品」的计数（用于把 D 的新品/普通分开着色） */
+  /** 各档中「新品」的计数（D 档为新品保护等级） */
   distribution_new?: Record<string, number>;
   new_total?: number;
   /** 筛选候选：当前池口径内真实存在的国家（已排除父行与 GRADE_EXCLUDED_COUNTRIES） */
@@ -4592,6 +4662,33 @@ export interface GradeSummary {
   fallback_ratio: number;
   integrity_warning?: string | null;
 }
+
+export interface GradeRecomputeStatus {
+  is_running: boolean;
+  period?: string | null;
+  progress?: number;
+  step?: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  started_by?: string | null;
+  result?: {
+    ok?: boolean;
+    rows?: number;
+    elapsed_ms?: number;
+    error?: string;
+    [k: string]: unknown;
+  } | null;
+  error?: string | null;
+}
+
+export interface GradeRecomputeStartResult {
+  started: boolean;
+  reason?: "running" | "thread_failed" | null;
+  message?: string;
+  period?: string | null;
+  status?: GradeRecomputeStatus;
+}
+
 export const gradeApi = {
   /** 等级池列表（可见性=库存页同口径；grade 逗号分隔多选） */
   getPool: (params: {
@@ -4613,9 +4710,12 @@ export const gradeApi = {
     country?: string[];
     holiday_filter?: string;
   }) => apiClient.get<GradeSummary>("/grades/summary", { params }),
-  /** 手动重算（仅 admin，同步执行） */
+  /** 启动后台重算（仅 admin，非阻塞；同租户运行中再次调用返回 started=false, reason=running） */
   recompute: (period?: string) =>
-    apiClient.post<{ ok: boolean; [k: string]: unknown }>("/grades/recompute", period ? { period } : undefined, { timeout: 180000 }),
+    apiClient.post<GradeRecomputeStartResult>("/grades/recompute", period ? { period } : undefined),
+  /** 等级池后台重算状态（前端轮询） */
+  getRecomputeStatus: () =>
+    apiClient.get<GradeRecomputeStatus>("/grades/recompute-status"),
   /** 当前等级期与生成时间 */
   getPeriod: () => apiClient.get<{ period: string | null; computed_at: string | null }>("/grades/period"),
 };

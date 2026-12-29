@@ -25,7 +25,10 @@
     → 供父行展开明细与「仅未收录」筛选使用（可能出现父行整体已收录、
       个别子行未收录的部分映射场景）
 - 已收录：快照 sku（按 、,; 拆分后任一段）或 asin 命中 platform_products 的 sku/asin
-- 分类：品名唯一命中 → 疑似缺平台SKU映射；一名多品 → 品名歧义待确认；不命中 → 疑似未建档
+- 收录对标「成品」：只有 product_type='finished' 的成品映射才算已收录，
+  品名同名数量也只统计成品（配件 accessory 不参与判定与歧义分类，2026-12-25）
+- 分类：成品品名唯一命中 → 疑似缺平台SKU映射；成品一名多品 → 品名歧义待确认；
+  不命中 → 疑似未建档
 """
 
 import logging
@@ -100,12 +103,13 @@ def _load_keys(db: Session, tenant_id: int) -> dict:
     sku_set: Set[str] = set()
     asin_set: Set[str] = set()
 
-    # 只保留 products 侧仍有效（未软删、同租户）的映射行；DISTINCT 在库侧去重
+    # 只保留 products 侧仍有效（未软删、同租户、且为成品）的映射行；DISTINCT 在库侧去重
     rows = db.execute(text(
         "SELECT DISTINCT pp.sku FROM platform_products pp "
         "JOIN products p ON p.id = pp.product_id "
         "WHERE pp.tenant_id = :tid AND pp.deleted_at IS NULL "
         "  AND p.tenant_id = :tid AND p.deleted_at IS NULL "
+        "  AND p.product_type = 'finished' "
         "  AND pp.sku IS NOT NULL AND TRIM(pp.sku) <> ''"
     ), {"tid": tenant_id}).fetchall()
     sku_set = {_norm(r[0]) for r in rows if _norm(r[0])}
@@ -115,6 +119,7 @@ def _load_keys(db: Session, tenant_id: int) -> dict:
         "JOIN products p ON p.id = pp.product_id "
         "WHERE pp.tenant_id = :tid AND pp.deleted_at IS NULL "
         "  AND p.tenant_id = :tid AND p.deleted_at IS NULL "
+        "  AND p.product_type = 'finished' "
         "  AND pp.asin IS NOT NULL AND TRIM(pp.asin) <> ''"
     ), {"tid": tenant_id}).fetchall()
     asin_set = {_norm(r[0]) for r in rows if _norm(r[0])}
@@ -130,10 +135,7 @@ def _load_keys(db: Session, tenant_id: int) -> dict:
 
 
 def _load_name_counts(db: Session, tenant_id: int, names: Set[str]) -> Dict[str, int]:
-    """按需查询指定品名在 products 中的重复数量（仅用于分类提示）
-
-    只对「未收录行涉及的品名」查询，避免全量加载 1.5 万个品名。
-    """
+    """按需查询指定品名在 products 中的成品重复数量（仅用于分类提示；配件不计入）"""
     from sqlalchemy import bindparam, text
 
     wanted = [n for n in names if n]
@@ -145,6 +147,7 @@ def _load_name_counts(db: Session, tenant_id: int, names: Set[str]) -> Dict[str,
         stmt = text(
             "SELECT TRIM(name) AS name, COUNT(*) AS n FROM products "
             "WHERE tenant_id = :tid AND deleted_at IS NULL "
+            "  AND product_type = 'finished' "
             "  AND name IS NOT NULL AND TRIM(name) IN :names "
             "GROUP BY TRIM(name)"
         ).bindparams(bindparam("names", expanding=True))

@@ -175,10 +175,13 @@ def init_scheduler():
         replace_existing=True
     )
 
-    # 选品费用字段重抓：佣金/头程/尾程/重量为空或0的记录自动调卖家精灵接口补抓（每2小时）
+    # 选品费用字段重抓：佣金/头程/尾程/重量为空或0的记录自动调卖家精灵接口补抓（每天 01:00 一次）
+    # 原为每2小时一次，对接口过于频繁（易触发出口IP风控），且命中假数据熔断后当天仍会反复空跑
     scheduler.add_job(
         product_selection_fees_rescrape_job,
-        trigger=IntervalTrigger(hours=2),
+        trigger="cron",
+        hour=1,
+        minute=0,
         id="product_selection_fees_rescrape",
         name="选品费用字段重抓（佣金/头程/尾程/重量）",
         replace_existing=True
@@ -666,20 +669,25 @@ def overseas_inventory_sync_job():
     from services.overseas_inventory_service import (
         get_sync_status,
         is_configured,
+        missing_config_keys,
         start_sync_async,
     )
 
     LOCK_KEY = "overseas_inventory_sync"
     MAX_WAIT_SECONDS = 20 * 60
     db = SessionLocal()
+    acquired = False
     try:
         if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=30):
             logger.info("其他进程正在同步海外仓，本进程跳过")
             return
+        acquired = True
 
         if not is_configured():
+            missing = missing_config_keys()
             logger.warning(
-                "海外仓定时同步跳过：未配置 FEISHU_OVERSEAS_BASE_TOKEN / FEISHU_OVERSEAS_TABLE_ID"
+                "海外仓定时同步跳过：缺少环境变量 %s（请在服务器 backend/.env 配置后重启后端）",
+                ", ".join(missing) if missing else "(未知)",
             )
             return
 
@@ -717,14 +725,16 @@ def overseas_inventory_sync_job():
             logger.warning(f"海外仓定时同步超过 {MAX_WAIT_SECONDS}s 仍未结束，停止等待（任务仍在后台运行）")
         else:
             logger.info(
-                "海外仓定时同步完成: 源数据日期=%s, SKU=%s, 主行写入=%s, 快照日期=%s",
+                "海外仓定时同步完成: 源数据日期=%s, SKU=%s, 快照回写=%s, 快照日期=%s",
                 status.get("source_date"), status.get("updated"),
                 status.get("matched"), status.get("snapshot_date"),
             )
     except Exception as e:
         logger.error(f"海外仓定时同步任务异常: {e}", exc_info=True)
     finally:
-        release_distributed_lock(db, LOCK_KEY)
+        # 只有本进程真正拿到锁才释放，避免未拿到锁时误释放其他进程持有的锁
+        if acquired:
+            release_distributed_lock(db, LOCK_KEY)
         db.close()
 
 
@@ -757,6 +767,117 @@ def overseas_backfill_job():
     except Exception as e:
         logger.warning(f"海外仓快照补写失败（不影响主流程）: {e}")
     finally:
+        db.close()
+
+
+def lingxing_full_sync_job():
+    """定时全量同步平台商品的领星信息（流水线版，与产品管理页进度条共用状态文件）。
+
+    仅在服务器实例（.env ENABLE_SCHEDULER=true）启用调度；本地默认关闭不会执行。
+    单次全量约 40~70 分钟、约 2,600 次领星调用：
+      - 分布式锁 + APScheduler max_instances=1 防止多实例/重复触发并发；
+      - 每次定时执行 reset 清空断点做完整刷新；
+      - 若检测到手动脚本正在运行（状态/日志心跳 5 分钟内），本次跳过。
+    """
+    import os
+    import sys
+
+    from config import get_settings
+    from database.database import SessionLocal
+
+    LOCK_KEY = "lingxing_full_sync"
+    db = SessionLocal()
+    acquired = False
+    try:
+        if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=360):
+            logger.info("其他进程正在执行领星信息全量同步，本次定时任务跳过")
+            return
+        acquired = True
+
+        backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        from scripts import run_full_lingxing_sync as full_sync
+
+        if full_sync.is_running_recently():
+            logger.info("检测到全量同步正在运行（手动脚本），本次定时任务跳过")
+            return
+
+        tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
+        logger.info("========== 开始定时全量同步领星信息 ==========")
+        result = full_sync.run_full_sync(
+            tenant_id=tenant_id,
+            execute=True,
+            reset=True,
+            operator_name="定时全量同步",
+            emit_result=False,
+        )
+        logger.info(
+            "领星信息定时全量同步完成: 分组状态=%s, 更新行=%s, 错误分组=%s",
+            result.get("status_counts"),
+            (result.get("summary") or {}).get("rows_updated"),
+            result.get("error_groups"),
+        )
+    except Exception as e:
+        logger.error(f"领星信息定时全量同步异常: {e}", exc_info=True)
+    finally:
+        if acquired:
+            release_distributed_lock(db, LOCK_KEY)
+        db.close()
+
+
+def lingxing_asin_sync_job():
+    """每小时：已上传平台且 ASIN 为空的 Amazon 平台行，按领星只补全 ASIN。
+
+    参数 recent_days（定时任务设置可改，默认 30，0=不限）只处理最近 N 天创建的
+    platform_products 行，避免历史无数据行每小时重复调用领星。
+    """
+    import uuid
+
+    from config import get_settings
+    from database.database import SessionLocal
+    from services import scheduler_config_service as sc
+    from services.lingxing_service import sync_lingxing_asin
+
+    LOCK_KEY = "lingxing_asin_sync"
+    tenant_id = getattr(get_settings(), "OVERSEAS_SYNC_TENANT_ID", 1) or 1
+    db = SessionLocal()
+    acquired = False
+    try:
+        cfg = sc.get_job_config(db, tenant_id, "lingxing_asin_sync")
+        params = (cfg or {}).get("params") or {}
+        try:
+            recent_days = int(params.get("recent_days", 30))
+        except (TypeError, ValueError):
+            recent_days = 30
+
+        if not acquire_distributed_lock(db, LOCK_KEY, timeout_minutes=30):
+            logger.info("其他进程正在执行新品 ASIN 同步，本次定时任务跳过")
+            return
+        acquired = True
+
+        batch_id = uuid.uuid4().hex[:16]
+        result = sync_lingxing_asin(
+            db, tenant_id,
+            recent_days=recent_days if recent_days > 0 else None,
+            batch_id=batch_id,
+            operator_name="定时同步ASIN",
+        )
+        logger.info(
+            "新品ASIN定时同步完成: 候选=%s 更新=%s 未查到=%s 未匹配店铺=%s 接口调用=%s 错误=%s batch=%s recent_days=%s",
+            result.get("rows_total"), result.get("rows_updated"), result.get("rows_no_data"),
+            result.get("rows_unmatched_store"), result.get("lingxing_calls"),
+            len(result.get("errors") or []), batch_id, recent_days,
+        )
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.error(f"新品ASIN定时同步异常: {e}", exc_info=True)
+    finally:
+        if acquired:
+            release_distributed_lock(db, LOCK_KEY)
         db.close()
 
 
@@ -1603,6 +1724,9 @@ WEIGHT_UNIT_TO_KG = {
 # 假数据检测阈值：接口按出口IP风控时，不同ASIN会返回同一产品的同一组费用（曾致全库被假值覆盖）
 FAKE_FEE_SIG_ASIN_LIMIT = 20   # 同站点同一费用组合(佣金/尾程/重量)出现在 >=N 个不同ASIN上 → 判假
 FAKE_FEE_SIG_STREAK_LIMIT = 6  # 连续N个不同ASIN返回完全相同费用组合 → 判假
+# 假数据熔断后的冷却：命中假数据的当天，定时补缺不再重复触发（次日定时自动恢复；
+# 手动「重新计算FBA利润」全量与勾选重算不受冷却限制，便于更换网络后立即验证）
+_fba_fake_abort_day = None  # date：最近一次因假数据中止的日期
 
 
 # ========== FBA利润重抓实时进度（内存态） ==========
@@ -1752,6 +1876,7 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
     假数据自动熔断：接口按出口IP风控时会对不同ASIN返回同一产品的相同费用，
     检测到同一费用组合出现在多个不同ASIN（或连续命中）即自动报错中止本次抓取，
     回滚未提交写入，并写站内小铃铛告警通知管理员与触发人。"""
+    global _fba_fake_abort_day
     import requests
     from database.database import SessionLocal
     from sqlalchemy import text
@@ -1770,6 +1895,17 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
             )
             return
         locked = True
+
+        # 假数据冷却：当天已因假数据中止过，定时补缺不再重复触发（次日定时自动恢复）。
+        # 手动「重新计算FBA利润」（full）与勾选重算（ids）不受限，便于更换网络后立即验证
+        if not full and not ids and _fba_fake_abort_day == datetime.now().date():
+            _fba_rescrape_progress_set(
+                running=False,
+                note="上次因接口返回假数据已中止，今日冷却中，明日定时再重试",
+                finished_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            logger.info("选品FBA利润重抓：假数据冷却中（今日已中止过），本次定时补缺跳过")
+            return
 
         # 目标集：ids 指定=仅重算勾选记录（强制，仅可见记录）；
         # full=全部记录刷新；常规=费用不完整记录补抓
@@ -2008,6 +2144,7 @@ def product_selection_fees_rescrape_job(limit: int = None, full: bool = False, i
 
         if aborted_fake is not None:
             # 检测到假数据 -> 自动报错中止，并发站内小铃铛通知（受影响租户管理员 + 触发人）
+            _fba_fake_abort_day = datetime.now().date()  # 当天冷却：定时补缺不再重复触发
             note = (
                 f"检测到接口返回假数据（疑似IP被风控）：{aborted_fake['count']} 个不同ASIN返回同一组费用"
                 f"（佣金{aborted_fake['commission']}/尾程{aborted_fake['last_mile_cost']}/"
@@ -2660,7 +2797,38 @@ def generate_social_security_month(db, oa_ext, tenant_id: int, month: str):
     return {**res, "inserted": inserted}
 
 
-from services.auto_media_service import auto_media_scan_job as _auto_media_scan_job
+def oa_tea_menu_daily_sync_job():
+    """每日同步下午茶美团菜单：按 oa_tea_brand_shops 绑定的门店逐个拉取并更新 oa_tea_menus。"""
+    db = None
+    lock_key = "oa_tea_menu_daily_sync"
+    try:
+        from database.database import SessionLocal
+        from services.meituan_menu import sync_all_brand_menus
+
+        db = SessionLocal()
+        if not acquire_distributed_lock(db, lock_key, timeout_minutes=30):
+            return
+        results = sync_all_brand_menus()
+        if not results:
+            logger.info("[下午茶菜单每日同步] 无已绑定门店，跳过")
+        for r in results:
+            if r.get("success"):
+                logger.info(
+                    f"[下午茶菜单每日同步] {r.get('brand')} 成功: {r.get('shop_name')} "
+                    f"{r.get('items')} 款 / {r.get('categories')} 个分类"
+                )
+            else:
+                logger.warning(f"[下午茶菜单每日同步] {r.get('brand')} 失败: {r.get('error')}")
+    except Exception as e:
+        logger.error(f"[下午茶菜单每日同步] 任务执行失败: {e}", exc_info=True)
+    finally:
+        try:
+            if db is not None:
+                release_distributed_lock(db, lock_key)
+                db.close()
+        except Exception:
+            pass
+
 
 _JOB_FUNCS = {
     "inventory_check": check_inventory_job,
@@ -2679,6 +2847,8 @@ _JOB_FUNCS = {
     "low_star_stats_daily": low_star_stats_job,
     "startop_word_pull": startop_pull_job,
     "product_sales_name_backfill": backfill_product_sales_name_job,
+    "lingxing_full_sync": lingxing_full_sync_job,
+    "lingxing_asin_sync": lingxing_asin_sync_job,
     "overseas_inventory_sync": overseas_inventory_sync_job,
     "overseas_inventory_backfill": overseas_backfill_job,
     "product_selection_group_expire": product_selection_group_expire_job,
@@ -2686,7 +2856,7 @@ _JOB_FUNCS = {
     "media_gap_scan": media_gap_scan_job,
     "e_grade_page_info_push": push_e_grade_page_info_job,
     "oa_social_security_monthly": social_security_monthly_job,
-    "auto_media_scan": _auto_media_scan_job,
+    "oa_tea_menu_daily_sync": oa_tea_menu_daily_sync_job,
 }
 
 

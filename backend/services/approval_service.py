@@ -33,6 +33,7 @@ BIZ_TYPES = {
     "hiring": "岗位招新申请",
     "outing": "外出申请",
     "social_security": "社保公积金缴纳确认",
+    "tea_order": "下午茶下单申请",
 }
 
 BIZ_LINKS = {
@@ -43,6 +44,7 @@ BIZ_LINKS = {
     "hiring": "sub:hiring",
     "outing": "sub:ap-outing",
     "social_security": "sub:social",
+    "tea_order": "cat:下午茶",
 }
 
 DEFAULT_STEPS = [{
@@ -51,6 +53,20 @@ DEFAULT_STEPS = [{
     "roles": list(ADMIN_ROLES),
     "users": [],
 }]
+
+# 各业务类型默认审批节点（未配置流程模板时兜底）；tea_order 默认进入财务审核节点
+_DEFAULT_STEPS_BY_TYPE = {
+    "tea_order": [{
+        "name": "财务审核",
+        "mode": "or",
+        "roles": list(ADMIN_ROLES),
+        "users": [],
+    }],
+}
+
+
+def _default_steps_for(biz_type: str) -> list:
+    return _DEFAULT_STEPS_BY_TYPE.get(biz_type) or DEFAULT_STEPS
 
 # ==================== 表结构（幂等） ====================
 
@@ -286,7 +302,7 @@ def ensure_default_flows(db: Session, tenant_id: int) -> list:
             "INSERT IGNORE INTO oa_approval_flows (tenant_id, biz_type, name, steps_json, enabled, updated_by) "
             "VALUES (:t, :bt, :name, :steps, 1, 'system')"
         ), {"t": tenant_id, "bt": biz_type, "name": _flow_default_name(biz_type),
-            "steps": _dumps(DEFAULT_STEPS)})
+            "steps": _dumps(_default_steps_for(biz_type))})
         created = True
     if created:
         db.commit()
@@ -302,9 +318,9 @@ def _get_flow_steps(db: Session, tenant_id: int, biz_type: str) -> tuple:
         "WHERE tenant_id = :t AND biz_type = :bt AND enabled = 1 ORDER BY id DESC LIMIT 1"
     ), {"t": tenant_id, "bt": biz_type}).mappings().first()
     if row:
-        steps = _loads(row["steps_json"]) or DEFAULT_STEPS
+        steps = _loads(row["steps_json"]) or _default_steps_for(biz_type)
         return row["id"], row["name"], steps
-    return None, _flow_default_name(biz_type), DEFAULT_STEPS
+    return None, _flow_default_name(biz_type), _default_steps_for(biz_type)
 
 
 def _serialize_flow(r: dict) -> dict:
@@ -856,6 +872,20 @@ def _business_row_info(db: Session, tenant_id: int, biz_type: str, biz_id: int) 
                 "title": f"外出申请（{r['outing_type'] or ''} {r['reason'] or ''}）"[:80],
                 "summary": (r["reason"] or "")[:200], "username": r["username"],
                 "nickname": r["nickname"], "user_id": _uid(db, tenant_id, r["username"])}
+    if biz_type == "tea_order":
+        r = db.execute(text(
+            "SELECT id, biz_date, brand, pay_total, status, approval_status, created_by "
+            "FROM oa_tea_order_batches WHERE id=:i AND tenant_id=:t"),
+            {"i": biz_id, "t": tenant_id}).mappings().first()
+        if not r:
+            return {}
+        b_status = r["approval_status"] or ""
+        status = {"审批中": "待审批", "已通过": "已通过", "已驳回": "已驳回", "已撤回": "已撤回"}.get(b_status, "待审批")
+        return {"status": status,
+                "title": f"下午茶下单申请（{r['biz_date']} {r['brand']} 预计实付 ¥{float(r['pay_total'] or 0):.2f}）",
+                "summary": f"{r['biz_date']} {r['brand']} 下午茶统一下单，预计实付 ¥{float(r['pay_total'] or 0):.2f}",
+                "username": r["created_by"], "nickname": r["created_by"],
+                "user_id": _uid(db, tenant_id, r["created_by"])}
     if biz_type == "social_security":
         r = db.execute(text(
             "SELECT id, `year_month`, status, total_count, ss_count, fund_count, ss_total, fund_total, "
@@ -965,6 +995,37 @@ def _apply_business_result(db: Session, inst: dict, final_status: str, actor, co
                       target_name=f"{row['nickname'] or row['username']} {row['type'] or ''} {row['total']}元",
                       before_data=before, after_data={"status": final_status, "approver": actor_name, "approve_note": note},
                       summary=f"审批 {row['nickname'] or row['username']} 的{row['type'] or '费用'}报销申请（{row['total']}元）：{final_status}")
+        return
+
+    if biz_type == "tea_order":
+        row = db.execute(text(
+            "SELECT id, biz_date, brand, pay_total, status, approval_status, created_by "
+            "FROM oa_tea_order_batches WHERE id=:i AND tenant_id=:t"),
+            {"i": biz_id, "t": tenant_id}).mappings().first()
+        if not row:
+            return
+        if final_status == "已通过":
+            new_status, new_approval = "已通过待推单", "已通过"
+        elif final_status == "已驳回":
+            new_status, new_approval = "已驳回", "已驳回"
+        else:
+            new_status, new_approval = "已报价", "已撤回"
+        before = {"status": row["status"], "approval_status": row["approval_status"]}
+        db.execute(text(
+            "UPDATE oa_tea_order_batches SET status=:st, approval_status=:aps, approver=:a, approve_note=:n, "
+            "updated_at=NOW() WHERE id=:i AND tenant_id=:t"
+        ), {"st": new_status, "aps": new_approval, "a": actor_name, "n": note[:255], "i": biz_id, "t": tenant_id})
+        if final_status != "已撤回" and row["created_by"]:
+            tip = "，可到「下午茶 → 全部点单 → 批次下单」推送美团订单并获取支付码" if final_status == "已通过" else ""
+            _notify_users(db, tenant_id, [row["created_by"]], "下午茶下单审批结果",
+                          f"{row['biz_date']} {row['brand']} 下午茶下单申请（预计实付 ¥{float(row['pay_total'] or 0):.2f}）{final_status}"
+                          + (f"，审批意见：{note}" if note else "") + tip,
+                          link=biz_link, ntype="approval")
+        log_oa_action(db, actor_obj, "审批下午茶下单申请", target_type="tea_order_batch", target_id=biz_id,
+                      target_name=f"{row['biz_date']} {row['brand']} ¥{float(row['pay_total'] or 0):.2f}",
+                      before_data=before,
+                      after_data={"status": new_status, "approval_status": new_approval, "approver": actor_name, "approve_note": note},
+                      summary=f"审批 {row['biz_date']} {row['brand']} 下午茶下单申请（预计实付 ¥{float(row['pay_total'] or 0):.2f}）：{final_status}")
         return
 
     if biz_type == "social_security":

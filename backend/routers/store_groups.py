@@ -9,6 +9,37 @@ from models.user import User
 
 router = APIRouter(prefix="/api/store-groups", tags=["store-groups"])
 
+# 动态分组规则：all_amazon = 自动包含租户下全部 Amazon 店铺（只读成员/店铺，不占用 stores.group_id）
+RULE_ALL_AMAZON = "all_amazon"
+_AMAZON_STORE_MATCH = "LOWER(TRIM(s.platform)) IN ('amazon', '亚马逊')"
+
+
+def _get_group_rule(db: Session, tenant_id: int, group_id: int) -> str:
+    row = db.execute(
+        text("SELECT rule_type FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+        {"id": group_id, "tid": tenant_id},
+    ).fetchone()
+    return (str(row[0]).strip() if row and row[0] else "")
+
+
+def _amazon_store_count(db: Session, tenant_id: int) -> int:
+    return int(db.execute(text(
+        f"SELECT COUNT(*) FROM stores s WHERE s.tenant_id = :tid AND s.deleted_at IS NULL "
+        f"AND {_AMAZON_STORE_MATCH}"
+    ), {"tid": tenant_id}).scalar() or 0)
+
+
+def _amazon_members(db: Session, tenant_id: int):
+    rows = db.execute(text(f"""
+        SELECT DISTINCT u.id, COALESCE(NULLIF(u.nickname, ''), u.username) AS name
+        FROM stores s
+        INNER JOIN user_stores us ON us.store_id = s.id AND us.tenant_id = :tid
+        INNER JOIN users u ON u.id = us.user_id AND u.deleted_at IS NULL
+        WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND {_AMAZON_STORE_MATCH}
+        ORDER BY name ASC
+    """), {"tid": tenant_id}).fetchall()
+    return [{"id": int(r[0]), "name": r[1]} for r in rows]
+
 
 class StoreGroupCreate(BaseModel):
     name: str
@@ -30,41 +61,57 @@ async def get_store_groups(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        query = text("""
-            SELECT sg.id, sg.name, sg.description, sg.created_at,
-                   COUNT(DISTINCT s.id) as store_count,
-                   GROUP_CONCAT(DISTINCT CONCAT(u.id, ':', COALESCE(NULLIF(u.nickname, ''), u.username)) SEPARATOR '|') as member_pairs
-            FROM store_groups sg
-            LEFT JOIN stores s ON s.group_id = sg.id AND s.deleted_at IS NULL
-            LEFT JOIN user_stores us ON us.store_id = s.id AND us.tenant_id = sg.tenant_id
-            LEFT JOIN users u ON u.id = us.user_id AND u.deleted_at IS NULL
-            WHERE sg.tenant_id = :tenant_id AND sg.deleted_at IS NULL
-            GROUP BY sg.id, sg.name, sg.description, sg.created_at
-            ORDER BY sg.created_at DESC
-        """)
-        rows = db.execute(query, {"tenant_id": current_user.tenant_id}).fetchall()
+        g_rows = db.execute(text("""
+            SELECT id, name, description, created_at, rule_type
+            FROM store_groups
+            WHERE tenant_id = :tenant_id AND deleted_at IS NULL
+            ORDER BY created_at DESC
+        """), {"tenant_id": current_user.tenant_id}).fetchall()
+
+        count_map = {
+            int(r[0]): int(r[1] or 0)
+            for r in db.execute(text("""
+                SELECT gid, COUNT(DISTINCT sid) FROM (
+                    SELECT group_id AS gid, id AS sid FROM stores
+                    WHERE tenant_id = :tenant_id AND deleted_at IS NULL AND group_id IS NOT NULL
+                    UNION
+                    SELECT sgs.group_id AS gid, sgs.store_id AS sid
+                    FROM store_group_stores sgs
+                    INNER JOIN stores s ON s.id = sgs.store_id AND s.deleted_at IS NULL
+                    WHERE sgs.tenant_id = :tenant_id
+                ) t GROUP BY gid
+            """), {"tenant_id": current_user.tenant_id}).fetchall()
+        }
+        members_map: dict = {}
+        for gid, uid, name in db.execute(text("""
+            SELECT sgu.group_id, u.id, COALESCE(NULLIF(u.nickname, ''), u.username)
+            FROM store_group_users sgu
+            INNER JOIN users u ON u.id = sgu.user_id AND u.deleted_at IS NULL
+            WHERE sgu.tenant_id = :tenant_id
+            GROUP BY sgu.group_id, u.id, COALESCE(NULLIF(u.nickname, ''), u.username)
+            ORDER BY COALESCE(NULLIF(u.nickname, ''), u.username) ASC
+        """), {"tenant_id": current_user.tenant_id}).fetchall():
+            members_map.setdefault(int(gid), []).append({"id": int(uid), "name": name})
+
         groups = []
-        for row in rows:
-            # 解析 "用户ID:姓名" 对 → 人员列表（分组下所有店铺的人员去重）
-            members = []
-            if row[5]:
-                seen_ids = set()
-                for pair in str(row[5]).split("|"):
-                    if ":" in pair:
-                        uid_str, name = pair.split(":", 1)
-                        try:
-                            uid = int(uid_str)
-                        except ValueError:
-                            continue
-                        if uid not in seen_ids:
-                            seen_ids.add(uid)
-                            members.append({"id": uid, "name": name})
+        for gid, name, description, created_at, rule_type in g_rows:
+            rule = str(rule_type or "").strip()
+            if rule == RULE_ALL_AMAZON:
+                store_count = _amazon_store_count(db, current_user.tenant_id)
+                members = _amazon_members(db, current_user.tenant_id)
+            else:
+                store_count = count_map.get(int(gid), 0)
+                members = members_map.get(int(gid), [])
             groups.append({
-                "id": row[0],
-                "name": row[1],
-                "description": row[2],
-                "created_at": row[3].strftime("%Y-%m-%d %H:%M:%S") if row[3] else "",
-                "store_count": int(row[4] or 0),
+                "id": gid,
+                "name": name,
+                "description": description,
+                "created_at": (
+                    created_at.strftime("%Y-%m-%d %H:%M:%S") if hasattr(created_at, "strftime")
+                    else (str(created_at) if created_at else "")
+                ),
+                "rule_type": rule or None,
+                "store_count": store_count,
                 "member_count": len(members),
                 "members": members,
             })
@@ -81,18 +128,39 @@ async def get_store_group_tree(
     """一次性返回：分组→店铺树（含站点）+ 站点负责人→站点映射（用于店铺选项按负责人筛选）"""
     try:
         g_rows = db.execute(text("""
-            SELECT sg.id, sg.name, s.id, s.name, s.site
+            SELECT sg.id, sg.name, s.id, s.name, s.site, sg.rule_type
             FROM store_groups sg
-            LEFT JOIN stores s ON s.group_id = sg.id AND s.deleted_at IS NULL
+            LEFT JOIN stores s ON s.deleted_at IS NULL AND (
+                s.group_id = sg.id
+                OR EXISTS (
+                    SELECT 1 FROM store_group_stores sgs
+                    WHERE sgs.group_id = sg.id AND sgs.store_id = s.id
+                )
+            )
             WHERE sg.tenant_id = :tenant_id AND sg.deleted_at IS NULL
             ORDER BY sg.created_at DESC, s.name ASC, s.site ASC
         """), {"tenant_id": current_user.tenant_id}).fetchall()
 
         groups: dict = {}
-        for gid, gname, sid, sname, site in g_rows:
-            entry = groups.setdefault(gid, {"id": gid, "name": gname, "stores": []})
-            if sid:
+        for gid, gname, sid, sname, site, rule_type in g_rows:
+            entry = groups.setdefault(
+                gid, {"id": gid, "name": gname, "rule_type": (str(rule_type).strip() if rule_type else None), "stores": []}
+            )
+            if sid and not any(x["id"] == sid for x in entry["stores"]):
                 entry["stores"].append({"id": sid, "name": sname, "site": site})
+
+        # 动态分组：自动包含全部 Amazon 店铺
+        virtual_ids = [g["id"] for g in groups.values() if g.get("rule_type") == RULE_ALL_AMAZON]
+        if virtual_ids:
+            amazon_stores = db.execute(text(f"""
+                SELECT s.id, s.name, s.site FROM stores s
+                WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND {_AMAZON_STORE_MATCH}
+                ORDER BY s.name ASC, s.site ASC
+            """), {"tid": current_user.tenant_id}).fetchall()
+            amazon_list = [{"id": r[0], "name": r[1], "site": r[2]} for r in amazon_stores]
+            for gid in virtual_ids:
+                existing_ids = {s["id"] for s in groups[gid]["stores"]}
+                groups[gid]["stores"].extend(s for s in amazon_list if s["id"] not in existing_ids)
 
         # 站点负责人映射：用户 → 其名下店铺的站点集合（user_stores -> stores）
         owner_rows = db.execute(text("""
@@ -112,7 +180,7 @@ async def get_store_group_tree(
             "success": True,
             "data": {
                 "groups": [
-                    {"id": g["id"], "name": g["name"], "stores": g["stores"]}
+                    {"id": g["id"], "name": g["name"], "rule_type": g.get("rule_type"), "stores": g["stores"]}
                     for g in groups.values()
                 ],
                 "owner_sites": {k: sorted(v) for k, v in owner_sites.items()},
@@ -226,9 +294,12 @@ async def get_dashboard_filter_options(
                        GROUP_CONCAT(DISTINCT s.platform) AS platforms,
                        COUNT(DISTINCT s.id) AS store_count
                 FROM store_groups sg
-                INNER JOIN stores s ON s.group_id = sg.id
-                    AND s.deleted_at IS NULL AND s.status = 'active'
+                INNER JOIN stores s ON s.deleted_at IS NULL AND s.status = 'active'
                     AND s.platform IS NOT NULL AND s.platform != ''
+                    AND (
+                        s.group_id = sg.id
+                        OR EXISTS (SELECT 1 FROM store_group_stores sgs WHERE sgs.group_id = sg.id AND sgs.store_id = s.id)
+                    )
                 WHERE sg.tenant_id = :tenant_id AND sg.deleted_at IS NULL
                 GROUP BY sg.name
                 ORDER BY sg.name ASC
@@ -248,9 +319,12 @@ async def get_dashboard_filter_options(
                        GROUP_CONCAT(DISTINCT s.platform) AS platforms,
                        COUNT(DISTINCT s.id) AS store_count
                 FROM store_groups sg
-                INNER JOIN stores s ON s.group_id = sg.id
-                    AND s.deleted_at IS NULL AND s.status = 'active'
+                INNER JOIN stores s ON s.deleted_at IS NULL AND s.status = 'active'
                     AND s.platform IS NOT NULL AND s.platform != ''
+                    AND (
+                        s.group_id = sg.id
+                        OR EXISTS (SELECT 1 FROM store_group_stores sgs WHERE sgs.group_id = sg.id AND sgs.store_id = s.id)
+                    )
                 INNER JOIN user_stores us ON us.store_id = s.id
                     AND us.user_id = :uid AND us.tenant_id = :tenant_id
                 WHERE sg.tenant_id = :tenant_id AND sg.deleted_at IS NULL
@@ -267,6 +341,31 @@ async def get_dashboard_filter_options(
             }
             for row in g_rows
         ]
+
+        # 动态分组（全部 Amazon 店铺）：按当前用户可见范围补充
+        v_rows = db.execute(text(
+            "SELECT id, name FROM store_groups WHERE tenant_id = :tid AND deleted_at IS NULL "
+            "AND rule_type = :rule"
+        ), {"tid": current_user.tenant_id, "rule": RULE_ALL_AMAZON}).fetchall()
+        for _vid, vname in v_rows:
+            if any(str(g.get("name") or "").strip() == str(vname).strip() for g in groups):
+                continue
+            if is_admin:
+                cnt = db.execute(text(f"""
+                    SELECT COUNT(DISTINCT s.id) FROM stores s
+                    WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND s.status = 'active'
+                      AND {_AMAZON_STORE_MATCH}
+                """), {"tid": current_user.tenant_id}).scalar() or 0
+            else:
+                cnt = db.execute(text(f"""
+                    SELECT COUNT(DISTINCT s.id) FROM stores s
+                    INNER JOIN user_stores us ON us.store_id = s.id
+                        AND us.user_id = :uid AND us.tenant_id = :tid
+                    WHERE s.tenant_id = :tid AND s.deleted_at IS NULL AND s.status = 'active'
+                      AND {_AMAZON_STORE_MATCH}
+                """), {"uid": current_user.id, "tid": current_user.tenant_id}).scalar() or 0
+            if int(cnt) > 0:
+                groups.append({"name": vname, "platforms": "amazon", "store_count": int(cnt)})
 
         # 店铺列表：非 Amazon 平台的 active 店铺（Amazon 平台店铺筛选读分组，其他平台读店铺）
         if is_admin:
@@ -352,18 +451,33 @@ async def get_group_stores(
 ):
     try:
         check = db.execute(
-            text("SELECT id FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, rule_type FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": group_id, "tid": current_user.tenant_id},
         ).fetchone()
         if not check:
             raise HTTPException(status_code=404, detail="分组不存在")
 
-        query = text("""
-            SELECT s.id, s.name, s.ziniao_account, s.inventory_name, s.platform, s.site, s.status, s.ziniao_start_name
-            FROM stores s
-            WHERE s.group_id = :group_id AND s.tenant_id = :tenant_id AND s.deleted_at IS NULL
-            ORDER BY s.name ASC, s.site ASC
-        """)
+        if str(check[1] or "").strip() == RULE_ALL_AMAZON:
+            query = text(f"""
+                SELECT s.id, s.name, s.ziniao_account, s.inventory_name, s.platform, s.site, s.status, s.ziniao_start_name
+                FROM stores s
+                WHERE s.tenant_id = :tenant_id AND s.deleted_at IS NULL AND {_AMAZON_STORE_MATCH}
+                ORDER BY s.name ASC, s.site ASC
+            """)
+        else:
+            query = text("""
+                SELECT s.id, s.name, s.ziniao_account, s.inventory_name, s.platform, s.site, s.status, s.ziniao_start_name
+                FROM stores s
+                WHERE s.tenant_id = :tenant_id AND s.deleted_at IS NULL
+                  AND (
+                      s.group_id = :group_id
+                      OR EXISTS (
+                          SELECT 1 FROM store_group_stores sgs
+                          WHERE sgs.group_id = :group_id AND sgs.store_id = s.id
+                      )
+                  )
+                ORDER BY s.name ASC, s.site ASC
+            """)
         rows = db.execute(query, {"group_id": group_id, "tenant_id": current_user.tenant_id}).fetchall()
         stores = [{"id": r[0], "name": r[1], "ziniao_account": r[2], "inventory_name": r[3], "platform": r[4], "site": r[5], "status": r[6], "ziniao_start_name": r[7] or ""} for r in rows]
         return {"success": True, "data": stores}
@@ -461,6 +575,15 @@ async def delete_store_group(
         if not check:
             raise HTTPException(status_code=404, detail="分组不存在")
 
+        # 删除分组：仅清理本分组自身关系；附加成员(other groups)只删关联行，不影响其主分组
+        db.execute(
+            text("DELETE FROM store_group_stores WHERE group_id = :gid AND tenant_id = :tid"),
+            {"gid": group_id, "tid": current_user.tenant_id},
+        )
+        db.execute(
+            text("DELETE FROM store_group_users WHERE group_id = :gid AND tenant_id = :tid"),
+            {"gid": group_id, "tid": current_user.tenant_id},
+        )
         db.execute(
             text("UPDATE stores SET group_id = NULL, updated_at = NOW() WHERE group_id = :gid AND tenant_id = :tid"),
             {"gid": group_id, "tid": current_user.tenant_id},
@@ -487,11 +610,16 @@ async def batch_add_stores_to_group(
 ):
     try:
         check = db.execute(
-            text("SELECT id FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, rule_type FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": group_id, "tid": current_user.tenant_id},
         ).fetchone()
         if not check:
             raise HTTPException(status_code=404, detail="分组不存在")
+        if str(check[1] or "").strip() == RULE_ALL_AMAZON:
+            raise HTTPException(
+                status_code=400,
+                detail="「全 Amazon 店铺」为动态分组，自动包含全部 Amazon 店铺，无需手动添加/移动",
+            )
 
         if not data.store_ids:
             raise HTTPException(status_code=400, detail="请选择要添加的店铺")
@@ -501,15 +629,47 @@ async def batch_add_stores_to_group(
         params["tenant_id"] = current_user.tenant_id
         params["group_id"] = group_id
 
-        db.execute(
+        # 多分组：未分组店铺直接归入本分组；已属于其他分组的店铺写入附加关系，
+        # 不修改其 stores.group_id（原分组和人员都不受影响）
+        existing_rows = db.execute(
             text(f"""
-                UPDATE stores SET group_id = :group_id, updated_at = NOW()
-                WHERE id IN ({placeholders}) AND tenant_id = :tenant_id
+                SELECT id, group_id FROM stores
+                WHERE id IN ({placeholders}) AND tenant_id = :tenant_id AND deleted_at IS NULL
             """),
             params,
-        )
+        ).fetchall()
+        added = 0
+        for r in existing_rows:
+            sid = int(r[0])
+            cur_gid = int(r[1]) if r[1] is not None else None
+            if cur_gid == int(group_id):
+                continue
+            if cur_gid is None:
+                db.execute(text("""
+                    UPDATE stores SET group_id = :group_id, updated_at = NOW()
+                    WHERE id = :sid AND tenant_id = :tid
+                """), {"group_id": group_id, "sid": sid, "tid": current_user.tenant_id})
+                db.execute(text("""
+                    DELETE FROM store_group_stores
+                    WHERE tenant_id = :tid AND group_id = :group_id AND store_id = :sid
+                """), {"tid": current_user.tenant_id, "group_id": group_id, "sid": sid})
+            else:
+                has = db.execute(text("""
+                    SELECT 1 FROM store_group_stores
+                    WHERE tenant_id = :tid AND group_id = :group_id AND store_id = :sid
+                """), {"tid": current_user.tenant_id, "group_id": group_id, "sid": sid}).fetchone()
+                if not has:
+                    db.execute(text("""
+                        INSERT INTO store_group_stores (tenant_id, group_id, store_id)
+                        VALUES (:tid, :group_id, :sid)
+                    """), {"tid": current_user.tenant_id, "group_id": group_id, "sid": sid})
+            added += 1
+
         db.commit()
-        return {"success": True, "message": f"成功添加 {len(data.store_ids)} 个店铺到分组"}
+        return {
+            "success": True,
+            "message": f"成功为分组添加 {added} 个店铺（已在其他分组的店铺以多分组方式加入，不影响原分组）",
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -525,6 +685,19 @@ async def remove_store_from_group(
     current_user: User = Depends(get_current_admin_user),
 ):
     try:
+        rule = _get_group_rule(db, current_user.tenant_id, group_id)
+        if rule == RULE_ALL_AMAZON:
+            raise HTTPException(
+                status_code=400,
+                detail="「全 Amazon 店铺」为动态分组，自动包含全部 Amazon 店铺，不能移除店铺",
+            )
+        db.execute(
+            text("""
+                DELETE FROM store_group_stores
+                WHERE group_id = :group_id AND store_id = :store_id AND tenant_id = :tenant_id
+            """),
+            {"store_id": store_id, "group_id": group_id, "tenant_id": current_user.tenant_id},
+        )
         db.execute(
             text("""
                 UPDATE stores SET group_id = NULL, updated_at = NOW()
@@ -551,26 +724,29 @@ async def get_group_members(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin_user)
 ):
-    """获取店铺分组关联的人员列表（合并分组下所有店铺的人员）"""
+    """获取店铺分组人员列表（分组独立人员名单 store_group_users，与店铺权限解耦）"""
     try:
         # 验证分组存在且属于当前租户
         check = db.execute(
-            text("SELECT id FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, rule_type FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": group_id, "tid": current_user.tenant_id}
         ).fetchone()
         if not check:
             raise HTTPException(status_code=404, detail="分组不存在")
 
-        # 获取分组下所有店铺的人员（去重）
-        query = text("""
-            SELECT DISTINCT u.id, u.username, u.nickname, u.email
-            FROM users u
-            INNER JOIN user_stores us ON u.id = us.user_id
-            INNER JOIN stores s ON us.store_id = s.id
-            WHERE s.group_id = :group_id AND us.tenant_id = :tid AND u.deleted_at IS NULL
-            ORDER BY u.nickname ASC
-        """)
-        rows = db.execute(query, {"group_id": group_id, "tid": current_user.tenant_id}).fetchall()
+        if str(check[1] or "").strip() == RULE_ALL_AMAZON:
+            members = _amazon_members(db, current_user.tenant_id)
+            return {"success": True, "data": [
+                {"id": m["id"], "username": "", "name": m["name"], "email": None} for m in members
+            ]}
+
+        rows = db.execute(text("""
+            SELECT u.id, u.username, u.nickname, u.email
+            FROM store_group_users sgu
+            INNER JOIN users u ON u.id = sgu.user_id AND u.deleted_at IS NULL
+            WHERE sgu.group_id = :group_id AND sgu.tenant_id = :tid
+            ORDER BY COALESCE(NULLIF(u.nickname, ''), u.username) ASC
+        """), {"group_id": group_id, "tid": current_user.tenant_id}).fetchall()
         members = [{"id": r[0], "username": r[1], "name": r[2] or r[1], "email": r[3]} for r in rows]
         return {"success": True, "data": members}
     except HTTPException:
@@ -586,54 +762,48 @@ async def set_group_members(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin_user)
 ):
-    """批量为店铺分组下所有店铺设置人员"""
+    """设置店铺分组自身人员名单（只写 store_group_users，不改 user_stores，也不影响其他分组）"""
     try:
         # 验证分组存在且属于当前租户
         check = db.execute(
-            text("SELECT id FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, rule_type FROM store_groups WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": group_id, "tid": current_user.tenant_id}
         ).fetchone()
         if not check:
             raise HTTPException(status_code=404, detail="分组不存在")
+        if str(check[1] or "").strip() == RULE_ALL_AMAZON:
+            raise HTTPException(
+                status_code=400,
+                detail="「全 Amazon 店铺」为动态分组，人员由各店铺原分组维护，不能批量覆盖",
+            )
 
-        # 获取分组下所有店铺
-        stores = db.execute(
-            text("SELECT id FROM stores WHERE group_id = :gid AND tenant_id = :tid AND deleted_at IS NULL"),
-            {"gid": group_id, "tid": current_user.tenant_id}
-        ).fetchall()
-        store_ids = [s[0] for s in stores]
+        valid_user_ids = []
+        seen = set()
+        for user_id in request.user_ids:
+            uid = int(user_id)
+            if uid in seen:
+                continue
+            user_check = db.execute(
+                text("SELECT id FROM users WHERE id = :uid AND tenant_id = :tid AND deleted_at IS NULL"),
+                {"uid": uid, "tid": current_user.tenant_id}
+            ).fetchone()
+            if user_check:
+                seen.add(uid)
+                valid_user_ids.append(uid)
 
-        if not store_ids:
-            return {"success": True, "message": "分组下没有店铺"}
-
-        # 清空分组下所有店铺的现有人员
-        placeholders = ",".join([f":sid_{i}" for i in range(len(store_ids))])
-        params = {f"sid_{i}": sid for i, sid in enumerate(store_ids)}
-        params["tid"] = current_user.tenant_id
+        # 只更新本分组的人员名单；绝不删除/修改 user_stores 或其他分组的人员
         db.execute(
-            text(f"DELETE FROM user_stores WHERE store_id IN ({placeholders}) AND tenant_id = :tid"),
-            params
+            text("DELETE FROM store_group_users WHERE group_id = :gid AND tenant_id = :tid"),
+            {"gid": group_id, "tid": current_user.tenant_id},
         )
-
-        # 为每个店铺添加人员
-        added_count = 0
-        for store_id in store_ids:
-            for user_id in request.user_ids:
-                # 验证用户存在且属于当前租户
-                user_check = db.execute(
-                    text("SELECT id FROM users WHERE id = :uid AND tenant_id = :tid AND deleted_at IS NULL"),
-                    {"uid": user_id, "tid": current_user.tenant_id}
-                ).fetchone()
-                if not user_check:
-                    continue
-                db.execute(
-                    text("INSERT INTO user_stores (tenant_id, user_id, store_id) VALUES (:tid, :uid, :sid)"),
-                    {"tid": current_user.tenant_id, "uid": user_id, "sid": store_id}
-                )
-                added_count += 1
+        for uid in valid_user_ids:
+            db.execute(
+                text("INSERT INTO store_group_users (tenant_id, group_id, user_id) VALUES (:tid, :gid, :uid)"),
+                {"tid": current_user.tenant_id, "gid": group_id, "uid": uid},
+            )
 
         db.commit()
-        return {"success": True, "message": f"成功为 {len(store_ids)} 个店铺分配 {len(request.user_ids)} 个人员"}
+        return {"success": True, "message": f"成功为分组分配 {len(valid_user_ids)} 个人员（不影响其他分组及店铺人员）"}
     except HTTPException:
         raise
     except Exception as e:

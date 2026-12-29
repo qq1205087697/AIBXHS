@@ -149,6 +149,16 @@ class Settings(BaseSettings):
     UPSCALE_WORKFLOW_PATH: str = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "workflows", "upscale_workflow_template.json"
     )
+
+    # 下午茶美团菜单同步（meituan-cli，Node CLI）
+    # 会话目录（内含 session.json，敏感，不入库；backend/.env 可覆盖）
+    MEITUAN_CLI_HOME: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "meituan-cli"
+    )
+    # Windows 下 meituan-cli 不会自动探测浏览器，需显式指定 Chrome/Edge 可执行文件路径
+    MEITUAN_CLI_BROWSER: str = ""
+    # 可选：meituan-cli 的 dist/cli.js 绝对路径，留空自动从 npm 全局目录推导
+    MEITUAN_CLI_JS: str = ""
     # 超分后台 worker 开关：只有开启的进程才会轮询 ComfyUI / 下载成片 / 上传 TOS / 写完成状态
     # 生产环境只在云服务器 .env 设 ENABLE_UPSCALE_WORKER=true；
     # 开发机等其他共库实例保持默认 false（仅提供 API，任务由启用 worker 的实例扫描接管）

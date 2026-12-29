@@ -20,3 +20,5 @@ pillow-heif>=1.0.0
 tos==2.9.2
 imageio-ffmpeg>=0.5.1
 PyJWT>=2.8.0
+
+lxml

@@ -40,7 +40,7 @@ class GradePoolRow(BaseModel):
     prev_grade = Column(String(1), comment="上期等级（合并行为空）")
     computed_at = Column(DateTime, comment="等级计算时间")
     listing_first_order_at = Column(Date, comment="Listing首单时间（合并行=四国最早）")
-    is_new = Column(Integer, default=0, comment="新品标记（上架≤3个月，强制D）1/0")
+    is_new = Column(Integer, default=0, comment="新品标记（锚定上架≤3个月）1/0")
     is_group = Column(Integer, default=0, comment="是否欧洲四国合并行 1/0")
     group_n = Column(Integer, default=1, comment="合并前的行数")
 

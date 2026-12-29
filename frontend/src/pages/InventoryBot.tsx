@@ -140,7 +140,7 @@ interface InventoryItem {
   listing_created_at?: string | null;
   /** Listing 首单时间（用于锚定上架时间，父行=多值最早） */
   listing_first_order_at?: string | null;
-  /** 新品标记（上架≤3个月，强制 D） */
+  /** 新品保护标记（锚定首单/创建日期在 3 个月内；月销 ≤10 时等级为 D 新品保护） */
   is_new?: boolean;
   /** 原始串（父行顿号多值，用于下拉展开全部） */
   listing_created_raw?: string | null;
@@ -202,6 +202,10 @@ interface OverseasInventorySummary {
   total_qty: number;
   latest_record_date: string | null;
   last_synced_at: string | null;
+  /** 服务端是否已配置飞书海外仓同步所需环境变量 */
+  configured?: boolean;
+  /** 缺失的环境变量键名（仅键名，不返回值） */
+  missing_config?: string[];
 }
 
 // ==================== Helper Functions ====================
@@ -2991,9 +2995,6 @@ const InventoryBot: React.FC<{ active?: boolean }> = ({ active = true }) => {
             : "descend"
           : undefined,
       render: (val: number | undefined, record: InventoryItem) => {
-        if (record.summary_flag === "共享库存") {
-          return <span style={{ color: "#999" }}>-</span>;
-        }
         const qty = val || 0;
         const age = record.overseas_max_age;
         const tip = [
@@ -3729,6 +3730,13 @@ const InventoryBot: React.FC<{ active?: boolean }> = ({ active = true }) => {
               ? originalRender(val, record, index)
               : (val ?? "-");
           }
+          if (dataKey === "overseas_inventory") {
+            // 子行海外仓（2026-12-25）：后端已按站点国家回写到共享子行，
+            // summary-children 返回 overseas_inventory/overseas_max_age，复用主列渲染
+            return originalRender
+              ? originalRender(val, record, index)
+              : (val ?? "-");
+          }
           if (dataKey === "force_replenish") {
             return val === 1 ? (
               <Tag color="gold">强制补货</Tag>
@@ -3994,16 +4002,19 @@ const InventoryBot: React.FC<{ active?: boolean }> = ({ active = true }) => {
             <Tooltip
               title={
                 <span style={{ whiteSpace: "pre-line" }}>
-                  {`已同步 SKU：${overseasSummary.total_sku} 个\n可售合计：${overseasSummary.total_qty}\n源数据日期：${overseasSummary.latest_record_date || "-"}\n最后同步：${overseasSyncedAt || "-"}`}
+                  {`已同步产品：${overseasSummary.total_sku} 个\n可售合计：${overseasSummary.total_qty}\n源数据日期：${overseasSummary.latest_record_date || "-"}\n最后同步：${overseasSyncedAt || "-"}`}
+                  {overseasSummary.configured === false
+                    ? `\n⚠ 服务端未配置海外仓同步：${(overseasSummary.missing_config || []).join("、") || "环境变量缺失"}（定时同步已跳过）`
+                    : ""}
                 </span>
               }
             >
               <span
                 style={{
-                  color: "#08979c",
+                  color: overseasSummary.configured === false ? "#ad6800" : "#08979c",
                   fontSize: 13,
-                  background: "#e6fffb",
-                  border: "1px solid #b5f5ec",
+                  background: overseasSummary.configured === false ? "#fffbe6" : "#e6fffb",
+                  border: overseasSummary.configured === false ? "1px solid #ffe58f" : "1px solid #b5f5ec",
                   borderRadius: 4,
                   padding: "3px 10px",
                 }}
@@ -4012,6 +4023,7 @@ const InventoryBot: React.FC<{ active?: boolean }> = ({ active = true }) => {
                 {overseasSyncedAt
                   ? overseasSyncedAt.slice(5)
                   : (overseasSummary.latest_record_date?.slice(5) || "-")}
+                {overseasSummary.configured === false ? " · 未配置同步" : ""}
               </span>
             </Tooltip>
           )}
@@ -4999,7 +5011,7 @@ const InventoryBot: React.FC<{ active?: boolean }> = ({ active = true }) => {
             groups={storeGroups}
             onChange={handleAccountFilterChange}
           />
-          <Tooltip title="按月销量等级筛选（S 爆款 / A 热销 / B 稳定动销 / C 缓慢动销 / E 微量动销 / D 未动销）；等级池每月 3 号按上月销量更新">
+          <Tooltip title="按月销量等级筛选（S 爆款 301+ / A 热销 101~300 / B 稳定动销 31~100 / C 缓慢动销 11~30 / E 微量动销 0~10 / D 新品保护）；等级池每月 3 号按上月销量更新">
             <Select
               mode="multiple"
               allowClear

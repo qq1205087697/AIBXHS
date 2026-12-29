@@ -21,9 +21,13 @@ import json
 import re
 import threading
 import time
+import uuid
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from sqlalchemy import bindparam, text
@@ -36,6 +40,24 @@ BASE_URL = "https://openapi.lingxing.com"
 # 进程内 token 缓存（多线程安全）
 _token_lock = threading.Lock()
 _token_cache: Dict[str, object] = {}
+
+# 复用 HTTP 长连接（keep-alive）：每次新建连接需重新 TCP/TLS 握手（实测约 0.75s/次），
+# 全量同步上万次调用下复用连接可显著降低单次调用耗时
+_http_session_lock = threading.Lock()
+_http_session: Optional[requests.Session] = None
+
+
+def _get_http_session() -> requests.Session:
+    global _http_session
+    if _http_session is None:
+        with _http_session_lock:
+            if _http_session is None:
+                sess = requests.Session()
+                adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                _http_session = sess
+    return _http_session
 
 
 class LingxingError(RuntimeError):
@@ -103,7 +125,7 @@ def _make_sign(params: Dict, access_token: str, timestamp: str) -> str:
     return base64.b64encode(cipher.encrypt(pad(plain.encode(), AES.block_size))).decode()
 
 
-def call_api(method: str, path: str, params: Optional[Dict] = None) -> object:
+def call_api(method: str, path: str, params: Optional[Dict] = None, return_body: bool = False) -> object:
     """统一请求入口：自动带签名与 Authorization 头，处理限频与 token 失效重试。
 
     - method: "GET" 或 "POST"；POST 时业务参数放 JSON body
@@ -118,12 +140,20 @@ def call_api(method: str, path: str, params: Optional[Dict] = None) -> object:
         sign = _make_sign(params, cur_token, timestamp)
         headers = {"Authorization": f"Bearer {cur_token}", "Content-Type": "application/json"}
         query = {"app_key": _credentials()["app_id"], "timestamp": timestamp, "sign": sign}
+        session = _get_http_session()
         if method == "GET":
-            return requests.get(f"{BASE_URL}{path}", params={**query, **params}, headers=headers, timeout=60)
-        return requests.post(f"{BASE_URL}{path}", params=query, json=params, headers=headers, timeout=60)
+            return session.get(f"{BASE_URL}{path}", params={**query, **params}, headers=headers, timeout=60)
+        return session.post(f"{BASE_URL}{path}", params=query, json=params, headers=headers, timeout=60)
 
     for attempt in range(5):
-        resp = _request(token)
+        try:
+            resp = _request(token)
+        except requests.exceptions.RequestException:
+            # 复用的长连接可能被服务端回收：换新连接重试
+            if attempt == 4:
+                raise
+            time.sleep(0.5)
+            continue
         resp.raise_for_status()
         body = resp.json()
         code = str(body.get("code"))
@@ -138,7 +168,7 @@ def call_api(method: str, path: str, params: Optional[Dict] = None) -> object:
         # 新接口 code=1/200，旧接口 code=0
         if code not in ("0", "1", "200"):
             raise LingxingError(f"领星接口 {path} 返回异常: {body}")
-        return body.get("data")
+        return body if return_body else body.get("data")
     raise LingxingError(f"领星接口 {path} 重试次数用尽")
 
 
@@ -578,7 +608,7 @@ def sync_product_images_from_lingxing(db: Session, tenant_id: int, product_id: i
 #   1. 复用 product_lib_coverage_service 的“未收录”口径（含销量过滤、品名分类）
 #   2. 品名唯一命中 → 归属该产品；品名搜不到 → 自动建产品（品名即唯一识别）；歧义 → 跳过
 #   3. 店铺名 → stores.id → 领星 sid，按店铺批量查询刊登接口，取标题/价格/币种/状态/图片等
-#   4. 已有 Amazon 平台行只补空字段不覆盖；没有则新增（store_id 聚合为数组）
+#   4. 已有 Amazon 平台行只补空字段不覆盖；没有则新增（一个店铺一条，store_id 为单元素数组）
 # --------------------------------------------------------------------------- #
 
 _SYNC_SPLIT_RE = re.compile(r"[、,;，；/|]+")
@@ -602,11 +632,29 @@ def _first_attr_text(items) -> str:
     return ""
 
 
+def split_title_highlight(raw) -> tuple:
+    """拆分「标题 | 亮点」合并串：返回 (标题, 亮点)；无分隔符时返回 (原串, "")。
+
+    领星部分 Listing 的 summaries.itemName 会把标题与 title_differentiation（亮点）
+    用 "|"（或全角"｜"）拼在一起；attributes.item_name / title_differentiation 才是分开的字段。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return "", ""
+    parts = re.split(r"[|｜]", s, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip()
+    return s, ""
+
+
 def parse_published_product_info(info: dict) -> dict:
     """解析 /listing/publish/openapi/amazon/product/search 返回的 info。
 
-    返回平台商品字段：asin/title/currency/price/status/image_url/images/description/
-    bullet_points/keywords。listing 状态 DISCOVERABLE 视为在售，否则停售。
+    返回平台商品字段：asin/title/highlight/currency/price/status/image_url/images/
+    description/bullet_points/keywords。
+    - 标题/亮点：attributes.item_name 为标题、attributes.title_differentiation 为亮点（独立字段）；
+      summaries.itemName 可能是「标题 | 亮点」合并串，仅在需要时按 | 拆分（前标题、后亮点）
+    listing 状态 DISCOVERABLE 视为在售，否则停售。
     """
     info = info or {}
     summaries = info.get("summaries") or []
@@ -614,10 +662,35 @@ def parse_published_product_info(info: dict) -> dict:
     attrs = info.get("attributes") or {}
 
     asin = str(first.get("asin") or "").strip()
-    title = str(first.get("itemName") or "").strip()
-    if not title:
-        title = _first_attr_text(attrs.get("item_name")) \
-            or _first_attr_text(attrs.get("title_differentiation"))
+    summary_title = str(first.get("itemName") or "").strip()
+    attr_title = _first_attr_text(attrs.get("item_name"))
+    attr_highlight = _first_attr_text(attrs.get("title_differentiation"))
+    summary_left, summary_right = split_title_highlight(summary_title)
+
+    if attr_highlight:
+        # 情况1/3：领星有独立亮点字段（title_differentiation）时以它为准；
+        # 标题取 item_name，若 item_name / summary 仍是「标题 | 亮点」合并串则只取 | 前部分
+        highlight = attr_highlight
+        raw_title = attr_title
+        if not raw_title:
+            raw_title = summary_left or summary_title
+        elif "|" in raw_title or "｜" in raw_title:
+            left, _right = split_title_highlight(raw_title)
+            raw_title = left or raw_title
+        title = raw_title
+    else:
+        # 情况1/2：没有独立亮点字段——标题或 summary 可能是「标题 | 亮点」合并串（亮点字段为空），
+        # | 前为标题、| 后为亮点；两边都没 | 才是纯标题
+        attr_left, attr_right = split_title_highlight(attr_title)
+        if attr_title:
+            title = attr_left
+            fallback_highlight = attr_right
+        else:
+            title = summary_left or summary_title
+            fallback_highlight = ""
+        summary_hl = summary_right if summary_right and summary_right != title else ""
+        fallback_hl = fallback_highlight if fallback_highlight and fallback_highlight != title else ""
+        highlight = summary_hl or fallback_hl
 
     main_image = ""
     main_img = first.get("mainImage") or {}
@@ -660,6 +733,7 @@ def parse_published_product_info(info: dict) -> dict:
     return {
         "asin": asin,
         "title": title,
+        "highlight": highlight,
         "currency": currency,
         "price": price_value,
         "status": status,
@@ -783,6 +857,39 @@ def _log_sync_op(db: Session, tenant_id: int, batch_id: Optional[str],
         print(f"[lingxing] 写同步日志失败（不影响同步）: {e}")
 
 
+def _log_sync_ops_bulk(db: Session, tenant_id: int, batch_id: Optional[str],
+                       operator_id: Optional[int], operator_name: Optional[str],
+                       entries: List[dict], action: str = "update_platform") -> None:
+    """批量写同步操作留档（一条多值 INSERT）；写日志失败不影响同步主流程。"""
+    if not batch_id or not entries:
+        return
+    try:
+        params: Dict[str, object] = {
+            "tid": tenant_id, "bid": batch_id, "action": action,
+            "oid": operator_id, "oname": operator_name,
+        }
+        placeholders = []
+        for i, e in enumerate(entries):
+            placeholders.append(
+                f"(:tid, :bid, :oid, :oname, :action, :pid_{i}, :ppid_{i}, :sku_{i}, "
+                f":before_{i}, :after_{i}, NOW(), NOW())"
+            )
+            params[f"pid_{i}"] = e.get("product_id")
+            params[f"ppid_{i}"] = e.get("platform_product_id")
+            params[f"sku_{i}"] = e.get("sku")
+            before = e.get("before_data")
+            after = e.get("after_data")
+            params[f"before_{i}"] = json.dumps(before, ensure_ascii=False, default=str) if before else None
+            params[f"after_{i}"] = json.dumps(after, ensure_ascii=False, default=str) if after else None
+        db.execute(text(
+            "INSERT INTO platform_sync_logs (tenant_id, batch_id, operator_id, operator_name, "
+            "action, product_id, platform_product_id, sku, before_data, after_data, "
+            "created_at, updated_at) VALUES " + ", ".join(placeholders)
+        ), params)
+    except Exception as e:  # noqa: BLE001
+        print(f"[lingxing] 批量写同步日志失败（不影响同步）: {e}")
+
+
 def sync_uncovered_platform_info(db: Session, tenant_id: int,
                                  progress: Optional[callable] = None,
                                  create_products: bool = True,
@@ -842,6 +949,7 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
         "platform_created": 0,
         "platform_updated": 0,
         "dry_run": bool(dry_run),
+        "rows": [],
     }
     if not candidate_ids:
         return {**base_result, "samples": [], "errors": []}
@@ -866,7 +974,8 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
         for pid, nm in db.execute(
             text(
                 "SELECT id, TRIM(name) FROM products "
-                "WHERE tenant_id = :tid AND deleted_at IS NULL AND TRIM(name) IN :names"
+                "WHERE tenant_id = :tid AND deleted_at IS NULL AND product_type = 'finished' "
+                "AND TRIM(name) IN :names"
             ).bindparams(bindparam("names", expanding=True)),
             {"tid": tenant_id, "names": chunk},
         ).fetchall():
@@ -894,13 +1003,25 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
             skipped_no_name += 1
             continue
 
-        # 先按勾选行过滤，再决定是否创建产品，避免未勾选行误建产品
         skus = _split_multi(row[2]) or _split_multi(row[3])   # MSKU 优先，SKU 兜底
         if not skus:
             skipped_no_sku += 1
             continue
+        store_ids = []
+        for account in _split_multi(row[6]):
+            local_sid = store_lookup.get(account.lower())
+            if local_sid and local_sid not in store_ids:
+                store_ids.append(local_sid)
+        if not store_ids:
+            skipped_no_store += 1
+            continue
+        # 先按勾选行（品名+SKU+店铺）过滤，再决定是否创建产品，避免未勾选行误建产品
         if selected_set is not None:
-            skus = [s for s in skus if f"{name}{SYNC_ROW_KEY_SEP}{s}" in selected_set]
+            skus = [
+                s for s in skus
+                if any(f"{name}{SYNC_ROW_KEY_SEP}{s}{SYNC_ROW_KEY_SEP}{int(sid)}" in selected_set
+                       for sid in store_ids)
+            ]
             if not skus:
                 skipped_unselected += 1
                 continue
@@ -938,35 +1059,31 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
                     after_data={"name": name, "product_code": product_code},
                 )
 
-        store_ids = set()
-        for account in _split_multi(row[6]):
-            local_sid = store_lookup.get(account.lower())
-            if local_sid:
-                store_ids.add(local_sid)
-        if not store_ids:
-            skipped_no_store += 1
-            continue
-
         asin = str(row[1] or "").strip()
         title = str(row[5] or "").strip()
         for sku in skus:
-            key = (product_id, sku)
-            item = agg.get(key)
-            if item is None:
-                item = {
-                    "product_id": product_id,
-                    "product_name": name,
-                    "sku": sku,
-                    "asin": "",
-                    "title": "",
-                    "store_ids": set(),
-                }
-                agg[key] = item
-            if asin and not item["asin"]:
-                item["asin"] = asin
-            if title and not item["title"]:
-                item["title"] = title
-            item["store_ids"].update(store_ids)
+            # 一个平台商品只挂一个店铺：仓库行/父行带多个店铺时拆成多条 (产品, SKU, 店铺)
+            for local_sid in store_ids:
+                if selected_set is not None and (
+                    f"{name}{SYNC_ROW_KEY_SEP}{sku}{SYNC_ROW_KEY_SEP}{int(local_sid)}" not in selected_set
+                ):
+                    continue
+                key = (product_id, sku, local_sid)
+                item = agg.get(key)
+                if item is None:
+                    item = {
+                        "product_id": product_id,
+                        "product_name": name,
+                        "sku": sku,
+                        "asin": "",
+                        "title": "",
+                        "store_ids": [local_sid],
+                    }
+                    agg[key] = item
+                if asin and not item["asin"]:
+                    item["asin"] = asin
+                if title and not item["title"]:
+                    item["title"] = title
 
     # 只新增产品、不同步平台信息：产品在上面已按品名创建，直接提交返回
     if not sync_platform:
@@ -1051,7 +1168,7 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
             if sid_index + 1 < len(sid_list):
                 time.sleep(0.1)
 
-    # 预取已有 Amazon 平台行，按 (product_id, sku) 去重
+    # 预取已有 Amazon 平台行，按 (product_id, sku, store_id) 去重（一行一个店铺）
     _report("统计平台信息" if dry_run else "写入平台信息")
     product_ids = sorted({int(it["product_id"]) for it in agg.values() if it["product_id"] > 0})
     existing_map: Dict[tuple, tuple] = {}
@@ -1060,13 +1177,16 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
         for row in db.execute(
             text(
                 "SELECT id, product_id, sku, store_id, asin, title, title_en, image_url, "
-                "images, description, bullet_points, keywords, currency, price, status "
+                "images, description, bullet_points, keywords, currency, price, status, highlight "
                 "FROM platform_products WHERE tenant_id = :tid AND platform = 'amazon' "
                 "AND deleted_at IS NULL AND product_id IN :pids"
             ).bindparams(bindparam("pids", expanding=True)),
             {"tid": tenant_id, "pids": chunk},
         ).fetchall():
-            existing_map.setdefault((int(row[1]), str(row[2] or "").strip()), row)
+            parsed_sids = _parse_store_ids(row[3])
+            if len(parsed_sids) != 1:
+                continue  # 多店铺旧行不参与单店匹配
+            existing_map[(int(row[1]), str(row[2] or "").strip(), int(parsed_sids[0]))] = row
 
     platform_created = 0
     platform_updated = 0
@@ -1076,16 +1196,17 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
     product_image_synced: set = set()   # 已回填图片的新建产品
     product_images_synced = 0
 
-    for (product_id, sku), item in agg.items():
+    for (product_id, sku, local_sid), item in agg.items():
         enrich = {}
-        for local_sid in sorted(item["store_ids"]):
-            lx_sid = sid_map.get(local_sid)
+        for store_sid in sorted(item["store_ids"]):
+            lx_sid = sid_map.get(store_sid)
             if lx_sid and (int(lx_sid), sku) in enriched:
                 enrich = enriched[(int(lx_sid), sku)]
                 break
 
         asin = enrich.get("asin") or item["asin"]
         title = enrich.get("title") or item["title"]
+        highlight = enrich.get("highlight") or ""
         currency = enrich.get("currency") or ""
         price = enrich.get("price")
         status = enrich.get("status") or "on_sale"
@@ -1119,17 +1240,14 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
             platform_created += 1
             action = "create_product"
         else:
-            existing = existing_map.get((product_id, sku))
+            existing = existing_map.get((product_id, sku, int(local_sid)))
             if existing:
-                old_store_ids = _parse_store_ids(existing[3])
-                merged_store_ids = sorted(set(old_store_ids) | set(store_ids)) if store_ids else old_store_ids
                 updates: Dict[str, object] = {}
-                if merged_store_ids != old_store_ids:
-                    updates["store_id"] = json.dumps(merged_store_ids)
 
                 fill_fields = {
                     "asin": (existing[4], asin),
                     "title": (existing[5], title),
+                    "highlight": (existing[15] if len(existing) > 15 else None, highlight),
                     "image_url": (existing[7], image_url),
                     "description": (existing[9], description),
                     "bullet_points": (existing[10], bullet_points),
@@ -1153,7 +1271,7 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
                             "store_id": 3, "asin": 4, "title": 5, "title_en": 6,
                             "image_url": 7, "images": 8, "description": 9,
                             "bullet_points": 10, "keywords": 11, "currency": 12,
-                            "price": 13, "status": 14,
+                            "price": 13, "status": 14, "highlight": 15,
                         }
                         before_data = {
                             k: existing[field_index[k]] for k in updates if k in field_index
@@ -1177,20 +1295,24 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
                 platform_created += 1
                 action = "create"
                 if not dry_run:
+                    # 来自库存快照的在线 Listing 本身就是已上传平台，有 ASIN 作为佐证
+                    uploaded = 1 if str(asin or "").strip() else 0
                     result = db.execute(text(
                         "INSERT INTO platform_products (tenant_id, product_id, platform, store_id, "
-                        "asin, sku, title, title_en, image_url, images, description, bullet_points, "
-                        "keywords, currency, price, status, sync_status, created_at, updated_at) "
-                        "VALUES (:tid, :pid, 'amazon', :store_id, :asin, :sku, :title, NULL, :image_url, "
+                        "asin, sku, title, highlight, title_en, image_url, images, description, bullet_points, "
+                        "keywords, currency, price, status, sync_status, is_uploaded_to_platform, "
+                        "created_at, updated_at) "
+                        "VALUES (:tid, :pid, 'amazon', :store_id, :asin, :sku, :title, :highlight, NULL, :image_url, "
                         ":images, :description, :bullet_points, :keywords, :currency, :price, :status, "
-                        "'success', NOW(), NOW())"
+                        "'success', :uploaded, NOW(), NOW())"
                     ), {
                         "tid": tenant_id,
                         "pid": product_id,
-                        "store_id": json.dumps(store_ids),
+                        "store_id": json.dumps([int(local_sid)]),
                         "asin": asin or None,
                         "sku": sku,
                         "title": title or None,
+                        "highlight": highlight or None,
                         "image_url": image_url or None,
                         "images": json.dumps(images) if images else None,
                         "description": description or None,
@@ -1199,13 +1321,14 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
                         "currency": currency or None,
                         "price": price,
                         "status": status,
+                        "uploaded": uploaded,
                     })
                     if result.lastrowid:
                         new_pp_id = int(result.lastrowid)
-                        existing_map[(product_id, sku)] = (
-                            new_pp_id, product_id, sku, json.dumps(store_ids), asin, title,
+                        existing_map[(product_id, sku, int(local_sid))] = (
+                            new_pp_id, product_id, sku, json.dumps([int(local_sid)]), asin, title,
                             None, image_url, json.dumps(images) if images else None, description,
-                            bullet_points, keywords, currency, price, status,
+                            bullet_points, keywords, currency, price, status, highlight,
                         )
                         _log_sync_op(
                             db, tenant_id, batch_id, operator_id, operator_name,
@@ -1218,22 +1341,25 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
                                 "currency": currency,
                                 "price": price,
                                 "status": status,
+                                "is_uploaded_to_platform": uploaded,
                             },
                         )
 
-        row_key = f"{item['product_name']}{SYNC_ROW_KEY_SEP}{sku}"
+        # 行键必须带店铺：同一 品名+SKU 在不同店铺是不同的平台商品行
+        row_key = f"{item['product_name']}{SYNC_ROW_KEY_SEP}{sku}{SYNC_ROW_KEY_SEP}{int(local_sid)}"
         preview_row = {
             "row_key": row_key,
             "product_id": product_id if product_id > 0 else None,
             "product_name": item["product_name"],
             "sku": sku,
             "asin": asin,
-            "store_ids": store_ids,
-            "store_names": [store_names_by_id.get(s, f"店铺ID:{s}") for s in store_ids],
+            "store_ids": [int(local_sid)],
+            "store_names": [store_names_by_id.get(int(local_sid), f"店铺ID:{local_sid}")],
             "title": title[:120],
             "currency": currency,
             "price": price,
             "status": status,
+            "is_uploaded_to_platform": bool(str(asin or "").strip()),
             "has_lingxing_info": bool(enrich),
             "action": action,
         }
@@ -1270,6 +1396,843 @@ def sync_uncovered_platform_info(db: Session, tenant_id: int,
         "samples": samples,
         "errors": errors[:50],
     }
+
+
+# --------------------------------------------------------------------------- #
+# 产品管理「同步领星信息」：按 产品+店铺+SKU 匹配已有 Amazon 平台行并更新字段
+#
+# 规则：
+#   - 只更新已选产品下已有的 Amazon 平台商品行（不新增行、不动其它平台、不动 products 主表）
+#   - 匹配键：产品 + 店铺 + SKU（店铺为本地 stores.id，经映射换取领星 sid）
+#   - 同步字段：标题/产品描述/五点描述/关键词/货币/售价/成本价/状态
+#   - 空值规则：本地空且领星有值→补全；两边都有值且不一致→领星覆盖；本地有值而领星空→保留本地
+#   - 成本价：领星本地产品「采购成本 cg_price」（人民币原值），经 Listing 配对 local_sku 关联
+#   - 一个平台商品只挂一个店铺（store_id 单元素数组）；历史多店铺数组行按数组顺序兜底
+# --------------------------------------------------------------------------- #
+
+LINGXING_INFO_FIELDS = (
+    "title", "highlight", "asin", "description", "bullet_points", "keywords",
+    "currency", "price", "cost_price", "status",
+)
+_LINGXING_INFO_NUMERIC_FIELDS = {"price", "cost_price"}
+
+
+def _to_decimal_2(value) -> Optional[Decimal]:
+    """转成两位小数 Decimal；空/非法返回 None"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        return Decimal(str(value)).quantize(Decimal("0.01"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _normalize_info_value(field: str, value):
+    """字段值归一化：数值→两位小数 Decimal，字符串→去首尾空白的 str"""
+    if field in _LINGXING_INFO_NUMERIC_FIELDS:
+        return _to_decimal_2(value)
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _has_info_value(field: str, norm_value) -> bool:
+    if field in _LINGXING_INFO_NUMERIC_FIELDS:
+        return norm_value is not None
+    return bool(norm_value)
+
+
+def compute_lingxing_info_changes(existing: dict, incoming: dict) -> Dict[str, dict]:
+    """计算领星同步字段变更。
+
+    返回 {field: {"action": "fill"|"overwrite", "old": 本地原值, "new": 领星新值}}：
+      - 本地为空、领星有值 → fill（补全）
+      - 两边都有值且不一致 → overwrite（领星覆盖本地）
+      - 本地有值、领星空 → 保留本地（不出现在结果中）
+      - 两边相同 → 不变（不出现在结果中）
+    """
+    changes: Dict[str, dict] = {}
+    for field in LINGXING_INFO_FIELDS:
+        old_norm = _normalize_info_value(field, existing.get(field))
+        new_norm = _normalize_info_value(field, incoming.get(field))
+        if not _has_info_value(field, new_norm):
+            continue
+        if not _has_info_value(field, old_norm):
+            action = "fill"
+        elif old_norm != new_norm:
+            action = "overwrite"
+        else:
+            continue
+        if field in _LINGXING_INFO_NUMERIC_FIELDS:
+            old_out = float(old_norm) if isinstance(old_norm, Decimal) else None
+            new_out = float(new_norm)
+        else:
+            raw_old = existing.get(field)
+            old_out = None if raw_old is None else str(raw_old)
+            new_out = new_norm
+        changes[field] = {"action": action, "old": old_out, "new": new_out}
+    return changes
+
+
+def _listing_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def build_lingxing_incoming_fields(parsed: Optional[dict], listing: Optional[dict]) -> dict:
+    """合并「在线商品详情（product/search）」与「ERP Listing 记录」为待写入新值。
+
+    - 标题/ASIN/描述/五点/关键词：优先 product/search；标题、ASIN 缺失时用 ERP Listing 的
+      item_name / asin 兜底；亮点缺失时用 ERP Listing 的 title_differentiation 兜底
+    - 价格/币种：优先 product/search；缺失时用 ERP Listing 的 price / currency_code 兜底
+      （部分站点 product/search 不返回 purchasable_offer，如 MX/CA）
+    - 状态以 ERP Listing 为准：is_delete=1（已删除）→ deleted（已删除）；
+      status=0 → off_sale（停售）；status=1 → on_sale（在售）；
+      没有 Listing 记录时才用 product/search 的 DISCOVERABLE 判定
+    """
+    parsed = parsed or {}
+    listing = listing or {}
+    title = str(parsed.get("title") or "").strip()
+    if not title:
+        title = str(listing.get("item_name") or "").strip()
+    highlight = str(parsed.get("highlight") or "").strip()
+    if not highlight:
+        # 部分站点/商品 product/search 的 attributes 不返回 title_differentiation，
+        # 但 ERP Listing 有 title_differentiation（亮点）；已删除 Listing 不走搜索时也靠这里兜底
+        highlight = str(listing.get("title_differentiation") or "").strip()
+    asin = str(parsed.get("asin") or "").strip()
+    if not asin:
+        asin = str(listing.get("asin") or "").strip()
+    currency = str(parsed.get("currency") or "").strip()
+    if not currency:
+        currency = str(listing.get("currency_code") or "").strip()
+    price = parsed.get("price")
+    if price is None or price == "":
+        listing_price = listing.get("price")
+        price = None if listing_price in (None, "") else listing_price
+
+    if listing:
+        is_delete = _listing_int(listing.get("is_delete"), 0)
+        lstatus = _listing_int(listing.get("status"), -1)
+        if is_delete == 1:
+            status = "deleted"
+        elif lstatus == 1:
+            status = "on_sale"
+        elif lstatus == 0:
+            status = "off_sale"
+        else:
+            status = str(parsed.get("status") or "")
+    else:
+        status = str(parsed.get("status") or "")
+
+    return {
+        "title": title,
+        "highlight": highlight,
+        "asin": asin,
+        "description": parsed.get("description") or "",
+        "bullet_points": parsed.get("bullet_points") or "",
+        "keywords": parsed.get("keywords") or "",
+        "currency": currency,
+        "price": price,
+        "status": status,
+    }
+
+
+def sync_lingxing_platform_info(db: Session, tenant_id: int, product_ids: List[int],
+                                progress: Optional[callable] = None,
+                                dry_run: bool = False,
+                                selected_row_ids: Optional[List[int]] = None,
+                                batch_id: Optional[str] = None,
+                                operator_id: Optional[int] = None,
+                                operator_name: Optional[str] = None,
+                                store_id_filter: Optional[List[int]] = None) -> dict:
+    """把已选产品的 Amazon 平台商品行按 产品+店铺+SKU 对齐领星并更新字段。
+
+    - dry_run=True：只查询领星并返回逐字段差异（rows），不写库、不写日志
+    - selected_row_ids 不为 None 时只处理这些 platform_products.id 行
+    - 正式执行写 platform_sync_logs（action=update_platform），可在同步记录里撤回
+    """
+    def _report(stage: str):
+        if progress:
+            try:
+                progress(stage)
+            except Exception:
+                pass
+
+    pid_list = sorted({int(x) for x in (product_ids or []) if str(x).strip() != ""})
+    result: dict = {
+        "dry_run": bool(dry_run),
+        "products_total": len(pid_list),
+        "rows_total": 0,
+        "rows_changed": 0,
+        "rows_updated": 0,
+        "rows_unchanged": 0,
+        "rows_no_data": 0,
+        "rows_unmatched_store": 0,
+        "rows_deleted_listing": 0,
+        "skipped_no_sku": 0,
+        "fields_filled": 0,
+        "fields_overwritten": 0,
+        "lingxing_calls": 0,
+        "changed_fields": {},
+        "rows": [],
+        "errors": [],
+        "batch_id": batch_id,
+    }
+    if not pid_list:
+        result["errors"] = ["未选择需要同步的产品"]
+        return result
+
+    _report("读取已选产品的平台商品")
+    prod_rows = db.execute(text(
+        "SELECT id, product_code, name FROM products "
+        "WHERE tenant_id = :tid AND deleted_at IS NULL AND id IN :pids"
+    ).bindparams(bindparam("pids", expanding=True)), {"tid": tenant_id, "pids": pid_list}).fetchall()
+    product_info = {int(r[0]): {"product_code": r[1] or "", "product_name": r[2] or ""} for r in prod_rows}
+
+    pp_rows = []
+    for i in range(0, len(pid_list), 500):
+        chunk = pid_list[i:i + 500]
+        pp_rows.extend(db.execute(text(
+            "SELECT id, product_id, store_id, sku, title, asin, highlight, description, bullet_points, "
+            "keywords, currency, price, cost_price, status FROM platform_products "
+            "WHERE tenant_id = :tid AND platform = 'amazon' AND deleted_at IS NULL "
+            "AND product_id IN :pids ORDER BY product_id, id"
+        ).bindparams(bindparam("pids", expanding=True)), {"tid": tenant_id, "pids": chunk}).fetchall())
+
+    selected_ids = None
+    if selected_row_ids is not None:
+        selected_ids = {int(x) for x in selected_row_ids if str(x).strip() != ""}
+    store_filter = None
+    if store_id_filter is not None:
+        store_filter = {int(x) for x in store_id_filter}
+
+    rows = []
+    for r in pp_rows:
+        row_id = int(r[0])
+        if selected_ids is not None and row_id not in selected_ids:
+            continue
+        sku = str(r[3] or "").strip()
+        if not sku:
+            result["skipped_no_sku"] += 1
+            continue
+        store_ids = _parse_store_ids(r[2])
+        # 全量分批按主店铺（store_ids[0]）归属，每行只在一个分批中处理，避免重复调用领星
+        if store_filter is not None and (not store_ids or int(store_ids[0]) not in store_filter):
+            continue
+        rows.append({
+            "row_id": row_id,
+            "product_id": int(r[1]),
+            "store_ids": store_ids,
+            "sku": sku,
+            "existing": {
+                "title": r[4], "asin": r[5], "highlight": r[6], "description": r[7],
+                "bullet_points": r[8], "keywords": r[9], "currency": r[10], "price": r[11],
+                "cost_price": r[12], "status": r[13],
+            },
+        })
+    result["rows_total"] = len(rows)
+    if not rows:
+        return result
+
+    errors: List[str] = result["errors"]
+    calls = 0
+
+    _report("匹配领星店铺")
+    sid_map = build_sid_store_map(db)              # 本地 stores.id → 领星 sid
+    _, store_names = _load_store_lookup(db, tenant_id)
+
+    pending = []
+    for row in rows:
+        cands = []
+        seen_sids = set()
+        for local_sid in row["store_ids"]:
+            lx_sid = sid_map.get(int(local_sid))
+            if lx_sid and int(lx_sid) not in seen_sids:
+                seen_sids.add(int(lx_sid))
+                cands.append((int(local_sid), int(lx_sid)))
+        if not cands:
+            result["rows_unmatched_store"] += 1
+            continue
+        row["cands"] = cands
+        pending.append(row)
+
+    # 逐轮查询：每行先查店铺数组里的第一个店铺，未命中再查下一个店铺。
+    # 同时查两类领星数据（两个接口路径的限流桶相互独立，并行执行；结果合并后语义与串行一致）：
+    #   1) product/search：在线商品完整资料（标题/亮点/描述/五点/关键词/价格）
+    #   2) /erp/sc/data/mws/listing：ERP Listing 记录（含 is_delete 已删除、status、价格/币种、
+    #      local_sku）；SKU 数量 >=100 的店铺整店分页拉取（1000/页）再按需过滤，远快于每 10 个一批
+    published_info_map: Dict[tuple, dict] = {}   # (sid, msku) → info
+    listing_record_map: Dict[tuple, dict] = {}   # (sid, seller_sku) → listing record
+    resolved: Dict[int, dict] = {}
+    max_rounds = max((len(p["cands"]) for p in pending), default=0)
+
+    def _merge_listing_record(sid: int, rec: dict, needed_skus: set):
+        seller_sku = str((rec or {}).get("seller_sku") or "").strip()
+        if not seller_sku or seller_sku not in needed_skus:
+            return
+        key = (sid, seller_sku)
+        old = listing_record_map.get(key)
+        # 同一 (店, SKU) 若同时返回已删除与正常记录，优先保留未删除记录
+        if old is None or (_listing_int(old.get("is_delete"), 0) == 1
+                           and _listing_int(rec.get("is_delete"), 0) != 1):
+            listing_record_map[key] = rec
+
+    def _fetch_listing_worker(sid_list: List[int], by_sid: Dict[int, set]):
+        w_calls = 0
+        w_errors: List[str] = []
+        for sid in sid_list:
+            skus = sorted(by_sid[sid])
+            needed = set(skus)
+            if len(skus) >= 100:
+                offset = 0
+                page_size = 1000
+                while True:
+                    _report(f"查询领星 Listing（店铺 sid={sid}，整店分页 offset={offset}）")
+                    try:
+                        body = call_api("POST", "/erp/sc/data/mws/listing", {
+                            "sid": str(sid), "offset": offset, "length": page_size,
+                        }, return_body=True)
+                        w_calls += 1
+                    except Exception as e:  # noqa: BLE001
+                        w_errors.append(f"领星店铺 sid={sid} Listing 分页查询失败: {e}")
+                        break
+                    records = body.get("data") if isinstance(body, dict) else body
+                    records = records if isinstance(records, list) else []
+                    for rec in records:
+                        if isinstance(rec, dict):
+                            _merge_listing_record(sid, rec, needed)
+                    total = body.get("total") if isinstance(body, dict) else None
+                    if len(records) < page_size:
+                        break
+                    offset += page_size
+                    if total is not None:
+                        try:
+                            if offset >= int(total):
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                    time.sleep(0.05)
+            else:
+                for start in range(0, len(skus), 10):
+                    chunk = skus[start:start + 10]
+                    try:
+                        data = call_api("POST", "/erp/sc/data/mws/listing", {
+                            "sid": str(sid),
+                            "search_field": "seller_sku",
+                            "search_value": chunk,
+                            "exact_search": 1,
+                            "offset": 0,
+                            "length": 50,
+                        })
+                        w_calls += 1
+                    except Exception as e:  # noqa: BLE001
+                        w_errors.append(f"领星店铺 sid={sid} Listing 查询失败: {e}")
+                        data = []
+                    records = data if isinstance(data, list) else (
+                        (data.get("data") if isinstance(data, dict) else []) or []
+                    )
+                    for rec in records:
+                        if isinstance(rec, dict):
+                            _merge_listing_record(sid, rec, needed)
+                    if start + 10 < len(skus):
+                        time.sleep(0.05)
+        return w_calls, w_errors
+
+    def _fetch_search_worker(sid_list: List[int], by_sid: Dict[int, set]):
+        w_calls = 0
+        w_errors: List[str] = []
+        for sid in sid_list:
+            skus = sorted(by_sid[sid])
+            for start in range(0, len(skus), 20):
+                chunk = skus[start:start + 20]
+                _report(f"查询领星在线商品（店铺 sid={sid}，{start + 1}-{start + len(chunk)}/{len(skus)}）")
+                try:
+                    listings = search_published_products(sid, chunk)
+                    w_calls += 1
+                except Exception as e:  # noqa: BLE001
+                    w_errors.append(f"领星店铺 sid={sid} 在线商品查询失败: {e}")
+                    listings = []
+                for data in listings or []:
+                    msku = str((data or {}).get("msku") or "").strip()
+                    if not msku:
+                        continue
+                    published_info_map[(sid, msku)] = (data or {}).get("info") or {}
+                if start + 20 < len(skus):
+                    time.sleep(0.05)
+        return w_calls, w_errors
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for ri in range(max_rounds):
+            by_sid: Dict[int, set] = {}
+            for p in pending:
+                if p["row_id"] in resolved:
+                    continue
+                if ri < len(p["cands"]):
+                    _, sid = p["cands"][ri]
+                    by_sid.setdefault(sid, set()).add(p["sku"])
+            if not by_sid:
+                break
+            sid_list = sorted(by_sid)
+            _report(f"查询领星在线商品与Listing（第 {ri + 1} 轮，{len(sid_list)} 个店铺）")
+            f_listing = pool.submit(_fetch_listing_worker, sid_list, by_sid)
+            f_search = pool.submit(_fetch_search_worker, sid_list, by_sid)
+            try:
+                c1, e1 = f_listing.result()
+            except Exception as e:  # noqa: BLE001
+                c1, e1 = 0, [f"Listing 查询线程异常: {e}"]
+            try:
+                c2, e2 = f_search.result()
+            except Exception as e:  # noqa: BLE001
+                c2, e2 = 0, [f"在线商品查询线程异常: {e}"]
+            calls += c1 + c2
+            errors.extend(e1)
+            errors.extend(e2)
+            for p in pending:
+                if p["row_id"] in resolved:
+                    continue
+                for local_sid, sid in p["cands"][:ri + 1]:
+                    key = (sid, p["sku"])
+                    if key in published_info_map or key in listing_record_map:
+                        resolved[p["row_id"]] = {
+                            "row": p,
+                            "source_local_store_id": local_sid,
+                            "source_sid": sid,
+                            "info": published_info_map.get(key),
+                            "listing": listing_record_map.get(key),
+                        }
+                        break
+
+    result["rows_no_data"] = sum(1 for p in pending if p["row_id"] not in resolved)
+
+    # 成本价：用 Listing 记录的 local_sku（缺失退回 MSKU）查领星本地产品采购成本 cg_price（人民币）
+    local_sku_map: Dict[tuple, str] = {}
+    for rv in resolved.values():
+        key = (rv["source_sid"], rv["row"]["sku"])
+        listing = rv.get("listing") or {}
+        local_sku = str(listing.get("local_sku") or "").strip()
+        if local_sku:
+            local_sku_map[key] = local_sku
+    cost_map: Dict[str, Decimal] = {}
+    if resolved:
+        lookup_skus = set()
+        for rv in resolved.values():
+            key = (rv["source_sid"], rv["row"]["sku"])
+            lookup_skus.add(local_sku_map.get(key) or rv["row"]["sku"])
+        lookup_sorted = sorted(lookup_skus)
+        _report("查询领星本地产品采购成本")
+        for start in range(0, len(lookup_sorted), 100):
+            chunk = lookup_sorted[start:start + 100]
+            try:
+                data = call_api("POST", "/erp/sc/routing/data/local_inventory/productList", {
+                    "sku_list": chunk,
+                    "offset": 0,
+                    "length": len(chunk),
+                })
+                calls += 1
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"领星本地产品采购成本查询失败: {e}")
+                data = []
+            records = data if isinstance(data, list) else (
+                (data.get("data") if isinstance(data, dict) else []) or []
+            )
+            for item in records:
+                if not isinstance(item, dict):
+                    continue
+                sku = str(item.get("sku") or "").strip()
+                cg_price = _to_decimal_2(item.get("cg_price"))
+                if sku and cg_price is not None:
+                    cost_map[sku] = cg_price
+            if start + 100 < len(lookup_sorted):
+                time.sleep(0.05)
+
+    _report("写入平台信息" if not dry_run else "生成预览差异")
+    preview_rows: List[dict] = []
+    changed_field_counts: Dict[str, int] = {}
+    rows_changed = 0
+    rows_updated = 0
+    fields_filled = 0
+    fields_overwritten = 0
+
+    def _flush_pending_writes(batch: List[tuple]):
+        # 批量写库：一条多行 CASE UPDATE + 一条多值 INSERT 日志，减少远程 MySQL 往返次数
+        write_params: Dict[str, object] = {"tid": tenant_id}
+        for j, (p_row, _changes, _updates) in enumerate(batch):
+            write_params[f"id_{j}"] = p_row["row_id"]
+        set_parts = []
+        for field in sorted({f for _, _, upd in batch for f in upd}):
+            clauses = []
+            for j, (_p_row, _c, upd) in enumerate(batch):
+                if field in upd:
+                    pname = f"v_{field}_{j}"
+                    write_params[pname] = upd[field]
+                    clauses.append(f"WHEN :id_{j} THEN :{pname}")
+            if clauses:
+                set_parts.append(f"{field} = CASE id {' '.join(clauses)} ELSE {field} END")
+        id_list = ", ".join(f":id_{j}" for j in range(len(batch)))
+        db.execute(text(
+            f"UPDATE platform_products SET {', '.join(set_parts)}, updated_at = NOW() "
+            f"WHERE id IN ({id_list}) AND tenant_id = :tid AND platform = 'amazon' AND deleted_at IS NULL"
+        ), write_params)
+        entries = [{
+            "product_id": p_row["product_id"],
+            "platform_product_id": p_row["row_id"],
+            "sku": p_row["sku"],
+            "before_data": {f: c["old"] for f, c in changes.items()},
+            "after_data": {f: c["new"] for f, c in changes.items()},
+        } for p_row, changes, _updates in batch]
+        _log_sync_ops_bulk(db, tenant_id, batch_id, operator_id, operator_name, entries)
+        db.commit()
+
+    pending_writes: List[tuple] = []
+    for p in pending:
+        rv = resolved.get(p["row_id"])
+        if not rv:
+            continue
+        parsed = parse_published_product_info(rv["info"]) if rv.get("info") else {}
+        listing_rec = rv.get("listing") or None
+        incoming = build_lingxing_incoming_fields(parsed, listing_rec)
+        lookup_sku = local_sku_map.get((rv["source_sid"], p["sku"])) or p["sku"]
+        incoming["cost_price"] = cost_map.get(lookup_sku)
+        is_deleted_listing = bool(listing_rec) and _listing_int(listing_rec.get("is_delete"), 0) == 1
+        if is_deleted_listing:
+            result["rows_deleted_listing"] = result.get("rows_deleted_listing", 0) + 1
+
+        changes = compute_lingxing_info_changes(p["existing"], incoming)
+        if not changes:
+            result["rows_unchanged"] += 1
+            continue
+
+        rows_changed += 1
+        fill_n = sum(1 for c in changes.values() if c["action"] == "fill")
+        overwrite_n = sum(1 for c in changes.values() if c["action"] == "overwrite")
+        fields_filled += fill_n
+        fields_overwritten += overwrite_n
+        for field in changes:
+            changed_field_counts[field] = changed_field_counts.get(field, 0) + 1
+
+        p_info = product_info.get(p["product_id"]) or {}
+        source_local_sid = int(rv["source_local_store_id"])
+        if dry_run:
+            preview_rows.append({
+                "row_key": str(p["row_id"]),
+                "platform_product_id": p["row_id"],
+                "product_id": p["product_id"],
+                "product_code": p_info.get("product_code", ""),
+                "product_name": p_info.get("product_name", ""),
+                "sku": p["sku"],
+                "store_ids": p["store_ids"],
+                "store_names": [store_names.get(sid, f"店铺ID:{sid}") for sid in p["store_ids"]],
+                "source_store_id": source_local_sid,
+                "source_store_name": store_names.get(source_local_sid, f"店铺ID:{source_local_sid}"),
+                "changes": changes,
+                "fill_count": fill_n,
+                "overwrite_count": overwrite_n,
+            })
+        else:
+            updates = {f: c["new"] for f, c in changes.items()}
+            pending_writes.append((p, changes, updates))
+            rows_updated += 1
+            if len(pending_writes) >= 100:
+                _flush_pending_writes(pending_writes)
+                pending_writes = []
+
+    if not dry_run and pending_writes:
+        _flush_pending_writes(pending_writes)
+
+    result.update({
+        "rows_changed": rows_changed,
+        "rows_updated": rows_updated,
+        "fields_filled": fields_filled,
+        "fields_overwritten": fields_overwritten,
+        "lingxing_calls": calls,
+        "changed_fields": changed_field_counts,
+        "rows": preview_rows,
+        "errors": errors[:50],
+    })
+    if dry_run:
+        _report("预览完成（未写库）")
+    return result
+
+
+ASIN_SYNC_BATCH_SIZE = 10
+ASIN_SYNC_SEARCH_BATCH_SIZE = 20
+ASIN_SYNC_DEFAULT_OPERATOR = "同步ASIN"
+
+
+def sync_lingxing_asin(db: Session, tenant_id: int,
+                       platform_product_ids: Optional[List[int]] = None,
+                       product_ids: Optional[List[int]] = None,
+                       recent_days: Optional[int] = None,
+                       dry_run: bool = False,
+                       batch_id: Optional[str] = None,
+                       operator_id: Optional[int] = None,
+                       operator_name: Optional[str] = None,
+                       progress: Optional[callable] = None) -> dict:
+    """只同步 ASIN：对「是否已上传平台=是 且 ASIN 为空」的 Amazon 平台商品行补全 ASIN。
+
+    规则：
+      - 只处理 platform_products 中 platform='amazon'、未删除、is_uploaded_to_platform=1、
+        asin 为空（NULL 或空白）的已有行；不新增行、不改动 ASIN 之外的任何字段、
+        不覆盖已有 ASIN（UPDATE 再次限定 asin 为空，防并发重复写）
+      - 领星数据源：按店铺+SKU 先查 ERP Listing（/erp/sc/data/mws/listing，10 个/批）取 asin；
+        Listing 未取到 asin 的 SKU 再用在线商品（product/search，20 个/批）兜底
+      - platform_product_ids / product_ids 可圈定范围（多店铺行按候选店铺顺序逐轮查询）；
+        recent_days>0 时只处理最近 N 天内创建的 platform_products 行，避免历史无数据行被每小时重复查询
+      - dry_run=True 只查询不写库不记日志；正式写入按批次记 platform_sync_logs
+        （action=update_platform，可在同步记录按批次撤回）
+      - 返回 rows_changed（查到可补 ASIN 的行数）/ rows_updated（实际写入行数）/ rows_no_data /
+        rows_unmatched_store / skipped_no_sku / lingxing_calls / rows / errors / batch_id
+    """
+    def _report(stage: str):
+        if progress:
+            try:
+                progress(stage)
+            except Exception:  # noqa: BLE001
+                pass
+
+    result: dict = {
+        "dry_run": bool(dry_run),
+        "batch_id": None if dry_run else (batch_id or uuid.uuid4().hex[:16]),
+        "rows_total": 0,
+        "skipped_no_sku": 0,
+        "rows_changed": 0,
+        "rows_updated": 0,
+        "rows_no_data": 0,
+        "rows_unmatched_store": 0,
+        "lingxing_calls": 0,
+        "rows": [],
+        "errors": [],
+        "recent_days": int(recent_days) if recent_days not in (None, "") else None,
+    }
+
+    where = [
+        "pp.tenant_id = :tid",
+        "pp.platform = 'amazon'",
+        "pp.deleted_at IS NULL",
+        "pp.is_uploaded_to_platform = 1",
+        "(pp.asin IS NULL OR TRIM(pp.asin) = '')",
+    ]
+    params: Dict[str, object] = {"tid": tenant_id}
+    expanding: List[str] = []
+    if platform_product_ids is not None:
+        ids = sorted({int(x) for x in platform_product_ids if str(x).strip() != ""})
+        if ids:
+            where.append("pp.id IN :pp_ids")
+            params["pp_ids"] = ids
+            expanding.append("pp_ids")
+        else:
+            where.append("1 = 0")
+    if product_ids is not None:
+        pids = sorted({int(x) for x in product_ids if str(x).strip() != ""})
+        if pids:
+            where.append("pp.product_id IN :prod_ids")
+            params["prod_ids"] = pids
+            expanding.append("prod_ids")
+        else:
+            where.append("1 = 0")
+    if result["recent_days"] is not None and result["recent_days"] > 0:
+        cutoff = datetime.now() - timedelta(days=result["recent_days"])
+        params["cutoff"] = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+        where.append("pp.created_at >= :cutoff")
+
+    stmt = text(
+        "SELECT pp.id, pp.product_id, pp.store_id, pp.sku, pp.asin "
+        "FROM platform_products pp WHERE " + " AND ".join(where) + " ORDER BY pp.id"
+    )
+    if expanding:
+        stmt = stmt.bindparams(*[bindparam(k, expanding=True) for k in expanding])
+    rows_raw = db.execute(stmt, params).fetchall()
+
+    candidates = []
+    for r in rows_raw:
+        sku = str(r[3] or "").strip()
+        if not sku:
+            result["skipped_no_sku"] += 1
+            continue
+        raw_asin = r[4]
+        candidates.append({
+            "row_id": int(r[0]), "product_id": int(r[1]),
+            "store_ids": _parse_store_ids(r[2]), "sku": sku,
+            "asin_before": None if raw_asin is None or str(raw_asin).strip() == "" else str(raw_asin),
+        })
+    result["rows_total"] = len(candidates)
+    if not candidates:
+        return result
+
+    _report("匹配领星店铺")
+    sid_map = build_sid_store_map(db)
+    pending = []
+    for row in candidates:
+        cands = []
+        seen = set()
+        for local_sid in row["store_ids"]:
+            lx_sid = sid_map.get(int(local_sid))
+            if lx_sid and int(lx_sid) not in seen:
+                seen.add(int(lx_sid))
+                cands.append((int(local_sid), int(lx_sid)))
+        if cands:
+            row["cands"] = cands
+            pending.append(row)
+        else:
+            result["rows_unmatched_store"] += 1
+    if not pending:
+        return result
+
+    errors: List[str] = result["errors"]
+    calls = 0
+    resolved: Dict[int, dict] = {}
+    max_rounds = max(len(p["cands"]) for p in pending)
+
+    for ri in range(max_rounds):
+        by_sid: Dict[int, List[dict]] = {}
+        for p in pending:
+            if p["row_id"] in resolved or ri >= len(p["cands"]):
+                continue
+            _, sid = p["cands"][ri]
+            by_sid.setdefault(sid, []).append(p)
+        if not by_sid:
+            break
+        _report(f"查询领星 ASIN（第 {ri + 1} 轮，{len(by_sid)} 个店铺）")
+        for sid in sorted(by_sid):
+            prows = by_sid[sid]
+            store_skus = sorted({p["sku"] for p in prows})
+            listing_asin: Dict[str, str] = {}
+            listing_deleted: Dict[str, bool] = {}
+
+            for start in range(0, len(store_skus), ASIN_SYNC_BATCH_SIZE):
+                chunk = store_skus[start:start + ASIN_SYNC_BATCH_SIZE]
+                try:
+                    data = call_api("POST", "/erp/sc/data/mws/listing", {
+                        "sid": str(sid),
+                        "search_field": "seller_sku",
+                        "search_value": chunk,
+                        "exact_search": 1,
+                        "offset": 0,
+                        "length": 50,
+                    })
+                    calls += 1
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"领星店铺 sid={sid} Listing 查询失败: {e}")
+                    data = []
+                records = data if isinstance(data, list) else (
+                    (data.get("data") if isinstance(data, dict) else []) or []
+                )
+                needed = set(chunk)
+                for rec in records or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    seller_sku = str(rec.get("seller_sku") or "").strip()
+                    asin_v = str(rec.get("asin") or "").strip()
+                    if not seller_sku or not asin_v or seller_sku not in needed:
+                        continue
+                    is_del = _listing_int(rec.get("is_delete"), 0) == 1
+                    if seller_sku in listing_asin:
+                        # 同一 (店, SKU) 若同时返回已删除与正常记录，优先保留未删除记录
+                        if listing_deleted.get(seller_sku) and not is_del:
+                            listing_asin[seller_sku] = asin_v
+                            listing_deleted[seller_sku] = False
+                    else:
+                        listing_asin[seller_sku] = asin_v
+                        listing_deleted[seller_sku] = is_del
+                if start + ASIN_SYNC_BATCH_SIZE < len(store_skus):
+                    time.sleep(0.05)
+
+            # Listing 未取到 ASIN 的 SKU 用在线商品（product/search）兜底
+            fallback_skus = sorted({p["sku"] for p in prows if p["sku"] not in listing_asin})
+            search_asin: Dict[str, str] = {}
+            for start in range(0, len(fallback_skus), ASIN_SYNC_SEARCH_BATCH_SIZE):
+                chunk = fallback_skus[start:start + ASIN_SYNC_SEARCH_BATCH_SIZE]
+                try:
+                    listings = search_published_products(sid, chunk)
+                    calls += 1
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"领星店铺 sid={sid} 在线商品查询失败: {e}")
+                    listings = []
+                needed = set(chunk)
+                for item in listings or []:
+                    msku = str((item or {}).get("msku") or "").strip()
+                    if not msku or msku not in needed:
+                        continue
+                    info = (item or {}).get("info") or {}
+                    summaries = info.get("summaries") or []
+                    first = summaries[0] if summaries else {}
+                    asin_v = str((first or {}).get("asin") or "").strip()
+                    if asin_v:
+                        search_asin[msku] = asin_v
+                if start + ASIN_SYNC_SEARCH_BATCH_SIZE < len(fallback_skus):
+                    time.sleep(0.05)
+
+            for p in prows:
+                if p["row_id"] in resolved:
+                    continue
+                asin_v = listing_asin.get(p["sku"]) or search_asin.get(p["sku"]) or ""
+                if not asin_v:
+                    continue
+                resolved[p["row_id"]] = {
+                    "asin": asin_v,
+                    "source_local_store_id": p["cands"][ri][0],
+                    "source_sid": sid,
+                }
+
+    result["rows_no_data"] = sum(1 for p in pending if p["row_id"] not in resolved)
+    result["lingxing_calls"] = calls
+
+    _report("写入 ASIN" if not dry_run else "生成预览结果")
+    op_name = operator_name or ASIN_SYNC_DEFAULT_OPERATOR
+    pending_writes = [(p, resolved[p["row_id"]]) for p in pending if p["row_id"] in resolved]
+    result["rows_changed"] = len(pending_writes)
+
+    def _row_out(p: dict, rv: dict) -> dict:
+        return {
+            "platform_product_id": p["row_id"],
+            "product_id": p["product_id"],
+            "sku": p["sku"],
+            "asin": rv["asin"],
+            "before_asin": p["asin_before"],
+            "store_ids": p["store_ids"],
+            "source_store_id": rv["source_local_store_id"],
+        }
+
+    if dry_run:
+        for p, rv in pending_writes:
+            result["rows"].append(_row_out(p, rv))
+    elif pending_writes:
+        for start in range(0, len(pending_writes), 100):
+            chunk = pending_writes[start:start + 100]
+            write_params: Dict[str, object] = {"tid": tenant_id}
+            for j, (p, rv) in enumerate(chunk):
+                write_params[f"id_{j}"] = p["row_id"]
+                write_params[f"asin_{j}"] = rv["asin"]
+            id_list = ", ".join(f":id_{j}" for j in range(len(chunk)))
+            whens = " ".join(f"WHEN :id_{j} THEN :asin_{j}" for j in range(len(chunk)))
+            db.execute(text(
+                f"UPDATE platform_products SET asin = CASE id {whens} ELSE asin END, updated_at = NOW() "
+                f"WHERE id IN ({id_list}) AND tenant_id = :tid AND platform = 'amazon' "
+                f"AND deleted_at IS NULL AND (asin IS NULL OR TRIM(asin) = '')"
+            ), write_params)
+            entries = [{
+                "product_id": p["product_id"],
+                "platform_product_id": p["row_id"],
+                "sku": p["sku"],
+                "before_data": {"asin": p["asin_before"]},
+                "after_data": {"asin": rv["asin"]},
+            } for p, rv in chunk]
+            _log_sync_ops_bulk(db, tenant_id, result["batch_id"], operator_id, op_name,
+                               entries, action="update_platform")
+            db.commit()
+            result["rows_updated"] += len(chunk)
+            for p, rv in chunk:
+                result["rows"].append(_row_out(p, rv))
+
+    result["errors"] = errors[:50]
+    return result
 
 
 def sync_products_images_from_lingxing(db: Session, tenant_id: int,
@@ -1465,8 +2428,8 @@ def rollback_sync_batch(db: Session, tenant_id: int, batch_id: str) -> dict:
         return counts
 
     allowed_fields = {
-        "store_id", "asin", "title", "title_en", "image_url", "images",
-        "description", "bullet_points", "keywords", "currency", "price", "status",
+        "store_id", "asin", "title", "highlight", "title_en", "image_url", "images",
+        "description", "bullet_points", "keywords", "currency", "price", "cost_price", "status",
     }
 
     for row in logs:

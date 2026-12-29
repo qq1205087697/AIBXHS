@@ -44,7 +44,7 @@ DDL = [
     " sales_7d REAL, sales_14d REAL, sales_30d REAL, sales_60d REAL, sales_90d REAL)",
     "CREATE TABLE products ("
     " id INTEGER PRIMARY KEY, tenant_id INTEGER, product_code TEXT, sku TEXT,"
-    " asin TEXT, name TEXT, deleted_at TEXT)",
+    " asin TEXT, name TEXT, product_type TEXT DEFAULT 'finished', deleted_at TEXT)",
     "CREATE TABLE platform_products ("
     " id INTEGER PRIMARY KEY, tenant_id INTEGER, product_id INTEGER,"
     " sku TEXT, asin TEXT, deleted_at TEXT)",
@@ -70,12 +70,12 @@ def db_session():
 
 
 def add_product(s, pid, name, *, tenant=1, asin=None, sku=None,
-                product_code=None, deleted_at=None):
+                product_code=None, deleted_at=None, product_type="finished"):
     s.execute(text(
-        "INSERT INTO products (id, tenant_id, product_code, sku, asin, name, deleted_at)"
-        " VALUES (:i, :t, :c, :s, :a, :n, :d)"),
+        "INSERT INTO products (id, tenant_id, product_code, sku, asin, name, product_type, deleted_at)"
+        " VALUES (:i, :t, :c, :s, :a, :n, :pt, :d)"),
         {"i": pid, "t": tenant, "c": product_code or f"BXHS-CP-{pid:05d}",
-         "s": sku, "a": asin, "n": name, "d": deleted_at})
+         "s": sku, "a": asin, "n": name, "pt": product_type, "d": deleted_at})
 
 
 def add_mapping(s, mid, product_id, *, tenant=1, sku=None, asin=None, deleted_at=None):
@@ -192,20 +192,42 @@ def test_classification(db_session):
     s, _ = db_session
     add_product(s, 1, "唯一品名")
     add_product(s, 2, "重复品名")
-    add_product(s, 3, "重复品名")          # 同名两个产品 → 歧义
+    add_product(s, 3, "重复品名")          # 同名两个成品 → 歧义
+    # 同名配件不算成品歧义（2026-12-25：收录只对标成品）
+    add_product(s, 4, "一成品一配件")
+    add_product(s, 5, "一成品一配件", product_type="accessory")
 
     add_snapshot(s, 101, sku="SN1", name="唯一品名", sales={"30d": 10})
     add_snapshot(s, 102, sku="SN2", name="重复品名", sales={"30d": 10})
     add_snapshot(s, 103, sku="SN3", name="库中不存在的品名", sales={"30d": 10})
+    add_snapshot(s, 104, sku="SN4", name="一成品一配件", sales={"30d": 10})
     s.commit()
 
     r = run(s)
     assert r["classify"][101]["issue"] == cov.ISSUE_MISSING_MAPPING
     assert r["classify"][102]["issue"] == cov.ISSUE_NAME_AMBIGUOUS
     assert r["classify"][103]["issue"] == cov.ISSUE_NOT_CREATED
-    assert r["by_type"][cov.ISSUE_MISSING_MAPPING] == 1
+    assert r["classify"][104]["issue"] == cov.ISSUE_MISSING_MAPPING, "配件不参与同名歧义统计"
+    assert r["by_type"][cov.ISSUE_MISSING_MAPPING] == 2
     assert r["by_type"][cov.ISSUE_NAME_AMBIGUOUS] == 1
     assert r["by_type"][cov.ISSUE_NOT_CREATED] == 1
+
+
+def test_accessory_mapping_does_not_cover_finished_row(db_session):
+    """收录只对标成品：配件产品的平台 SKU/ASIN 映射不算已收录。"""
+    s, _ = db_session
+    add_product(s, 1, "配件产品", product_type="accessory")
+    add_mapping(s, 1, 1, sku="ACC-SKU")
+    add_snapshot(s, 101, sku="ACC-SKU", name="配件产品", sales={"30d": 10})
+
+    add_product(s, 2, "成品产品", product_type="finished")
+    add_mapping(s, 2, 2, sku="FIN-SKU")
+    add_snapshot(s, 102, sku="FIN-SKU", name="成品产品", sales={"30d": 10})
+    s.commit()
+
+    r = run(s)
+    assert r["missing_ids"] == [101], "配件映射不算收录，成品映射才算"
+    assert r["classify"][101]["issue"] == cov.ISSUE_NOT_CREATED, "配件同名不参与成品统计"
 
 
 # ---------------------------------------------------------------------------

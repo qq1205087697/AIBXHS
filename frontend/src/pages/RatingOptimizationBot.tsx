@@ -1055,7 +1055,7 @@ const RatingOptimizationBot: React.FC = () => {
               options={storeList}
               style={{ width: 140 }}
             />
-            <Tooltip title="按月销量等级筛选（S 爆款 / A 热销 / B 稳定动销 / C 缓慢动销 / E 微量动销 / D 未动销）；等级池每月 3 号按上月销量更新">
+            <Tooltip title="按月销量等级筛选（S 爆款 301+ / A 热销 101~300 / B 稳定动销 31~100 / C 缓慢动销 11~30 / E 微量动销 0~10 / D 新品保护）；等级池每月 3 号按上月销量更新">
               <Select
                 mode="multiple"
                 allowClear

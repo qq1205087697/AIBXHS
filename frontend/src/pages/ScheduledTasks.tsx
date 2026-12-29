@@ -95,7 +95,7 @@ const ScheduledTasks: React.FC = () => {
   // 搜索与分页（客户端过滤：任务总量固定，无需走后端分页）
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(10)
+  const [pageSize, setPageSize] = useState(20)
   // 表格滚动容器的 ref：测量高度作为 scroll.y，表头固定、仅表体滚动
   const scrollDivRef = useRef<HTMLDivElement | null>(null)
   const [tableBodyHeight, setTableBodyHeight] = useState(480)

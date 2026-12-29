@@ -5,13 +5,19 @@
 - 评级全量：父汇总行（summary_flag='是'，合并口径=Σ product_sales）与所有国家子行
   都评级 —— 库存机器人父行/子行等级列全部显示。
 - 等级池（_load_pool_rows / _merge_eu_group）展示口径：只展示子产品行（排除父汇总行）、
-  排除国家不进池：巴西、墨西哥、欧洲小国（荷兰/瑞典/波兰/比利时/爱尔兰）；
+  排除国家不进池：巴西、墨西哥、欧洲小国（荷兰/瑞典/波兰/比利时/爱尔兰）、
+  小站点（土耳其/新加坡/日本/阿联酋，2026-12-24）；
   德/法/意/西 共享库存组在池内**合并为 1 行**，等级按四国合计销量定档（2026-12-07）。
 - 行级销量三级归属：
     ① msku 在快照行集中唯一 → product_sales 自然月精确值
     ② 同 msku 跨行 → store 大区→站点映射认领，唯一命中才认领
     ③ 认领失败 → 该行上月末快照 sales_30d 折算（fallback_30d）
-- 六档双闭区间无缝覆盖：S[301,+∞) A[101,300] B[31,100] C[11,30] E[1,10] D[0,0]。
+- 六档（v4，2026-12-21）：
+    S[301,+∞) A[101,300] B[31,100] C[11,30] E[0,10]；**D = 新品保护等级**（不再承接 0 销量档）。
+    新品定义：锚定上架时间（首单优先，缺失回退 Listing 创建日期）在 3 个自然月内，
+    月销 0~10 件 → D 新品保护 —— 即创建 3 个月内无销量进 D，首单 3 个月内 1~10 件
+    不会掉落 E；新品月销 ≥11 件按销量定档 S/A/B/C。
+    三个月以上、月销仍为 0 的产品按销量归 E，不再进 D。
 - 可见性铁律：等级池查询复用 inventory_service 的可见行漏斗（含共享子行），
   禁止另写过滤。
 """
@@ -32,25 +38,34 @@ from models.restock import InventorySnapshot
 
 logger = logging.getLogger("grade_service")
 
-# ===== 等级池排除国家（2026-12-07 用户拍板）：巴西、墨西哥 + 欧洲小国 =====
-# 欧洲仅保留德法意西；英国为独立站点不属于"小国家"，保留（如需剔除在此加"英国"）。
-GRADE_EXCLUDED_COUNTRIES = {"巴西", "墨西哥", "荷兰", "瑞典", "波兰", "比利时", "爱尔兰"}
+# ===== 等级池排除国家 =====
+# 2026-12-07 用户拍板：巴西、墨西哥 + 欧洲小国；欧洲仅保留德法意西，
+# 英国为独立站点不属于"小国家"，保留（如需剔除在此加"英国"）。
+# 2026-12-24 用户拍板：小站点（土耳其、新加坡、日本、阿联酋）也不进池、不统计。
+GRADE_EXCLUDED_COUNTRIES = {
+    "巴西", "墨西哥", "荷兰", "瑞典", "波兰", "比利时", "爱尔兰",
+    "土耳其", "新加坡", "日本", "阿联酋",
+}
 
-# ===== 等级规则（双闭区间，边界划给更低档：10→E、300→A） =====
+# ===== 等级规则（v4，2026-12-21）=====
+# 销量档（双闭区间，边界划给更低档：10→E、300→A）：D 不在销量档内，
+# 只由「新品保护」产生（见 recompute_grades / _pool_union）。
 GRADE_RULES = [
     ("S", 301, None),
     ("A", 101, 300),
     ("B", 31, 100),
     ("C", 11, 30),
-    ("E", 1, 10),
-    ("D", 0, 0),
+    ("E", 0, 10),
 ]
-# v3（2026-12-08 用户修正，替代 v2）：**仍按销量评级**；
-#   - 保护期内新品（首单 ≤3 自然月）仅当销量落在 E（1~10 件）时升为 D（E→D 唯一影响）
-#   - 首单缺失 → D（视为未动销）
-#   - 其余档位（S/A/B/C）、以及新品销量 ≥11 件，一律按销量定档
-GRADE_VERSION = "v3"
+# v4（2026-12-21 用户拍板，替代 v3）：
+#   - E = 0~10 销量；D = 新品保护等级
+#   - 新品定义：创建日期 3 个月内没有销量，或首单日期 3 个月内在 1~10 件
+#     （锚定上架时间：首单优先，缺失回退创建日期；保护期内月销 0~10 → D，不掉落 E）
+#   - 三个月以上且销量仍为 0 → 按销量归 E，不进 D
+#   - 新品月销 ≥11、以及非新品：按销量定档 S/A/B/C/E
+GRADE_VERSION = "v4"
 NEW_PRODUCT_MONTHS = 3
+NEW_PRODUCT_PROTECT_MAX_SALES = 10
 
 
 def new_product_cutoff(ref: date) -> date:
@@ -66,6 +81,7 @@ def listing_anchor(first_order, created_at, cutoff: date):
     """锚定上架时间：**首单优先，缺失回退 Listing 创建日期**（2026-12-08 用户口径）。
 
     返回 (anchor_date, is_new)。两者都缺失 → (None, False)，即无法判定为新品。
+    v4 新品定义：锚定 3 个自然月内 —— 创建 3 个月内无销量，或首单 3 个月内 1~10 件。
     """
     anchor = first_order
     if anchor is None and created_at is not None:
@@ -106,19 +122,32 @@ _UNMAPPED_SAMPLE_LIMIT = 50
 
 
 def classify_grade(monthly_sales):
-    """纯函数分档。None/负数/0 → D；全边界用例见测试。"""
+    """纯函数销量分档（v4）：E 覆盖 0~10（None/负数视作 0 → E）；
+    D 不在销量档中，仅由新品保护规则产生。全边界用例见测试。"""
     if monthly_sales is None:
-        return "D"
+        return "E"
     try:
         v = float(monthly_sales)
     except (TypeError, ValueError):
-        return "D"
-    if v <= 0:
-        return "D"
+        return "E"
+    if v < 0:
+        v = 0
     for grade, low, high in GRADE_RULES:
         if v >= low and (high is None or v <= high):
             return grade
-    return "D"
+    return "E"
+
+
+def resolve_grade(monthly_sales, is_new: bool) -> str:
+    """销量档 + 新品保护（v4）：锚定 3 个月内的新品且月销 ≤10 → D，其余按销量档。"""
+    if is_new:
+        try:
+            v = 0.0 if monthly_sales is None else float(monthly_sales)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v <= NEW_PRODUCT_PROTECT_MAX_SALES:
+            return "D"
+    return classify_grade(monthly_sales)
 
 
 def get_current_period(today: date = None) -> str:
@@ -227,11 +256,10 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
     if not snap_date:
         return {"ok": False, "error": "无任何库存快照，无法计算等级", "period": period}
 
-    # ===== 1. 行集（子产品行：普通行 + 共享子行；父汇总行与排除国家不评级）=====
     # ===== 1. 行集（全量：普通行 + 共享子行 + 父汇总行）=====
     # 2026-12-07 二次拍板：评级恢复全量（父行=合并口径、排除国家子行也评级），
     # 库存机器人父行/子行等级列全部可显示；"只展示子产品行 + 排除国家"仅在
-    # 等级池查询层（_grade_base_query）过滤。
+    # 等级池查询层（_pool_union）过滤。
     rows = db.query(
         InventorySnapshot.summary_flag,
         func.upper(func.coalesce(InventorySnapshot.msku, "")),
@@ -338,13 +366,11 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
         _anchor, _new = listing_anchor(first_order, created_at, cutoff)
         if first_order is None:
             no_first_order_count += 1  # 统计：首单缺失（已回退创建日期判定）
-        band = classify_grade(qty)
-        if _new and band == "E":
-            # 保护期内新品 + 销量落在 E（1~10 件）→ 升为 D；其余档位照销量走
-            g = "D"
+        # v4 新品保护：锚定 3 个月内且月销 0~10（销量档 E）→ D，不掉落 E；
+        # 三个月以上 0 销量按销量档归 E，不进 D
+        g = resolve_grade(qty, _new)
+        if _new and g == "D":
             new_count += 1
-        else:
-            g = band
         insert_rows.append({
             "tenant_id": tenant_id,
             "period": period,
@@ -426,6 +452,163 @@ def recompute_grades(db: Session, tenant_id: int, period: str = None,
     }
 
 
+# ===== 后台重算任务（非阻塞 + 同租户单飞）=====
+# 项目强制单进程（main.py workers=1），FastAPI 多线程内用内存状态机 + 互斥锁协调：
+# 同一租户同一时间仅允许一个重算任务；多人同时点击时后到请求返回 running，
+# 前端直接接入同一任务的进度轮询，不会重复计算。
+_RECOMPUTE_STATUS: dict = {}
+_RECOMPUTE_GUARD = threading.Lock()
+
+
+def _idle_recompute_status() -> dict:
+    return {
+        "is_running": False,
+        "period": None,
+        "progress": 0,
+        "step": "",
+        "started_at": None,
+        "finished_at": None,
+        "started_by": None,
+        "result": None,
+        "error": None,
+    }
+
+
+def get_recompute_status(tenant_id: int) -> dict:
+    """获取租户当前后台重算状态（浅拷贝，避免调用方改到内部状态）。"""
+    with _RECOMPUTE_GUARD:
+        cur = _RECOMPUTE_STATUS.get(tenant_id)
+        return dict(cur) if cur else _idle_recompute_status()
+
+
+def _update_recompute_status(tenant_id: int, **kwargs) -> None:
+    with _RECOMPUTE_GUARD:
+        cur = _RECOMPUTE_STATUS.get(tenant_id)
+        if cur is None:
+            cur = _idle_recompute_status()
+            _RECOMPUTE_STATUS[tenant_id] = cur
+        cur.update(kwargs)
+
+
+def _do_recompute_background(tenant_id: int, period: str, computed_by: str) -> None:
+    """后台线程：独立 DB Session 执行全量重算，结果写回内存状态机。"""
+    from database.database import SessionLocal
+
+    db = SessionLocal()
+    started = _time.time()
+    try:
+        _update_recompute_status(
+            tenant_id, progress=10, step="正在按上月销量重算全部产品等级…")
+        result = recompute_grades(db, tenant_id, period=period, computed_by=computed_by)
+        result = dict(result or {})
+        result["elapsed_ms"] = int((_time.time() - started) * 1000)
+        finished_at = datetime.now().isoformat(timespec="seconds")
+        if result.get("ok"):
+            _update_recompute_status(
+                tenant_id,
+                is_running=False,
+                progress=100,
+                finished_at=finished_at,
+                result=result,
+                error=None,
+                step=(
+                    f"重算完成：{result.get('rows', 0)} 行，"
+                    f"耗时 {result['elapsed_ms'] / 1000:.1f} 秒"
+                ),
+            )
+        else:
+            err = result.get("error") or "重算失败"
+            _update_recompute_status(
+                tenant_id,
+                is_running=False,
+                progress=100,
+                finished_at=finished_at,
+                result=result,
+                error=err,
+                step=f"重算失败：{err}",
+            )
+    except Exception as e:  # noqa: BLE001 后台线程异常必须回收状态机，避免永远「重算中」
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.exception("等级池后台重算失败 tenant=%s period=%s", tenant_id, period)
+        _update_recompute_status(
+            tenant_id,
+            is_running=False,
+            progress=100,
+            finished_at=datetime.now().isoformat(timespec="seconds"),
+            result=None,
+            error=str(e),
+            step=f"重算失败：{e}",
+        )
+    finally:
+        db.close()
+
+
+def start_recompute_async(tenant_id: int, period: str = None,
+                          computed_by: str = "manual") -> dict:
+    """启动后台重算（非阻塞；同租户单飞，重复触发返回 running）。
+
+    返回字段供前端区分：
+    - started=True：已启动新任务，前端开始轮询 recompute-status
+    - started=False, reason="running"：已有任务在运行，前端直接接入同一任务轮询
+    - started=False, reason="thread_failed"：后台线程启动失败
+    """
+    period = period or get_current_period()
+    with _RECOMPUTE_GUARD:
+        cur = _RECOMPUTE_STATUS.get(tenant_id)
+        if cur and cur.get("is_running"):
+            return {
+                "started": False,
+                "reason": "running",
+                "message": "等级池重算任务正在后台运行中",
+                "period": cur.get("period"),
+                "status": dict(cur),
+            }
+        status = {
+            "is_running": True,
+            "period": period,
+            "progress": 0,
+            "step": "任务已提交，等待后台执行…",
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": None,
+            "started_by": computed_by,
+            "result": None,
+            "error": None,
+        }
+        _RECOMPUTE_STATUS[tenant_id] = status
+        try:
+            thread = threading.Thread(
+                target=_do_recompute_background,
+                args=(tenant_id, period, computed_by),
+                daemon=True,
+            )
+            thread.start()
+        except Exception as e:  # noqa: BLE001
+            status.update(
+                is_running=False,
+                progress=100,
+                finished_at=datetime.now().isoformat(timespec="seconds"),
+                error=f"启动后台线程失败: {e}",
+                step=f"启动失败: {e}",
+            )
+            return {
+                "started": False,
+                "reason": "thread_failed",
+                "message": f"启动后台线程失败: {e}",
+                "period": period,
+                "status": dict(status),
+            }
+        return {
+            "started": True,
+            "reason": None,
+            "message": "等级池重算任务已转入后台执行",
+            "period": period,
+            "status": dict(status),
+        }
+
+
 def get_current_grade_period(db: Session, tenant_id: int):
     """等级池当前期与生成时间。无数据返回 (None, None)。"""
     # 必须确定性取**最新期**：此前缺 ORDER BY，MySQL 可能返回旧期（2026-10），
@@ -496,7 +679,7 @@ def _grade_base_query(db: Session, tenant_id: int, user_stores, keyword: str = N
         # 只展示子产品行：父汇总行（多国家合并口径=总销量）不展示（NULL 安全写法）
         or_(InventorySnapshot.summary_flag.is_(None),
             InventorySnapshot.summary_flag != "是"),
-        # 排除国家（巴西/墨西哥/欧洲小国）不展示
+        # 排除国家（巴西/墨西哥/欧洲小国/小站点）不展示
         or_(InventorySnapshot.country.is_(None),
             InventorySnapshot.country.notin_(sorted(GRADE_EXCLUDED_COUNTRIES))),
     )
@@ -634,11 +817,12 @@ def _pool_union(db: Session, tenant_id: int, stores, latest, cur_period, holiday
         InventorySnapshot.account.label("account"),
         InventorySnapshot.country.label("country"),
         InventorySnapshot.summary_flag.label("summary_flag"),
-        # 保护期内新品 且 销量 1~10 → D（v3；其余档位照销量，防查询期与计算期漂移）
+        # v4 新品保护：锚定 3 个月内且月销 0~10 → D；其余按已定等级（E=0~10）
+        # （查询期按当前快照锚点覆写，防查询期与计算期漂移）
         case((and_(ProductSalesGrade.grade.isnot(None),
                    anchor_plain >= new_cutoff,
-                   ProductSalesGrade.monthly_sales >= 1,
-                   ProductSalesGrade.monthly_sales <= 10), literal("D")),
+                   func.coalesce(ProductSalesGrade.monthly_sales, 0)
+                   <= NEW_PRODUCT_PROTECT_MAX_SALES), literal("D")),
              else_=ProductSalesGrade.grade).label("grade"),
         ProductSalesGrade.monthly_sales.label("monthly_sales"),
         ProductSalesGrade.sales_source.label("sales_source"),
@@ -662,7 +846,7 @@ def _pool_union(db: Session, tenant_id: int, stores, latest, cur_period, holiday
     tier = case(
         (total_sales >= 301, "S"), (total_sales >= 101, "A"),
         (total_sales >= 31, "B"), (total_sales >= 11, "C"),
-        (total_sales >= 1, "E"), else_="D",
+        else_="E",
     )
     merged = select(
         InventorySnapshot.asin.label("asin"),
@@ -672,9 +856,9 @@ def _pool_union(db: Session, tenant_id: int, stores, latest, cur_period, holiday
         func.replace(func.group_concat(InventorySnapshot.account), ",", "、").label("account"),
         func.replace(func.group_concat(InventorySnapshot.country), ",", "、").label("country"),
         literal("共享库存").label("summary_flag"),
-        # 四国最早首单在 3 个月内 且 合计销量 1~10 → D；否则按合计销量定档（v3）
+        # v4 新品保护：四国最早锚点在 3 个月内 且 合计销量 ≤10 → D；否则按合计销量定档（0~10→E）
         case((and_(has_grade, func.min(anchor_plain) >= new_cutoff,
-                   total_sales >= 1, total_sales <= 10), literal("D")),
+                   total_sales <= NEW_PRODUCT_PROTECT_MAX_SALES), literal("D")),
              (has_grade, tier),
              else_=literal(None)).label("grade"),
         case((has_grade, total_sales), else_=literal(None)).label("monthly_sales"),
@@ -741,7 +925,7 @@ _DIST_TTL = 600.0
 def _pool_distribution(db: Session, t, conds, cache_key=None):
     """一次 group by (grade, is_new) 得出六档计数、各档新品数与 total。
 
-    含 grade 为空的组（保证 total 准确）；新品数用于前端把 D 的「新品/普通」分开着色。
+    含 grade 为空的组（保证 total 准确）；新品数用于 D 档（新品保护）计数。
     """
     if cache_key is not None:
         hit = _DIST_CACHE.get(cache_key)
@@ -858,6 +1042,14 @@ def _pool_cache_stale(db: Session, tenant_id: int, latest, cur_period) -> bool:
     ).first() or (0, None)
     if not cnt:
         return True
+    # 排除国家口径可能调整（如新增小站点）：物化表若残留排除国家行 → 视为过期并重建，
+    # 避免必须手动重算后池里旧国家行才消失
+    excluded_present = db.query(GradePoolRow.id).filter(
+        GradePoolRow.tenant_id == tenant_id,
+        GradePoolRow.country.in_(sorted(GRADE_EXCLUDED_COUNTRIES)),
+    ).first()
+    if excluded_present:
+        return True
     grade_at = db.query(func.max(ProductSalesGrade.computed_at)).filter(
         ProductSalesGrade.tenant_id == tenant_id,
         ProductSalesGrade.period == cur_period,
@@ -964,7 +1156,7 @@ def list_grade_pool(db: Session, tenant_id: int, user_id: int = None, user_role:
         col = t.c[sort_field]
         order = [col.desc() if desc else col.asc(), t.c.account]
     else:
-        # 同档内新品（上架≤3个月，强制 D）置顶：D 段里新品优先于普通 D
+        # 同档内新品（锚定 3 个月内）置顶（D 档本身即新品保护档）
         order = [rank_expr.desc() if desc else rank_expr.asc(),
                  t.c.is_new.desc(), t.c.asin, t.c.account]
 

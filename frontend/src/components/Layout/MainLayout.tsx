@@ -263,7 +263,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   };
 
   const inventoryPaths = [
-    "/grade-pool",
     "/replenishment",
     "/purchase",
     "/inbound",
@@ -294,6 +293,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
+    "/grade-pool",
     "/review",
     "/email",
     "/rating-optimization",
@@ -304,11 +304,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   ];
   const inRobotGroup = (path: string) =>
     robotPaths.includes(path) || path.startsWith("/development/");
+  // 库存机器人子菜单（等级池已挂到此子菜单下，不再属于进销存）
+  const inventoryRobotPaths = ["/inventory", "/grade-pool"];
+  const inInventoryRobotGroup = (path: string) =>
+    inventoryRobotPaths.includes(path);
 
   const [openKeys, setOpenKeys] = useState<string[]>(() => {
     const currentPath = location.pathname;
     const keys: string[] = [];
     if (inRobotGroup(currentPath)) keys.push("robot-group");
+    if (inInventoryRobotGroup(currentPath)) keys.push("inventory-robot-group");
     if (inventoryPaths.includes(currentPath)) keys.push("inventory-group");
     if (systemPaths.includes(currentPath)) keys.push("system-group");
     if (mediaPaths.includes(currentPath)) keys.push("media-creation");
@@ -322,6 +327,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       const next = [...prev];
       if (inRobotGroup(currentPath) && !next.includes("robot-group")) {
         next.push("robot-group");
+      }
+      if (
+        inInventoryRobotGroup(currentPath) &&
+        !next.includes("inventory-robot-group")
+      ) {
+        next.push("inventory-robot-group");
       }
       if (
         inventoryPaths.includes(currentPath) &&
@@ -362,7 +373,15 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       shortLabel: "机器人",
       children: [
         ...(hasPermission("robot:inventory:view")
-          ? [{ key: "/inventory", icon: <Package size={18} />, label: "库存机器人" }]
+          ? [{
+              key: "inventory-robot-group",
+              icon: <Package size={18} />,
+              label: "库存机器人",
+              children: [
+                { key: "/inventory", icon: <Package size={16} />, label: "库存总览" },
+                { key: "/grade-pool", icon: <Trophy size={16} />, label: "等级池" },
+              ],
+            }]
           : []),
         ...(hasPermission("robot:review:view")
           ? [{ key: "/review", icon: <MessageSquare size={18} />, label: "差评机器人" }]
@@ -524,12 +543,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       icon: <Boxes size={20} />,
       label: "进销存",
       children: [
-        ...(hasPermission('robot:inventory:view')
-          ? [{
-              key: '/grade-pool',
-              icon: <Trophy size={18} />,
-              label: '等级池',
-            }] : []),
         ...(hasPermission('replenishment:view')
           ? [{
               key: '/replenishment',

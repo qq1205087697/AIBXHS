@@ -149,8 +149,9 @@ const getScoreColor = (score: number | null, max: number = 100): string => {
 
 const getCurrencySymbol = (site: string | undefined): string => {
   if (!site) return '$'
-  if (site.includes('德') || site.toLowerCase().includes('de')) return '€'
-  if (site.includes('美') || site.toLowerCase().includes('us')) return '$'
+  const s = site.toLowerCase()
+  if (site.includes('德') || site.includes('欧') || s.includes('de')) return '€'
+  if (site.includes('英') || s.includes('uk') || s.includes('gb')) return '£'
   return '$'
 }
 
@@ -1325,6 +1326,8 @@ const ProductSelection: React.FC = () => {
       seasonality: v.seasonality || '日常',
       competitors: v.competitors?.trim() || undefined,
       purchase_price: v.purchase_price ?? undefined,
+      // 选品价格回传开发机器人售价（后端按选品站点补齐货币符号，如 $14.99）
+      selling_price: v.selling_price ?? undefined,
       development_date: v.development_date ? v.development_date.format('YYYY-MM-DD') : undefined,
       purchase_links: v.purchase_link?.trim() ? [v.purchase_link.trim()] : undefined,
       purchase_items: (v.purchase_link?.trim() || v.purchase_info?.trim()) ? [{

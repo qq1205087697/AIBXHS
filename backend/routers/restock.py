@@ -415,7 +415,11 @@ async def get_filter_options(
     """
     from models.store import Store
     from models.restock import InventorySnapshot
-    from sqlalchemy import text, or_
+    from sqlalchemy import text, or_, func
+
+    # 库存机器人仅服务 Amazon 平台：店铺筛选只展示 Amazon 店铺
+    # （stores.platform 历史存在大小写混用，统一小写匹配；兼容中文“亚马逊”）
+    amazon_platform = func.lower(Store.platform).in_(("amazon", "亚马逊"))
 
     # 获取用户可见的店铺
     if is_admin_user(current_user, db):
@@ -430,7 +434,8 @@ async def get_filter_options(
     # 查询店铺
     query = db.query(Store).filter(
         Store.tenant_id == current_user.tenant_id,
-        Store.status == "active"
+        Store.status == "active",
+        amazon_platform,
     )
 
     # 如果传入了国家，只返回属于该国家的店铺
@@ -478,6 +483,7 @@ async def get_filter_options(
         user_store_sites = db.query(Store.site).filter(
             Store.tenant_id == current_user.tenant_id,
             Store.status == "active",
+            amazon_platform,
             Store.id.in_(user_store_ids) if user_store_ids else False,
             Store.site.isnot(None),
             Store.site != ""
@@ -639,9 +645,16 @@ async def get_sync_overseas_status(
 ):
     """获取飞书海外仓库存同步状态"""
     try:
-        from services.overseas_inventory_service import get_sync_status
+        from services.overseas_inventory_service import (
+            get_sync_status,
+            is_configured,
+            missing_config_keys,
+        )
 
-        return {"success": True, "data": get_sync_status()}
+        status = dict(get_sync_status())
+        status["configured"] = is_configured()
+        status["missing_config"] = missing_config_keys()
+        return {"success": True, "data": status}
 
     except Exception as e:
         logger.error(f"获取海外仓同步状态失败: {e}", exc_info=True)
