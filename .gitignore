@@ -38,6 +38,8 @@ __pycache__/
 # 例外：前端 public 下的静态图片是运行时资源（品牌头像、风格预设参考板），
 # 必须进仓库，否则部署后 style-presets 404、内置风格无法选用。
 !frontend/public/**/*.png
+# 例外：小程序品牌图片资源需进仓库，否则登录页 Logo 缺失
+!miniprogram/assets/**/*.png
 
 # Backup files
 backup_*.csv

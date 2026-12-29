@@ -29,18 +29,10 @@
 }
 
 .login-logo {
-  width: 120rpx;
-  height: 120rpx;
-  margin: 0 auto 24rpx;
-  border-radius: 32rpx;
-  background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%);
-  color: #ffffff;
-  font-size: 44rpx;
-  font-weight: 700;
-  letter-spacing: 2rpx;
-  line-height: 120rpx;
-  text-align: center;
-  box-shadow: 0 20rpx 44rpx rgba(51, 112, 255, 0.32);
+  display: block;
+  width: 176rpx;
+  height: 176rpx;
+  margin: 0 auto 20rpx;
 }
 
 .login-title {
