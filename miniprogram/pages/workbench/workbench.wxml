@@ -8,15 +8,14 @@
     <view class="hero-avatar">{{avatarChar}}</view>
   </view>
 
-  <!-- 快捷入口 -->
-  <view class="quick-row">
-    <view class="quick-item primary" bindtap="goApply">
-      <view class="quick-title">请假申请</view>
-      <view class="quick-desc">填写并提交请假单</view>
-    </view>
-    <view class="quick-item" bindtap="goLeaveList">
-      <view class="quick-title">我的请假</view>
-      <view class="quick-desc">查看申请与审批进度</view>
+  <!-- 发起申请 -->
+  <view class="card">
+    <view class="card-title">发起申请</view>
+    <view class="apply-grid">
+      <view class="apply-tile" wx:for="{{applyEntries}}" wx:key="key" bindtap="goApplyEntry" data-url="{{item.url}}">
+        <view class="apply-tile-icon" style="background: {{item.bg}}; color: {{item.color}};">{{item.icon}}</view>
+        <view class="apply-tile-name">{{item.label}}</view>
+      </view>
     </view>
   </view>
 
@@ -59,12 +58,14 @@
         <button class="btn-mini primary" catchtap="approveLeave" data-id="{{item.id}}">通过</button>
       </view>
     </view>
+
+    <view class="approve-more" bindtap="goApprovalList">加班 / 报销 / 外出 / 领用 / 招新 审批 ›</view>
   </view>
 
   <!-- 我的审批单 -->
   <view class="card">
     <view class="card-head">
-      <view class="card-title">我的审批单</view>
+      <view class="card-title">我的请假单</view>
       <view class="link" bindtap="goLeaveList">查看全部</view>
     </view>
     <view wx:if="{{myLeaves.length === 0}}" class="empty">暂无请假记录</view>

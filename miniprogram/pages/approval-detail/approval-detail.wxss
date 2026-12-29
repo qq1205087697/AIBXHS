@@ -1,0 +1,151 @@
+.detail-page {
+  padding-bottom: 220rpx;
+}
+
+.detail-hero {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #ffffff;
+  border-radius: 24rpx;
+  padding: 32rpx 28rpx;
+  margin-bottom: 24rpx;
+  box-shadow: 0 4rpx 20rpx rgba(31, 35, 41, 0.04);
+}
+
+.detail-hero-main {
+  min-width: 0;
+  margin-right: 16rpx;
+}
+
+.detail-type {
+  font-size: 40rpx;
+  font-weight: 700;
+  color: #1d2129;
+}
+
+.detail-name {
+  margin-top: 8rpx;
+  font-size: 26rpx;
+  color: #86909c;
+}
+
+.kv {
+  display: flex;
+  padding: 18rpx 0;
+  border-top: 1rpx solid #f0f1f5;
+  font-size: 28rpx;
+}
+
+.kv:first-child {
+  border-top: none;
+  padding-top: 4rpx;
+}
+
+.kv.col {
+  flex-direction: column;
+}
+
+.kv.col .k {
+  flex: none;
+}
+
+.k {
+  flex: 0 0 150rpx;
+  color: #86909c;
+}
+
+.v {
+  flex: 1;
+  color: #1d2129;
+  text-align: right;
+}
+
+.v.strong {
+  font-weight: 700;
+}
+
+.v.block {
+  text-align: left;
+  margin-top: 10rpx;
+  color: #4e5969;
+  word-break: break-all;
+}
+
+/* 费用明细 */
+.detail-item {
+  padding: 18rpx 0;
+  border-top: 1rpx solid #f0f1f5;
+}
+
+.card-title + .detail-item {
+  margin-top: 8rpx;
+}
+
+.detail-item-main {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16rpx;
+}
+
+.detail-item-content {
+  flex: 1;
+  font-size: 28rpx;
+  color: #1d2129;
+  word-break: break-all;
+}
+
+.detail-item-amount {
+  flex-shrink: 0;
+  font-size: 28rpx;
+  font-weight: 600;
+  color: #e5484d;
+}
+
+.detail-item-date {
+  margin-top: 6rpx;
+  font-size: 24rpx;
+  color: #86909c;
+}
+
+/* 附件 */
+.detail-shots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16rpx;
+  margin-top: 20rpx;
+}
+
+.detail-shot {
+  width: 200rpx;
+  height: 200rpx;
+  border-radius: 16rpx;
+  background: #f2f3f5;
+}
+
+.attach-row {
+  margin-top: 16rpx;
+}
+
+.attach-link {
+  color: #3370ff;
+  font-size: 28rpx;
+}
+
+.detail-actions {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  gap: 20rpx;
+  padding: 20rpx 24rpx calc(20rpx + env(safe-area-inset-bottom));
+  background: rgba(255, 255, 255, 0.96);
+  border-top: 1rpx solid #eef0f4;
+  z-index: 10;
+}
+
+.detail-btn {
+  flex: 1;
+}

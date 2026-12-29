@@ -23,6 +23,14 @@ Page({
     pendingLeaves: [],
     myLeaves: [],
     announcements: [],
+    applyEntries: [
+      { key: 'leave', label: '请假', icon: '假', color: '#3370ff', bg: '#eef3ff', url: '/pages/leave-apply/leave-apply' },
+      { key: 'overtime', label: '加班', icon: '班', color: '#d4820a', bg: '#fff7e6', url: '/pages/approval-apply/approval-apply?type=overtime' },
+      { key: 'reimburse', label: '报销', icon: '销', color: '#16a34a', bg: '#e8f8ee', url: '/pages/approval-apply/approval-apply?type=reimburse' },
+      { key: 'outing', label: '外出', icon: '出', color: '#0891b2', bg: '#e6f7fb', url: '/pages/approval-apply/approval-apply?type=outing' },
+      { key: 'supply', label: '领用', icon: '领', color: '#7c3aed', bg: '#f3edff', url: '/pages/approval-apply/approval-apply?type=supply' },
+      { key: 'hiring', label: '招新', icon: '招', color: '#e5484d', bg: '#ffecec', url: '/pages/approval-apply/approval-apply?type=hiring' },
+    ],
   },
 
   onShow() {
@@ -121,12 +129,21 @@ Page({
     }
   },
 
+  goApplyEntry(e) {
+    const url = e.currentTarget.dataset.url
+    if (url) wx.navigateTo({ url: url })
+  },
+
   goApply() {
     wx.navigateTo({ url: '/pages/leave-apply/leave-apply' })
   },
 
   goLeaveList() {
     wx.switchTab({ url: '/pages/leave-list/leave-list' })
+  },
+
+  goApprovalList() {
+    wx.switchTab({ url: '/pages/approval-list/approval-list' })
   },
 
   openDetail(e) {

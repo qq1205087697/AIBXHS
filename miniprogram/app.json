@@ -4,7 +4,10 @@
     "pages/workbench/workbench",
     "pages/leave-list/leave-list",
     "pages/leave-apply/leave-apply",
-    "pages/leave-detail/leave-detail"
+    "pages/leave-detail/leave-detail",
+    "pages/approval-list/approval-list",
+    "pages/approval-apply/approval-apply",
+    "pages/approval-detail/approval-detail"
   ],
   "window": {
     "backgroundTextStyle": "dark",
@@ -26,6 +29,10 @@
       {
         "pagePath": "pages/leave-list/leave-list",
         "text": "请假"
+      },
+      {
+        "pagePath": "pages/approval-list/approval-list",
+        "text": "审批"
       }
     ]
   },

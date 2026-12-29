@@ -1,0 +1,80 @@
+<view class="page list-page">
+  <!-- 类型筛选 -->
+  <scroll-view class="type-bar" scroll-x>
+    <view class="type-bar-inner">
+      <view
+        class="type-chip {{typeFilter === item.key ? 'active' : ''}}"
+        wx:for="{{typeTabs}}"
+        wx:key="key"
+        bindtap="onTypeFilter"
+        data-key="{{item.key}}"
+      >{{item.label}}</view>
+    </view>
+  </scroll-view>
+
+  <!-- 状态筛选 -->
+  <view class="filter-bar">
+    <view
+      class="filter-chip {{statusFilter === item.key ? 'active' : ''}}"
+      wx:for="{{statusTabs}}"
+      wx:key="key"
+      bindtap="onStatusFilter"
+      data-key="{{item.key}}"
+    >
+      {{item.label}}<text wx:if="{{item.count}}" class="chip-count">{{item.count}}</text>
+    </view>
+  </view>
+
+  <view wx:if="{{!loading && filtered.length === 0}}" class="empty-card">暂无申请记录</view>
+
+  <view class="leave-card" wx:for="{{filtered}}" wx:key="uid">
+    <view class="leave-head" bindtap="openDetail" data-index="{{index}}">
+      <view class="leave-who">
+        <text class="leave-name">{{item.name}}</text>
+        <text class="leave-type">{{item.typeLabel}}</text>
+      </view>
+      <view class="tag tag-{{item.statusClass}}">{{item.status}}</view>
+    </view>
+
+    <view bindtap="openDetail" data-index="{{index}}">
+      <view class="leave-row">
+        <text class="leave-k">内容</text>
+        <text class="leave-v strong">{{item.headline}}</text>
+      </view>
+      <view class="leave-row" wx:if="{{item.timeText}}">
+        <text class="leave-k">时间</text>
+        <text class="leave-v">{{item.timeText}}</text>
+      </view>
+      <view class="leave-row" wx:if="{{item.reason}}">
+        <text class="leave-k">事由</text>
+        <text class="leave-v">{{item.reason}}</text>
+      </view>
+      <view class="leave-row" wx:if="{{item.approveNote}}">
+        <text class="leave-k">备注</text>
+        <text class="leave-v">{{item.approveNote}}</text>
+      </view>
+      <view class="leave-row" wx:if="{{item.attachments.length}}">
+        <text class="leave-k">附件</text>
+        <text class="leave-link" catchtap="viewShots" data-index="{{index}}">查看附件（{{item.attachments.length}}）</text>
+      </view>
+    </view>
+
+    <!-- 管理员：待审批操作 -->
+    <view class="leave-actions" wx:if="{{isAdmin && item.status === '待审批'}}">
+      <button class="btn-mini" catchtap="reject" data-index="{{index}}">驳回</button>
+      <button class="btn-mini primary" catchtap="approve" data-index="{{index}}">通过</button>
+    </view>
+
+    <!-- 员工：本人待审批可撤回（外出 / 领用） -->
+    <view class="leave-actions" wx:if="{{!isAdmin && item.mine && item.status === '待审批' && item.canWithdraw}}">
+      <button class="btn-mini danger" catchtap="withdraw" data-index="{{index}}">撤回申请</button>
+    </view>
+
+    <!-- 借用归还登记 -->
+    <view class="leave-actions" wx:if="{{item.canReturn && (isAdmin || item.mine)}}">
+      <button class="btn-mini primary" catchtap="doReturn" data-index="{{index}}">归还登记</button>
+    </view>
+  </view>
+
+  <view class="fab" bindtap="goApply">+ 发起申请</view>
+</view>

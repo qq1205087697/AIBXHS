@@ -1,0 +1,196 @@
+<view class="page apply-page">
+  <!-- 加班申请 -->
+  <view class="card" wx:if="{{type === 'overtime'}}">
+    <view class="form-item">
+      <view class="form-label">开始时间</view>
+      <view class="dt-row">
+        <picker class="dt-picker" mode="date" value="{{startDate}}" bindchange="onStartDate">
+          <view class="form-picker {{startDate ? '' : 'placeholder'}}">{{startDate || '选择日期'}}</view>
+        </picker>
+        <picker class="dt-picker time" mode="time" value="{{startTime}}" bindchange="onStartTime">
+          <view class="form-picker">{{startTime}}</view>
+        </picker>
+      </view>
+    </view>
+    <view class="form-item">
+      <view class="form-label">结束时间</view>
+      <view class="dt-row">
+        <picker class="dt-picker" mode="date" value="{{endDate}}" bindchange="onEndDate">
+          <view class="form-picker {{endDate ? '' : 'placeholder'}}">{{endDate || '选择日期'}}</view>
+        </picker>
+        <picker class="dt-picker time" mode="time" value="{{endTime}}" bindchange="onEndTime">
+          <view class="form-picker">{{endTime}}</view>
+        </picker>
+      </view>
+    </view>
+    <view class="form-item">
+      <view class="form-label">加班时长<text class="form-hint">按起止时间自动计算，可修改</text></view>
+      <view class="duration-box">
+        <input class="duration-input" type="digit" value="{{otDuration}}" placeholder="选择起止时间后自动计算" placeholder-class="duration-placeholder" bindinput="onOtDurationInput" />
+        <text class="duration-unit">小时</text>
+      </view>
+    </view>
+    <view class="form-item">
+      <view class="form-label">加班事由</view>
+      <textarea class="form-textarea" value="{{reason}}" maxlength="500" placeholder="请填写加班原因" placeholder-class="duration-placeholder" bindinput="onReasonInput" />
+    </view>
+  </view>
+
+  <!-- 报销申请 -->
+  <view wx:if="{{type === 'reimburse'}}">
+    <view class="card">
+      <view class="form-item">
+        <view class="form-label">报销类型</view>
+        <picker mode="selector" range="{{reimbTypes}}" value="{{reimbTypeIndex}}" bindchange="onReimbTypeChange">
+          <view class="form-picker">
+            <text>{{reimbType}}</text>
+            <text class="arrow">›</text>
+          </view>
+        </picker>
+      </view>
+      <view class="form-item">
+        <view class="form-label">费用明细<text class="form-hint">合计 ¥{{totalText}}</text></view>
+        <view class="reimb-row" wx:for="{{details}}" wx:key="index">
+          <view class="reimb-row-head">
+            <text class="reimb-row-no">明细 {{index + 1}}</text>
+            <text class="reimb-row-del" bindtap="removeDetail" data-index="{{index}}">删除</text>
+          </view>
+          <input class="form-input" value="{{item.content}}" maxlength="200" placeholder="费用名目（如：高铁票）" placeholder-class="duration-placeholder" bindinput="onDetailInput" data-index="{{index}}" data-field="content" />
+          <view class="reimb-row-line">
+            <picker class="reimb-date" mode="date" value="{{item.date}}" bindchange="onDetailDate" data-index="{{index}}">
+              <view class="form-picker {{item.date ? '' : 'placeholder'}}">{{item.date || '选择日期'}}</view>
+            </picker>
+            <input class="form-input reimb-amount" type="digit" value="{{item.amount}}" placeholder="金额（元）" placeholder-class="duration-placeholder" bindinput="onDetailInput" data-index="{{index}}" data-field="amount" />
+          </view>
+        </view>
+        <view class="add-row" bindtap="addDetail">+ 添加明细</view>
+      </view>
+      <view class="form-item">
+        <view class="form-label">报销事由</view>
+        <textarea class="form-textarea" value="{{reason}}" maxlength="500" placeholder="请填写报销原因" placeholder-class="duration-placeholder" bindinput="onReasonInput" />
+      </view>
+    </view>
+  </view>
+
+  <!-- 外出申请 -->
+  <view class="card" wx:if="{{type === 'outing'}}">
+    <view class="form-item">
+      <view class="form-label">外出类型</view>
+      <picker mode="selector" range="{{outingTypes}}" value="{{outingTypeIndex}}" bindchange="onOutingTypeChange">
+        <view class="form-picker">
+          <text>{{outingType}}</text>
+          <text class="arrow">›</text>
+        </view>
+      </picker>
+    </view>
+    <view class="form-item">
+      <view class="form-label">外出事由</view>
+      <textarea class="form-textarea" value="{{reason}}" maxlength="500" placeholder="请输入外出事由" placeholder-class="duration-placeholder" bindinput="onReasonInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">开始时间<text class="form-hint">选填</text></view>
+      <view class="dt-row">
+        <picker class="dt-picker" mode="date" value="{{startDate}}" bindchange="onStartDate">
+          <view class="form-picker {{startDate ? '' : 'placeholder'}}">{{startDate || '选择日期'}}</view>
+        </picker>
+        <picker class="dt-picker time" mode="time" value="{{startTime}}" bindchange="onStartTime">
+          <view class="form-picker">{{startTime}}</view>
+        </picker>
+      </view>
+    </view>
+    <view class="form-item">
+      <view class="form-label">结束时间<text class="form-hint">选填</text></view>
+      <view class="dt-row">
+        <picker class="dt-picker" mode="date" value="{{endDate}}" bindchange="onEndDate">
+          <view class="form-picker {{endDate ? '' : 'placeholder'}}">{{endDate || '选择日期'}}</view>
+        </picker>
+        <picker class="dt-picker time" mode="time" value="{{endTime}}" bindchange="onEndTime">
+          <view class="form-picker">{{endTime}}</view>
+        </picker>
+      </view>
+    </view>
+    <view class="form-item">
+      <view class="form-label">外出地址<text class="form-hint">选填</text></view>
+      <input class="form-input" value="{{outAddress}}" maxlength="255" placeholder="如：深圳市南山区 xx 大厦 3F" placeholder-class="duration-placeholder" bindinput="onAddressInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">外出拍照<text class="form-hint">选填，最多 9 张</text></view>
+      <view class="shots">
+        <view class="shot" wx:for="{{attachments}}" wx:key="*this">
+          <image class="shot-img" src="{{item}}" mode="aspectFill" bindtap="previewPhoto" data-index="{{index}}" />
+          <view class="shot-del" catchtap="removePhoto" data-index="{{index}}">×</view>
+        </view>
+        <view class="shot-add" wx:if="{{attachments.length < 9}}" bindtap="choosePhoto">
+          <text class="shot-add-plus">+</text>
+          <text class="shot-add-text">{{uploading ? '上传中...' : '上传照片'}}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <!-- 设备领用申请 -->
+  <view class="card" wx:if="{{type === 'supply'}}">
+    <view class="form-item">
+      <view class="form-label">设备名称</view>
+      <input class="form-input" value="{{itemName}}" maxlength="100" placeholder="选择常见设备或直接输入" placeholder-class="duration-placeholder" bindinput="onItemNameInput" />
+      <view class="chip-list">
+        <view class="chip-item {{itemName === item ? 'active' : ''}}" wx:for="{{deviceTypes}}" wx:key="*this" bindtap="pickDevice" data-name="{{item}}">{{item}}</view>
+      </view>
+    </view>
+    <view class="form-item">
+      <view class="form-label">数量</view>
+      <input class="form-input" type="number" value="{{quantity}}" maxlength="2" placeholder="请输入数量" placeholder-class="duration-placeholder" bindinput="onQuantityInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">申请类型</view>
+      <view class="switch-row">
+        <text class="switch-text">{{isBorrow ? '借用（需归还）' : '领用（无需归还）'}}</text>
+        <switch checked="{{isBorrow}}" color="#3370ff" bindchange="onBorrowChange" />
+      </view>
+    </view>
+    <view class="form-item" wx:if="{{isBorrow}}">
+      <view class="form-label">预计归还日期<text class="form-hint">选填</text></view>
+      <picker mode="date" value="{{expectedReturnDate}}" bindchange="onExpectedDate">
+        <view class="form-picker {{expectedReturnDate ? '' : 'placeholder'}}">{{expectedReturnDate || '选择日期'}}</view>
+      </picker>
+    </view>
+    <view class="form-item">
+      <view class="form-label">用途说明</view>
+      <textarea class="form-textarea" value="{{supplyNote}}" maxlength="500" placeholder="如：新入职同事办公使用 / 会议室投影替换" placeholder-class="duration-placeholder" bindinput="onSupplyNoteInput" />
+    </view>
+  </view>
+
+  <!-- 岗位招新申请 -->
+  <view class="card" wx:if="{{type === 'hiring'}}">
+    <view class="form-item">
+      <view class="form-label">岗位名称</view>
+      <input class="form-input" value="{{positionName}}" maxlength="100" placeholder="例如：RPA 实施工程师" placeholder-class="duration-placeholder" bindinput="onPositionInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">所属部门</view>
+      <input class="form-input" value="{{department}}" maxlength="100" placeholder="例如：交付部（默认带入本人部门）" placeholder-class="duration-placeholder" bindinput="onDepartmentInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">需求人数</view>
+      <input class="form-input" type="number" value="{{headcount}}" maxlength="3" placeholder="请输入人数" placeholder-class="duration-placeholder" bindinput="onHeadcountInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">期望到岗日期<text class="form-hint">选填</text></view>
+      <picker mode="date" value="{{expectedDate}}" bindchange="onExpectedDateChange">
+        <view class="form-picker {{expectedDate ? '' : 'placeholder'}}">{{expectedDate || '选择日期'}}</view>
+      </picker>
+    </view>
+    <view class="form-item">
+      <view class="form-label">岗位要求<text class="form-hint">选填</text></view>
+      <textarea class="form-textarea" value="{{requirement}}" maxlength="2000" placeholder="学历、经验、技能要求等" placeholder-class="duration-placeholder" bindinput="onRequirementInput" />
+    </view>
+    <view class="form-item">
+      <view class="form-label">申请原因</view>
+      <textarea class="form-textarea" value="{{reason}}" maxlength="500" placeholder="为什么要新增/补充该岗位" placeholder-class="duration-placeholder" bindinput="onReasonInput" />
+    </view>
+  </view>
+
+  <view class="apply-footer">
+    <button class="btn btn-primary" loading="{{submitting}}" disabled="{{submitting}}" bindtap="submit">提交申请</button>
+  </view>
+</view>

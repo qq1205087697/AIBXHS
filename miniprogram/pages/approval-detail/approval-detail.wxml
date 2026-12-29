@@ -1,0 +1,66 @@
+<view class="page detail-page" wx:if="{{item}}">
+  <!-- 顶部概要 -->
+  <view class="detail-hero">
+    <view class="detail-hero-main">
+      <view class="detail-type">{{item.typeFullLabel}}</view>
+      <view class="detail-name">申请人：{{item.name}}{{item.createdAt ? ' · ' + item.createdAt : ''}}</view>
+    </view>
+    <view class="tag tag-{{item.statusClass}}">{{item.status}}</view>
+  </view>
+
+  <!-- 详情字段 -->
+  <view class="card">
+    <view class="kv {{f.block ? 'col' : ''}}" wx:for="{{item.fields}}" wx:for-item="f" wx:key="label">
+      <text class="k">{{f.label}}</text>
+      <text class="v {{f.strong ? 'strong' : ''}} {{f.block ? 'block' : ''}}">{{f.value}}</text>
+    </view>
+    <view class="kv" wx:if="{{item.approver}}">
+      <text class="k">审批人</text>
+      <text class="v">{{item.approver}}</text>
+    </view>
+    <view class="kv col" wx:if="{{item.approveNote}}">
+      <text class="k">审批意见</text>
+      <text class="v block">{{item.approveNote}}</text>
+    </view>
+  </view>
+
+  <!-- 报销费用明细 -->
+  <view class="card" wx:if="{{item.details.length}}">
+    <view class="card-title">费用明细</view>
+    <view class="detail-item" wx:for="{{item.details}}" wx:key="key">
+      <view class="detail-item-main">
+        <text class="detail-item-content">{{item.content}}</text>
+        <text class="detail-item-amount">{{item.amountText}}</text>
+      </view>
+      <view class="detail-item-date">{{item.date}}</view>
+    </view>
+  </view>
+
+  <!-- 附件 -->
+  <view class="card" wx:if="{{item.attachments.length}}">
+    <view class="card-title">{{item.typeKey === 'outing' ? '外出拍照' : '附件'}}</view>
+    <view class="detail-shots" wx:if="{{item.typeKey === 'outing'}}">
+      <image
+        wx:for="{{item.attachments}}"
+        wx:for-item="url"
+        wx:key="*this"
+        class="detail-shot"
+        src="{{url}}"
+        mode="aspectFill"
+        bindtap="previewShot"
+        data-index="{{index}}"
+      />
+    </view>
+    <view wx:else class="attach-row" bindtap="openAttachment">
+      <text class="attach-link">{{item.attachmentName || '查看附件'}}</text>
+    </view>
+  </view>
+
+  <!-- 操作区 -->
+  <view class="detail-actions" wx:if="{{canApprove || canWithdraw || canReturn}}">
+    <button class="btn btn-danger detail-btn" wx:if="{{canApprove}}" catchtap="reject">驳回</button>
+    <button class="btn btn-primary detail-btn" wx:if="{{canApprove}}" catchtap="approve">通过</button>
+    <button class="btn btn-danger detail-btn" wx:if="{{canWithdraw}}" catchtap="withdraw">撤回申请</button>
+    <button class="btn btn-primary detail-btn" wx:if="{{canReturn}}" catchtap="doReturn">归还登记</button>
+  </view>
+</view>
