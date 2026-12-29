@@ -1,0 +1,61 @@
+<view class="page detail-page" wx:if="{{item}}">
+  <!-- 顶部概要 -->
+  <view class="detail-hero">
+    <view>
+      <view class="detail-type">{{item.leave_type}}</view>
+      <view class="detail-name">申请人：{{item.name}}</view>
+    </view>
+    <view class="tag tag-{{item.statusClass}}">{{item.status}}</view>
+  </view>
+
+  <!-- 详情字段 -->
+  <view class="card">
+    <view class="kv">
+      <text class="k">请假时长</text>
+      <text class="v strong">{{item.duration}}</text>
+    </view>
+    <view class="kv">
+      <text class="k">开始时间</text>
+      <text class="v">{{item.startText}}</text>
+    </view>
+    <view class="kv">
+      <text class="k">结束时间</text>
+      <text class="v">{{item.endText}}</text>
+    </view>
+    <view class="kv">
+      <text class="k">审批人</text>
+      <text class="v">{{item.approver || '—'}}</text>
+    </view>
+    <view class="kv col">
+      <text class="k">请假事由</text>
+      <text class="v block">{{item.reason}}</text>
+    </view>
+    <view class="kv col" wx:if="{{item.approve_note}}">
+      <text class="k">审批备注</text>
+      <text class="v block">{{item.approve_note}}</text>
+    </view>
+  </view>
+
+  <!-- 事假截图 -->
+  <view class="card" wx:if="{{item.attachments.length}}">
+    <view class="card-title">通知部门主管截图</view>
+    <view class="detail-shots">
+      <image
+        wx:for="{{item.attachments}}"
+        wx:for-item="url"
+        wx:key="*this"
+        class="detail-shot"
+        src="{{url}}"
+        mode="aspectFill"
+        bindtap="previewShot"
+        data-index="{{index}}"
+      />
+    </view>
+  </view>
+
+  <!-- 审批操作（管理员 + 待审批） -->
+  <view class="detail-actions" wx:if="{{canApprove}}">
+    <button class="btn btn-danger detail-btn" catchtap="reject">驳回</button>
+    <button class="btn btn-primary detail-btn" catchtap="approve">通过</button>
+  </view>
+</view>

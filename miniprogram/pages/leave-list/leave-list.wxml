@@ -1,0 +1,62 @@
+<view class="page list-page">
+  <!-- 状态筛选 -->
+  <view class="filter-bar">
+    <view
+      class="filter-chip {{filter === item.key ? 'active' : ''}}"
+      wx:for="{{filters}}"
+      wx:key="key"
+      bindtap="onFilter"
+      data-key="{{item.key}}"
+    >
+      {{item.label}}<text wx:if="{{item.count}}" class="chip-count">{{item.count}}</text>
+    </view>
+  </view>
+
+  <view wx:if="{{!loading && filtered.length === 0}}" class="empty-card">暂无请假记录</view>
+
+  <view class="leave-card" wx:for="{{filtered}}" wx:key="id">
+    <view class="leave-head" bindtap="openDetail" data-index="{{index}}">
+      <view class="leave-who">
+        <text class="leave-name">{{item.name}}</text>
+        <text class="leave-type">{{item.leave_type}}</text>
+      </view>
+      <view class="tag tag-{{item.statusClass}}">{{item.status}}</view>
+    </view>
+
+    <view bindtap="openDetail" data-index="{{index}}">
+      <view class="leave-row">
+        <text class="leave-k">时长</text>
+        <text class="leave-v strong">{{item.duration}}</text>
+      </view>
+      <view class="leave-row">
+        <text class="leave-k">时间</text>
+        <text class="leave-v">{{item.timeRange}}</text>
+      </view>
+      <view class="leave-row">
+        <text class="leave-k">事由</text>
+        <text class="leave-v">{{item.reason}}</text>
+      </view>
+      <view class="leave-row" wx:if="{{item.approve_note}}">
+        <text class="leave-k">备注</text>
+        <text class="leave-v">{{item.approve_note}}</text>
+      </view>
+      <view class="leave-row" wx:if="{{item.attachments.length}}">
+        <text class="leave-k">附件</text>
+        <text class="leave-link" catchtap="viewShots" data-index="{{index}}">查看截图（{{item.attachments.length}}）</text>
+      </view>
+    </view>
+
+    <!-- 管理员：待审批操作 -->
+    <view class="leave-actions" wx:if="{{isAdmin && item.status === '待审批'}}">
+      <button class="btn-mini" catchtap="reject" data-id="{{item.id}}">驳回</button>
+      <button class="btn-mini primary" catchtap="approve" data-id="{{item.id}}" data-name="{{item.name}}">通过</button>
+    </view>
+
+    <!-- 员工：待审批可撤销 -->
+    <view class="leave-actions" wx:if="{{!isAdmin && item.status === '待审批'}}">
+      <button class="btn-mini danger" catchtap="withdraw" data-id="{{item.id}}">撤销申请</button>
+    </view>
+  </view>
+
+  <view class="fab" bindtap="goApply">+ 申请请假</view>
+</view>

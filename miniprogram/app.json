@@ -1,12 +1,34 @@
 {
   "pages": [
-    "pages/index/index"
+    "pages/login/login",
+    "pages/workbench/workbench",
+    "pages/leave-list/leave-list",
+    "pages/leave-apply/leave-apply",
+    "pages/leave-detail/leave-detail"
   ],
   "window": {
-    "navigationBarTitleText": "行政OA",
+    "backgroundTextStyle": "dark",
     "navigationBarBackgroundColor": "#ffffff",
+    "navigationBarTitleText": "行政 OA",
     "navigationBarTextStyle": "black",
     "backgroundColor": "#f5f6f8"
   },
+  "tabBar": {
+    "color": "#86909c",
+    "selectedColor": "#3370ff",
+    "backgroundColor": "#ffffff",
+    "borderStyle": "white",
+    "list": [
+      {
+        "pagePath": "pages/workbench/workbench",
+        "text": "工作台"
+      },
+      {
+        "pagePath": "pages/leave-list/leave-list",
+        "text": "请假"
+      }
+    ]
+  },
+  "style": "v2",
   "sitemapLocation": "sitemap.json"
 }

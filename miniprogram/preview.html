@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>行政 OA 小程序 · 方案B 页面预览</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #e9ecf2;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+    color: #1d2129;
+    padding: 32px 24px 64px;
+  }
+  .page-head { text-align: center; margin-bottom: 30px; }
+  .page-head h1 { font-size: 24px; font-weight: 700; letter-spacing: 0.5px; }
+  .page-head p { margin-top: 8px; font-size: 13px; color: #86909c; }
+  .gallery { display: flex; flex-wrap: wrap; justify-content: center; gap: 40px 30px; }
+  .phone-wrap { width: 340px; }
+  .phone-caption { text-align: center; margin-top: 14px; font-size: 13px; color: #4e5969; font-weight: 600; }
+  .phone-caption small { display: block; margin-top: 3px; font-weight: 400; color: #86909c; font-size: 12px; }
+
+  .phone {
+    width: 340px; height: 740px;
+    background: #f5f6f8;
+    border-radius: 38px;
+    border: 9px solid #1d2129;
+    box-shadow: 0 24px 60px rgba(31, 35, 41, 0.18);
+    overflow: hidden;
+    display: flex; flex-direction: column;
+    position: relative;
+  }
+  .statusbar { height: 28px; background: #fff; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
+  .navbar { height: 40px; background: #fff; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 600; flex-shrink: 0; border-bottom: 1px solid #f0f1f5; position: relative; }
+  .navbar .back { position: absolute; left: 14px; top: 4px; font-size: 24px; font-weight: 400; color: #1d2129; }
+  .screen { flex: 1; overflow: hidden; position: relative; display: flex; flex-direction: column; background: #f5f6f8; }
+  .scroll { flex: 1; overflow-y: auto; padding: 12px 12px 16px; }
+  .scroll::-webkit-scrollbar { display: none; }
+
+  /* 通用 */
+  .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 12px; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .card-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; }
+  .badge { margin-left: 6px; min-width: 17px; height: 17px; line-height: 17px; padding: 0 5px; border-radius: 9px; background: #faad14; color: #fff; font-size: 11px; font-weight: 600; text-align: center; }
+  .link { color: #3370ff; font-size: 13px; padding: 4px 0 4px 8px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; line-height: 1.5; white-space: nowrap; flex-shrink: 0; }
+  .tag-warning { background: #fff7e6; color: #d4820a; }
+  .tag-success { background: #e8f8ee; color: #16a34a; }
+  .tag-danger { background: #ffecec; color: #e5484d; }
+  .tag-info { background: #eef3ff; color: #3370ff; }
+  .btn { height: 46px; line-height: 46px; border-radius: 10px; font-size: 16px; font-weight: 600; text-align: center; background: #fff; }
+  .btn-primary { background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%); color: #fff; }
+  .btn-danger { background: #fff; color: #e5484d; border: 1px solid #ffd4d4; }
+  .btn-mini { height: 32px; line-height: 32px; padding: 0 14px; border-radius: 7px; font-size: 13px; font-weight: 500; background: #f2f3f5; color: #4e5969; }
+  .btn-mini.primary { background: #3370ff; color: #fff; }
+
+  /* 登录 */
+  .login-screen {
+    align-items: center; justify-content: center;
+    padding: 24px 20px 30px;
+    background:
+      radial-gradient(circle at 15% 0%, rgba(51,112,255,0.18), transparent 46%),
+      radial-gradient(circle at 90% 10%, rgba(51,112,255,0.12), transparent 40%),
+      linear-gradient(180deg, #eef3ff 0%, #f7f9fc 55%, #ffffff 100%);
+  }
+  .login-card { width: 100%; max-width: 360px; background: #fff; border-radius: 18px; padding: 28px 22px 20px; box-shadow: 0 18px 48px rgba(31,35,41,0.10); border: 1px solid rgba(51,112,255,0.08); }
+  .login-brand { text-align: center; margin-bottom: 22px; }
+  .login-logo { width: 60px; height: 60px; margin: 0 auto 12px; border-radius: 16px; background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%); color: #fff; font-size: 22px; font-weight: 700; letter-spacing: 1px; line-height: 60px; box-shadow: 0 10px 22px rgba(51,112,255,0.32); }
+  .login-title { font-size: 20px; font-weight: 700; }
+  .login-sub { margin-top: 6px; font-size: 13px; color: #86909c; }
+  .field { margin-bottom: 16px; }
+  .field-label { font-size: 13px; color: #4e5969; margin-bottom: 6px; font-weight: 500; }
+  .field-input { height: 46px; line-height: 46px; padding: 0 14px; border-radius: 9px; border: 1px solid #e5e6eb; background: #fafbfc; font-size: 15px; }
+  .field-input.placeholder { color: #a8adb5; }
+  .login-submit { margin-top: 8px; }
+  .login-tip { margin-top: 16px; text-align: center; font-size: 12px; color: #86909c; }
+  .login-footer { margin-top: 20px; font-size: 11px; color: #a8adb5; }
+
+  /* 工作台 */
+  .hero { display: flex; align-items: center; justify-content: space-between; padding: 6px 4px 14px; }
+  .hero-name { font-size: 20px; font-weight: 700; }
+  .hero-sub { margin-top: 4px; font-size: 12px; color: #86909c; }
+  .hero-avatar { width: 44px; height: 44px; border-radius: 50%; background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%); color: #fff; font-size: 18px; font-weight: 600; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 12px rgba(51,112,255,0.28); }
+  .quick-row { display: flex; gap: 10px; margin-bottom: 12px; }
+  .quick-item { flex: 1; padding: 14px; border-radius: 12px; background: #fff; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .quick-item.primary { background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%); box-shadow: 0 6px 14px rgba(51,112,255,0.26); }
+  .quick-title { font-size: 16px; font-weight: 600; }
+  .quick-desc { margin-top: 3px; font-size: 11px; color: #86909c; }
+  .quick-item.primary .quick-title { color: #fff; }
+  .quick-item.primary .quick-desc { color: #fff; opacity: 0.82; }
+  .stat-grid { display: flex; flex-wrap: wrap; margin: 6px -4px 0; }
+  .stat-item { width: 33.33%; padding: 8px 4px 4px; }
+  .stat-value { font-size: 22px; font-weight: 700; line-height: 1.2; }
+  .stat-label { margin-top: 2px; font-size: 11px; color: #86909c; }
+  .approve-item { padding: 12px 0; border-top: 1px solid #f0f1f5; }
+  .card-head + .approve-item { margin-top: 4px; }
+  .approve-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .approve-left { display: flex; align-items: center; flex-wrap: wrap; }
+  .approve-name { font-size: 15px; font-weight: 600; }
+  .approve-meta { margin-left: 6px; font-size: 12px; color: #4e5969; }
+  .approve-time { margin-top: 4px; font-size: 12px; color: #86909c; }
+  .approve-reason { margin-top: 2px; font-size: 12px; color: #86909c; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .approve-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+  .my-leave { padding: 10px 0; border-top: 1px solid #f0f1f5; }
+  .card-head + .my-leave { margin-top: 4px; }
+  .my-leave-head { display: flex; align-items: center; justify-content: space-between; }
+  .my-leave-type { font-size: 14px; font-weight: 600; }
+  .my-leave-date { margin-top: 3px; font-size: 12px; color: #86909c; }
+  .ann-item { padding: 9px 0; border-top: 1px solid #f0f1f5; }
+  .card-title + .ann-item { margin-top: 4px; }
+  .ann-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .ann-title { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ann-level { flex-shrink: 0; font-size: 10px; color: #d4820a; background: #fff7e6; border-radius: 3px; padding: 1px 5px; }
+  .ann-meta { margin-top: 2px; font-size: 11px; color: #a8adb5; }
+
+  /* 底部 tabBar */
+  .tabbar { height: 54px; background: #fff; border-top: 1px solid #eef0f4; display: flex; flex-shrink: 0; position: relative; }
+  .tab { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 14px; color: #86909c; }
+  .tab.active { color: #3370ff; font-weight: 600; }
+
+  /* 请假申请 */
+  .quota-row { display: flex; gap: 8px; margin-bottom: 12px; }
+  .quota-chip { flex: 1; background: #fff; border-radius: 10px; padding: 10px 11px; border-left: 3px solid #3370ff; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .quota-chip.gray { border-left-color: #86909c; }
+  .quota-chip.orange { border-left-color: #f59e0b; }
+  .quota-label { font-size: 11px; color: #86909c; white-space: nowrap; }
+  .quota-value { margin-top: 3px; font-size: 20px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+  .quota-value.small { font-size: 15px; line-height: 1.6; }
+  .quota-value.green { color: #16a34a; }
+  .quota-unit { margin-left: 3px; font-size: 11px; font-weight: 400; color: #a8adb5; }
+  .form-item { padding: 12px 0; border-top: 1px solid #f0f1f5; }
+  .form-item:first-child { border-top: none; padding-top: 2px; }
+  .form-label { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+  .form-hint { font-size: 11px; font-weight: 400; color: #a8adb5; margin-left: 6px; }
+  .form-picker { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 12px; border-radius: 8px; background: #f7f8fa; font-size: 14px; }
+  .arrow { color: #a8adb5; font-size: 18px; line-height: 1; }
+  .dt-row { display: flex; gap: 8px; }
+  .dt-main { flex: 1; }
+  .dt-time { flex: 0 0 110px; justify-content: center; }
+  .duration-box { display: flex; align-items: center; height: 44px; padding: 0 12px; border-radius: 8px; background: #f7f8fa; }
+  .duration-value { flex: 1; font-size: 15px; }
+  .duration-unit { font-size: 14px; color: #4e5969; }
+  .form-textarea { padding: 10px 12px; border-radius: 8px; background: #f7f8fa; font-size: 14px; line-height: 1.6; color: #1d2129; min-height: 80px; }
+  .char-count { margin-top: 4px; text-align: right; font-size: 11px; color: #a8adb5; }
+  .shots { display: flex; flex-wrap: wrap; gap: 10px; }
+  .shot, .shot-add { width: 80px; height: 80px; border-radius: 8px; }
+  .mock-shot { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; }
+  .mock-shot.s1 { background: linear-gradient(135deg, #7fa6ff 0%, #4a85ff 100%); }
+  .mock-shot.s2 { background: linear-gradient(135deg, #9bd4b0 0%, #4caf7d 100%); }
+  .mock-shot.s3 { background: linear-gradient(135deg, #f5b971 0%, #e08a2e 100%); }
+  .shot-add { background: #f7f8fa; border: 1px dashed #d5d8de; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #86909c; }
+  .shot-add-plus { font-size: 22px; line-height: 1; }
+  .shot-add-text { margin-top: 4px; font-size: 11px; }
+  .apply-footer { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 12px 16px; background: rgba(255,255,255,0.96); border-top: 1px solid #eef0f4; }
+
+  /* 请假列表 */
+  .filter-bar { display: flex; gap: 8px; margin-bottom: 10px; }
+  .filter-chip { flex: 1; text-align: center; padding: 7px 0; border-radius: 8px; background: #fff; color: #4e5969; font-size: 13px; border: 1px solid #eef0f4; white-space: nowrap; }
+  .filter-chip.active { background: #eef3ff; color: #3370ff; border-color: #3370ff; font-weight: 600; }
+  .chip-count { margin-left: 3px; font-size: 11px; }
+  .leave-card { background: #fff; border-radius: 12px; padding: 13px 14px; margin-bottom: 10px; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .leave-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; gap: 6px; }
+  .leave-who { display: flex; align-items: center; }
+  .leave-name { font-size: 15px; font-weight: 600; }
+  .leave-type { margin-left: 6px; font-size: 11px; color: #3370ff; background: #eef3ff; border-radius: 4px; padding: 1px 6px; }
+  .leave-row { display: flex; margin-top: 4px; font-size: 13px; line-height: 1.5; }
+  .leave-k { flex: 0 0 48px; color: #a8adb5; }
+  .leave-v { flex: 1; color: #4e5969; word-break: break-all; }
+  .leave-v.strong { color: #1d2129; font-weight: 600; }
+  .leave-link { color: #3370ff; }
+  .leave-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #f0f1f5; }
+  .fab { position: absolute; right: 16px; bottom: 68px; height: 46px; padding: 0 20px; border-radius: 23px; background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%); color: #fff; font-size: 15px; font-weight: 600; display: flex; align-items: center; box-shadow: 0 6px 16px rgba(51,112,255,0.35); }
+
+  /* 请假详情 */
+  .detail-hero { display: flex; justify-content: space-between; align-items: center; background: #fff; border-radius: 12px; padding: 16px 14px; margin-bottom: 12px; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .detail-type { font-size: 20px; font-weight: 700; }
+  .detail-name { margin-top: 4px; font-size: 13px; color: #86909c; }
+  .kv { display: flex; padding: 9px 0; border-top: 1px solid #f0f1f5; font-size: 14px; }
+  .kv:first-child { border-top: none; padding-top: 2px; }
+  .kv.col { flex-direction: column; }
+  .kv.col .k { flex: none; }
+  .k { flex: 0 0 75px; color: #86909c; }
+  .v { flex: 1; text-align: right; }
+  .v.strong { font-weight: 700; }
+  .v.block { text-align: left; margin-top: 5px; color: #4e5969; line-height: 1.6; }
+  .detail-shots { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .detail-shot { width: 100px; height: 100px; border-radius: 8px; }
+  .detail-actions { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; padding: 10px 12px 16px; background: rgba(255,255,255,0.96); border-top: 1px solid #eef0f4; }
+  .detail-actions .btn { flex: 1; }
+</style>
+</head>
+<body>
+  <div class="page-head">
+    <h1>行政 OA 小程序 · 方案B 页面预览</h1>
+    <p>原生小程序静态模拟（与 miniprogram/pages 下 WXML/WXSS 同结构同样式），实际工程请用微信开发者工具导入 <code>miniprogram</code> 目录</p>
+  </div>
+
+  <div class="gallery">
+
+    <!-- 1. 登录页 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar">登录</div>
+        <div class="screen login-screen">
+          <div class="login-card">
+            <div class="login-brand">
+              <div class="login-logo">OA</div>
+              <div class="login-title">宝鑫华盛行政 OA 系统</div>
+              <div class="login-sub">使用公司统一账号登录，登录后直接进入 OA</div>
+            </div>
+            <div class="field">
+              <div class="field-label">账号</div>
+              <div class="field-input placeholder">姓名 / 用户名 / 邮箱</div>
+            </div>
+            <div class="field">
+              <div class="field-label">密码</div>
+              <div class="field-input placeholder">请输入密码</div>
+            </div>
+            <div class="btn btn-primary login-submit">登 录</div>
+            <div class="login-tip">账号由人事统一开通，忘记密码请联系管理员重置</div>
+          </div>
+          <div class="login-footer">© 2026 宝鑫华盛 · 行政 OA 系统</div>
+        </div>
+      </div>
+      <div class="phone-caption">① 登录页<small>pages/login/login · 复用 POST /api/auth/login</small></div>
+    </div>
+
+    <!-- 2. 工作台 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar">工作台</div>
+        <div class="screen">
+          <div class="scroll">
+            <div class="hero">
+              <div>
+                <div class="hero-name">下午好，林晓雅</div>
+                <div class="hero-sub">2026年12月29日 周二 · 管理员</div>
+              </div>
+              <div class="hero-avatar">林</div>
+            </div>
+            <div class="quick-row">
+              <div class="quick-item primary">
+                <div class="quick-title">请假申请</div>
+                <div class="quick-desc">填写并提交请假单</div>
+              </div>
+              <div class="quick-item">
+                <div class="quick-title">我的请假</div>
+                <div class="quick-desc">查看申请与审批进度</div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-title">数据概览</div>
+              <div class="stat-grid">
+                <div class="stat-item"><div class="stat-value">12</div><div class="stat-label">待办事项总数</div></div>
+                <div class="stat-item"><div class="stat-value">8</div><div class="stat-label">已完成事项</div></div>
+                <div class="stat-item"><div class="stat-value">3</div><div class="stat-label">我的待办</div></div>
+                <div class="stat-item"><div class="stat-value">2</div><div class="stat-label">待审批请假</div></div>
+                <div class="stat-item"><div class="stat-value">1</div><div class="stat-label">本月耗材领用</div></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">审批中心 · 请假<span class="badge">2</span></div>
+                <div class="link">全部</div>
+              </div>
+              <div class="approve-item">
+                <div class="approve-head">
+                  <div class="approve-left"><span class="approve-name">陈思远</span><span class="approve-meta">事假 · 8小时</span></div>
+                  <span class="tag tag-warning">待审批</span>
+                </div>
+                <div class="approve-time">2026-12-30 09:00 ~ 2026-12-30 18:30</div>
+                <div class="approve-reason">家里临时有事，需要请假一天处理，工作已交接给同事</div>
+                <div class="approve-actions"><span class="btn-mini">驳回</span><span class="btn-mini primary">通过</span></div>
+              </div>
+              <div class="approve-item">
+                <div class="approve-head">
+                  <div class="approve-left"><span class="approve-name">王敏</span><span class="approve-meta">病假 · 1天</span></div>
+                  <span class="tag tag-warning">待审批</span>
+                </div>
+                <div class="approve-time">2026-12-31 09:00 ~ 2026-12-31 18:30</div>
+                <div class="approve-reason">感冒发烧，需要去医院就诊，已交接当日工作</div>
+                <div class="approve-actions"><span class="btn-mini">驳回</span><span class="btn-mini primary">通过</span></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">我的审批单</div>
+                <div class="link">查看全部</div>
+              </div>
+              <div class="my-leave">
+                <div class="my-leave-head"><span class="my-leave-type">年假</span><span class="tag tag-success">已通过</span></div>
+                <div class="my-leave-date">2026-12-08 ~ 2026-12-09</div>
+              </div>
+              <div class="my-leave">
+                <div class="my-leave-head"><span class="my-leave-type">事假</span><span class="tag tag-warning">待审批</span></div>
+                <div class="my-leave-date">2026-12-30 ~ 2026-12-30</div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-title">公告</div>
+              <div class="ann-item">
+                <div class="ann-head"><span class="ann-title">关于 2027 年元旦放假安排的通知</span><span class="ann-level">重要</span></div>
+                <div class="ann-meta">行政部 · 2026-12-26 10:30</div>
+              </div>
+              <div class="ann-item">
+                <div class="ann-head"><span class="ann-title">12 月下午茶点单已上线</span></div>
+                <div class="ann-meta">行政部 · 2026-12-22 09:15</div>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar"><div class="tab active">工作台</div><div class="tab">请假</div></div>
+        </div>
+      </div>
+      <div class="phone-caption">② 工作台<small>pages/workbench/workbench · 数据概览 / 审批中心 / 我的审批单 / 公告</small></div>
+    </div>
+
+    <!-- 3. 请假申请 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar"><span class="back">‹</span>申请请假</div>
+        <div class="screen">
+          <div class="scroll" style="padding-bottom: 80px;">
+            <div class="quota-row">
+              <div class="quota-chip">
+                <div class="quota-label">年假剩余</div>
+                <div class="quota-value green">5<small class="quota-unit">天</small></div>
+              </div>
+              <div class="quota-chip gray">
+                <div class="quota-label">年假已休 / 额度</div>
+                <div class="quota-value small">2 / 7<small class="quota-unit">天</small></div>
+              </div>
+              <div class="quota-chip orange">
+                <div class="quota-label">调休余额</div>
+                <div class="quota-value">2<small class="quota-unit">天</small></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="form-item">
+                <div class="form-label">请假类型</div>
+                <div class="form-picker"><span>事假</span><span class="arrow">›</span></div>
+              </div>
+              <div class="form-item">
+                <div class="form-label">开始时间</div>
+                <div class="dt-row">
+                  <div class="form-picker dt-main"><span>2026-12-30</span><span class="arrow">›</span></div>
+                  <div class="form-picker dt-time">09:00</div>
+                </div>
+              </div>
+              <div class="form-item">
+                <div class="form-label">结束时间</div>
+                <div class="dt-row">
+                  <div class="form-picker dt-main"><span>2026-12-30</span><span class="arrow">›</span></div>
+                  <div class="form-picker dt-time">18:30</div>
+                </div>
+              </div>
+              <div class="form-item">
+                <div class="form-label">请假时长<span class="form-hint">按工作时段自动计算，可修改</span></div>
+                <div class="duration-box"><span class="duration-value">8</span><span class="duration-unit">小时</span></div>
+              </div>
+              <div class="form-item">
+                <div class="form-label">请假事由</div>
+                <div class="form-textarea">家里临时有事需要请假一天处理，手头工作已交接给同事，紧急事项可随时电话联系。</div>
+                <div class="char-count">36/10 字</div>
+              </div>
+              <div class="form-item">
+                <div class="form-label">通知部门主管截图<span class="form-hint">选填，供管理层审批查看</span></div>
+                <div class="shots">
+                  <div class="shot mock-shot s1">截图 1</div>
+                  <div class="shot mock-shot s2">截图 2</div>
+                  <div class="shot-add"><span class="shot-add-plus">+</span><span class="shot-add-text">上传截图</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="apply-footer"><div class="btn btn-primary">提交申请</div></div>
+        </div>
+      </div>
+      <div class="phone-caption">③ 请假申请<small>pages/leave-apply/leave-apply · 时长自动计算 / 事假≥10字 / 截图上传</small></div>
+    </div>
+
+    <!-- 4. 请假列表（审批） -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar">请假</div>
+        <div class="screen">
+          <div class="scroll" style="padding-bottom: 84px;">
+            <div class="filter-bar">
+              <div class="filter-chip active">全部<span class="chip-count">12</span></div>
+              <div class="filter-chip">待审批<span class="chip-count">2</span></div>
+              <div class="filter-chip">已通过<span class="chip-count">8</span></div>
+              <div class="filter-chip">已驳回<span class="chip-count">2</span></div>
+            </div>
+            <div class="leave-card">
+              <div class="leave-head">
+                <div class="leave-who"><span class="leave-name">陈思远</span><span class="leave-type">事假</span></div>
+                <span class="tag tag-warning">待审批</span>
+              </div>
+              <div class="leave-row"><span class="leave-k">时长</span><span class="leave-v strong">8小时</span></div>
+              <div class="leave-row"><span class="leave-k">时间</span><span class="leave-v">2026-12-30 09:00 ~ 2026-12-30 18:30</span></div>
+              <div class="leave-row"><span class="leave-k">事由</span><span class="leave-v">家里临时有事，需要请假一天处理，工作已交接给同事</span></div>
+              <div class="leave-row"><span class="leave-k">附件</span><span class="leave-link">查看截图（2）</span></div>
+              <div class="leave-actions"><span class="btn-mini">驳回</span><span class="btn-mini primary">通过</span></div>
+            </div>
+            <div class="leave-card">
+              <div class="leave-head">
+                <div class="leave-who"><span class="leave-name">王敏</span><span class="leave-type">病假</span></div>
+                <span class="tag tag-warning">待审批</span>
+              </div>
+              <div class="leave-row"><span class="leave-k">时长</span><span class="leave-v strong">1天</span></div>
+              <div class="leave-row"><span class="leave-k">时间</span><span class="leave-v">2026-12-31 09:00 ~ 2026-12-31 18:30</span></div>
+              <div class="leave-row"><span class="leave-k">事由</span><span class="leave-v">感冒发烧，需要去医院就诊，已交接当日工作</span></div>
+              <div class="leave-actions"><span class="btn-mini">驳回</span><span class="btn-mini primary">通过</span></div>
+            </div>
+            <div class="leave-card">
+              <div class="leave-head">
+                <div class="leave-who"><span class="leave-name">林晓雅</span><span class="leave-type">年假</span></div>
+                <span class="tag tag-success">已通过</span>
+              </div>
+              <div class="leave-row"><span class="leave-k">时长</span><span class="leave-v strong">16小时</span></div>
+              <div class="leave-row"><span class="leave-k">时间</span><span class="leave-v">2026-12-08 09:00 ~ 2026-12-09 18:30</span></div>
+              <div class="leave-row"><span class="leave-k">事由</span><span class="leave-v">年假出行，工作已提前安排</span></div>
+            </div>
+            <div class="leave-card">
+              <div class="leave-head">
+                <div class="leave-who"><span class="leave-name">赵磊</span><span class="leave-type">事假</span></div>
+                <span class="tag tag-danger">已驳回</span>
+              </div>
+              <div class="leave-row"><span class="leave-k">时长</span><span class="leave-v strong">4小时</span></div>
+              <div class="leave-row"><span class="leave-k">时间</span><span class="leave-v">2026-12-26 14:00 ~ 2026-12-26 18:30</span></div>
+              <div class="leave-row"><span class="leave-k">事由</span><span class="leave-v">临时有事需要早退</span></div>
+              <div class="leave-row"><span class="leave-k">备注</span><span class="leave-v">未提前报备，请补交接后重新提交</span></div>
+            </div>
+          </div>
+          <div class="fab">+ 申请请假</div>
+          <div class="tabbar"><div class="tab">工作台</div><div class="tab active">请假</div></div>
+        </div>
+      </div>
+      <div class="phone-caption">④ 请假列表 · 审批<small>pages/leave-list/leave-list · 状态筛选 / 通过·驳回·撤销</small></div>
+    </div>
+
+    <!-- 5. 请假详情 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar"><span class="back">‹</span>请假详情</div>
+        <div class="screen">
+          <div class="scroll" style="padding-bottom: 90px;">
+            <div class="detail-hero">
+              <div>
+                <div class="detail-type">事假</div>
+                <div class="detail-name">申请人：陈思远</div>
+              </div>
+              <span class="tag tag-warning">待审批</span>
+            </div>
+            <div class="card">
+              <div class="kv"><span class="k">请假时长</span><span class="v strong">8小时</span></div>
+              <div class="kv"><span class="k">开始时间</span><span class="v">2026-12-30 09:00</span></div>
+              <div class="kv"><span class="k">结束时间</span><span class="v">2026-12-30 18:30</span></div>
+              <div class="kv"><span class="k">审批人</span><span class="v">—</span></div>
+              <div class="kv col">
+                <span class="k">请假事由</span>
+                <span class="v block">家里临时有事，需要请假一天处理，工作已交接给同事，紧急事项可随时电话联系。</span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-title">通知部门主管截图</div>
+              <div class="detail-shots">
+                <div class="detail-shot mock-shot s1">截图 1</div>
+                <div class="detail-shot mock-shot s3">截图 2</div>
+              </div>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <div class="btn btn-danger">驳回</div>
+            <div class="btn btn-primary">通过</div>
+          </div>
+        </div>
+      </div>
+      <div class="phone-caption">⑤ 请假详情<small>pages/leave-detail/leave-detail · 详情 + 截图预览 + 审批操作</small></div>
+    </div>
+
+  </div>
+</body>
+</html>

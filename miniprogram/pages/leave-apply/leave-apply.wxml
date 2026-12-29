@@ -1,0 +1,103 @@
+<view class="page apply-page">
+  <!-- 额度概览 -->
+  <view class="quota-row" wx:if="{{quota || compDays !== null}}">
+    <view class="quota-chip" wx:if="{{quota}}">
+      <view class="quota-label">年假剩余</view>
+      <view class="quota-value {{quota.remaining_days > 0 ? 'green' : 'red'}}">{{quota.remaining_days}}<text class="quota-unit">天</text></view>
+    </view>
+    <view class="quota-chip gray" wx:if="{{quota}}">
+      <view class="quota-label">年假已休 / 额度</view>
+      <view class="quota-value small">{{quota.used_days}} / {{quota.annual_days}}<text class="quota-unit">天</text></view>
+    </view>
+    <view class="quota-chip orange" wx:if="{{compDays !== null}}">
+      <view class="quota-label">调休余额</view>
+      <view class="quota-value">{{compDays}}<text class="quota-unit">天</text></view>
+    </view>
+  </view>
+
+  <view class="card">
+    <!-- 请假类型 -->
+    <view class="form-item">
+      <view class="form-label">请假类型</view>
+      <picker mode="selector" range="{{leaveTypes}}" value="{{leaveTypeIndex}}" bindchange="onTypeChange">
+        <view class="form-picker">
+          <text>{{leaveType}}</text>
+          <text class="arrow">›</text>
+        </view>
+      </picker>
+    </view>
+
+    <!-- 开始时间 -->
+    <view class="form-item">
+      <view class="form-label">开始时间</view>
+      <view class="dt-row">
+        <picker class="dt-picker" mode="date" value="{{startDate}}" bindchange="onStartDate">
+          <view class="form-picker {{startDate ? '' : 'placeholder'}}">{{startDate || '选择日期'}}</view>
+        </picker>
+        <picker class="dt-picker time" mode="time" value="{{startTime}}" bindchange="onStartTime">
+          <view class="form-picker">{{startTime}}</view>
+        </picker>
+      </view>
+    </view>
+
+    <!-- 结束时间 -->
+    <view class="form-item">
+      <view class="form-label">结束时间</view>
+      <view class="dt-row">
+        <picker class="dt-picker" mode="date" value="{{endDate}}" bindchange="onEndDate">
+          <view class="form-picker {{endDate ? '' : 'placeholder'}}">{{endDate || '选择日期'}}</view>
+        </picker>
+        <picker class="dt-picker time" mode="time" value="{{endTime}}" bindchange="onEndTime">
+          <view class="form-picker">{{endTime}}</view>
+        </picker>
+      </view>
+    </view>
+
+    <!-- 请假时长 -->
+    <view class="form-item">
+      <view class="form-label">请假时长<text class="form-hint">按工作时段自动计算，可修改</text></view>
+      <view class="duration-box">
+        <input class="duration-input" type="digit" value="{{duration}}" placeholder="选择起止时间后自动计算" placeholder-class="duration-placeholder" bindinput="onDurationInput" />
+        <text class="duration-unit">{{unit}}</text>
+      </view>
+    </view>
+
+    <!-- 年假额度提示 -->
+    <view class="form-item" wx:if="{{leaveType === '年假' && quota}}">
+      <view class="form-alert">本年度年假剩余 {{quota.remaining_days}} 天（{{quota.annual_days}} 天额度，已休 {{quota.used_days}} 天），时长以小时折算（8小时 = 1天）</view>
+    </view>
+
+    <!-- 请假事由 -->
+    <view class="form-item">
+      <view class="form-label">请假事由</view>
+      <textarea
+        class="form-textarea"
+        value="{{reason}}"
+        maxlength="500"
+        placeholder="{{leaveType === '事假' ? '请填写请假事由（不少于10个字）' : '请填写请假事由（可选）'}}"
+        placeholder-class="duration-placeholder"
+        bindinput="onReasonInput"
+      />
+      <view class="char-count {{leaveType === '事假' && reasonLen < 10 ? 'warn' : ''}}" wx:if="{{leaveType === '事假'}}">{{reasonLen}}/10 字</view>
+    </view>
+
+    <!-- 事假截图 -->
+    <view class="form-item" wx:if="{{leaveType === '事假'}}">
+      <view class="form-label">通知部门主管截图<text class="form-hint">选填，供管理层审批查看</text></view>
+      <view class="shots">
+        <view class="shot" wx:for="{{attachments}}" wx:key="*this">
+          <image class="shot-img" src="{{item}}" mode="aspectFill" bindtap="previewShot" data-index="{{index}}" />
+          <view class="shot-del" catchtap="removeShot" data-index="{{index}}">×</view>
+        </view>
+        <view class="shot-add" wx:if="{{attachments.length < 6}}" bindtap="chooseShot">
+          <text class="shot-add-plus">+</text>
+          <text class="shot-add-text">{{uploading ? '上传中...' : '上传截图'}}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <view class="apply-footer">
+    <button class="btn btn-primary" loading="{{submitting}}" disabled="{{submitting}}" bindtap="submit">提交申请</button>
+  </view>
+</view>

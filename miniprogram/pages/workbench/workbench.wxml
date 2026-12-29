@@ -1,0 +1,94 @@
+<view class="page">
+  <!-- 顶部问候 -->
+  <view class="hero">
+    <view class="hero-greet">
+      <view class="hero-name">{{greeting}}，{{displayName}}</view>
+      <view class="hero-sub">{{todayText}}{{roleLabel ? ' · ' + roleLabel : ''}}</view>
+    </view>
+    <view class="hero-avatar">{{avatarChar}}</view>
+  </view>
+
+  <!-- 快捷入口 -->
+  <view class="quick-row">
+    <view class="quick-item primary" bindtap="goApply">
+      <view class="quick-title">请假申请</view>
+      <view class="quick-desc">填写并提交请假单</view>
+    </view>
+    <view class="quick-item" bindtap="goLeaveList">
+      <view class="quick-title">我的请假</view>
+      <view class="quick-desc">查看申请与审批进度</view>
+    </view>
+  </view>
+
+  <!-- 数据概览 -->
+  <view class="card">
+    <view class="card-title">数据概览</view>
+    <view class="stat-grid" wx:if="{{stats.length}}">
+      <view class="stat-item" wx:for="{{stats}}" wx:key="key">
+        <view class="stat-value">{{item.value}}</view>
+        <view class="stat-label">{{item.label}}</view>
+      </view>
+    </view>
+    <view wx:else class="empty">暂无统计数据</view>
+  </view>
+
+  <!-- 集中审批中心 · 请假（管理员/HR） -->
+  <view class="card" wx:if="{{isAdmin}}">
+    <view class="card-head">
+      <view class="card-title">
+        审批中心 · 请假
+        <text class="badge" wx:if="{{pendingLeaves.length}}">{{pendingLeaves.length}}</text>
+      </view>
+      <view class="link" bindtap="goLeaveList">全部</view>
+    </view>
+
+    <view wx:if="{{pendingLeaves.length === 0}}" class="empty">暂无待审批</view>
+
+    <view class="approve-item" wx:for="{{pendingLeaves}}" wx:key="id">
+      <view class="approve-head" bindtap="openDetail" data-index="{{index}}">
+        <view class="approve-left">
+          <text class="approve-name">{{item.name}}</text>
+          <text class="approve-meta">{{item.leave_type}} · {{item.duration}}</text>
+        </view>
+        <view class="tag tag-warning">待审批</view>
+      </view>
+      <view class="approve-time" bindtap="openDetail" data-index="{{index}}">{{item.timeRange}}</view>
+      <view class="approve-reason" bindtap="openDetail" data-index="{{index}}">{{item.reason}}</view>
+      <view class="approve-actions">
+        <button class="btn-mini" catchtap="rejectLeave" data-id="{{item.id}}">驳回</button>
+        <button class="btn-mini primary" catchtap="approveLeave" data-id="{{item.id}}">通过</button>
+      </view>
+    </view>
+  </view>
+
+  <!-- 我的审批单 -->
+  <view class="card">
+    <view class="card-head">
+      <view class="card-title">我的审批单</view>
+      <view class="link" bindtap="goLeaveList">查看全部</view>
+    </view>
+    <view wx:if="{{myLeaves.length === 0}}" class="empty">暂无请假记录</view>
+    <view class="my-leave" wx:for="{{myLeaves}}" wx:key="id">
+      <view class="my-leave-head">
+        <text class="my-leave-type">{{item.leave_type}}</text>
+        <view class="tag tag-{{item.statusClass}}">{{item.status}}</view>
+      </view>
+      <view class="my-leave-date">{{item.dateRange}}</view>
+      <view wx:if="{{item.approve_note}}" class="my-leave-note">审批备注：{{item.approve_note}}</view>
+    </view>
+  </view>
+
+  <!-- 公告 -->
+  <view class="card" wx:if="{{announcements.length}}">
+    <view class="card-title">公告</view>
+    <view class="ann-item" wx:for="{{announcements}}" wx:key="id">
+      <view class="ann-head">
+        <text class="ann-title">{{item.title}}</text>
+        <text class="ann-level" wx:if="{{item.level && item.level !== '普通'}}">{{item.level}}</text>
+      </view>
+      <view class="ann-meta">{{item.publisher || '系统'}}{{item.created_at ? ' · ' + item.created_at : ''}}</view>
+    </view>
+  </view>
+
+  <view class="logout" bindtap="logout">退出登录</view>
+</view>
