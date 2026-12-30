@@ -195,8 +195,8 @@ async def get_dashboard_filter_options(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """数据驾驶舱筛选选项：平台列表 + 分组列表（分组名即驾驶舱店铺名，按平台聚合）
-    权限：admin 可见全部分组；非 admin 仅可见自己有权限店铺（user_stores）所在的分组
+    """数据驾驶舱筛选选项：平台列表 + 店铺列表（Amazon 平台由前端按店铺简称去重作为筛选选项）
+    权限：admin 可见全部店铺；非 admin 仅可见自己有权限店铺（user_stores）
     """
     try:
         # admin 判定（与 /stores/my-stores 一致）
@@ -220,19 +220,6 @@ async def get_dashboard_filter_options(
                   AND s.status = 'active' AND s.platform IS NOT NULL AND s.platform != ''
                 ORDER BY s.platform ASC
             """), {"tenant_id": current_user.tenant_id}).fetchall()
-            # 分组列表：分组名聚合（同名分组合并，分组名为数据表 store 字段的值）
-            g_rows = db.execute(text("""
-                SELECT sg.name,
-                       GROUP_CONCAT(DISTINCT s.platform) AS platforms,
-                       COUNT(DISTINCT s.id) AS store_count
-                FROM store_groups sg
-                INNER JOIN stores s ON s.group_id = sg.id
-                    AND s.deleted_at IS NULL AND s.status = 'active'
-                    AND s.platform IS NOT NULL AND s.platform != ''
-                WHERE sg.tenant_id = :tenant_id AND sg.deleted_at IS NULL
-                GROUP BY sg.name
-                ORDER BY sg.name ASC
-            """), {"tenant_id": current_user.tenant_id}).fetchall()
         else:
             p_rows = db.execute(text("""
                 SELECT DISTINCT s.platform
@@ -243,32 +230,10 @@ async def get_dashboard_filter_options(
                   AND s.status = 'active' AND s.platform IS NOT NULL AND s.platform != ''
                 ORDER BY s.platform ASC
             """), {"uid": current_user.id, "tenant_id": current_user.tenant_id}).fetchall()
-            g_rows = db.execute(text("""
-                SELECT sg.name,
-                       GROUP_CONCAT(DISTINCT s.platform) AS platforms,
-                       COUNT(DISTINCT s.id) AS store_count
-                FROM store_groups sg
-                INNER JOIN stores s ON s.group_id = sg.id
-                    AND s.deleted_at IS NULL AND s.status = 'active'
-                    AND s.platform IS NOT NULL AND s.platform != ''
-                INNER JOIN user_stores us ON us.store_id = s.id
-                    AND us.user_id = :uid AND us.tenant_id = :tenant_id
-                WHERE sg.tenant_id = :tenant_id AND sg.deleted_at IS NULL
-                GROUP BY sg.name
-                ORDER BY sg.name ASC
-            """), {"uid": current_user.id, "tenant_id": current_user.tenant_id}).fetchall()
 
         platforms = [row[0] for row in p_rows]
-        groups = [
-            {
-                "name": row[0],
-                "platforms": str(row[1] or ""),
-                "store_count": int(row[2] or 0),
-            }
-            for row in g_rows
-        ]
 
-        # 店铺列表：非 Amazon 平台的 active 店铺（Amazon 平台店铺筛选读分组，其他平台读店铺）
+        # 店铺列表：全部 active 店铺（Amazon 平台由前端按店铺简称去重作为筛选选项，其他平台按店铺列出）
         if is_admin:
             s_rows = db.execute(text("""
                 SELECT s.id, s.shop_abbr, s.name, s.platform
@@ -276,7 +241,6 @@ async def get_dashboard_filter_options(
                 WHERE s.tenant_id = :tenant_id AND s.deleted_at IS NULL
                   AND s.status = 'active'
                   AND s.platform IS NOT NULL AND s.platform != ''
-                  AND LOWER(s.platform) != 'amazon'
                 ORDER BY s.shop_abbr ASC
             """), {"tenant_id": current_user.tenant_id}).fetchall()
         else:
@@ -288,7 +252,6 @@ async def get_dashboard_filter_options(
                 WHERE s.tenant_id = :tenant_id AND s.deleted_at IS NULL
                   AND s.status = 'active'
                   AND s.platform IS NOT NULL AND s.platform != ''
-                  AND LOWER(s.platform) != 'amazon'
                 ORDER BY s.shop_abbr ASC
             """), {"uid": current_user.id, "tenant_id": current_user.tenant_id}).fetchall()
         stores = [
@@ -304,13 +267,9 @@ async def get_dashboard_filter_options(
         # 平台开放白名单：目前仅 Amazon 有数据，其余平台先隐藏，后续数据补充后放开
         ENABLED_PLATFORMS = {"amazon"}
         platforms = [p for p in platforms if p in ENABLED_PLATFORMS]
-        groups = [
-            g for g in groups
-            if any(p.strip() in ENABLED_PLATFORMS for p in g["platforms"].split(","))
-        ]
         stores = [s for s in stores if s["platform"].lower() in ENABLED_PLATFORMS]
 
-        return {"success": True, "data": {"platforms": platforms, "groups": groups, "stores": stores}}
+        return {"success": True, "data": {"platforms": platforms, "stores": stores}}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取驾驶舱筛选选项失败: {str(e)}")
 
