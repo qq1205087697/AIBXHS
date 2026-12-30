@@ -160,6 +160,7 @@ def init_db():
         from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
         from models.memo import Memo
         from models.task import Task, TaskAssignee, TaskReply
+        from models.color_translation import ColorTranslation
         from models.ai_studio import AIStudioProject, AIStudioTask, AIStudioAsset, AIStudioTaskAsset, AIStudioServerConfig
         from models.product_bound_image import ProductBoundImage
         from models.ad_daily import (
