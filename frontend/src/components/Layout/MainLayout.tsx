@@ -162,6 +162,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, logout, hasPermission } = useAuth();
+  const isSupplier = !!user?.is_supplier;
   const { currentTheme } = useTheme();
   const {
     token: { colorBgContainer, borderRadiusLG },
@@ -354,7 +355,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
     });
   }, [location.pathname]);
 
-  const menuItems = [
+  const fullMenuItems = [
     {
       key: "/",
       icon: <Home size={20} />,
@@ -597,7 +598,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
               icon: <Contact size={18} />,
               label: '供应商管理',
             }] : []),
-        ...(hasPermission('supplier:view')
+        ...(hasPermission('supplier_document:view')
           ? [{
               key: '/supplier-documents',
               icon: <FolderUp size={18} />,
@@ -680,6 +681,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       ] as any[],
     },
   ].filter((item) => !item.children || item.children.length > 0);
+
+  // 供应商自助账号：菜单仅保留「供应商资料」
+  const menuItems = isSupplier
+    ? [
+        {
+          key: "/supplier-documents",
+          icon: <FolderUp size={20} />,
+          label: "供应商资料",
+        },
+      ]
+    : fullMenuItems;
 
   // 菜单搜索：按名称过滤菜单项（支持三级：命中三级项保留两级父节点并展开）
   const menuKeyword = menuSearchText.trim().toLowerCase();
@@ -1331,7 +1343,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 overflowY: "hidden",
               }}
             >
-              {pageTabs.map((tab) => {
+              {(isSupplier ? pageTabs.filter((tab) => tab.path === "/supplier-documents") : pageTabs).map((tab) => {
                 const active = tab.path === location.pathname;
                 const closable = tab.path !== HOME_TAB.path;
                 return (

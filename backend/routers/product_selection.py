@@ -1252,13 +1252,10 @@ def _calc_rating_score(rating: float | None, review_count: int | None) -> float:
 def _calc_sales_score(monthly_sales: int | None) -> float:
     """根据近一个月销量计算销量评分"""
     s = monthly_sales or 0
-    if s == 0: return 0.0
-    if 1 <= s <= 5: return 3.0
-    if 6 <= s <= 10: return 6.0
-    if 11 <= s <= 15: return 9.0
-    if 16 <= s <= 20: return 12.0
-    if 21 <= s <= 25: return 15.0
-    if 26 <= s <= 30: return 18.0
+    if s < 30: return 0.0
+    if s <= 50: return 10.0
+    if s <= 70: return 15.0
+    if s <= 100: return 18.0
     return 20.0
 
 

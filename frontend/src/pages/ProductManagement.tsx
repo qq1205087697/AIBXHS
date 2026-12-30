@@ -89,6 +89,7 @@ interface PlatformProduct {
   sync_status: string
   created_at: string
   is_uploaded_to_platform: boolean
+  is_merged_variant: boolean
   lang?: string
   lang_label?: string
   site?: string
@@ -105,7 +106,236 @@ interface MergeVariantRow {
   parentCode: string
   parentTitle: string
   amazonProducts: PlatformProduct[]
-  selectedPlatformProductId?: number
+}
+
+/** 合并做变体下拉选项：所有勾选产品共有的 Amazon 店铺，且排除任一产品已合并变体（是）的店铺 */
+function buildMergeVariantStoreOptions(rows: MergeVariantRow[]): { value: number; label: string }[] {
+  if (rows.length === 0) return []
+  const storeMaps = rows.map(row => {
+    const map = new Map<number, { label: string; merged: boolean }>()
+    row.amazonProducts.forEach(pp => {
+      const ids = pp.store_ids || []
+      ids.forEach((sid, idx) => {
+        const label = (pp.store_names || [])[idx] || `店铺ID:${sid}`
+        const merged = !!pp.is_merged_variant
+        const current = map.get(sid)
+        if (current) {
+          if (merged) current.merged = true
+        } else {
+          map.set(sid, { label, merged })
+        }
+      })
+    })
+    return map
+  })
+  const options: { value: number; label: string }[] = []
+  storeMaps[0].forEach((info, sid) => {
+    if (info.merged) return
+    if (storeMaps.every(m => {
+      const hit = m.get(sid)
+      return !!hit && !hit.merged
+    })) {
+      options.push({ value: sid, label: info.label })
+    }
+  })
+  return options.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+}
+
+function findMergeVariantPlatformProduct(row: MergeVariantRow, storeId: number): PlatformProduct | undefined {
+  return row.amazonProducts.find(
+    pp => (pp.store_ids || []).includes(storeId) && !pp.is_merged_variant
+  )
+}
+
+// ===== 产品操作日志：字段中文名、值格式化与前后差异 =====
+const OPERATION_LOG_FIELD_LABELS: Record<string, string> = {
+  product_code: '产品编码',
+  name: '产品名称',
+  name_en: '英文名称',
+  product_type: '产品类型',
+  product_attribute: '产品属性',
+  category: '分类',
+  product_category: '类目',
+  parent_code: '父体编码',
+  parent_title: '父标题',
+  color: '颜色',
+  brand: '品牌',
+  supplier: '供应商',
+  purchase_price: '采购价',
+  sale_price: '建议售价',
+  main_image: '主图',
+  images: '产品图片',
+  video_url: '产品视频',
+  videos: '产品视频列表',
+  aplus_images: 'A+图片',
+  weight: '重量',
+  length: '长',
+  width: '宽',
+  height: '高',
+  status: '状态',
+  is_robot_monitored: '差评监控',
+  no_accessory: '是否无配件',
+  local_quantity: '本地库存',
+  local_warehouse: '本地仓库',
+  local_inbound_date: '本地入库日期',
+  local_stock_age: '本地库龄',
+  platform: '平台',
+  platform_product_id: '平台商品ID',
+  sku: 'SKU',
+  asin: 'ASIN',
+  spu: 'SPU',
+  title: '标题',
+  title_en: '英文标题',
+  highlight: '亮点',
+  image_url: '图片地址',
+  description: '产品描述',
+  bullet_points: '五点描述',
+  keywords: '关键词',
+  store_id: '店铺',
+  store_ids: '店铺',
+  currency: '货币',
+  price: '售价',
+  cost_price: '成本价',
+  is_uploaded_to_platform: '是否已上传平台',
+  is_merged_variant: '是否已合并变体',
+  extra_data: '扩展数据',
+}
+
+const OPERATION_LOG_TARGET_LABELS: Record<string, string> = {
+  product: '产品',
+  platform_product: '平台商品',
+  batch_import: '批量导入',
+}
+
+const OPERATION_LOG_ACTION_LABELS: Record<string, string> = {
+  create: '创建',
+  update: '更新',
+  delete: '删除',
+  confirm: '确认',
+  cancel: '取消',
+  batch_import: '批量导入',
+}
+
+function parseOperationLogData(raw: any): Record<string, any> {
+  if (!raw) return {}
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  return typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+}
+
+const OPERATION_LOG_BOOL_FIELDS = new Set(['is_robot_monitored', 'no_accessory', 'is_uploaded_to_platform', 'is_merged_variant'])
+
+function normalizeOperationLogValue(field: string, value: any): string {
+  if (value === null || value === undefined || value === '') return ''
+  if (OPERATION_LOG_BOOL_FIELDS.has(field)) {
+    if (value === true || value === 1 || value === '1' || value === 'true' || value === '是') return 'true'
+    if (value === false || value === 0 || value === '0' || value === 'false' || value === '否') return 'false'
+  }
+  if (Array.isArray(value) && value.length === 0) return ''
+  if (typeof value === 'object') {
+    try {
+      const text = JSON.stringify(value)
+      return text === '{}' || text === '[]' ? '' : text
+    } catch {
+      return String(value)
+    }
+  }
+  return String(value)
+}
+
+function formatOperationLogValue(field: string, value: any, targetType?: string, maxLen: number = 200): string {
+  if (value === null || value === undefined || value === '' || value === 'None') return '空'
+  if (Array.isArray(value)) {
+    if (field === 'images' || field === 'aplus_images' || field === 'videos') {
+      const unit = field === 'videos' ? '个' : '张'
+      if (maxLen <= 100) return `${value.length}${unit}`
+      if (value.length === 0) return '空'
+      const joined = value.map((v: any) => (v && typeof v === 'object' ? JSON.stringify(v) : String(v))).join('、')
+      const text = `${value.length}${unit}：${joined}`
+      return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text
+    }
+    if (value.length === 0) return '空'
+    const joined = value.map((v: any) => (v && typeof v === 'object' ? JSON.stringify(v) : String(v))).join('、')
+    return joined.length > maxLen ? `${joined.slice(0, maxLen)}…` : joined
+  }
+  if (field === 'main_image' || field === 'video_url') {
+    if (maxLen <= 100) return String(value).trim() ? '有' : '空'
+    const text = String(value)
+    return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text
+  }
+  if (field === 'extra_data') {
+    if (typeof value === 'object') return Object.keys(value || {}).length ? '有' : '空'
+    return String(value).trim() ? '有' : '空'
+  }
+  if (OPERATION_LOG_BOOL_FIELDS.has(field)) {
+    if (value === true || value === 1 || value === '1' || value === 'true' || value === '是') return '是'
+    if (value === false || value === 0 || value === '0' || value === 'false' || value === '否') return '否'
+  }
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  if (field === 'product_type') {
+    const mapping: Record<string, string> = { finished: '成品', accessory: '配件', consumable: '耗材' }
+    return String(value).split(',').map(p => mapping[p.trim()] || p.trim()).filter(Boolean).join('、') || String(value)
+  }
+  if (field === 'product_attribute') {
+    return ({ general: '通货', custom: '定制品' } as Record<string, string>)[String(value)] || String(value)
+  }
+  if (field === 'status') {
+    if (targetType === 'platform_product') {
+      return ({ on_sale: '在售', off_sale: '停售', deleted: '已删除', active: '在售', inactive: '停售', archived: '停售' } as Record<string, string>)[String(value)] || String(value)
+    }
+    return ({ active: '启用', inactive: '停用', archived: '归档' } as Record<string, string>)[String(value)] || String(value)
+  }
+  const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
+  return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text
+}
+
+interface OperationLogChangeRow {
+  field: string
+  label: string
+  oldText: string
+  newText: string
+}
+
+function buildOperationLogRows(log: any, onlyChanged: boolean, maxLen: number = 200): OperationLogChangeRow[] {
+  const before = parseOperationLogData(log?.before_data)
+  const after = parseOperationLogData(log?.after_data)
+  const beforeKeys = Object.keys(before)
+  const afterKeys = Object.keys(after)
+  const bothSides = beforeKeys.length > 0 && afterKeys.length > 0
+  const keySet = new Set([...beforeKeys, ...afterKeys])
+  const preferredKeys = Object.keys(OPERATION_LOG_FIELD_LABELS).filter(k => keySet.has(k))
+  const extraKeys = Array.from(keySet).filter(k => !OPERATION_LOG_FIELD_LABELS[k]).sort()
+  const rows: OperationLogChangeRow[] = []
+  for (const key of [...preferredKeys, ...extraKeys]) {
+    const oldVal = before[key]
+    const newVal = after[key]
+    const changed = normalizeOperationLogValue(key, oldVal) !== normalizeOperationLogValue(key, newVal)
+    const oldText = formatOperationLogValue(key, oldVal, log?.target_type, maxLen)
+    const newText = formatOperationLogValue(key, newVal, log?.target_type, maxLen)
+    if (onlyChanged) {
+      if (!bothSides || !changed) continue
+    } else if (bothSides) {
+      if (!changed) continue
+    } else if (oldText === '空' && newText === '空') {
+      continue
+    }
+    rows.push({ field: key, label: OPERATION_LOG_FIELD_LABELS[key] || key, oldText, newText })
+  }
+  return rows
+}
+
+function getOperationLogChanges(log: any): OperationLogChangeRow[] {
+  return buildOperationLogRows(log, true, 60)
+}
+
+function getOperationLogDetailRows(log: any): OperationLogChangeRow[] {
+  return buildOperationLogRows(log, false, 800)
 }
 
 interface Store {
@@ -146,6 +376,7 @@ const defaultPpColumns: ColumnState[] = [
   { key: 'price', title: '售价', visible: true, width: 110 },
   { key: 'status', title: '状态', visible: true, width: 90 },
   { key: 'is_uploaded_to_platform', title: '是否已上传平台', visible: true, width: 130, minWidth: 110 },
+  { key: 'is_merged_variant', title: '是否已合并变体', visible: true, width: 130, minWidth: 110 },
 ]
 
 const defaultColumns: ColumnState[] = [
@@ -482,6 +713,8 @@ const ProductManagement: React.FC = () => {
   const [mergeVariantParentCode, setMergeVariantParentCode] = useState('')
   const [mergeVariantTitle, setMergeVariantTitle] = useState('')
   const [mergeVariantRows, setMergeVariantRows] = useState<MergeVariantRow[]>([])
+  const [mergeVariantStoreId, setMergeVariantStoreId] = useState<number | undefined>(undefined)
+  const [mergeVariantStoreOptions, setMergeVariantStoreOptions] = useState<{ value: number; label: string }[]>([])
   const [mergeVariantLoading, setMergeVariantLoading] = useState(false)
   const [mergeVariantSubmitting, setMergeVariantSubmitting] = useState(false)
   const [ppModalOpen, setPpModalOpen] = useState(false)
@@ -543,6 +776,7 @@ const ProductManagement: React.FC = () => {
   const [vuAmazonConfigured, setVuAmazonConfigured] = useState(true)
   const [vuSubmitting, setVuSubmitting] = useState(false)
   const [detailLogs, setDetailLogs] = useState<any[]>([])
+  const [detailLogDetail, setDetailLogDetail] = useState<any | null>(null)
   const [detailLogsLoading, setDetailLogsLoading] = useState(false)
   const [detailLogsTotal, setDetailLogsTotal] = useState(0)
   const [detailLogsPage, setDetailLogsPage] = useState(1)
@@ -2001,7 +2235,7 @@ const productAttributeLabelMap: Record<string, string> = {
     try {
       const res = await operationLogsApi.getList({
         module: 'product',
-        search: product.product_code,
+        target_id: product.id,
         page,
         page_size: 10,
       })
@@ -2087,6 +2321,7 @@ const productAttributeLabelMap: Record<string, string> = {
       price: item.price,
       status: item.status,
       is_uploaded_to_platform: !!item.is_uploaded_to_platform,
+      is_merged_variant: !!item.is_merged_variant,
     })
     setPpModalOpen(true)
   }
@@ -2178,6 +2413,8 @@ const productAttributeLabelMap: Record<string, string> = {
       setMergeVariantParentCode(codes[0])
       setMergeVariantTitle(titles.length === 1 ? titles[0] : '')
       setMergeVariantRows(rows)
+      setMergeVariantStoreId(undefined)
+      setMergeVariantStoreOptions(buildMergeVariantStoreOptions(rows))
       setMergeVariantOpen(true)
     } catch (e: any) {
       message.error(e?.response?.data?.detail || e?.message || '获取产品信息失败')
@@ -2193,24 +2430,31 @@ const productAttributeLabelMap: Record<string, string> = {
       message.warning('请填写父标题')
       return
     }
-    const unselected = mergeVariantRows.filter(r => !r.selectedPlatformProductId)
-    if (unselected.length > 0) {
-      message.warning('请为每个勾选的产品选择一个平台商品')
+    if (!mergeVariantStoreId) {
+      message.warning('请选择店铺')
       return
+    }
+    const items: { product_id: number; platform_product_id: number }[] = []
+    for (const row of mergeVariantRows) {
+      const pp = findMergeVariantPlatformProduct(row, mergeVariantStoreId)
+      if (!pp) {
+        message.error(`产品「${row.productCode || row.productName}」在所选店铺中没有可用的 Amazon 平台商品`)
+        return
+      }
+      items.push({ product_id: row.productId, platform_product_id: pp.id })
     }
     setMergeVariantSubmitting(true)
     try {
       const res = await productsApi.mergeVariant({
-        items: mergeVariantRows.map(r => ({
-          product_id: r.productId,
-          platform_product_id: r.selectedPlatformProductId!,
-        })),
+        items,
         parent_title: parentTitle,
       })
       if (res.data?.success) {
         message.success(res.data.message || '合并变体RPA任务已触发')
         setMergeVariantOpen(false)
         setMergeVariantTitle('')
+        setMergeVariantStoreId(undefined)
+        setMergeVariantStoreOptions([])
         setSelectedRowKeys([])
         fetchData()
       } else {
@@ -4442,6 +4686,10 @@ const productAttributeLabelMap: Record<string, string> = {
                   column.render = (v: boolean) => (
                     <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag>
                   )
+                } else if (col.key === 'is_merged_variant') {
+                  column.render = (v: boolean) => (
+                    <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag>
+                  )
                 }
                 
                 return column
@@ -4491,18 +4739,44 @@ const productAttributeLabelMap: Record<string, string> = {
         title="合并做变体"
         open={mergeVariantOpen}
         onOk={handleSubmitMergeVariant}
-        onCancel={() => setMergeVariantOpen(false)}
+        onCancel={() => {
+          setMergeVariantOpen(false)
+          setMergeVariantStoreId(undefined)
+          setMergeVariantStoreOptions([])
+        }}
         okText="确定"
         cancelText="取消"
         confirmLoading={mergeVariantSubmitting}
-        width={res.isMobile ? '95vw' : 900}
+        width={res.isMobile ? '95vw' : 560}
         zIndex={1020}
       >
-        <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
             父体编码：<Tag color="blue">{mergeVariantParentCode}</Tag>
-            <span style={{ color: '#999', marginLeft: 8 }}>请为每个勾选的产品选择一个 Amazon 平台商品</span>
+            <span style={{ color: '#999', marginLeft: 8 }}>已选 {mergeVariantRows.length} 个产品</span>
           </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ whiteSpace: 'nowrap' }}><span style={{ color: '#ff4d4f' }}>*</span> 店铺：</span>
+            <Select
+              style={{ flex: 1, minWidth: 0 }}
+              placeholder="请选择店铺（仅显示所有勾选产品共有的店铺）"
+              value={mergeVariantStoreId}
+              onChange={(value) => setMergeVariantStoreId(value)}
+              options={mergeVariantStoreOptions}
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              notFoundContent="没有可选的共有店铺"
+            />
+          </div>
+          {mergeVariantStoreOptions.length === 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message="没有可选的共有店铺"
+              description="需所有勾选产品在同一 Amazon 店铺均有平台商品，且该店铺商品尚未合并变体（是否已合并变体≠是）。"
+            />
+          )}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ whiteSpace: 'nowrap' }}><span style={{ color: '#ff4d4f' }}>*</span> 父标题：</span>
             <Input
@@ -4514,44 +4788,6 @@ const productAttributeLabelMap: Record<string, string> = {
             />
           </div>
         </div>
-        <Table
-          className="pp-center-table"
-          dataSource={mergeVariantRows}
-          rowKey="productId"
-          size="small"
-          pagination={false}
-          scroll={{ y: 400 }}
-          columns={[
-            { title: '产品编码', dataIndex: 'productCode', width: 130 },
-            { title: '产品名称', dataIndex: 'productName', width: 180, ellipsis: true },
-            { title: '父体编码', dataIndex: 'parentCode', width: 110 },
-            {
-              title: '选择平台商品（Amazon）',
-              key: 'platform_product',
-              render: (_: any, row: MergeVariantRow, index: number) => {
-                if (row.amazonProducts.length === 0) {
-                  return <span style={{ color: '#ff4d4f' }}>暂无 Amazon 平台商品</span>
-                }
-                return (
-                  <Select
-                    style={{ width: '100%', minWidth: 260 }}
-                    placeholder="请选择一个 Amazon 平台商品"
-                    value={row.selectedPlatformProductId}
-                    onChange={(value) => {
-                      setMergeVariantRows(prev => prev.map((r, i) =>
-                        i === index ? { ...r, selectedPlatformProductId: value } : r
-                      ))
-                    }}
-                    options={row.amazonProducts.map(pp => ({
-                      value: pp.id,
-                      label: `${pp.sku || '无SKU'} / ${pp.asin || '无ASIN'} / ${(pp.store_names || []).join('、') || '无店铺'}`,
-                    }))}
-                  />
-                )
-              },
-            },
-          ]}
-        />
       </Modal>
 
       <Modal
@@ -4717,6 +4953,9 @@ const productAttributeLabelMap: Record<string, string> = {
             <Select options={platformStatusOptions} />
           </Form.Item>
           <Form.Item name="is_uploaded_to_platform" label="是否已上传平台" valuePropName="checked" initialValue={false}>
+            <Switch checkedChildren="是" unCheckedChildren="否" />
+          </Form.Item>
+          <Form.Item name="is_merged_variant" label="是否已合并变体" valuePropName="checked" initialValue={false}>
             <Switch checkedChildren="是" unCheckedChildren="否" />
           </Form.Item>
         </Form>
@@ -5467,6 +5706,7 @@ const productAttributeLabelMap: Record<string, string> = {
                       { title: '价格', dataIndex: 'price', key: 'price', width: 100, render: (price: number | null, row: PlatformProduct) => formatCurrencyPrice(price, row.currency) },
                       { title: '状态', dataIndex: 'status', key: 'status', width: 80, render: (s: string) => <Tag color={platformStatusColorMap[s] || 'default'}>{platformStatusLabelMap[s] || s}</Tag> },
                       { title: '是否已上传平台', dataIndex: 'is_uploaded_to_platform', key: 'is_uploaded_to_platform', width: 130, render: (v: boolean) => <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag> },
+                      { title: '是否已合并变体', dataIndex: 'is_merged_variant', key: 'is_merged_variant', width: 130, render: (v: boolean) => <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag> },
                       {
                         title: '操作',
                         key: 'actions',
@@ -5591,6 +5831,7 @@ const productAttributeLabelMap: Record<string, string> = {
                   rowKey="id"
                   loading={detailLogsLoading}
                   size="small"
+                  scroll={{ x: 1000 }}
                   pagination={{
                     current: detailLogsPage,
                     pageSize: 10,
@@ -5598,15 +5839,114 @@ const productAttributeLabelMap: Record<string, string> = {
                     onChange: (page) => detailModalProduct && fetchDetailLogs(detailModalProduct, page),
                   }}
                   columns={[
-                    { title: '操作类型', dataIndex: 'action', key: 'action', width: 100, render: (a: string) => <Tag>{{ create: '创建', update: '更新', delete: '删除', confirm: '确认', cancel: '取消' }[a] || a}</Tag> },
-                    { title: '摘要', dataIndex: 'summary', key: 'summary', ellipsis: true },
-                    { title: '操作人', dataIndex: 'username', key: 'username', width: 120 },
-                    { title: '操作时间', dataIndex: 'created_at', key: 'created_at', width: 170 },
+                    {
+                      title: '操作类型', dataIndex: 'action', key: 'action', width: 80,
+                      render: (a: string) => (
+                        <Tag color={a === 'create' ? 'green' : a === 'delete' ? 'red' : a === 'update' ? 'blue' : 'default'}>
+                          {OPERATION_LOG_ACTION_LABELS[a] || a}
+                        </Tag>
+                      ),
+                    },
+                    {
+                      title: '操作对象', dataIndex: 'target_type', key: 'target_type', width: 84,
+                      render: (v: string) => (
+                        <Tag color={v === 'platform_product' ? 'purple' : 'default'}>
+                          {OPERATION_LOG_TARGET_LABELS[v] || v || '-'}
+                        </Tag>
+                      ),
+                    },
+                    {
+                      title: '摘要', dataIndex: 'summary', key: 'summary', width: 250, ellipsis: true,
+                      render: (text: string) => <Tooltip title={text}>{text || '-'}</Tooltip>,
+                    },
+                    {
+                      title: '变更详情', key: 'changes', width: 300,
+                      render: (_: any, log: any) => {
+                        const changes = getOperationLogChanges(log)
+                        if (changes.length === 0) return <span style={{ color: '#999' }}>-</span>
+                        return (
+                          <Space size={[4, 4]} wrap>
+                            {changes.slice(0, 3).map(c => (
+                              <Tag key={c.field} color="blue" style={{ margin: 0, maxWidth: '100%', whiteSpace: 'normal', wordBreak: 'break-all' }}>
+                                {c.label}：{c.oldText} → {c.newText}
+                              </Tag>
+                            ))}
+                            {changes.length > 3 && <Tag style={{ margin: 0 }}>+{changes.length - 3} 项</Tag>}
+                          </Space>
+                        )
+                      },
+                    },
+                    { title: '操作人', dataIndex: 'username', key: 'username', width: 90 },
+                    { title: '操作时间', dataIndex: 'created_at', key: 'created_at', width: 160 },
+                    {
+                      title: '操作', key: 'detail', width: 64, fixed: 'right' as const,
+                      render: (_: any, log: any) => (
+                        <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setDetailLogDetail(log)}>
+                          详情
+                        </Button>
+                      ),
+                    },
                   ]}
                 />
               )}
             </div>
           </div>
+        )}
+      </Modal>
+
+      <Modal
+        title="操作日志详情"
+        open={!!detailLogDetail}
+        onCancel={() => setDetailLogDetail(null)}
+        footer={null}
+        width={res.isMobile ? '95vw' : 860}
+        zIndex={1050}
+        destroyOnClose
+        styles={{ body: { maxHeight: 'calc(100vh - 220px)', overflowY: 'auto' } }}
+      >
+        {detailLogDetail && (
+          <>
+            <Descriptions bordered column={2} size="small" style={{ marginBottom: 16 }}>
+              <Descriptions.Item label="操作时间">{detailLogDetail.created_at || '-'}</Descriptions.Item>
+              <Descriptions.Item label="操作人">{detailLogDetail.username || '-'}</Descriptions.Item>
+              <Descriptions.Item label="操作类型">
+                <Tag>{OPERATION_LOG_ACTION_LABELS[detailLogDetail.action] || detailLogDetail.action}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="操作对象">
+                <Tag color={detailLogDetail.target_type === 'platform_product' ? 'purple' : 'default'}>
+                  {OPERATION_LOG_TARGET_LABELS[detailLogDetail.target_type] || detailLogDetail.target_type || '-'}
+                </Tag>
+                {detailLogDetail.target_name || ''}
+              </Descriptions.Item>
+              <Descriptions.Item label="操作摘要" span={2}>{detailLogDetail.summary || '-'}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>字段变更明细</div>
+            {(() => {
+              const rows = getOperationLogDetailRows(detailLogDetail)
+              if (rows.length === 0) {
+                return <Empty description="本次操作未记录到字段级变更明细" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+              }
+              return (
+                <Table
+                  size="small"
+                  rowKey="field"
+                  pagination={false}
+                  dataSource={rows}
+                  columns={[
+                    { title: '字段', dataIndex: 'label', key: 'label', width: 130 },
+                    {
+                      title: '变更前', dataIndex: 'oldText', key: 'oldText',
+                      render: (v: string) => <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{v}</span>,
+                    },
+                    {
+                      title: '变更后', dataIndex: 'newText', key: 'newText',
+                      render: (v: string) => <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{v}</span>,
+                    },
+                  ]}
+                />
+              )
+            })()}
+          </>
         )}
       </Modal>
 

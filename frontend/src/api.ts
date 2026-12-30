@@ -767,6 +767,7 @@ export const productsApi = {
       cost_price?: number;
       status?: string;
       is_uploaded_to_platform?: boolean;
+      is_merged_variant?: boolean;
     },
   ) => apiClient.post(`/products/${productId}/platform-products`, data),
   updatePlatformProduct: (
@@ -790,6 +791,7 @@ export const productsApi = {
       cost_price?: number;
       status?: string;
       is_uploaded_to_platform?: boolean;
+      is_merged_variant?: boolean;
       store_ids?: number[];
     },
   ) => apiClient.put(`/products/${productId}/platform-products/${ppId}`, data),

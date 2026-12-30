@@ -830,7 +830,13 @@ async def upload_outbound_preview(
             raise HTTPException(status_code=400, detail="请上传Excel文件 (.xlsx/.xls)")
         
         file_bytes = await file.read()
-        items = parse_outbound_excel(file_bytes, db, current_user.tenant_id)
+        parsed = parse_outbound_excel(file_bytes, db, current_user.tenant_id)
+        if isinstance(parsed, dict):
+            items = parsed.get("items", []) or []
+            order_info = parsed.get("order_info", {}) or {}
+        else:
+            items = parsed or []
+            order_info = {}
         
         # 补充产品信息
         product_ids = [item["product_id"] for item in items]
@@ -850,7 +856,7 @@ async def upload_outbound_preview(
             if "notes" not in item:
                 item["notes"] = ""
         
-        return {"success": True, "data": items}
+        return {"success": True, "data": items, "order_info": order_info}
     except HTTPException:
         raise
     except ValueError as e:

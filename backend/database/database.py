@@ -263,6 +263,10 @@ def init_db():
                 ("platform_products", "is_uploaded_to_platform",
                  "ALTER TABLE platform_products ADD COLUMN is_uploaded_to_platform TINYINT(1) NOT NULL DEFAULT 0 "
                  "COMMENT '是否已上传平台（1=是 0=否）'"),
+                # 平台商品：是否已合并变体（合并做变体 RPA 完成后回写为是）
+                ("platform_products", "is_merged_variant",
+                 "ALTER TABLE platform_products ADD COLUMN is_merged_variant TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否已合并变体（1=是 0=否，合并做变体RPA完成后置1）'"),
                 # 平台商品：亮点（领星 title_differentiation）
                 ("platform_products", "highlight",
                  "ALTER TABLE platform_products ADD COLUMN highlight TEXT NULL "
@@ -335,6 +339,9 @@ def init_db():
                 # 采购明细表补齐 purchase 路由使用的列（存量库缺列导致 1054）
                 ("purchase_order_items", "supplier",
                  "ALTER TABLE purchase_order_items ADD COLUMN supplier VARCHAR(100) NULL COMMENT '供应商名称'"),
+                # 供应商：关联供应商自助登录账号（新增供应商时自动创建，账号=联系电话）
+                ("suppliers", "user_id",
+                 "ALTER TABLE suppliers ADD COLUMN user_id INT NULL COMMENT '关联登录账号 users.id（供应商自助账号）'"),
                 ("purchase_order_items", "parent_product_id",
                  "ALTER TABLE purchase_order_items ADD COLUMN parent_product_id INT NULL COMMENT '关联成品ID（配件行）'"),
                 ("purchase_order_items", "store_group_id",

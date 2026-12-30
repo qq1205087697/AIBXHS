@@ -355,24 +355,38 @@ def parse_purchase_excel(file_bytes: bytes, db: Session, tenant_id: int) -> List
 
 
 def create_outbound_excel_template() -> io.BytesIO:
-    """创建出库单Excel模板"""
+    """创建出库单Excel模板（含出库单头字段与出库明细字段）"""
     data = {
-        "产品编码/SKU": ["", "SKU-001", "SKU-002"],
-        "品名": ["", "产品A", "产品B"],
-        "出货箱数": [0, 5, 10],
-        "备注": ["", "样例备注1", "样例备注2"]
+        # 明细字段
+        "产品编码/SKU": ["SKU-001", "SKU-002"],
+        "品名": ["产品A", "产品B"],
+        "出库数量": [5, 10],
+        "单价": [10.50, 20.00],
+        "备注": ["样例备注1", "样例备注2"],
+        # 订单级字段（同一单据每行保持一致，取首个非空值）
+        "出库类型": ["销售出库", "销售出库"],
+        "仓库": ["主仓库", "主仓库"],
+        "物流公司": ["顺丰速运", "顺丰速运"],
+        "发货渠道": ["美森快船", "美森快船"],
+        "重量（公斤）": [12.5, 12.5],
+        "箱数": [5, 5],
+        "店铺分组": ["", ""],
+        "备货位置": ["A区3排2架", "A区3排2架"],
     }
     df = pd.DataFrame(data)
     
-    # 标记哪些是必填列
-    required_cols = ["产品编码/SKU", "出货箱数"]
+    # 标记哪些是必填列（与出库单表单必填项一致）
+    required_cols = [
+        "产品编码/SKU", "出库数量",
+        "出库类型", "仓库", "物流公司", "发货渠道", "重量（公斤）",
+    ]
     
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         df.to_excel(writer, index=False, sheet_name='出库模板')
         worksheet = writer.sheets['出库模板']
         
-        # 先给必填列表头添加*号
+        # 先给必填列表头添加*号（set_required_header_style 再将*号渲染为红色）
         for cell in worksheet[1]:
             if cell.value in required_cols:
                 cell.value = f"*{cell.value}"
@@ -844,35 +858,78 @@ def parse_product_excel(file_bytes: bytes, db: Session, tenant_id: int) -> Dict[
     }
 
 
-def parse_outbound_excel(file_bytes: bytes, db: Session, tenant_id: int) -> List[Dict[str, Any]]:
-    """解析出库单Excel"""
+def parse_outbound_excel(file_bytes: bytes, db: Session, tenant_id: int) -> Dict[str, Any]:
+    """解析出库单Excel（返回明细 items 与订单级字段 order_info）"""
     df = pd.read_excel(io.BytesIO(file_bytes))
     df.columns = df.columns.str.strip()
-    
-    # 映射列名（同时支持新旧三种格式）
+
+    # 映射列名（兼容新旧模板字段名）
     col_mapping = {
         "产品编码/SKU": "sku",
         "产品编码/SKU（必填）": "sku",
         "*产品编码/SKU": "sku",
         "SKU": "sku",
+        "SKU（选填）": "sku",
+        "产品编码": "sku",
+        "产品编码（必填）": "sku",
+        "*产品编码": "sku",
         "品名": "product_name",
         "品名（选填）": "product_name",
         "出货箱数": "quantity",
         "出货箱数（必填）": "quantity",
         "*出货箱数": "quantity",
-        "产品编码": "sku",
         "出库数量": "quantity",
+        "出库数量（必填）": "quantity",
+        "*出库数量": "quantity",
+        "数量": "quantity",
+        "数量（必填）": "quantity",
+        "*数量": "quantity",
+        "单价": "unit_price",
+        "单价（选填）": "unit_price",
         "备注": "notes",
-        "备注（选填）": "notes"
+        "备注（选填）": "notes",
+        "明细备注": "notes",
+        "明细备注（选填）": "notes",
+        "订单备注": "order_notes",
+        "订单备注（选填）": "order_notes",
+        "出库类型": "outbound_type",
+        "出库类型（选填）": "outbound_type",
+        "出库类型（必填）": "outbound_type",
+        "*出库类型": "outbound_type",
+        "仓库": "warehouse",
+        "仓库（选填）": "warehouse",
+        "仓库（必填）": "warehouse",
+        "*仓库": "warehouse",
+        "物流公司": "logistics_company",
+        "物流公司（必填）": "logistics_company",
+        "*物流公司": "logistics_company",
+        "发货渠道": "shipping_channel",
+        "发货渠道（必填）": "shipping_channel",
+        "*发货渠道": "shipping_channel",
+        "重量（公斤）": "weight_kg",
+        "重量(公斤)": "weight_kg",
+        "重量（公斤）（必填）": "weight_kg",
+        "重量(公斤)（必填）": "weight_kg",
+        "*重量（公斤）": "weight_kg",
+        "*重量(公斤)": "weight_kg",
+        "重量（kg）": "weight_kg",
+        "重量(kg)": "weight_kg",
+        "重量": "weight_kg",
+        "箱数": "box_count",
+        "箱数（选填）": "box_count",
+        "店铺分组": "store_group",
+        "店铺分组（选填）": "store_group",
+        "备货位置": "goods_location",
+        "备货位置（选填）": "goods_location",
     }
     df = df.rename(columns={k: v for k, v in col_mapping.items() if k in df.columns})
-    
+
     # 验证必需列
-    required_cols = ["sku", "quantity"]
-    for col in required_cols:
-        if col not in df.columns:
-            raise ValueError(f"缺少必需列: {col}")
-    
+    if "sku" not in df.columns and "product_code" not in df.columns:
+        raise ValueError("缺少必需列: 产品编码/SKU")
+    if "quantity" not in df.columns:
+        raise ValueError("缺少必需列: 出库数量（或 出货箱数）")
+
     # 一次性查询所有产品和平台产品到内存，避免逐行查询导致连接超时
     all_products = db.execute(text("""
         SELECT p.id, p.product_code, p.name, p.purchase_price
@@ -880,54 +937,145 @@ def parse_outbound_excel(file_bytes: bytes, db: Session, tenant_id: int) -> List
         WHERE p.tenant_id = :tid AND p.deleted_at IS NULL
         ORDER BY p.product_code
     """), {"tid": tenant_id}).fetchall()
-    
+
     all_platform_products = db.execute(text("""
         SELECT pp.sku, pp.product_id
         FROM platform_products pp
         WHERE pp.tenant_id = :tid AND pp.deleted_at IS NULL
     """), {"tid": tenant_id}).fetchall()
-    
+
+    all_store_groups = db.execute(text("""
+        SELECT id, name FROM store_groups
+        WHERE tenant_id = :tid AND deleted_at IS NULL
+    """), {"tid": tenant_id}).fetchall()
+    store_group_name_map = {str(g[1]).strip(): int(g[0]) for g in all_store_groups if g[1]}
+    store_group_ids = {int(g[0]) for g in all_store_groups}
+    outbound_type_aliases = {
+        "销售出库": "sale", "sale": "sale",
+        "退货供应商": "return_supplier", "return_supplier": "return_supplier",
+        "调拨出库": "transfer", "transfer": "transfer",
+        "报废": "scrap", "scrap": "scrap",
+        "盘点调整": "adjustment", "adjustment": "adjustment",
+        "发FBA仓": "shipment_fba", "发fba仓": "shipment_fba", "shipment_fba": "shipment_fba",
+        "其他": "other", "other": "other",
+    }
+
+    def _cell_text(row, key: str) -> str:
+        if key not in df.columns:
+            return ""
+        raw = row.get(key)
+        if pd.isna(raw):
+            return ""
+        s = str(raw).strip()
+        return "" if s.lower() == "nan" else s
+
     # 构建产品匹配字典
-    product_code_map = {str(p[1]).strip().lower(): (p[0], p[2], p[3]) for p in all_products}  # product_code -> (product_id, name, purchase_price)
-    product_id_map = {p[0]: (p[2], p[3]) for p in all_products}  # product_id -> (name, purchase_price)
-    platform_sku_map = {str(pp[0]).strip().lower(): pp[1] for pp in all_platform_products if pp[0]}  # platform_sku -> product_id
+    product_code_map = {str(p[1]).strip().lower(): (p[0], p[2], p[3]) for p in all_products}
+    product_id_map = {p[0]: (p[2], p[3]) for p in all_products}
+    platform_sku_map = {str(pp[0]).strip().lower(): pp[1] for pp in all_platform_products if pp[0]}
     items = []
+    order_info: Dict[str, Any] = {}
     for idx, row in df.iterrows():
-        sku = str(row["sku"]).strip() if pd.notna(row["sku"]) else ""
-        quantity = int(row["quantity"]) if pd.notna(row["quantity"]) else 0
-        
-        if not sku or sku == "nan":
-            raise ValueError(f"第 {idx + 2} 行: 产品编码/SKU不能为空")
-        
+        row_no = idx + 2
+        sku = _cell_text(row, "sku")
+        if not sku:
+            raise ValueError(f"第 {row_no} 行: 产品编码/SKU不能为空")
+
+        raw_qty = row.get("quantity")
+        try:
+            quantity = int(float(raw_qty)) if pd.notna(raw_qty) and str(raw_qty).strip() != "" else 0
+        except (ValueError, TypeError):
+            raise ValueError(f"第 {row_no} 行: 出库数量格式不正确")
         if quantity <= 0:
-            raise ValueError(f"第 {idx + 2} 行: 出库数量必须大于0")
-        
+            raise ValueError(f"第 {row_no} 行: 出库数量必须大于0")
+
         product_id = None
         product_name = ""
         purchase_price = None
-        
-        # 首先尝试通过产品编码匹配（在内存中）
         sku_lower = sku.lower()
         if sku_lower in product_code_map:
             product_id, product_name, purchase_price = product_code_map[sku_lower]
-        # 如果产品编码没匹配到，尝试通过平台SKU匹配（在内存中）
         elif sku_lower in platform_sku_map:
             product_id = platform_sku_map[sku_lower]
             pid_info = product_id_map.get(product_id)
             if pid_info:
                 product_name, purchase_price = pid_info
-        
-        # 如果都没匹配到，报错
         if product_id is None:
-            raise ValueError(f"第 {idx + 2} 行: SKU/产品编码 '{sku}' 不存在")
-        
+            raise ValueError(f"第 {row_no} 行: SKU/产品编码 '{sku}' 不存在")
+
+        # 明细单价：模板填写则用模板值，否则取产品采购价
+        row_unit_price = None
+        if "unit_price" in df.columns:
+            raw_price = row.get("unit_price")
+            if pd.notna(raw_price) and str(raw_price).strip() not in ("", "nan"):
+                try:
+                    row_unit_price = float(str(raw_price).replace("¥", "").replace("￥", "").strip())
+                except (ValueError, TypeError):
+                    raise ValueError(f"第 {row_no} 行: 单价格式不正确")
+        unit_price = row_unit_price if row_unit_price is not None else (float(purchase_price) if purchase_price else 0)
+
+        # 订单级字段：跨行取首个非空值（同一单据每行可重复填写）
+        if "outbound_type" not in order_info:
+            raw_type = _cell_text(row, "outbound_type")
+            if raw_type:
+                mapped_type = outbound_type_aliases.get(raw_type) or outbound_type_aliases.get(raw_type.lower())
+                if not mapped_type:
+                    raise ValueError(
+                        f"第 {row_no} 行: 出库类型 '{raw_type}' 无效"
+                        "（可选：销售出库/退货供应商/调拨出库/报废/盘点调整/发FBA仓/其他）"
+                    )
+                order_info["outbound_type"] = mapped_type
+        for field in ("warehouse", "logistics_company", "shipping_channel", "goods_location"):
+            if field not in order_info:
+                val = _cell_text(row, field)
+                if val:
+                    order_info[field] = val
+        if "notes" not in order_info:
+            val = _cell_text(row, "order_notes") or _cell_text(row, "notes")
+            if val:
+                order_info["notes"] = val
+        if "weight_kg" not in order_info and "weight_kg" in df.columns:
+            raw_weight = row.get("weight_kg")
+            if pd.notna(raw_weight) and str(raw_weight).strip() not in ("", "nan"):
+                try:
+                    weight_val = float(
+                        str(raw_weight).replace("kg", "").replace("KG", "").replace("公斤", "").strip()
+                    )
+                except (ValueError, TypeError):
+                    raise ValueError(f"第 {row_no} 行: 重量（公斤）格式不正确")
+                if weight_val < 0:
+                    raise ValueError(f"第 {row_no} 行: 重量（公斤）不能为负数")
+                order_info["weight_kg"] = weight_val
+        if "box_count" not in order_info and "box_count" in df.columns:
+            raw_box = row.get("box_count")
+            if pd.notna(raw_box) and str(raw_box).strip() not in ("", "nan"):
+                try:
+                    box_val = int(float(str(raw_box).strip()))
+                except (ValueError, TypeError):
+                    raise ValueError(f"第 {row_no} 行: 箱数格式不正确")
+                if box_val < 0:
+                    raise ValueError(f"第 {row_no} 行: 箱数不能为负数")
+                order_info["box_count"] = box_val
+        if "store_group_id" not in order_info:
+            raw_group = _cell_text(row, "store_group")
+            if raw_group:
+                group_id = None
+                if raw_group.isdigit() and int(raw_group) in store_group_ids:
+                    group_id = int(raw_group)
+                if group_id is None:
+                    group_id = store_group_name_map.get(raw_group)
+                if group_id is None:
+                    raise ValueError(f"第 {row_no} 行: 店铺分组 '{raw_group}' 不存在")
+                order_info["store_group_id"] = group_id
+                order_info["store_group_name"] = raw_group
+
         items.append({
             "product_id": product_id,
             "quantity": quantity,
-            "unit_price": float(purchase_price) if purchase_price else 0,
-            "notes": str(row.get("notes", "")).strip() if pd.notna(row.get("notes")) else ""
+            "unit_price": unit_price,
+            "notes": _cell_text(row, "notes"),
         })
-    return items
+    return {"items": items, "order_info": order_info}
 
 
 def create_inventory_count_template(db: Session, tenant_id: int) -> io.BytesIO:
