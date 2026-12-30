@@ -755,6 +755,10 @@ async def init_default_permissions(
         {"name": "新增供应商", "code": "supplier:create", "type": "function", "module": "供应商管理", "sort_order": 77},
         {"name": "编辑供应商", "code": "supplier:edit", "type": "function", "module": "供应商管理", "sort_order": 78},
         {"name": "删除供应商", "code": "supplier:delete", "type": "function", "module": "供应商管理", "sort_order": 79},
+        # 供应商资料（独立权限：与供应商管理页面分离，供应商自助账号仅授予查看）
+        {"name": "查看供应商资料", "code": "supplier_document:view", "type": "function", "module": "供应商资料", "sort_order": 76},
+        {"name": "上传供应商资料", "code": "supplier_document:upload", "type": "function", "module": "供应商资料", "sort_order": 77},
+        {"name": "删除供应商资料", "code": "supplier_document:delete", "type": "function", "module": "供应商资料", "sort_order": 78},
         # 开发机器人 KPI卡片
         {"name": "新品采购KPI卡片", "code": "development:purchase_kpi", "type": "function", "module": "开发机器人", "sort_order": 80},
         {"name": "新品仓库KPI卡片", "code": "development:warehouse_kpi", "type": "function", "module": "开发机器人", "sort_order": 81},
@@ -922,6 +926,10 @@ async def add_missing_permissions(
         {"name": "新增供应商", "code": "supplier:create", "type": "function", "module": "供应商管理", "sort_order": 77},
         {"name": "编辑供应商", "code": "supplier:edit", "type": "function", "module": "供应商管理", "sort_order": 78},
         {"name": "删除供应商", "code": "supplier:delete", "type": "function", "module": "供应商管理", "sort_order": 79},
+        # 供应商资料（独立权限：与供应商管理页面分离，供应商自助账号仅授予查看）
+        {"name": "查看供应商资料", "code": "supplier_document:view", "type": "function", "module": "供应商资料", "sort_order": 76},
+        {"name": "上传供应商资料", "code": "supplier_document:upload", "type": "function", "module": "供应商资料", "sort_order": 77},
+        {"name": "删除供应商资料", "code": "supplier_document:delete", "type": "function", "module": "供应商资料", "sort_order": 78},
         # 开发机器人 KPI卡片
         {"name": "新品采购KPI卡片", "code": "development:purchase_kpi", "type": "function", "module": "开发机器人", "sort_order": 80},
         {"name": "新品仓库KPI卡片", "code": "development:warehouse_kpi", "type": "function", "module": "开发机器人", "sort_order": 81},

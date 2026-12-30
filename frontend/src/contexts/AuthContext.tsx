@@ -6,13 +6,14 @@ import { installDemoMock } from '../demo/oaDemoMock';
 interface User {
   id: number;
   username: string;
-  email: string;
+  email?: string | null;
   nickname: string | null;
   role: string;
   tenant_id?: number | null;
   tenant_name?: string | null;
   tenant_code?: string | null;
   is_personal?: boolean;
+  is_supplier?: boolean;
 }
 
 interface AuthContextType {

@@ -48,13 +48,14 @@ class TokenResponse(BaseModel):
 class UserResponse(BaseModel):
     id: int
     username: str
-    email: str
+    email: Optional[str] = None
     nickname: Optional[str]
     role: str
     tenant_id: int | None = None
     tenant_name: str | None = None
     tenant_code: str | None = None
     is_personal: bool = False
+    is_supplier: bool = False
 
 
 class ChangePasswordRequest(BaseModel):
@@ -156,6 +157,13 @@ async def get_me(current_user: User = Depends(get_current_user), db: Session = D
         if role_row:
             role_code = role_row[0]
     
+    # 供应商自助账号：仅可访问供应商资料页面并只看自己绑定的供应商数据
+    supplier_row = db.execute(text("""
+        SELECT id FROM suppliers
+        WHERE tenant_id = :tid AND user_id = :uid AND deleted_at IS NULL
+        LIMIT 1
+    """), {"tid": current_user.tenant_id, "uid": current_user.id}).fetchone()
+
     return UserResponse(
         id=current_user.id,
         username=current_user.username,
@@ -165,7 +173,8 @@ async def get_me(current_user: User = Depends(get_current_user), db: Session = D
         tenant_id=current_user.tenant_id,
         tenant_name=getattr(current_user, '_tenant_name', None),
         tenant_code=getattr(current_user, '_tenant_code', None),
-        is_personal=getattr(current_user, '_is_personal', False)
+        is_personal=getattr(current_user, '_is_personal', False),
+        is_supplier=bool(supplier_row),
     )
 
 

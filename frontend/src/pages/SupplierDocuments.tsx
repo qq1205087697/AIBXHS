@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react'
 import {
   Card, Table, Button, Modal, Form, Input, Select, message, Space, Tag, Upload, Pagination, Tooltip,
 } from 'antd'
-import { PlusOutlined, SearchOutlined, UploadOutlined, FileTextOutlined, InboxOutlined, DownloadOutlined, DeleteOutlined } from '@ant-design/icons'
+import { PlusOutlined, SearchOutlined, FileTextOutlined, InboxOutlined, DownloadOutlined, DeleteOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import type { UploadFile } from 'antd/es/upload/interface'
 import { suppliersApi, supplierDocumentsApi } from '../api'
@@ -198,16 +198,17 @@ const SupplierDocuments: React.FC = () => {
           >
             下载
           </Button>
-          <Button
-            type="link"
-            size="small"
-            danger
-            icon={<DeleteOutlined />}
-            disabled={!hasPermission('supplier:delete')}
-            onClick={() => handleDelete(record)}
-          >
-            删除
-          </Button>
+          {hasPermission('supplier_document:delete') && (
+            <Button
+              type="link"
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              onClick={() => handleDelete(record)}
+            >
+              删除
+            </Button>
+          )}
         </Space>
       ),
     },
@@ -258,14 +259,15 @@ const SupplierDocuments: React.FC = () => {
           </Space>
         }
         extra={
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            disabled={!hasPermission('supplier:create')}
-            onClick={openUploadModal}
-          >
-            上传资料
-          </Button>
+          hasPermission('supplier_document:upload') ? (
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={openUploadModal}
+            >
+              上传资料
+            </Button>
+          ) : null
         }
         style={{ flex: 1, display: 'flex', flexDirection: 'column', marginBottom: 16 }}
         styles={{ body: { flex: 1, padding: 16, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}

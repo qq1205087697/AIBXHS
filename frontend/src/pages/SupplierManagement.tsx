@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { Card, Table, Button, Modal, Form, Input, message, Space, Pagination } from 'antd'
-import { PlusOutlined, SearchOutlined } from '@ant-design/icons'
+import { PlusOutlined, SearchOutlined, CopyOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { suppliersApi } from '../api'
 import { useAuth } from '../contexts/AuthContext'
@@ -23,6 +23,12 @@ const SupplierManagement: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null)
+  const [accountInfo, setAccountInfo] = useState<{
+    supplierName: string
+    username: string
+    password: string
+    roleName: string
+  } | null>(null)
   const [form] = Form.useForm()
   const [searchText, setSearchText] = useState('')
   const [pagination, setPagination] = useState({ current: 1, pageSize: 20, total: 0 })
@@ -91,15 +97,52 @@ const SupplierManagement: React.FC = () => {
       if (editingSupplier) {
         await suppliersApi.update(editingSupplier.id, values)
         message.success('更新成功')
+        setModalOpen(false)
       } else {
-        await suppliersApi.create(values)
-        message.success('创建成功')
+        const res = await suppliersApi.create(values)
+        const created = res.data?.data
+        const account = created?.account
+        setModalOpen(false)
+        if (account) {
+          setAccountInfo({
+            supplierName: created?.name || values.name,
+            username: account.username,
+            password: account.password,
+            roleName: account.role_name || '供应商',
+          })
+        } else {
+          message.success('创建成功')
+        }
       }
-      setModalOpen(false)
       fetchSuppliers()
     } catch (err: any) {
       if (err?.errorFields) return
       message.error(err?.response?.data?.detail || '操作失败')
+    }
+  }
+
+  const accountText = accountInfo
+    ? `供应商账号信息\n登录地址：${window.location.origin}/login\n账号：${accountInfo.username}\n初始密码：${accountInfo.password}`
+    : ''
+
+  const handleCopyAccount = async () => {
+    if (!accountText) return
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(accountText)
+      } else {
+        const textarea = document.createElement('textarea')
+        textarea.value = accountText
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        document.execCommand('copy')
+        document.body.removeChild(textarea)
+      }
+      message.success('账号信息已复制，可直接发给供应商')
+    } catch (err) {
+      message.error('复制失败，请手动选择复制')
     }
   }
 
@@ -215,8 +258,12 @@ const SupplierManagement: React.FC = () => {
             <Form.Item name="contact_person" label="联系人">
               <Input placeholder="请输入联系人" />
             </Form.Item>
-            <Form.Item name="contact_phone" label="联系电话">
-              <Input placeholder="请输入联系电话" />
+            <Form.Item
+              name="contact_phone"
+              label="联系电话"
+              rules={[{ required: true, whitespace: true, message: '请输入联系电话' }]}
+            >
+              <Input placeholder="请输入联系电话（作为供应商登录账号）" />
             </Form.Item>
           </div>
           <Form.Item name="address" label="地址">
@@ -226,6 +273,44 @@ const SupplierManagement: React.FC = () => {
             <Input.TextArea rows={3} placeholder="请输入备注" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title="供应商账号创建成功"
+        open={!!accountInfo}
+        onCancel={() => setAccountInfo(null)}
+        width={resp.isMobile ? '95vw' : 480}
+        footer={[
+          <Button key="close" onClick={() => setAccountInfo(null)}>关闭</Button>,
+          <Button key="copy" type="primary" icon={<CopyOutlined />} onClick={handleCopyAccount}>
+            复制账号信息
+          </Button>,
+        ]}
+      >
+        {accountInfo && (
+          <div>
+            <p style={{ marginBottom: 12 }}>
+              已为供应商 <strong>{accountInfo.supplierName}</strong> 自动创建登录账号，请复制以下信息发送给供应商：
+            </p>
+            <div
+              style={{
+                background: '#f5f5f5',
+                borderRadius: 8,
+                padding: 16,
+                lineHeight: 2,
+                fontSize: 14,
+              }}
+            >
+              <div>登录地址：{window.location.origin}/login</div>
+              <div>账号：<strong>{accountInfo.username}</strong></div>
+              <div>初始密码：<strong>{accountInfo.password}</strong></div>
+              <div>角色：{accountInfo.roleName}</div>
+            </div>
+            <p style={{ marginTop: 12, marginBottom: 0, color: '#888', fontSize: 13 }}>
+              供应商登录后仅可查看自己的供应商资料，首次登录建议修改初始密码。
+            </p>
+          </div>
+        )}
       </Modal>
     </div>
   )

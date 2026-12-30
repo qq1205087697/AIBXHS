@@ -593,6 +593,7 @@ const PermissionManagement: React.FC = () => {
         '选品管理': { icon: <StarOutlined />, color: '#eb2f96' },
         '底表管理': { icon: <TableOutlined />, color: '#13c2c2' },
         '供应商管理': { icon: <ContactsOutlined />, color: '#fa8c16' },
+        '供应商资料': { icon: <FileTextOutlined />, color: '#fa8c16' },
         '媒体创作中心': { icon: <VideoCameraOutlined />, color: '#722ed1' },
         'AI视频': { icon: <VideoCameraOutlined />, color: '#722ed1' },
         '图片工作台': { icon: <FileImageOutlined />, color: '#722ed1' },
@@ -622,7 +623,7 @@ const PermissionManagement: React.FC = () => {
       modules: [
         '产品管理', '补货管理', '采购管理', '入库管理', '出库管理',
         '挪货管理', '仓库管理', '库存管理', '盘点管理', '呆滞库存', '发货管理',
-        '供应商管理', '底表管理',
+        '供应商管理', '供应商资料', '底表管理',
       ],
     },
     {

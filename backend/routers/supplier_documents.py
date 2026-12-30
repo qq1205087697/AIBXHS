@@ -3,10 +3,10 @@
 供应商需要上传的四类资料：价格表 / 轨迹表 / 税金单 / 签收证明。
 文件存 TOS（supplier-docs/ 目录），记录存 supplier_documents 表（软删除）。
 
-权限复用供应商模块：
-- 查看：supplier:view（列表）
-- 上传：supplier:create
-- 删除：supplier:delete
+供应商资料独立权限（与「供应商管理」页面权限分离）：
+- 查看/下载：supplier_document:view
+- 上传：supplier_document:upload
+- 删除：supplier_document:delete
 """
 import asyncio
 import logging
@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from database.database import get_db
-from dependencies import PermissionChecker, get_current_user
+from dependencies import PermissionChecker
 from models.user import User
 from services import tos_service
 
@@ -53,6 +53,16 @@ class SupplierDocumentDelete(BaseModel):
     pass
 
 
+def _get_own_supplier_id(db: Session, current_user) -> Optional[int]:
+    """当前登录账号绑定的供应商 ID（供应商自助账号只能看自己的数据）"""
+    row = db.execute(text("""
+        SELECT id FROM suppliers
+        WHERE tenant_id = :tid AND user_id = :uid AND deleted_at IS NULL
+        LIMIT 1
+    """), {"tid": current_user.tenant_id, "uid": current_user.id}).fetchone()
+    return row[0] if row else None
+
+
 def _validate_doc_type(doc_type: str) -> str:
     doc_type = (doc_type or "").strip()
     if doc_type not in DOC_TYPES:
@@ -68,13 +78,18 @@ async def list_supplier_documents(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(PermissionChecker("supplier_document:view")),
 ):
     """附件列表（分页），支持按供应商/类型/文件名或供应商名搜索"""
     try:
         where = ["sd.tenant_id = :tid", "sd.deleted_at IS NULL", "s.deleted_at IS NULL"]
         params = {"tid": current_user.tenant_id}
-        if supplier_id:
+        own_sid = _get_own_supplier_id(db, current_user)
+        if own_sid:
+            # 供应商自助账号强制只看自己绑定的供应商资料
+            where.append("sd.supplier_id = :own_sid")
+            params["own_sid"] = own_sid
+        elif supplier_id:
             where.append("sd.supplier_id = :supplier_id")
             params["supplier_id"] = supplier_id
         if doc_type:
@@ -135,7 +150,7 @@ async def upload_supplier_document(
     notes: str = Form(""),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("supplier:create")),
+    current_user: User = Depends(PermissionChecker("supplier_document:upload")),
 ):
     """上传供应商资料附件（单文件；前端多选时逐个调用）"""
     _validate_doc_type(doc_type)
@@ -200,7 +215,7 @@ async def upload_supplier_document(
 async def delete_supplier_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(PermissionChecker("supplier:delete")),
+    current_user: User = Depends(PermissionChecker("supplier_document:delete")),
 ):
     """删除供应商资料（软删除；TOS 文件保留以备审计）"""
     try:

@@ -137,6 +137,7 @@ class PlatformProductBatchCreate(BaseModel):
     cost_price: Optional[float] = None
     status: str = "on_sale"
     is_uploaded_to_platform: bool = False
+    is_merged_variant: bool = False
 
 
 def _normalize_platform_status(status: Optional[str]) -> str:
@@ -184,6 +185,7 @@ class PlatformProductUpdate(BaseModel):
     cost_price: Optional[float] = None
     status: Optional[str] = None
     is_uploaded_to_platform: Optional[bool] = None
+    is_merged_variant: Optional[bool] = None
     store_ids: Optional[list[int]] = None
     extra_data: Optional[dict] = None
 
@@ -906,7 +908,8 @@ async def export_products(
                 SELECT p.product_code, p.name,
                        pp.platform, pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                        pp.title, pp.title_en, pp.currency, pp.price, pp.cost_price,
-                       pp.store_id, pp.status, pp.sync_status, pp.created_at, pp.is_uploaded_to_platform
+                       pp.store_id, pp.status, pp.sync_status, pp.created_at, pp.is_uploaded_to_platform,
+                       pp.is_merged_variant
                 FROM platform_products pp
                 JOIN products p ON p.id = pp.product_id
                 WHERE pp.product_id IN ({placeholders})
@@ -1006,6 +1009,7 @@ async def export_products(
                     "同步状态": sync_status_map.get(pp[14], pp[14] or ""),
                     "创建时间": pp[15].strftime("%Y-%m-%d %H:%M:%S") if pp[15] else "",
                     "是否已上传平台": "是" if pp[16] else "否",
+                    "是否已合并变体": "是" if pp[17] else "否",
                 })
 
         # 生成BytesIO
@@ -1951,7 +1955,7 @@ async def merge_variant_rpa(
     db: Session = Depends(get_db),
     current_user: User = Depends(PermissionChecker("product:edit"))
 ):
-    """合并做变体：校验所选产品父体编码一致后，把每个产品选中的 Amazon 平台商品写入飞书 RPA 表。"""
+    """合并做变体：校验所选产品父体编码一致、所选平台商品未合并变体且存在共有店铺后，写入飞书 RPA 表。"""
     import uuid
 
     try:
@@ -1994,10 +1998,11 @@ async def merge_variant_rpa(
             raise HTTPException(status_code=400, detail="请填写父标题")
 
         child_details = []
+        selected_store_sets: List[set] = []
         for pid in product_ids:
             pp_id = pp_by_product[pid]
             pp_row = db.execute(text("""
-                SELECT id, platform, store_id, platform_product_id, asin, sku
+                SELECT id, platform, store_id, platform_product_id, asin, sku, is_merged_variant
                 FROM platform_products
                 WHERE id = :pp_id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """), {"pp_id": pp_id, "pid": pid, "tid": current_user.tenant_id}).fetchone()
@@ -2005,8 +2010,11 @@ async def merge_variant_rpa(
                 raise HTTPException(status_code=404, detail="所选平台商品不存在或不属于对应产品")
             if str(pp_row[1] or "").strip().lower() != "amazon":
                 raise HTTPException(status_code=400, detail="合并做变体仅支持选择 Amazon 平台商品")
+            if bool(pp_row[6]):
+                raise HTTPException(status_code=400, detail="所选平台商品已合并变体，不能重复合并")
 
             store_ids = _parse_store_ids(pp_row[2])
+            selected_store_sets.append({int(sid) for sid in store_ids})
             store_names = []
             if store_ids:
                 s_placeholders = ",".join(f":sid_{i}" for i in range(len(store_ids)))
@@ -2028,6 +2036,10 @@ async def merge_variant_rpa(
                 "sku": pp_row[5] or "",
                 "store_names": store_names,
             })
+
+        # 所选平台商品必须有共有的店铺，才可在同一店铺下合并变体
+        if selected_store_sets and not set.intersection(*selected_store_sets):
+            raise HTTPException(status_code=400, detail="所选平台商品没有共有的店铺，无法合并做变体")
 
         from services.feishu_variant_rpa_service import create_variant_merge_record
         task_id = uuid.uuid4().hex[:16]
@@ -2526,7 +2538,7 @@ async def get_product(
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
                    pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
-                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data
+                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data, pp.is_merged_variant
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -2607,6 +2619,7 @@ async def get_product(
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
                 "is_uploaded_to_platform": bool(pp[20]),
+                "is_merged_variant": bool(pp[23]),
                 "highlight": pp[21] or "",
                 "lang": detail_extra.get("lang") or "",
                 "lang_label": detail_extra.get("lang_label") or "",
@@ -2800,9 +2813,24 @@ async def create_product(
             "parent_title": product_data.parent_title,
             "color": product_data.color,
             "brand": product_data.brand,
+            "supplier": product_data.supplier,
             "purchase_price": product_data.purchase_price,
             "sale_price": product_data.sale_price,
+            "main_image": product_data.main_image,
+            "images": product_data.images or [],
+            "video_url": product_data.video_url,
+            "weight": product_data.weight,
+            "length": product_data.length,
+            "width": product_data.width,
+            "height": product_data.height,
             "status": product_data.status,
+            "is_robot_monitored": product_data.is_robot_monitored,
+            "no_accessory": product_data.no_accessory,
+            "local_quantity": product_data.local_quantity,
+            "local_warehouse": product_data.local_warehouse,
+            "local_inbound_date": product_data.local_inbound_date,
+            "local_stock_age": product_data.local_stock_age,
+            "aplus_images": product_data.aplus_images or [],
         }
         
         # 记录日志（不提交，由业务逻辑提交）
@@ -2915,7 +2943,7 @@ async def update_product(
                        category, brand, supplier, purchase_price, sale_price, main_image,
                        images, video_url, weight, length, width, height, status, is_robot_monitored,
                        no_accessory, local_quantity, local_warehouse, local_inbound_date, local_stock_age,
-                       videos, aplus_images, product_category, parent_code, parent_title
+                       videos, aplus_images, product_category, parent_code, parent_title, color
                 FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL
             """),
             {"id": product_id, "tid": current_user.tenant_id}
@@ -3056,6 +3084,8 @@ async def update_product(
                 "local_warehouse": product_row[22],
                 "local_inbound_date": product_row[23],
                 "local_stock_age": product_row[24],
+                "videos": _parse_json_images(product_row[25]),
+                "aplus_images": _parse_json_images(product_row[26]),
             }
 
             # 准备日志的 after_data（合并新值）
@@ -3065,6 +3095,11 @@ async def update_product(
                     after_data[field] = value
             if product_data.images is not None:
                 after_data["images"] = product_data.images
+            if product_data.videos is not None:
+                after_data["videos"] = product_data.videos
+                after_data["video_url"] = product_data.videos[0] if product_data.videos else ""
+            if product_data.aplus_images is not None:
+                after_data["aplus_images"] = product_data.aplus_images
 
             db.execute(
                 text(f"UPDATE products SET {', '.join(updates)}, updated_at = NOW() WHERE id = :id"),
@@ -4250,7 +4285,7 @@ async def get_platform_products(
                    pp.platform_product_id, pp.asin, pp.spu, pp.sku,
                    pp.title, pp.title_en, pp.image_url, pp.images, pp.description, pp.bullet_points, pp.keywords,
                    pp.currency, pp.price, pp.cost_price, pp.status, pp.sync_status, pp.created_at,
-                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data
+                   pp.is_uploaded_to_platform, pp.highlight, pp.extra_data, pp.is_merged_variant
             FROM platform_products pp
             WHERE pp.product_id = :product_id AND pp.deleted_at IS NULL
             ORDER BY pp.created_at DESC
@@ -4335,6 +4370,7 @@ async def get_platform_products(
                 "sync_status": pp[18] or "",
                 "created_at": pp[19].strftime("%Y-%m-%d %H:%M:%S") if pp[19] else "",
                 "is_uploaded_to_platform": bool(pp[20]),
+                "is_merged_variant": bool(pp[23]),
                 "highlight": pp[21] or "",
                 "lang": pp_extra.get("lang") or "",
                 "lang_label": pp_extra.get("lang_label") or "",
@@ -4716,7 +4752,7 @@ async def create_platform_product(
 
         # 先获取产品名称用于日志
         product = db.execute(
-            text("SELECT id, name FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, product_code, name FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": product_id, "tid": current_user.tenant_id}
         ).fetchone()
         if not product:
@@ -4748,11 +4784,13 @@ async def create_platform_product(
             INSERT INTO platform_products (tenant_id, product_id, platform, store_id, platform_product_id,
                                            asin, spu, sku, title, highlight, title_en, image_url, images,
                                            description, bullet_points, keywords, currency,
-                                           price, cost_price, status, is_uploaded_to_platform)
+                                           price, cost_price, status, is_uploaded_to_platform,
+                                           is_merged_variant)
             VALUES (:tenant_id, :product_id, :platform, :store_id, :platform_product_id,
                     :asin, :spu, :sku, :title, :highlight, :title_en, :image_url, :images,
                     :description, :bullet_points, :keywords, :currency,
-                    :price, :cost_price, :status, :is_uploaded_to_platform)
+                    :price, :cost_price, :status, :is_uploaded_to_platform,
+                    :is_merged_variant)
         """)
         result = db.execute(insert_sql, {
             "tenant_id": current_user.tenant_id,
@@ -4776,27 +4814,38 @@ async def create_platform_product(
             "cost_price": data.cost_price,
             "status": data.status,
             "is_uploaded_to_platform": 1 if data.is_uploaded_to_platform else 0,
+            "is_merged_variant": 1 if data.is_merged_variant else 0,
         })
         
         # 准备日志数据
         after_data = {
             "platform": normalized_platform,
+            "platform_product_id": data.platform_product_id,
             "sku": data.sku,
             "asin": data.asin,
             "spu": data.spu,
             "title": data.title,
             "highlight": data.highlight,
+            "title_en": data.title_en,
+            "image_url": data.image_url,
+            "images": data.images or [],
+            "description": data.description,
+            "bullet_points": data.bullet_points,
+            "keywords": data.keywords,
+            "store_ids": data.store_ids,
             "currency": data.currency,
             "price": data.price,
             "cost_price": data.cost_price,
             "status": data.status,
             "is_uploaded_to_platform": data.is_uploaded_to_platform,
+            "is_merged_variant": data.is_merged_variant,
         }
         
         # 记录日志（不提交，由业务逻辑提交）
         log_platform_product_create(
             db, current_user.tenant_id, current_user.id, current_user.nickname or current_user.username,
-            product_id, product[1] or "", normalized_platform, data.sku or "", after_data
+            product_id, product[2] or "", normalized_platform, data.sku or "", after_data,
+            product_code=product[1] or ""
         )
         
         db.commit()
@@ -4829,7 +4878,8 @@ async def update_platform_product(
         # 先获取平台商品和产品信息用于日志
         pp_row = db.execute(
             text("""
-                SELECT id, platform, sku, asin, spu, title, highlight, currency, price, cost_price, status, is_uploaded_to_platform, extra_data
+                SELECT id, platform, sku, asin, spu, title, highlight, currency, price, cost_price, status, is_uploaded_to_platform, extra_data, is_merged_variant,
+                       platform_product_id, title_en, image_url, images, description, bullet_points, keywords, store_id
                 FROM platform_products
                 WHERE id = :id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """),
@@ -4840,7 +4890,7 @@ async def update_platform_product(
         
         # 获取产品名称
         product = db.execute(
-            text("SELECT id, name FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, product_code, name FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": product_id, "tid": current_user.tenant_id}
         ).fetchone()
 
@@ -4863,6 +4913,7 @@ async def update_platform_product(
             "cost_price": data.cost_price,
             "status": data.status,
             "is_uploaded_to_platform": data.is_uploaded_to_platform,
+            "is_merged_variant": data.is_merged_variant,
         }
         for field, value in field_map.items():
             if value is not None:
@@ -4902,16 +4953,25 @@ async def update_platform_product(
             # 准备日志的 before_data
             before_data = {
                 "platform": pp_row[1],
+                "platform_product_id": pp_row[14] or "",
                 "sku": pp_row[2],
                 "asin": pp_row[3],
                 "spu": pp_row[4],
                 "title": pp_row[5],
                 "highlight": pp_row[6],
+                "title_en": pp_row[15] or "",
+                "image_url": pp_row[16] or "",
+                "images": _parse_json_images(pp_row[17]),
+                "description": pp_row[18] or "",
+                "bullet_points": pp_row[19] or "",
+                "keywords": pp_row[20] or "",
+                "store_ids": _parse_store_ids(pp_row[21]),
                 "currency": pp_row[7],
-                "price": pp_row[8],
-                "cost_price": pp_row[9],
+                "price": float(pp_row[8]) if pp_row[8] is not None else None,
+                "cost_price": float(pp_row[9]) if pp_row[9] is not None else None,
                 "status": pp_row[10],
                 "is_uploaded_to_platform": bool(pp_row[11]),
+                "is_merged_variant": bool(pp_row[13]),
             }
             
             # 准备日志的 after_data（合并新值）
@@ -4921,6 +4981,8 @@ async def update_platform_product(
                     after_data[field] = value
             if data.images is not None:
                 after_data["images"] = data.images
+            if data.store_ids is not None:
+                after_data["store_ids"] = data.store_ids
             
             db.execute(
                 text(f"UPDATE platform_products SET {', '.join(updates)}, updated_at = NOW() WHERE id = :id"),
@@ -4930,7 +4992,8 @@ async def update_platform_product(
             # 记录日志（不提交，由业务逻辑提交）
             log_platform_product_update(
                 db, current_user.tenant_id, current_user.id, current_user.nickname or current_user.username,
-                product_id, product[1] or "" if product else "", pp_row[1] or "", pp_row[2] or "", before_data, after_data
+                product_id, product[2] or "" if product else "", pp_row[1] or "", pp_row[2] or "", before_data, after_data,
+                product_code=product[1] or "" if product else ""
             )
             
             db.commit()
@@ -5049,7 +5112,7 @@ async def delete_platform_product(
         # 先获取平台商品和产品信息用于日志
         pp_row = db.execute(
             text("""
-                SELECT id, platform, sku, asin, spu, title, highlight, currency, price, cost_price, status, is_uploaded_to_platform
+                SELECT id, platform, sku, asin, spu, title, highlight, currency, price, cost_price, status, is_uploaded_to_platform, is_merged_variant
                 FROM platform_products 
                 WHERE id = :id AND product_id = :pid AND tenant_id = :tid AND deleted_at IS NULL
             """),
@@ -5060,7 +5123,7 @@ async def delete_platform_product(
         
         # 获取产品名称
         product = db.execute(
-            text("SELECT id, name FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
+            text("SELECT id, product_code, name FROM products WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"),
             {"id": product_id, "tid": current_user.tenant_id}
         ).fetchone()
 
@@ -5073,9 +5136,11 @@ async def delete_platform_product(
             "title": pp_row[5],
             "highlight": pp_row[6],
             "currency": pp_row[7],
-            "price": pp_row[8],
-            "cost_price": pp_row[9],
+            "price": float(pp_row[8]) if pp_row[8] is not None else None,
+            "cost_price": float(pp_row[9]) if pp_row[9] is not None else None,
             "status": pp_row[10],
+            "is_uploaded_to_platform": bool(pp_row[11]),
+            "is_merged_variant": bool(pp_row[12]),
         }
 
         db.execute(
@@ -5086,7 +5151,8 @@ async def delete_platform_product(
         # 记录日志（不提交，由业务逻辑提交）
         log_platform_product_delete(
             db, current_user.tenant_id, current_user.id, current_user.nickname or current_user.username,
-            product_id, product[1] or "" if product else "", pp_row[1] or "", pp_row[2] or "", before_data
+            product_id, product[2] or "" if product else "", pp_row[1] or "", pp_row[2] or "", before_data,
+            product_code=product[1] or "" if product else ""
         )
         
         db.commit()

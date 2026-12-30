@@ -1,5 +1,5 @@
 import React from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { Button, Result, Spin } from 'antd';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -15,6 +15,7 @@ interface ProtectedRouteProps {
 const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, permission, loginPath = "/login" }) => {
   const { user, loading, hasPermission } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -31,6 +32,11 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, permission, l
 
   if (!user) {
     return <Navigate to={loginPath} replace />;
+  }
+
+  // 供应商自助账号只能访问供应商资料页面，其余路径统一重定向
+  if (user.is_supplier && location.pathname !== '/supplier-documents') {
+    return <Navigate to="/supplier-documents" replace />;
   }
 
   // 页面级权限：直接输入 URL 也无法绕过（菜单隐藏只是视觉层，这里兜底拦截）
