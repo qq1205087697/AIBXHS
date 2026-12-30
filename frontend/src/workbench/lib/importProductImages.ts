@@ -8,7 +8,7 @@
  * 占位 id 用 pending-<随机> 而不是 client_key，避免与真实资产 id 冲突。
  */
 import type { InputImage } from '../types'
-import { getImage, importAssetsFromUrls } from './db'
+import { getImageFresh, importAssetsFromUrls } from './db'
 
 let pendingSeq = 0
 function nextPendingId() {
@@ -66,7 +66,9 @@ export function startProductImageImport(
         const idx = images.findIndex((img) => img.id === pendingIds[i])
         if (idx < 0) continue
         try {
-          const image = await getImage(asset.client_key)
+          // 强制取最新字节：同 URL 的 CDN 资产可能被覆盖更新过，
+          // getImage 的内存/浏览器缓存会返回旧图（生图用错参考图的根因）
+          const image = await getImageFresh(asset.client_key)
           if (!image?.dataUrl) throw new Error('图片数据为空')
           options.replaceInputImage(idx, { id: image.id, dataUrl: image.dataUrl })
           added += 1

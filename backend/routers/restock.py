@@ -415,7 +415,11 @@ async def get_filter_options(
     """
     from models.store import Store
     from models.restock import InventorySnapshot
-    from sqlalchemy import text, or_
+    from sqlalchemy import text, or_, func
+
+    # 库存机器人仅服务 Amazon 平台：店铺筛选只展示 Amazon 店铺
+    # （stores.platform 历史存在大小写混用，统一小写匹配；兼容中文“亚马逊”）
+    amazon_platform = func.lower(Store.platform).in_(("amazon", "亚马逊"))
 
     # 获取用户可见的店铺
     if is_admin_user(current_user, db):
@@ -430,7 +434,8 @@ async def get_filter_options(
     # 查询店铺
     query = db.query(Store).filter(
         Store.tenant_id == current_user.tenant_id,
-        Store.status == "active"
+        Store.status == "active",
+        amazon_platform,
     )
 
     # 如果传入了国家，只返回属于该国家的店铺
@@ -478,6 +483,7 @@ async def get_filter_options(
         user_store_sites = db.query(Store.site).filter(
             Store.tenant_id == current_user.tenant_id,
             Store.status == "active",
+            amazon_platform,
             Store.id.in_(user_store_ids) if user_store_ids else False,
             Store.site.isnot(None),
             Store.site != ""
@@ -639,9 +645,16 @@ async def get_sync_overseas_status(
 ):
     """获取飞书海外仓库存同步状态"""
     try:
-        from services.overseas_inventory_service import get_sync_status
+        from services.overseas_inventory_service import (
+            get_sync_status,
+            is_configured,
+            missing_config_keys,
+        )
 
-        return {"success": True, "data": get_sync_status()}
+        status = dict(get_sync_status())
+        status["configured"] = is_configured()
+        status["missing_config"] = missing_config_keys()
+        return {"success": True, "data": status}
 
     except Exception as e:
         logger.error(f"获取海外仓同步状态失败: {e}", exc_info=True)
@@ -710,13 +723,17 @@ async def update_inspection_quantity(
 async def get_summary_children(
     asin: str = Query(..., description="汇总行的ASIN"),
     account: Optional[str] = Query(None, description="汇总行的account字段（店铺列表，用于过滤子行，避免同ASIN多汇总行时子行串扰）"),
+    sales_window: int = Query(30, description="产品库收录判定的销量窗口（天），与列表「未收录」视图口径一致"),
+    min_sales: float = Query(0, description="产品库收录判定的销量阈值，与列表「未收录」视图口径一致"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """获取汇总行的子行（共享库存）数据"""
     try:
         from services.inventory_service import get_summary_children as get_children
-        children = get_children(db, tenant_id=current_user.tenant_id, asin=asin, parent_account=account)
+        children = get_children(
+            db, tenant_id=current_user.tenant_id, asin=asin, parent_account=account,
+            sales_window=sales_window, min_sales=min_sales)
         return {"success": True, "data": children}
     except Exception as e:
         logger.error(f"获取汇总行子行数据失败: {e}", exc_info=True)

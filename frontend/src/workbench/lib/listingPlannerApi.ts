@@ -625,13 +625,14 @@ function buildPlannerInstructions(
   ].filter(Boolean).join('\n')
 }
 
-function formatDraftFact(label: string, value: string) {
-  const trimmed = value.trim()
+function formatDraftFact(label: string, value: string | undefined) {
+  const trimmed = (value ?? '').trim()
   return trimmed ? `- ${label}: ${trimmed}` : ''
 }
 
 function buildUserProductFactsText(baseDraft: AmazonPromptDraft) {
   const facts = [
+    formatDraftFact('Product name', baseDraft.productName),
     formatDraftFact('Product title', baseDraft.productTitle),
     formatDraftFact('Category', baseDraft.category),
     formatDraftFact('Brand or model', baseDraft.brand),

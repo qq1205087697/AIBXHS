@@ -23,7 +23,20 @@ MODULE_LABELS = {
     "shipment": "发货管理",
     "system": "系统管理",
     "page_optimization": "页面优化",
+    "oa": "OA系统",
 }
+
+# OA 系统已有/支持的操作类型（日志中存中文操作名，供操作类型下拉选择）
+OA_ACTION_TYPES = [
+    "发布公告", "修改公告", "撤回公告", "删除公告",
+    "审批请假", "销假", "删除请假单", "维护工作日历", "调整调休天数",
+    "审批加班", "审批报销", "审批设备领用", "审批岗位招新", "审批外出申请",
+    "删除外出申请", "设备借出登记", "设备归还登记", "强制占用会议室",
+    "发布招聘岗位", "删除招聘岗位", "通过背景调查", "设置候选人结果",
+    "注册新员工账号", "挽留离职员工", "确认员工离职", "登记人事异动", "更新离职交接",
+    "保存社保缴纳明细", "调整社保价目", "提交社保缴纳确认单", "审批社保缴纳确认单", "提交社保公积金报销单",
+    "配置审批流程", "保存绩效评分规则", "处理绩效申诉", "归档绩效",
+]
 
 ACTION_LABELS = {
     "create": "创建",
@@ -287,12 +300,32 @@ async def export_operation_logs(
 async def get_log_modules():
     return {
         "success": True,
-        "data": ["inbound", "outbound", "purchase", "product", "stock_transfer", "replenishment", "shipment", "system"]
+        "data": ["inbound", "outbound", "purchase", "product", "stock_transfer", "replenishment", "shipment", "system", "page_optimization", "oa"]
     }
 
 
 @router.get("/actions")
-async def get_log_actions():
+async def get_log_actions(
+    module: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """操作类型选项：传 module 时返回该模块对应的操作类型（OA 为中文操作名，动态合并日志中已出现的类型）"""
+    if module == "oa":
+        dynamic = []
+        try:
+            rows = db.execute(text("""
+                SELECT DISTINCT action FROM operation_logs
+                WHERE tenant_id = :tenant_id AND module = 'oa' AND action IS NOT NULL AND action != ''
+            """), {"tenant_id": current_user.tenant_id}).fetchall()
+            dynamic = [r[0] for r in rows]
+        except Exception:
+            dynamic = []
+        merged = list(OA_ACTION_TYPES)
+        for act in dynamic:
+            if act not in merged:
+                merged.append(act)
+        return {"success": True, "data": merged}
     return {
         "success": True,
         "data": ["create", "update", "delete", "confirm", "cancel", "batch_import", "export", "login"]

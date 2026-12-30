@@ -40,9 +40,8 @@ def _pick_data_dir() -> str:
     for d in candidates:
         try:
             os.makedirs(d, exist_ok=True)
-            for name in ("low_star_page_cache.jsonl", "asin_ratings.json"):
-                with open(os.path.join(d, name), "a", encoding="utf-8"):
-                    pass
+            with open(os.path.join(d, "low_star_page_cache.jsonl"), "a", encoding="utf-8"):
+                pass
             return d
         except OSError:
             continue
@@ -224,40 +223,6 @@ def run():
         by_store[sid]["低分listing数"] += 1
         by_store[sid]["低分ASIN数"].add(it.get("asin"))
 
-    # 全量 ASIN→评分映射（差评机器人详情弹窗展示用；与低分阈值无关）
-    # - 每个 ASIN 存全站点条目列表：后端按差评所属店铺精确匹配市场，避免跨站点错配
-    # - star=0 表示领星未同步评分，保留为 None（前端灰色提示），不丢弃
-    # - 同店铺同 ASIN 可能有多条 MSKU，取评论数最多的一条
-    by_asin_store = {}
-    for it in all_listings:
-        asin = (it.get("asin") or "").strip()
-        store = sid_names.get(str(it.get("sid")), "")
-        if not asin or not store:
-            continue
-        star = parse_star(it.get("last_star"))
-        try:
-            rn = int(float(it.get("review_num") or 0))
-        except (TypeError, ValueError):
-            rn = 0
-        key = (asin, store)
-        cur = by_asin_store.get(key)
-        if cur is None or rn > cur["review_num"]:
-            by_asin_store[key] = {
-                "star": star if (star is not None and star > 0) else None,
-                "review_num": rn,
-                "store": store,
-                "marketplace": it.get("marketplace") or "",
-            }
-    asin_map = {}
-    for (asin, _store), entry in by_asin_store.items():
-        asin_map.setdefault(asin, []).append(entry)
-    # 评论多的排前面（后端兜底匹配时取第一条即为全局最具代表性条目）
-    for entries in asin_map.values():
-        entries.sort(key=lambda e: e.get("review_num") or 0, reverse=True)
-    asin_path = os.path.join(DATA_DIR, "asin_ratings.json")
-    with open(asin_path, "w", encoding="utf-8") as f:
-        json.dump(asin_map, f, ensure_ascii=False, separators=(",", ":"))
-
     # 汇总
     summary = {
         "统计时间": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -319,7 +284,6 @@ def run():
     for sid, v in top:
         print(f"  sid={sid}  {v['店铺']}  低分listing {v['低分listing数']} / ASIN {v['低分ASIN数']}")
     print(f"\n数据库写入: 租户 {tenant_id}，{saved} 条低分 Listing")
-    print(f"ASIN评分映射: {asin_path}（{len(asin_map)} 个 ASIN）")
 
 
 if __name__ == "__main__":

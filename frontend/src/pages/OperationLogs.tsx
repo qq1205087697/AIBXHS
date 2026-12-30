@@ -44,6 +44,7 @@ const moduleLabels: Record<string, string> = {
   shipment: '发货管理',
   system: '系统管理',
   page_optimization: '页面优化',
+  oa: 'OA系统',
 }
 
 const actionLabels: Record<string, string> = {
@@ -67,6 +68,7 @@ const moduleColorMap: Record<string, string> = {
   shipment: 'cyan',
   system: 'gold',
   page_optimization: 'geekblue',
+  oa: 'blue',
 }
 
 const actionColorMap: Record<string, string> = {
@@ -200,6 +202,32 @@ const fieldLabels: Record<string, Record<string, string>> = {
     safety_stock: '安全库存',
     unit_cost: '单位成本',
   },
+  oa: {
+    status: '状态',
+    approver: '审批人',
+    approve_note: '审批意见',
+    leave_type: '请假类型',
+    start_date: '开始日期',
+    end_date: '结束日期',
+    item_name: '物品名称',
+    quantity: '数量',
+    borrower: '借用人',
+    borrow_status: '借还状态',
+    expected_return_date: '预计归还日期',
+    operator: '操作人',
+    position_name: '岗位名称',
+    salary: '薪资',
+    department: '部门',
+    final_result: '最终结果',
+    onboarding_id: '入职记录ID',
+    retained: '已挽留',
+    ignored: '已忽略',
+    username: '账号',
+    annual_days: '年假天数',
+    days: '天数',
+    date: '日期',
+    target_dept: '通知部门',
+  },
   default: {
     id: 'ID',
     name: '名称',
@@ -243,9 +271,10 @@ const moduleOptions = [
   { label: '发货管理', value: 'shipment' },
   { label: '系统管理', value: 'system' },
   { label: '页面优化', value: 'page_optimization' },
+  { label: 'OA系统', value: 'oa' },
 ]
 
-const actionOptions = [
+const defaultActionOptions = [
   { label: '全部', value: '' },
   { label: '创建', value: 'create' },
   { label: '更新', value: 'update' },
@@ -254,6 +283,50 @@ const actionOptions = [
   { label: '取消', value: 'cancel' },
   { label: '登录', value: 'login' },
 ]
+
+// OA 操作类型为中文操作名，按关键词着色
+const getActionColor = (val: string) => {
+  if (actionColorMap[val]) return actionColorMap[val]
+  if (/删除|驳回|拒绝/.test(val)) return 'red'
+  if (/审批|通过/.test(val)) return 'cyan'
+  if (/发布|创建|注册|登记/.test(val)) return 'green'
+  if (/调整|修改|更新|设置|保存|配置|维护/.test(val)) return 'blue'
+  if (/撤回|取消|归档/.test(val)) return 'default'
+  return 'geekblue'
+}
+
+const targetTypeLabels: Record<string, string> = {
+  product: '产品',
+  order: '订单',
+  inventory: '库存',
+  user: '用户',
+  basic_info: '基础信息',
+  traffic_keywords: '参考关键词',
+  competitor_price: '竞品价格',
+  ad_submit: '开广告',
+  optimize_submit: '一键优化',
+  ai_suggest: 'AI建议',
+  announcement: '公告',
+  leave: '请假单',
+  supply: '设备领用',
+  meeting_booking: '会议室预约',
+  recruit_position: '招聘岗位',
+  background_check: '背景调查',
+  candidate: '候选人',
+  offboard_notice: '离职通知',
+  social_security: '社保缴纳',
+  social_security_confirmation: '社保缴纳确认单',
+  social_price: '社保价目',
+  hr_lifecycle: '人事异动',
+  handover: '离职交接',
+  comp_day: '调休',
+  workday: '工作日历',
+  approval_flow: '审批流程',
+  perf_rule: '绩效规则',
+  perf_appeal: '绩效申诉',
+  perf_archive: '绩效归档',
+  outing: '外出申请',
+}
 
 const OperationLogs: React.FC = () => {
   const { currentTheme } = useTheme()
@@ -269,6 +342,7 @@ const OperationLogs: React.FC = () => {
   const [userFilter, setUserFilter] = useState<number | undefined>(undefined)
   const [moduleFilter, setModuleFilter] = useState<string | undefined>(undefined)
   const [actionFilter, setActionFilter] = useState<string | undefined>(undefined)
+  const [actionOptions, setActionOptions] = useState(defaultActionOptions)
   const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
   const [searchText, setSearchText] = useState('')
   const searchTimeoutRef = useRef<number | null>(null)
@@ -283,6 +357,25 @@ const OperationLogs: React.FC = () => {
   useEffect(() => {
     fetchUsers()
   }, [])
+
+  // 操作类型选项随模块动态加载（OA 系统为中文操作名）
+  useEffect(() => {
+    let cancelled = false
+    operationLogsApi
+      .getActions(moduleFilter)
+      .then((res) => {
+        if (cancelled) return
+        const list: string[] = res.data?.data || []
+        const opts = list.map((v) => ({ label: actionLabels[v] || v, value: v }))
+        setActionOptions([{ label: '全部', value: '' }, ...opts])
+      })
+      .catch(() => {
+        if (!cancelled) setActionOptions(defaultActionOptions)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [moduleFilter])
 
   const fetchUsers = async () => {
     try {
@@ -330,6 +423,8 @@ const OperationLogs: React.FC = () => {
 
   const handleModuleFilter = (value: string | undefined) => {
     setModuleFilter(value)
+    // 切换模块时重置操作类型（不同模块的操作类型集合不同）
+    setActionFilter(undefined)
     setFilters((prev) => {
       const next: Record<string, any> = { ...prev }
       if (value) {
@@ -337,6 +432,7 @@ const OperationLogs: React.FC = () => {
       } else {
         delete next.module
       }
+      delete next.action
       return next
     })
     setPagination((prev) => ({ ...prev, current: 1 }))
@@ -439,7 +535,7 @@ const OperationLogs: React.FC = () => {
     setDetailOpen(true)
   }
 
-  const getFieldLabel = (key: string, targetType: string | null, module: string | null) => {
+  const getFieldLabel = (key: string, targetType: string | null | undefined, module: string | null | undefined) => {
     // 优先使用 target_type 的标签
     if (targetType && fieldLabels[targetType]?.[key]) {
       return fieldLabels[targetType][key]
@@ -542,7 +638,7 @@ const OperationLogs: React.FC = () => {
       key: 'action',
       width: 90,
       render: (val: string) => (
-        <Tag color={actionColorMap[val] || 'default'}>{actionLabels[val] || val}</Tag>
+        <Tag color={getActionColor(val)}>{actionLabels[val] || val}</Tag>
       ),
     },
     {
@@ -551,23 +647,11 @@ const OperationLogs: React.FC = () => {
       width: 160,
       render: (_: any, record: OperationLog) => {
         if (!record.target_name) return <Text type="secondary">-</Text>
-        const typeLabel: Record<string, string> = {
-          product: '产品',
-          order: '订单',
-          inventory: '库存',
-          user: '用户',
-          basic_info: '基础信息',
-          traffic_keywords: '参考关键词',
-          competitor_price: '竞品价格',
-          ad_submit: '开广告',
-          optimize_submit: '一键优化',
-          ai_suggest: 'AI建议',
-        }
         return (
           <Space size={4}>
             {record.target_type && (
               <Text type="secondary" style={{ fontSize: 12 }}>
-                {typeLabel[record.target_type] || record.target_type}
+                {targetTypeLabels[record.target_type] || record.target_type}
               </Text>
             )}
             <Text>{record.target_name}</Text>
@@ -718,11 +802,13 @@ const OperationLogs: React.FC = () => {
               </Tag>
             </Descriptions.Item>
             <Descriptions.Item label="操作类型">
-              <Tag color={actionColorMap[selectedLog.action] || 'default'}>
+              <Tag color={getActionColor(selectedLog.action)}>
                 {actionLabels[selectedLog.action] || selectedLog.action}
               </Tag>
             </Descriptions.Item>
-            <Descriptions.Item label="目标类型">{selectedLog.target_type || '-'}</Descriptions.Item>
+            <Descriptions.Item label="目标类型">
+              {targetTypeLabels[selectedLog.target_type] || selectedLog.target_type || '-'}
+            </Descriptions.Item>
             <Descriptions.Item label="目标ID">{selectedLog.target_id ?? '-'}</Descriptions.Item>
             <Descriptions.Item label="IP地址">{selectedLog.ip_address || '-'}</Descriptions.Item>
             <Descriptions.Item label="目标名称" span={2}>

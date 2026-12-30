@@ -17,9 +17,18 @@
 口径约定（与 coding 文档 §2.2 一致）：
 - 生效快照：调用方传入 latest（通常 MAX(snapshot_date)）
 - 有销量：`sales_{window}d > min_sales`，默认 window=30 / min_sales=0
-- 主行：排除 `summary_flag='共享库存'` 子行（与页面展示口径一致）
+- 扫描范围（2026-12-15 口径）：主行 ∪ `summary_flag='共享库存'` 子行 ∪ 汇总行
+  （exclude_summary=True 时再排除 `summary_flag='是'` 汇总行）
+  - 父行（`summary_flag='是'`）：SKU 是多个子行拼接值，任一段命中即「已收录」
+    → 展示产品整体收录情况
+  - 子行（`summary_flag='共享库存'`）：按自身单店 SKU/ASIN 独立判定
+    → 供父行展开明细与「仅未收录」筛选使用（可能出现父行整体已收录、
+      个别子行未收录的部分映射场景）
 - 已收录：快照 sku（按 、,; 拆分后任一段）或 asin 命中 platform_products 的 sku/asin
-- 分类：品名唯一命中 → 疑似缺平台SKU映射；一名多品 → 品名歧义待确认；不命中 → 疑似未建档
+- 收录对标「成品」：只有 product_type='finished' 的成品映射才算已收录，
+  品名同名数量也只统计成品（配件 accessory 不参与判定与歧义分类，2026-12-25）
+- 分类：成品品名唯一命中 → 疑似缺平台SKU映射；成品一名多品 → 品名歧义待确认；
+  不命中 → 疑似未建档
 """
 
 import logging
@@ -94,12 +103,13 @@ def _load_keys(db: Session, tenant_id: int) -> dict:
     sku_set: Set[str] = set()
     asin_set: Set[str] = set()
 
-    # 只保留 products 侧仍有效（未软删、同租户）的映射行；DISTINCT 在库侧去重
+    # 只保留 products 侧仍有效（未软删、同租户、且为成品）的映射行；DISTINCT 在库侧去重
     rows = db.execute(text(
         "SELECT DISTINCT pp.sku FROM platform_products pp "
         "JOIN products p ON p.id = pp.product_id "
         "WHERE pp.tenant_id = :tid AND pp.deleted_at IS NULL "
         "  AND p.tenant_id = :tid AND p.deleted_at IS NULL "
+        "  AND p.product_type = 'finished' "
         "  AND pp.sku IS NOT NULL AND TRIM(pp.sku) <> ''"
     ), {"tid": tenant_id}).fetchall()
     sku_set = {_norm(r[0]) for r in rows if _norm(r[0])}
@@ -109,6 +119,7 @@ def _load_keys(db: Session, tenant_id: int) -> dict:
         "JOIN products p ON p.id = pp.product_id "
         "WHERE pp.tenant_id = :tid AND pp.deleted_at IS NULL "
         "  AND p.tenant_id = :tid AND p.deleted_at IS NULL "
+        "  AND p.product_type = 'finished' "
         "  AND pp.asin IS NOT NULL AND TRIM(pp.asin) <> ''"
     ), {"tid": tenant_id}).fetchall()
     asin_set = {_norm(r[0]) for r in rows if _norm(r[0])}
@@ -124,10 +135,7 @@ def _load_keys(db: Session, tenant_id: int) -> dict:
 
 
 def _load_name_counts(db: Session, tenant_id: int, names: Set[str]) -> Dict[str, int]:
-    """按需查询指定品名在 products 中的重复数量（仅用于分类提示）
-
-    只对「未收录行涉及的品名」查询，避免全量加载 1.5 万个品名。
-    """
+    """按需查询指定品名在 products 中的成品重复数量（仅用于分类提示；配件不计入）"""
     from sqlalchemy import bindparam, text
 
     wanted = [n for n in names if n]
@@ -139,6 +147,7 @@ def _load_name_counts(db: Session, tenant_id: int, names: Set[str]) -> Dict[str,
         stmt = text(
             "SELECT TRIM(name) AS name, COUNT(*) AS n FROM products "
             "WHERE tenant_id = :tid AND deleted_at IS NULL "
+            "  AND product_type = 'finished' "
             "  AND name IS NOT NULL AND TRIM(name) IN :names "
             "GROUP BY TRIM(name)"
         ).bindparams(bindparam("names", expanding=True))
@@ -238,7 +247,8 @@ def find_uncovered_snapshots(db: Session, tenant_id: int, latest, *,
     covered_asin: Set[str] = keys["asin"]
 
     # 阶段1：只取 4 列做比对（带 2 个文本列约 3.4s，去掉后约 1.4s，实测远程库）
-    # 销量阈值与「有标识」条件下推到 SQL：主行 18705 → 有销量约 8524。
+    # 销量阈值与「有标识」条件下推到 SQL：主行 + 共享库存子行都参与判定，
+    # 子行收录情况按自身单店 SKU 独立收集（父行展开明细 / 「仅未收录」筛选需要）。
     q = db.query(
         InventorySnapshot.id,
         InventorySnapshot.sku,
@@ -248,8 +258,6 @@ def find_uncovered_snapshots(db: Session, tenant_id: int, latest, *,
         InventorySnapshot.tenant_id == tenant_id,
         InventorySnapshot.snapshot_date == latest,
         InventorySnapshot.deleted_at.is_(None),
-        or_(InventorySnapshot.summary_flag != "共享库存",
-            InventorySnapshot.summary_flag.is_(None)),
         sales_col > threshold,
         or_(
             and_(InventorySnapshot.sku.isnot(None), InventorySnapshot.sku != ""),

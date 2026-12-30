@@ -95,11 +95,17 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
           successCount++
           // 被替换的旧图不在此处删除: 保存成功后由后端对比差集清理
         } else {
-          message.error(`第 ${i + 1} 张图片上传失败：未获取到URL`)
+          message.error(`第 ${i + 1} 张图片上传失败：未获取到图片地址，请重新上传`)
         }
       } catch (e: any) {
-        const errMsg = e?.response?.data?.detail || e?.message || '上传失败'
-        message.error(`第 ${i + 1} 张图片${errMsg}`)
+        const detail = e?.response?.data?.detail
+        const reason =
+          typeof detail === 'string' && detail
+            ? detail
+            : detail
+              ? JSON.stringify(detail)
+              : e?.message || '网络异常'
+        message.error(`第 ${i + 1} 张图片上传失败：${reason}，请重新上传`)
       }
     }
 
@@ -107,6 +113,9 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
     onChange?.(newImages)
     if (successCount > 0) {
       message.success(`成功上传 ${successCount} 张图片`)
+    }
+    if (successCount < fileList.length) {
+      message.warning(`有 ${fileList.length - successCount} 张图片未上传成功，请重新上传`)
     }
     setUploadingIndex(null)
     activeIndexRef.current = null
@@ -118,13 +127,13 @@ const ImagesUpload: React.FC<ImagesUploadProps> = ({
 
   const validateFile = (file: File): boolean => {
     if (file.size > defaultMaxSize) {
-      message.error('图片大小不能超过 10MB')
+      message.error(`图片「${file.name}」大小超过 10MB，请重新上传`)
       return false
     }
     const fileName = file.name.toLowerCase()
     const matched = allowedExt.some((ext) => fileName.endsWith(ext))
     if (!matched) {
-      message.error(`不支持的图片格式，允许：${allowedExt.join(', ')}`)
+      message.error(`图片「${file.name}」格式不支持（仅支持 ${allowedExt.join(', ')}），请重新上传`)
       return false
     }
     return true

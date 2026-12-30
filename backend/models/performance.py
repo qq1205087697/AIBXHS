@@ -61,3 +61,12 @@ class PerfAttendance(BaseModel):
     date = Column(String(10), nullable=False, index=True, comment="考勤日期 YYYY-MM-DD")
     status = Column(String(10), nullable=False, default="正常", comment="状态：正常/异常")
     remark = Column(String(200), nullable=True, comment="备注")
+    # 飞书考勤详情导入增强：打卡时段与加班计算依据
+    check_in = Column(String(8), nullable=True, comment="首次签到 HH:MM")
+    check_out = Column(String(8), nullable=True, comment="最后签退 HH:MM（加班计算依据）")
+    punches_json = Column(Text, nullable=True, comment="全部打卡时段 [{in,out,result}] JSON")
+    late_count = Column(Integer, nullable=False, default=0, comment="迟到次数（当天）")
+    missing_punch = Column(Integer, nullable=False, default=0, comment="是否漏卡/缺卡 1是 0否")
+    attendance_group = Column(String(100), nullable=True, comment="考勤组名称")
+    rule_text = Column(String(100), nullable=True, comment="考勤规则原文，如 09:00-18:30")
+    raw_json = Column(Text, nullable=True, comment="飞书原始行 JSON（兜底留痕）")

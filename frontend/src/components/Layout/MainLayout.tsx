@@ -68,6 +68,7 @@ import {
   Send,
   Wallet,
   BookOpen,
+  FileText,
   FolderUp,
 } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
@@ -262,7 +263,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   };
 
   const inventoryPaths = [
-    "/grade-pool",
     "/replenishment",
     "/purchase",
     "/inbound",
@@ -293,6 +293,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   // 机器人中心下的各机器人页面（/development/new 也归属开发机器人）
   const robotPaths = [
     "/inventory",
+    "/grade-pool",
     "/review",
     "/email",
     "/rating-optimization",
@@ -303,11 +304,16 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
   ];
   const inRobotGroup = (path: string) =>
     robotPaths.includes(path) || path.startsWith("/development/");
+  // 库存机器人子菜单（等级池已挂到此子菜单下，不再属于进销存）
+  const inventoryRobotPaths = ["/inventory", "/grade-pool"];
+  const inInventoryRobotGroup = (path: string) =>
+    inventoryRobotPaths.includes(path);
 
   const [openKeys, setOpenKeys] = useState<string[]>(() => {
     const currentPath = location.pathname;
     const keys: string[] = [];
     if (inRobotGroup(currentPath)) keys.push("robot-group");
+    if (inInventoryRobotGroup(currentPath)) keys.push("inventory-robot-group");
     if (inventoryPaths.includes(currentPath)) keys.push("inventory-group");
     if (systemPaths.includes(currentPath)) keys.push("system-group");
     if (mediaPaths.includes(currentPath)) keys.push("media-creation");
@@ -321,6 +327,12 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       const next = [...prev];
       if (inRobotGroup(currentPath) && !next.includes("robot-group")) {
         next.push("robot-group");
+      }
+      if (
+        inInventoryRobotGroup(currentPath) &&
+        !next.includes("inventory-robot-group")
+      ) {
+        next.push("inventory-robot-group");
       }
       if (
         inventoryPaths.includes(currentPath) &&
@@ -361,7 +373,15 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       shortLabel: "机器人",
       children: [
         ...(hasPermission("robot:inventory:view")
-          ? [{ key: "/inventory", icon: <Package size={18} />, label: "库存机器人" }]
+          ? [{
+              key: "inventory-robot-group",
+              icon: <Package size={18} />,
+              label: "库存机器人",
+              children: [
+                { key: "/inventory", icon: <Package size={16} />, label: "库存总览" },
+                { key: "/grade-pool", icon: <Trophy size={16} />, label: "等级池" },
+              ],
+            }]
           : []),
         ...(hasPermission("robot:review:view")
           ? [{ key: "/review", icon: <MessageSquare size={18} />, label: "差评机器人" }]
@@ -371,6 +391,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           : []),
         ...(hasPermission("robot:rating:view")
           ? [{ key: "/rating-optimization", icon: <Star size={18} />, label: "页面优化机器人" }]
+          : []),
+        ...(hasPermission("robot:listing:view")
+          ? [{ key: "/listing-creation", icon: <FileText size={18} />, label: "Listing创作" }]
           : []),
         ...(hasPermission("robot:ad:view")
           ? [{ key: "/ads", icon: <Megaphone size={18} />, label: "广告机器人" }]
@@ -475,10 +498,20 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           },
         ]
       : []),
+    ...(hasPermission("finance:view")
+      ? [
+          {
+            key: "/finance",
+            icon: <Wallet size={20} />,
+            label: "财务机器人",
+            shortLabel: "财务",
+          },
+        ]
+      : []),
     {
       key: "/oa",
       icon: <ClipboardList size={20} />,
-      label: "行政OA系统",
+      label: "宝鑫华盛行政OA系统",
       shortLabel: "行政",
     },
     ...(hasPermission("product:view")
@@ -510,12 +543,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       icon: <Boxes size={20} />,
       label: "进销存",
       children: [
-        ...(hasPermission('robot:inventory:view')
-          ? [{
-              key: '/grade-pool',
-              icon: <Trophy size={18} />,
-              label: '等级池',
-            }] : []),
         ...(hasPermission('replenishment:view')
           ? [{
               key: '/replenishment',
@@ -694,6 +721,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/email": "邮件机器人",
       "/ads": "广告机器人",
       "/rating-optimization": "页面优化机器人",
+      "/listing-creation": "Listing创作",
+      "/listing-new-product": "创建新品Listing",
+      "/listing-generation": "参考竞品写Listing",
       "/data-alert": "数据驾驶舱",
       "/finance": "财务机器人",
       "/org": "组织管理",
@@ -716,7 +746,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
       "/product-selection": "选品机器人",
       "/development": "开发机器人",
       "/admin-robot": "行政机器人",
-      "/oa": "行政OA系统",
+      "/oa": "宝鑫华盛行政OA系统",
       "/development/new": "添加新品",
       '/ai-creation': 'AI视频',
       '/ai-image-aplus': 'A+套图',
@@ -1082,19 +1112,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
                 flexShrink: 0,
               }}
             >
-              <Bot size={collapsed ? 28 : 32} color={currentTheme.primary} />
-              {!collapsed && (
-                <span
-                  style={{
-                    marginLeft: 8,
-                    fontSize: 18,
-                    fontWeight: "bold",
-                    color: currentTheme.primary,
-                  }}
-                >
-                  宝鑫华盛AI
-                </span>
-              )}
+              <img
+                src={collapsed ? "/logo-icon.png" : "/logo2.png"}
+                alt="宝鑫华盛"
+                style={{
+                  width: "100%",
+                  height: collapsed ? 26 : undefined,
+                  maxHeight: collapsed ? undefined : 40,
+                  objectFit: "contain",
+                  display: "block",
+                }}
+              />
             </div>
 
             {/* 菜单搜索框（折叠时显示搜索图标，点击展开侧边栏） */}
@@ -1138,6 +1166,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             ) : (
               <Menu
                 mode="inline"
+                /* 折叠态由自定义菜单渲染，禁用 Menu 内置折叠动画：Sider 内部状态晚一帧同步，
+                   不显式关闭会导致展开瞬间菜单先套用 collapsed 样式，文字淡入闪烁 */
+                inlineCollapsed={false}
                 inlineIndent={16}
                 selectedKeys={[location.pathname.startsWith("/development") ? "/development" : location.pathname]}
                 openKeys={isMenuSearching ? searchedOpenKeys : openKeys}

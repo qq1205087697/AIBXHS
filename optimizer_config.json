@@ -188,7 +188,7 @@
       "no_duplicate_with_frontend": true
     },
     "constraints": {
-      "title_max_chars": 200,
+      "title_max_chars": 75,
       "title_front_chars": 40,
       "same_stem_max_occurrences": 2,
       "no_promotional_words": true

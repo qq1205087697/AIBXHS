@@ -1456,7 +1456,7 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
             }}
           />
           <Space style={{ position: 'absolute', top: 6, right: 6 }} size={4}>
-            <Tooltip title="绑定到产品（提交审核）">
+            <Tooltip title="绑定到产品">
               <Button
                 size="small"
                 icon={<LinkOutlined />}
@@ -3322,7 +3322,7 @@ const AIImageStudio: React.FC<{ mode?: 'aplus' | 'main' }> = ({ mode = 'aplus' }
           })()}
       </Modal>
 
-      {/* 绑定至产品：复用生视频的审核流程，影像类型为 image（审核通过后写入产品 images） */}
+      {/* 绑定至产品：选择产品后直接写入产品 images */}
       <BindProductModal
         open={!!bindTarget}
         mediaUrl={bindTarget?.url}

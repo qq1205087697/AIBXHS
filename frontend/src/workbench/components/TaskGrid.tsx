@@ -1,9 +1,19 @@
-import { useRef, useState, useEffect } from 'react'
-import { useStore, reuseConfig, editOutputs, removeTask, loadTasks } from '../store'
+import { useRef, useState, useEffect, useMemo } from 'react'
+import { useStore, reuseConfig, editOutputs, removeTask, loadTasks, loadFacets } from '../store'
 import TaskCard from './TaskCard'
+import BindProductModal from './BindProductModal'
 import Pagination from './Pagination'
 import { useStudioCanDelete } from '../lib/studioUser'
 import { getImageMetas } from '../lib/db'
+import type { TaskRecord } from '../types'
+import { getTaskHistoryCategory, normalizeProductTitle } from '../lib/taskHistory'
+import { getTaskBoundState, MIXED_BOUND_SELECTION_MESSAGE } from '../lib/taskBound'
+
+interface TaskProductGroup {
+  key: string
+  productName: string
+  tasks: TaskRecord[]
+}
 
 export default function TaskGrid() {
   // tasks 只持有**当前页**（服务端已按条件筛选并按 created_at DESC, id DESC 排序），
@@ -32,6 +42,7 @@ export default function TaskGrid() {
   const rootRef = useRef<HTMLDivElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
   const [selectionBox, setSelectionBox] = useState<{ startPageX: number; startPageY: number; currentPageX: number; currentPageY: number } | null>(null)
+  const [bindTask, setBindTask] = useState<TaskRecord | null>(null)
   const dragStart = useRef<{ pageX: number; pageY: number } | null>(null)
   const lastClientPoint = useRef<{ x: number; y: number } | null>(null)
   const hasDragged = useRef(false)
@@ -47,7 +58,28 @@ export default function TaskGrid() {
 
   const filteredTasks = tasks
 
-  const handleDelete = (task: typeof tasks[0]) => {
+  // 按产品名称把当前页任务归套展示：同一产品的 Listing/A+ 多张卡片合成一组，
+  // 空产品名称统一归入「未识别产品」。仅在当前页分组（筛选与分页仍在服务端）。
+  const productGroups = useMemo<TaskProductGroup[]>(() => {
+    const groups: TaskProductGroup[] = []
+    const groupMap = new Map<string, TaskProductGroup>()
+    for (const task of filteredTasks) {
+      const productName = getTaskHistoryCategory(task).productName.trim()
+      const key = productName ? normalizeProductTitle(productName) : '__uncategorized__'
+      let group = groupMap.get(key)
+      if (!group) {
+        group = { key, productName, tasks: [] }
+        groupMap.set(key, group)
+        groups.push(group)
+      }
+      group.tasks.push(task)
+    }
+    return groups
+  }, [filteredTasks])
+
+  const priorityTaskIds = useMemo(() => new Set(filteredTasks.slice(0, 8).map((task) => task.id)), [filteredTasks])
+
+  const handleDelete = (task: TaskRecord) => {
     setConfirmDialog({
       title: '删除记录',
       message: '确定要删除这条记录吗？关联的图片资源也会被清理（如果没有其他任务引用）。',
@@ -118,7 +150,28 @@ export default function TaskGrid() {
       }
     })
 
-    setSelectedTaskIds(Array.from(newSelected))
+    const nextIds = Array.from(newSelected)
+    // 框选只能选中同一绑定状态（已绑定 / 未绑定）；命中混合状态时只保留首个状态并提示
+    const stateById = new Map(useStore.getState().tasks.map((t) => [t.id, getTaskBoundState(t)]))
+    const refState = nextIds
+      .map((id) => stateById.get(id))
+      .find((st): st is 'bound' | 'unbound' => st === 'bound' || st === 'unbound') ?? null
+    if (refState) {
+      const filteredIds = nextIds.filter((id) => {
+        const st = stateById.get(id)
+        return !st || st === refState
+      })
+      if (filteredIds.length < nextIds.length) {
+        const now = Date.now()
+        if (now - lastToastTimeRef.current > 3000) {
+          lastToastTimeRef.current = now
+          useStore.getState().showToast(MIXED_BOUND_SELECTION_MESSAGE, 'info')
+        }
+        setSelectedTaskIds(filteredIds)
+        return
+      }
+    }
+    setSelectedTaskIds(nextIds)
   }
 
   useEffect(() => {
@@ -322,36 +375,69 @@ export default function TaskGrid() {
       )}
       <div
         ref={gridRef}
-        className={`wb-task-grid grid gap-4 pb-10 animate-fade-in transition-opacity ${pageLoading ? 'pointer-events-none opacity-50' : ''}`}
+        className={`space-y-6 pb-10 animate-fade-in transition-opacity ${pageLoading ? 'pointer-events-none opacity-50' : ''}`}
       >
-        {filteredTasks.map((task, index) => (
-          <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
-            <TaskCard
-              task={task}
-              priority={index < 8}
-              onClick={(e) => {
-                if (Date.now() < suppressClickUntil.current) {
-                  e.preventDefault()
-                  return
-                }
-                suppressClickUntil.current = 0
-                const isCtrl = isMac ? e.metaKey : e.ctrlKey
-                if (isCtrl) {
-                  useStore.getState().toggleTaskSelection(task.id)
-                  return
-                }
+        {productGroups.map((group) => (
+          <section
+            key={group.key}
+            data-product-group={group.key}
+            className="rounded-2xl border border-black/[0.05] bg-white/40 p-3 dark:border-white/[0.06] dark:bg-white/[0.02]"
+          >
+            <div className="mb-3 flex items-center gap-2 px-0.5">
+              <h3
+                className="truncate text-sm font-semibold text-gray-800 dark:text-gray-100"
+                title={group.productName || '未识别产品'}
+              >
+                {group.productName || '未识别产品'}
+              </h3>
+              <span className="shrink-0 rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                {group.tasks.length} 张
+              </span>
+            </div>
+            <div className="wb-task-grid grid gap-4">
+              {group.tasks.map((task) => (
+                <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
+                  <TaskCard
+                    task={task}
+                    priority={priorityTaskIds.has(task.id)}
+                    onClick={(e) => {
+                      if (Date.now() < suppressClickUntil.current) {
+                        e.preventDefault()
+                        return
+                      }
+                      suppressClickUntil.current = 0
+                      const isCtrl = isMac ? e.metaKey : e.ctrlKey
+                      if (isCtrl) {
+                        useStore.getState().toggleTaskSelection(task.id)
+                        return
+                      }
 
-                setDetailTaskId(task.id)
-              }}
-              onReuse={() => reuseConfig(task)}
-              onEditOutputs={() => editOutputs(task)}
-              onDelete={canDelete ? () => handleDelete(task) : undefined}
-              isSelected={selectedTaskIds.includes(task.id)}
-            />
-          </div>
+                      setDetailTaskId(task.id)
+                    }}
+                    onReuse={() => reuseConfig(task)}
+                    onEditOutputs={() => editOutputs(task)}
+                    onBind={() => setBindTask(task)}
+                    onDelete={canDelete ? () => handleDelete(task) : undefined}
+                    isSelected={selectedTaskIds.includes(task.id)}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
         ))}
       </div>
       <Pagination />
+      <BindProductModal
+        task={bindTask}
+        onClose={() => setBindTask(null)}
+        onBound={(msg) => {
+          setBindTask(null)
+          useStore.getState().showToast(msg, 'success')
+          const currentPage = useStore.getState().taskPage.page || 1
+          void loadTasks(currentPage).catch(() => {})
+          void loadFacets().catch(() => {})
+        }}
+      />
       {selectionBox && (
         <div
           className="fixed bg-blue-500/20 border border-blue-500/50 pointer-events-none z-[30]"

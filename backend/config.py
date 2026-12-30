@@ -24,10 +24,18 @@ class Settings(BaseSettings):
     
     FEISHU_APP_ID: str = ""
     FEISHU_APP_SECRET: str = ""
+    # 通知中心「机器人飞书通知中心」专用自建应用（私发消息/手机号邮箱解析联系人）。
+    # 留空时回退使用 FEISHU_APP_ID/FEISHU_APP_SECRET，避免多环境重复配置。
+    FEISHU_NOTIFY_APP_ID: str = ""
+    FEISHU_NOTIFY_APP_SECRET: str = ""
     FEISHU_INVENTORY_BASE_TOKEN: str = ""
     FEISHU_INVENTORY_TABLE_ID: str = ""
     FEISHU_REVIEW_BASE_TOKEN: str = ""
     FEISHU_REVIEW_TABLE_ID: str = ""
+    # 开发机器人专用飞书应用（新品多维表/文档预览/图片代理/双向同步）。
+    # 留空时回退使用 FEISHU_APP_ID/FEISHU_APP_SECRET。
+    FEISHU_DEV_APP_ID: str = ""
+    FEISHU_DEV_APP_SECRET: str = ""
     # 开发机器人：新品多维表（回传/美工图片附件）
     FEISHU_DESIGN_BASE_TOKEN: str = ""
     FEISHU_DESIGN_TABLE_ID: str = ""
@@ -39,8 +47,9 @@ class Settings(BaseSettings):
     # 飞书多维表 - 海外仓库存表（复用 FBA 同步应用的 APP_ID/APP_SECRET，仅需另配表 ID）
     FEISHU_OVERSEAS_BASE_TOKEN: str = ""
     FEISHU_OVERSEAS_TABLE_ID: str = ""
-    # 海外仓库存每日自动同步时刻（小时，默认 8 点；与 FBA 同步共用后台任务与状态机）
-    OVERSEAS_SYNC_HOUR: int = 8
+    # 海外仓库存每日自动同步时刻（小时，默认 21 点 = 晚上 9 点；可在「系统设置-定时任务设置」调整；
+    # 与 FBA 同步共用后台任务与状态机）
+    OVERSEAS_SYNC_HOUR: int = 21
     # 海外仓定时同步写入的租户（单租户部署保持 1；多租户可按需改成对应租户 ID）
     OVERSEAS_SYNC_TENANT_ID: int = 1
     # 定时任务调度器开关：默认 false（开发环境不跑定时任务）。仅正式环境在 .env
@@ -55,16 +64,26 @@ class Settings(BaseSettings):
     # 飞书多维表 - Amazon 图片上传表（图片素材按 SKU 上传，外部 RPA 消费；字段：SKU/紫鸟账号/店铺名/站点/图片/类型）
     FEISHU_IMAGE_BASE_TOKEN: str = ""
     FEISHU_IMAGE_TABLE_ID: str = ""
+    # 飞书多维表 - 普通 A+ 图片上传表（与 Listing 图片表共用 FEISHU_IMAGE_BASE_TOKEN，独立数据表；
+    # 字段：ASIN/紫鸟账号/店铺/站点(单选)/A+图片/状态/单据ID）
+    FEISHU_APLUS_IMAGE_TABLE_ID: str = ""
     # 飞书多维表 - Ozon 视频上传留痕表（与 Amazon 表共用 FEISHU_VIDEO_BASE_TOKEN，独立数据表）
     FEISHU_OZON_VIDEO_TABLE_ID: str = ""
     # 飞书多维表 - 出库RPA调度表（出库单审批通过后写记录触发RPA做发票/下载箱唛）
     # 字段约定：任务类型(发票/箱唛)/出库单号/单据ID/物流公司/发货渠道/重量kg/仓库/商品明细/触发时间
     FEISHU_OUTBOUND_RPA_BASE_TOKEN: str = ""
     FEISHU_OUTBOUND_RPA_TABLE_ID: str = ""
+    # 飞书多维表 - 合并做变体RPA表（产品管理勾选产品合并为变体后写记录触发RPA）
+    # 字段约定：任务ID/父体编码/父标题/子体数量/子体明细/提交人/触发时间/状态
+    FEISHU_VARIANT_RPA_BASE_TOKEN: str = ""
+    FEISHU_VARIANT_RPA_TABLE_ID: str = ""
     # RPA 回调令牌：RPA 上传发票/箱唛附件时请求头 X-Callback-Token 需与此一致
     RPA_UPLOAD_CALLBACK_TOKEN: str = ""
     # 紫鸟启动名→紫鸟登录账号映射（JSON 字符串，按顺序取登录账号命中的第一个启动名）
     ZINIAO_ACCOUNT_MAP: str = ""
+    # 紫鸟终端/账号花名册同步多维表（「填写人」人员字段用于回填花名册飞书 Open ID）
+    ZINIAO_BITABLE_APP_TOKEN: str = ""
+    ZINIAO_BITABLE_TABLE_ID: str = ""
     # 飞书 webhook - 邮件机器人自动化
     FEISHU_EMAIL_WEBHOOK_URL: str = ""
     # 飞书 webhook - 产品页信息自动化
@@ -134,6 +153,16 @@ class Settings(BaseSettings):
     UPSCALE_WORKFLOW_PATH: str = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "workflows", "upscale_workflow_template.json"
     )
+
+    # 下午茶美团菜单同步（meituan-cli，Node CLI）
+    # 会话目录（内含 session.json，敏感，不入库；backend/.env 可覆盖）
+    MEITUAN_CLI_HOME: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "meituan-cli"
+    )
+    # Windows 下 meituan-cli 不会自动探测浏览器，需显式指定 Chrome/Edge 可执行文件路径
+    MEITUAN_CLI_BROWSER: str = ""
+    # 可选：meituan-cli 的 dist/cli.js 绝对路径，留空自动从 npm 全局目录推导
+    MEITUAN_CLI_JS: str = ""
     # 超分后台 worker 开关：只有开启的进程才会轮询 ComfyUI / 下载成片 / 上传 TOS / 写完成状态
     # 生产环境只在云服务器 .env 设 ENABLE_UPSCALE_WORKER=true；
     # 开发机等其他共库实例保持默认 false（仅提供 API，任务由启用 worker 的实例扫描接管）
@@ -241,6 +270,12 @@ class Settings(BaseSettings):
     # 领星开放平台凭证（在线商品图片同步等）
     LINGXING_APP_ID: str = ""
     LINGXING_APP_SECRET: str = ""
+
+
+    # 星拓网页版网关（api-prod.startop.com，反查流量词）；Bearer token 过期需重新抓包
+    STARTOP_AUTH_TOKEN: str = ""      # JWT（不含 Bearer 前缀），约 30 天有效期
+    STARTOP_USER_CODE: str = ""       # 账号 userCode，参与 yignite-sign 签名
+    STARTOP_TENANT_ID: int = 1        # 星拓凭证归属租户（读库按此隔离，禁止跨租户取用）
 
     # JWT配置
     SECRET_KEY: str = "your-secret-key-change-this-in-production"

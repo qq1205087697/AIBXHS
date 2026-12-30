@@ -1066,12 +1066,14 @@ def _compute_queue_ahead(db) -> Dict[int, int]:
 
 
 def list_video_tasks(
-    tenant_id: int, page: int = 1, page_size: int = 10, keyword: str = "", bind_status: str = "all"
+    tenant_id: int, page: int = 1, page_size: int = 10, keyword: str = "", bind_status: str = "all",
+    video_type: str = "all",
 ) -> Dict[str, Any]:
     """租户的视频生成任务列表（按时间倒序，不做账号隔离）。含失败任务及其失败原因。
 
     keyword 模糊匹配产品编码 / 产品品名 / 任务标题。
     bind_status: all=全部 / bound=已绑定 / unbound=未绑定（按审核通过的绑定申请判定成片地址）。
+    video_type: all=全部 / 口播带货 / 产品展示（历史 NULL 视为口播带货）。
     返回 {"items": [...], "total": 总条数}，供前端分页，items 内含 bound 绑定状态。
     """
     from database.database import SessionLocal
@@ -1097,6 +1099,19 @@ def list_video_tasks(
                     AIVideoTask.title.ilike(like),
                 )
             )
+        vt = (video_type or "").strip()
+        if vt and vt != "all":
+            if vt == "口播带货":
+                # 历史数据 video_type 为 NULL 时按口播带货展示
+                query = query.filter(
+                    or_(
+                        AIVideoTask.video_type == "口播带货",
+                        AIVideoTask.video_type.is_(None),
+                        AIVideoTask.video_type == "",
+                    )
+                )
+            else:
+                query = query.filter(AIVideoTask.video_type == vt)
         # 绑定状态筛选：预计算"已绑定 URL 集合"，避免逐行相关子查询 + 全表 LIKE（切换标签慢的根因）
         # 绑定判定口径：审核通过的绑定申请，或产品视频列表已包含该地址（旧直绑数据无申请记录）。
         # products 里有视频的只有几百行，单列拉取远快于在 SQL 里对每行任务做相关子查询。

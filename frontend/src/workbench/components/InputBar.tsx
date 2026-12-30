@@ -1,7 +1,7 @@
 import { useRef, useEffect, useCallback, useState, useMemo, useLayoutEffect, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { getPortalRoot } from '../lib/portalRoot'
-import { useStore, submitTask, submitAgentMessage, stopAgentResponse, addImageFromFile, createInputImageFromFile, deleteImageIfUnreferenced, updateTaskInStore, removeMultipleTasks, getCachedImage, ensureImageCached, getActiveAgentRounds } from '../store'
+import { useStore, submitTask, submitAgentMessage, stopAgentResponse, addImageFromFile, createInputImageFromFile, deleteImageIfUnreferenced, updateTaskInStore, removeMultipleTasks, getCachedImage, ensureImageCached, getActiveAgentRounds, loadTasks, loadFacets } from '../store'
 import { useStudioAdmin } from '../lib/studioUser'
 import { DEFAULT_PARAMS } from '../types'
 import { createApiProfileRequestSettings, getAmazonPlannerProfile, getHomeApiProfile, isAliyunQwenImageProfile } from '../lib/apiProfiles'
@@ -11,10 +11,12 @@ import { normalizeImageSize } from '../lib/size'
 import { peekImageSource } from '../lib/db'
 import { startProductImageImport } from '../lib/importProductImages'
 import ProductLibraryPicker from './ProductLibraryPicker'
+import BindProductModal from './BindProductModal'
 import InputImageThumbState from './InputImageThumbState'
 import ReferenceThumbImage from './ReferenceThumbImage'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
 import { dismissAllTooltips } from '../lib/tooltipDismiss'
+import { getTaskBoundState, MIXED_BOUND_SELECTION_MESSAGE } from '../lib/taskBound'
 import { getSafeBoundingClientRect } from '../lib/domRect'
 import { collectAgentRoundOutputImageSlots } from '../lib/agentImageReferences'
 import { useHintTooltip } from '../hooks/useHintTooltip'
@@ -420,13 +422,47 @@ export default function InputBar() {
   // 当前页即筛选结果（服务端已过滤），前端不再二次过滤
   const filteredTasks = tasks
 
+  // 全选按钮状态与实际规则一致：只统计与当前已选同绑定状态（或纯同状态页）的目标
+  const selectAllPageStates = new Set(filteredTasks.map(getTaskBoundState))
+  const selectAllSelectedInPage = filteredTasks.filter((t) => selectedTaskIds.includes(t.id))
+  const selectAllRefState = selectAllSelectedInPage.length > 0
+    ? getTaskBoundState(selectAllSelectedInPage[0])
+    : (selectAllPageStates.size === 1 && filteredTasks.length > 0 ? getTaskBoundState(filteredTasks[0]) : null)
+  const selectAllTargetTasks = selectAllRefState
+    ? filteredTasks.filter((t) => getTaskBoundState(t) === selectAllRefState)
+    : []
+  const isAllTargetsSelected = filteredTasks.length > 0
+    && selectAllTargetTasks.length === filteredTasks.length
+    && selectAllTargetTasks.every((t) => selectedTaskIds.includes(t.id))
+
   const handleSelectAllToggle = useCallback(() => {
-    if (selectedTaskIds.length === filteredTasks.length && filteredTasks.length > 0) {
-      clearSelection()
-    } else {
-      setSelectedTaskIds(filteredTasks.map((t) => t.id))
+    if (!filteredTasks.length) return
+    // 已绑定与未绑定的任务不能同时选中：有选中时只补全/取消与已选同状态的任务；
+    // 当前页混合且未选中任何任务时提示先按「绑定状态」筛选
+    const selectedInPage = filteredTasks.filter((t) => selectedTaskIds.includes(t.id))
+    const pageStates = new Set(filteredTasks.map(getTaskBoundState))
+    const refState = selectedInPage.length > 0
+      ? getTaskBoundState(selectedInPage[0])
+      : (pageStates.size === 1 ? getTaskBoundState(filteredTasks[0]) : null)
+    if (!refState && pageStates.size > 1) {
+      showToast(MIXED_BOUND_SELECTION_MESSAGE, 'info')
+      return
     }
-  }, [selectedTaskIds.length, filteredTasks, clearSelection, setSelectedTaskIds])
+    const targetTasks = refState
+      ? filteredTasks.filter((t) => getTaskBoundState(t) === refState)
+      : filteredTasks
+    const allTargetSelected = targetTasks.length > 0
+      && targetTasks.every((t) => selectedTaskIds.includes(t.id))
+    if (allTargetSelected) {
+      if (targetTasks.length < filteredTasks.length) {
+        showToast(MIXED_BOUND_SELECTION_MESSAGE, 'info')
+        return
+      }
+      clearSelection()
+      return
+    }
+    setSelectedTaskIds(targetTasks.map((t) => t.id))
+  }, [selectedTaskIds, filteredTasks, clearSelection, setSelectedTaskIds, showToast])
 
   const handleToggleFavorite = useCallback(() => {
     const selectedTasks = tasks.filter((t) => selectedTaskIds.includes(t.id))
@@ -483,8 +519,18 @@ export default function InputBar() {
     clearSelection()
   }, [tasks, selectedTaskIds, showToast, clearSelection])
 
+  // 多选批量绑定产品：把选中任务交给绑定弹窗（每条任务按自身记录自动区分 Listing/A+）
+  const [batchBindIds, setBatchBindIds] = useState<string[] | null>(null)
+  const handleBindSelected = useCallback(() => {
+    const selectedTasks = tasks.filter((t) => selectedTaskIds.includes(t.id))
+    if (!selectedTasks.length) {
+      showToast('未找到选中的任务记录', 'info')
+      return
+    }
+    setBatchBindIds(selectedTasks.map((t) => t.id))
+  }, [tasks, selectedTaskIds, showToast])
+
   const maskDraft = useStore((s) => s.maskDraft)
-  const clearMaskDraft = useStore((s) => s.clearMaskDraft)
   const setMaskEditorImageId = useStore((s) => s.setMaskEditorImageId)
   const moveInputImage = useStore((s) => s.moveInputImage)
 
@@ -643,8 +689,6 @@ export default function InputBar() {
   const inputImageLimit = getInputImageLimitForSettings(effectiveSettings)
   const isFalTextToImage = isFalProvider && inputImages.length === 0
   const isVolcengineAutoSize = isVolcengineProvider && params.size === 'auto'
-  const nDraftValue = Number(nInput)
-  const effectiveNValue = Number.isNaN(nDraftValue) ? params.n : nDraftValue
   const streamConcurrentByN = false
   const nLimitHintText = agentAutoImageCount
     ? 'Agent 模式下数量由模型根据提示词自动决定'
@@ -2075,9 +2119,9 @@ export default function InputBar() {
               <button
                 onClick={handleSelectAllToggle}
                 className="p-2 text-blue-500 dark:text-blue-400 hover:text-blue-600 dark:hover:text-blue-300 transition-colors"
-                title={selectedTaskIds.length === filteredTasks.length && filteredTasks.length > 0 ? "取消全选" : "全选当前可见"}
+                title={isAllTargetsSelected ? "取消全选" : "全选当前可见"}
               >
-                {selectedTaskIds.length === filteredTasks.length && filteredTasks.length > 0 ? (
+                {isAllTargetsSelected ? (
                   <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">
                     <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
                     <path d="M9 12l2 2 4-4" />
@@ -2103,6 +2147,17 @@ export default function InputBar() {
                     <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                   </svg>
                 )}
+              </button>
+              <div className="w-px h-5 bg-gray-200 dark:bg-white/20 mx-1"></div>
+              <button
+                onClick={handleBindSelected}
+                className="p-2 text-indigo-500 dark:text-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors"
+                title="绑定产品"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">
+                  <path d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101" />
+                  <path d="M10.172 13.828a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+                </svg>
               </button>
               <div className="w-px h-5 bg-gray-200 dark:bg-white/20 mx-1"></div>
               <button
@@ -2487,6 +2542,20 @@ export default function InputBar() {
           />
         </div>
       </div>
+      {batchBindIds && (
+        <BindProductModal
+          tasks={tasks.filter((t) => batchBindIds.includes(t.id))}
+          onClose={() => setBatchBindIds(null)}
+          onBound={(msg) => {
+            setBatchBindIds(null)
+            showToast(msg, 'success')
+            clearSelection()
+            const currentPage = useStore.getState().taskPage.page || 1
+            void loadTasks(currentPage).catch(() => {})
+            void loadFacets().catch(() => {})
+          }}
+        />
+      )}
     </>
   )
 }

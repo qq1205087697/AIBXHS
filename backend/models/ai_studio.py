@@ -60,8 +60,11 @@ class AIStudioTask(BaseModel):
                          comment="是否收藏（payload.isFavorite 的物化列）")
     aspect = Column(String(16), nullable=True,
                     comment="画幅：square/landscape/portrait（由 params.size 派生）")
-    # 商品标题物化列：筛选候选与过滤都要走它（标题只存在于 payload JSON，
+    # 产品名称物化列：任务筛选与同一产品归套的主键（只存在于 payload JSON，
     # MySQL 5.7 无法为 TEXT 里的 JSON 建索引，所以抽成独立列）。
+    product_name = Column(String(255), nullable=True,
+                          comment="产品名称（category.productName 的物化列，旧数据回退 product_title）")
+    # 商品标题物化列（保留兼容旧数据与旧调用；筛选优先 product_name）。
     product_title = Column(String(255), nullable=True,
                            comment="商品标题（category.productTitle 的物化列）")
     # ERP 媒体任务中心图片业务线（V1.1 P0）：任务所属提报单。
@@ -78,6 +81,7 @@ class AIStudioTask(BaseModel):
         Index("idx_task_status_created", "tenant_id", "status", "created_at", "id"),
         Index("idx_task_workflow_created", "tenant_id", "workflow", "created_at", "id"),
         Index("idx_task_product_created", "tenant_id", "product_code", "created_at", "id"),
+        Index("idx_task_name_created", "tenant_id", "product_name", "created_at", "id"),
     )
 
 

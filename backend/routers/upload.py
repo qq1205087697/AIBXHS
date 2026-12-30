@@ -63,11 +63,26 @@ async def upload_image(
     if not file_bytes:
         raise HTTPException(status_code=400, detail="图片内容为空")
 
+    upload_name = file.filename or "image.jpg"
+    try:
+        # 兼容伪装成 .jpg 的 HEIC/HEIF（浏览器无法直接显示），统一转成 JPEG 后再上传
+        from services.image_utils import is_heic, heic_to_jpeg
+        if is_heic(file_bytes):
+            try:
+                file_bytes = await asyncio.to_thread(heic_to_jpeg, file_bytes)
+                upload_name = os.path.splitext(upload_name)[0] + ".jpg"
+            except Exception as conv_err:
+                raise HTTPException(status_code=400, detail=f"HEIC 图片转换失败: {conv_err}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning("图片格式检测异常（按原格式上传）: %s", e)
+
     try:
         # 图片体积小（≤10MB），整块传输即可；但必须放线程池，避免阻塞事件循环
         url = await asyncio.to_thread(
             tos_service.upload_image,
-            file_bytes, file.filename or "image.jpg",
+            file_bytes, upload_name,
             custom_name.strip() if custom_name else "",
             subdir=(subdir.strip().strip("/") or "images"),
         )

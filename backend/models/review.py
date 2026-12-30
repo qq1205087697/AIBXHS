@@ -54,6 +54,9 @@ class Review(BaseModel):
     return_rate = Column(Float, nullable=True, comment="退货率")
     status = Column(Enum(ReviewStatus, values_callable=lambda e: [m.value for m in e]), default=ReviewStatus.NEW, nullable=True, index=True, comment="处理状态")
     importance_level = Column(Enum(ImportanceLevel, values_callable=lambda e: [m.value for m in e]), default=ImportanceLevel.MEDIUM, nullable=True, index=True, comment="重要等级")
+    asin_rating = Column(Float, nullable=True, comment="ASIN当前总评分（RPA抓取写入）")
+    asin_review_num = Column(Integer, nullable=True, comment="ASIN评论数（RPA抓取写入）")
+    vine = Column(String(20), nullable=True, comment="Vine评论标识（1=是，空/0=否）")
 
     # 关联关系
     tenant = relationship("Tenant", back_populates="reviews")

@@ -187,6 +187,7 @@ class OutboundOrder(BaseModel):
     logistics_company = Column(String(100), nullable=True, comment="物流公司")
     shipping_channel = Column(String(100), nullable=True, comment="发货渠道")
     weight_kg = Column(DECIMAL(12, 3), nullable=True, comment="重量（公斤）")
+    box_count = Column(Integer, nullable=True, comment="箱数")
     # 备货信息：货已备好 + 在仓库哪个位置（照片 + 位置说明）
     goods_location = Column(String(200), nullable=True, comment="备货位置（仓库哪个位置）")
     goods_images = Column(Text, nullable=True, comment="备货照片URL列表（JSON数组，货已备好实拍）")

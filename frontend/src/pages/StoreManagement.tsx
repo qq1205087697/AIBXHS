@@ -23,6 +23,8 @@ interface Store {
   status: string
   inventory_name: string | null
   ziniao_account: string | null
+  ziniao_start_name: string | null
+  shop_abbr?: string | null
   group_id: number | null
   group_name: string
   created_at: string
@@ -35,6 +37,7 @@ interface StoreGroup {
   id: number
   name: string
   description: string
+  rule_type?: string | null
   store_count: number
   member_count?: number
   members?: { id: number; name: string }[]
@@ -389,6 +392,7 @@ const StoreManagement: React.FC = () => {
       name: store.name,
       inventory_name: store.inventory_name,
       ziniao_account: store.ziniao_account,
+      ziniao_start_name: store.ziniao_start_name,
       platform: (store.platform || '').trim().toLowerCase() === 'ozon' ? 'ozon' : store.platform,
       site: store.site,
       shop_abbr: (store as any).shop_abbr,
@@ -599,8 +603,8 @@ const StoreManagement: React.FC = () => {
       loadGroupStoresMap(currentGroup.id)
       fetchGroups()
       fetchAllStores()
-    } catch (e) {
-      message.error('操作失败')
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '操作失败')
     }
   }
 
@@ -738,6 +742,12 @@ const StoreManagement: React.FC = () => {
     )
   }, [groups, groupSearchText])
 
+  // 动态分组（如「亚马逊全账号」）由规则自动包含店铺，不能作为具体店铺的归属分组
+  const assignableGroups = useMemo(
+    () => groups.filter((g) => g.rule_type !== 'all_amazon'),
+    [groups],
+  )
+
   const handleGroupSearch = (value: string) => {
     setGroupSearchText(value)
     setGroupPagination((prev) => ({ ...prev, current: 1 }))
@@ -804,6 +814,7 @@ const StoreManagement: React.FC = () => {
       render: (v: string) => <Tag color="blue">{platformLabelMap[v] || v}</Tag>,
     },
     { title: '紫鸟账号', dataIndex: 'ziniao_account', key: 'ziniao_account' },
+    { title: '紫鸟启动名', dataIndex: 'ziniao_start_name', key: 'ziniao_start_name' },
     { title: '站点', dataIndex: 'site', key: 'site' },
     {
       title: '所属分组',
@@ -870,7 +881,18 @@ const StoreManagement: React.FC = () => {
   ]
 
   const groupColumns = [
-    { title: '分组名称', dataIndex: 'name', key: 'name', width: 220 },
+    {
+      title: '分组名称',
+      dataIndex: 'name',
+      key: 'name',
+      width: 250,
+      render: (v: string, record: StoreGroup) => (
+        <Space size={6}>
+          <span>{v}</span>
+          {record.rule_type === 'all_amazon' && <Tag color="purple">动态·全部Amazon</Tag>}
+        </Space>
+      ),
+    },
     { title: '描述', dataIndex: 'description', key: 'description', width: 380, ellipsis: true },
     {
       title: '店铺数量',
@@ -906,6 +928,7 @@ const StoreManagement: React.FC = () => {
       key: 'actions',
       width: 100,
       render: (_: any, record: StoreGroup) => {
+        const isDynamic = record.rule_type === 'all_amazon'
         const items: MenuProps['items'] = [
           {
             key: 'manage',
@@ -913,12 +936,12 @@ const StoreManagement: React.FC = () => {
             icon: <ShopOutlined />,
             onClick: () => handleOpenGroupDrawer(record),
           },
-          {
+          ...(isDynamic ? [] : [{
             key: 'assignMember',
             label: '分配人员',
             icon: <UserOutlined />,
             onClick: () => handleOpenMemberModal(record.id, 'group'),
-          },
+          }]),
           {
             key: 'edit',
             label: '编辑',
@@ -1108,6 +1131,7 @@ const StoreManagement: React.FC = () => {
                               render: (v: string) => <Tag color="blue">{platformLabelMap[v] || v}</Tag>,
                             },
                             { title: '紫鸟账号', dataIndex: 'ziniao_account', key: 'ziniao_account', width: 180 },
+                            { title: '紫鸟启动名', dataIndex: 'ziniao_start_name', key: 'ziniao_start_name', width: 150 },
                             { title: '站点', dataIndex: 'site', key: 'site', width: 100 },
                           ]}
                         />
@@ -1196,7 +1220,18 @@ const StoreManagement: React.FC = () => {
           <Form.Item name="ziniao_account" label="紫鸟账号">
             <Input placeholder="请输入紫鸟账号" />
           </Form.Item>
-          <Form.Item name="name" label="店铺名称">
+          <Form.Item
+            name="ziniao_start_name"
+            label="紫鸟启动名"
+            rules={[{ required: true, message: '请输入紫鸟启动名' }]}
+          >
+            <Input placeholder="请输入紫鸟启动名" />
+          </Form.Item>
+          <Form.Item
+            name="name"
+            label="店铺名称"
+            extra="备用名称，不填时自动等于店铺名；系统列表/选择优先展示「店铺名」"
+          >
             <Input placeholder="可选，不填则自动使用店铺名" />
           </Form.Item>
           <Form.Item name="platform" label="平台" rules={[{ required: true, message: '请选择平台' }]} initialValue="amazon">
@@ -1241,13 +1276,13 @@ const StoreManagement: React.FC = () => {
               )}
             </>
           )}
-          <Form.Item name="shop_abbr" label="店铺简称" rules={[{ required: true, message: '请输入店铺简称' }]}>
-            <Input placeholder="请输入店铺简称" />
+          <Form.Item name="shop_abbr" label="店铺简称">
+            <Input placeholder="可选，用于数据驾驶舱/看板展示" />
           </Form.Item>
           <Form.Item name="group_id" label="所属分组">
             <Select
               placeholder="请选择店铺分组"
-              options={groups.map((g) => ({ label: g.name, value: g.id }))}
+              options={assignableGroups.map((g) => ({ label: g.name, value: g.id }))}
               allowClear
             />
           </Form.Item>
@@ -1269,7 +1304,7 @@ const StoreManagement: React.FC = () => {
         <Form form={batchForm} layout="vertical">
           <Form.Item name="group_id" label="选择店铺分组">
             <Select placeholder="请选择店铺分组（不选择则取消分组）" allowClear>
-              {groups.map((g) => (
+              {assignableGroups.map((g) => (
                 <Select.Option key={g.id} value={g.id}>{g.name}</Select.Option>
               ))}
             </Select>
@@ -1303,9 +1338,13 @@ const StoreManagement: React.FC = () => {
         onClose={() => setGroupDrawerOpen(false)}
         width={600}
         extra={
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenAddStoreModal}>
-            批量添加店铺
-          </Button>
+          currentGroup?.rule_type === 'all_amazon' ? (
+            <Tag color="purple">动态分组 · 自动包含全部 Amazon 店铺</Tag>
+          ) : (
+            <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenAddStoreModal}>
+              批量添加店铺
+            </Button>
+          )
         }
       >
         <Table
@@ -1323,8 +1362,9 @@ const StoreManagement: React.FC = () => {
               render: (v: string) => <Tag color="blue">{platformLabelMap[v] || v}</Tag>,
             },
             { title: '紫鸟账号', dataIndex: 'ziniao_account', key: 'ziniao_account' },
+            { title: '紫鸟启动名', dataIndex: 'ziniao_start_name', key: 'ziniao_start_name' },
             { title: '站点', dataIndex: 'site', key: 'site' },
-            {
+            ...(currentGroup?.rule_type === 'all_amazon' ? [] : [{
               title: '操作',
               key: 'actions',
               render: (_: any, record: any) => (
@@ -1332,7 +1372,7 @@ const StoreManagement: React.FC = () => {
                   <Button size="small" danger>移除</Button>
                 </Popconfirm>
               ),
-            },
+            }]),
           ]}
         />
       </Drawer>
@@ -1366,6 +1406,9 @@ const StoreManagement: React.FC = () => {
           }
           listStyle={{ width: 280, height: 400 }}
         />
+        <div style={{ color: '#888', fontSize: 12, marginTop: 8 }}>
+          已在其他分组的店铺会以多分组方式加入：不会移出原分组，也不会改变原分组已分配的人员。
+        </div>
       </Modal>
 
       {/* 分配店铺分组弹窗 */}
@@ -1380,7 +1423,7 @@ const StoreManagement: React.FC = () => {
           <Form.Item name="group_id" label="选择店铺分组">
             <Select
               placeholder="请选择店铺分组"
-              options={groups.map((g) => ({ label: g.name, value: g.id }))}
+              options={assignableGroups.map((g) => ({ label: g.name, value: g.id }))}
               allowClear
             />
           </Form.Item>

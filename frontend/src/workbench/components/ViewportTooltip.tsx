@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { getPortalRoot } from '../lib/portalRoot'
+import { getFixedViewport } from '../lib/fixedViewport'
 import { onDismissTooltips } from '../lib/tooltipDismiss'
 
 interface ViewportTooltipProps {
@@ -73,27 +74,41 @@ export default function ViewportTooltip({ visible, children, className = '' }: V
       }
 
       const tooltipRect = el.getBoundingClientRect()
-      const anchorCenter = anchorRect.left + anchorRect.width / 2
-      const maxLeft = Math.max(margin, window.innerWidth - tooltipRect.width - margin)
+      // fixed 包含块是 #wb-root（「假视口」，contain:paint），不是浏览器视口：
+      // anchor 的 getBoundingClientRect 是视口坐标，直接当 fixed 值写入会在 ERP
+      // 嵌入下整体偏移一个侧栏+顶栏的距离（实测「收藏记录」tooltip 漂到别的卡片）。
+      // 统一换算到包含块本地坐标系（独立运行无 #wb-root 时退化为视口，行为不变）。
+      const viewport = getFixedViewport()
+      const anchorLeftLocal = anchorRect.left - viewport.left
+      const anchorTopLocal = anchorRect.top - viewport.top
+      const anchorBottomLocal = anchorRect.bottom - viewport.top
+      const anchorCenter = anchorLeftLocal + anchorRect.width / 2
+      const maxLeft = Math.max(margin, viewport.width - tooltipRect.width - margin)
       const left = Math.min(Math.max(anchorCenter - tooltipRect.width / 2, margin), maxLeft)
-      const aboveTop = anchorRect.top - tooltipRect.height - gap
+      const aboveTop = anchorTopLocal - tooltipRect.height - gap
       const placement = aboveTop >= margin ? 'top' : 'bottom'
-      const top = placement === 'top' ? aboveTop : anchorRect.bottom + gap
+      const top = placement === 'top' ? aboveTop : anchorBottomLocal + gap
 
-      setPosition({
-        left,
-        top,
-        arrowLeft: anchorCenter - left,
-        placement,
-      })
+      setPosition((prev) =>
+        prev && prev.left === left && prev.top === top
+          && prev.arrowLeft === anchorCenter - left && prev.placement === placement
+          ? prev
+          : { left, top, arrowLeft: anchorCenter - left, placement },
+      )
     }
 
     updatePosition()
-    window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, true)
+    // 显示期间逐帧跟随锚点：卡片内图片懒加载完成、收藏/任务列表重排、容器滚动
+    // 都会在不触发 scroll/resize 事件的情况下移动锚点按钮，固定坐标会让 tooltip
+    // 「漂移」到别的卡片上（实测：hover 收藏按钮后图片撑开布局，tooltip 留在旧位置）。
+    let rafId: number | null = null
+    const follow = () => {
+      updatePosition()
+      rafId = requestAnimationFrame(follow)
+    }
+    rafId = requestAnimationFrame(follow)
     return () => {
-      window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, true)
+      if (rafId !== null) cancelAnimationFrame(rafId)
     }
   }, [effectiveVisible, children])
 

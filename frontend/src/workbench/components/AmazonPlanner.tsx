@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent as ReactMouseEvent } from 'react'
-import { addImageFromFile, createCompressedInputImageFromFile, ensureImageCached, submitTask, submitTaskWithInput, useStore } from '../store'
+import { addImageFromFile, createCompressedInputImageFromFile, ensureImageCached, submitTask, useStore } from '../store'
 import { getAmazonPlannerProfile, getHomeApiProfile, isAliyunQwenImageProfile, isOfficialDeepSeekPlannerProfile, validateApiProfile } from '../lib/apiProfiles'
 import { getInputImageLimitForSettings } from '../lib/paramCompatibility'
 import {
@@ -51,7 +51,6 @@ import {
   getAmazonMarketplace,
   getAmazonMarketplaceLabel,
   normalizeAmazonMarketplaceId,
-  resolveMarketplaceIdFromStore,
   type AmazonMarketplaceId,
 } from '../lib/amazonMarketplaces'
 import { prepareReferenceImagePayload, type PlannerReferenceImagePayload } from '../lib/referenceImagePayload'
@@ -66,7 +65,6 @@ import {
 import {
   createStyleReferenceEditStateFromPreset,
   ensureCustomStyleReferenceImageStored,
-  getCustomStyleReferenceDescription,
   getCustomStyleReferenceVisualMeta,
   renderStyleReferenceDataUrl,
   sanitizeStyleReferenceEditState,
@@ -77,9 +75,8 @@ import StyleReferenceEditorModal from './StyleReferenceEditorModal'
 import StylePaletteLegend from './StylePaletteLegend'
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, EditIcon, EyeIcon, HistoryIcon, PhotoIcon, PlusIcon, RefreshIcon, TrashIcon } from './icons'
 import { useStudioAdmin } from '../lib/studioUser'
-import { authorizedFetch } from '../lib/aiStudioAuth'
+import { postMediaRequestCallback, runMediaRequestAutoFlow as runMediaRequestAutoFlowShared } from '../lib/mediaRequestFlow'
 import { toFixedLocal } from '../lib/fixedViewport'
-import type { MediaRequestItem } from '../../api'
 
 const FIELD_CLASS = 'ios-field w-full px-3 py-2 text-sm text-gray-800 placeholder:text-gray-400 dark:text-gray-100 dark:placeholder:text-gray-500'
 const LABEL_CLASS = 'mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.07em] text-gray-500 dark:text-gray-400'
@@ -95,7 +92,7 @@ const STYLE_DENSITY_OPTIONS: Array<{ value: AmazonStyleDensityMode; label: strin
 ]
 type ComplianceStatus = 'ready' | 'warning' | 'missing'
 type WorkflowStepStatus = 'done' | 'current' | 'todo'
-type PlannerGuideTarget = 'planner-api' | 'planner-input' | 'planner-action' | 'style' | 'style-choice' | 'plan-list' | 'action-bar'
+type PlannerGuideTarget = 'planner-api' | 'product-name' | 'planner-input' | 'planner-action' | 'style' | 'style-choice' | 'plan-list' | 'action-bar'
 type PlannerGuideState = {
   target: PlannerGuideTarget
   message: string
@@ -166,7 +163,7 @@ function normalizeHistoryTitle(value: string) {
 }
 
 function getPlannerSessionTitle(draft: AmazonPromptDraft, listingText: string) {
-  return normalizeHistoryTitle(draft.productTitle) || normalizeHistoryTitle(listingText) || '未命名策划'
+  return normalizeHistoryTitle(draft.productName || '') || normalizeHistoryTitle(draft.productTitle || '') || normalizeHistoryTitle(listingText) || '未命名策划'
 }
 
 function getSessionListingImageCount(session: AmazonPlannerSession) {
@@ -219,6 +216,7 @@ function formatPlannerSessionTime(value: number) {
 function toSessionDraft(draft: AmazonPromptDraft): AmazonPlannerSession['draft'] {
   return {
     kind: draft.kind,
+    productName: draft.productName,
     productTitle: draft.productTitle,
     category: draft.category,
     brand: draft.brand,
@@ -236,6 +234,8 @@ function fromSessionDraft(draft: AmazonPlannerSession['draft']): AmazonPromptDra
   return {
     ...DEFAULT_AMAZON_PROMPT_DRAFT,
     ...draft,
+    productName: (draft.productName || draft.productTitle || '').trim(),
+    productTitle: draft.productTitle || '',
     kind: (draft.kind as AmazonPromptDraft['kind']) || DEFAULT_AMAZON_PROMPT_DRAFT.kind,
   }
 }
@@ -347,9 +347,14 @@ function getAmazonAPlusComplianceChecks(
       detail: getAmazonMarketplaceLabel(marketplaceId),
     },
     {
-      label: '商品名称',
-      status: draft.productTitle.trim() ? 'ready' : 'missing',
-      detail: draft.productTitle.trim() ? '已填写' : '需要填写准确商品名',
+      label: '产品名称',
+      status: draft.productName.trim() ? 'ready' : 'missing',
+      detail: draft.productName.trim() ? '已填写' : '需要填写产品名称（必填）',
+    },
+    {
+      label: '商品标题',
+      status: draft.productTitle.trim() ? 'ready' : 'warning',
+      detail: draft.productTitle.trim() ? '已填写' : '可选：未填写时由 AI 从 Listing 解析',
     },
     {
       label: 'A+ 类型',
@@ -389,9 +394,14 @@ function getAmazonListingPlannerChecks(
       detail: getAmazonMarketplaceLabel(marketplaceId),
     },
     {
-      label: '商品名称',
-      status: draft.productTitle.trim() ? 'ready' : 'missing',
-      detail: draft.productTitle.trim() ? '已填写' : '等待 AI 从 Listing 解析',
+      label: '产品名称',
+      status: draft.productName.trim() ? 'ready' : 'missing',
+      detail: draft.productName.trim() ? '已填写' : '需要填写产品名称（必填）',
+    },
+    {
+      label: '商品标题',
+      status: draft.productTitle.trim() ? 'ready' : 'warning',
+      detail: draft.productTitle.trim() ? '已填写' : '可选：未填写时由 AI 从 Listing 解析',
     },
     {
       label: '图片规格',
@@ -424,6 +434,8 @@ export default function AmazonPlanner() {
   const setPrompt = useStore((s) => s.setPrompt)
   const setParams = useStore((s) => s.setParams)
   const setPendingTaskCategory = useStore((s) => s.setPendingTaskCategory)
+  const plannerDraftBackfill = useStore((s) => s.plannerDraftBackfill)
+  const setPlannerDraftBackfill = useStore((s) => s.setPlannerDraftBackfill)
   const isAdmin = useStudioAdmin()
   const removeInputImage = useStore((s) => s.removeInputImage)
   const clearInputImages = useStore((s) => s.clearInputImages)
@@ -435,11 +447,13 @@ export default function AmazonPlanner() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const cameraInputRef = useRef<HTMLInputElement>(null)
   const brandInputRef = useRef<HTMLInputElement>(null)
+  const productNameInputRef = useRef<HTMLInputElement>(null)
   const plannerAbortControllerRef = useRef<AbortController | null>(null)
   const stylePresetAbortControllerRef = useRef<AbortController | null>(null)
   // 媒体单据自动编排只跑一次（防 React 18 StrictMode 双挂载 / 依赖变化重复触发）
   const mediaRequestAutoFlowStartedRef = useRef(false)
   const [draft, setDraft] = useState<AmazonPromptDraft>(DEFAULT_AMAZON_PROMPT_DRAFT)
+  const productNameMissing = !draft.productName.trim()
   const [resolution, setResolution] = useState<'2k' | '4k'>('2k')
   const [listingImageCount, setListingImageCount] = useState(DEFAULT_LISTING_IMAGE_COUNT)
   const [plannerMode, setPlannerMode] = useState<AmazonPlannerMode>('listing')
@@ -629,7 +643,12 @@ export default function AmazonPlanner() {
           ? (plannerProfileValidation ? `下一步：先配置 AI 策划 API（${plannerProfileValidation}）` : '下一步：先配置 AI 策划 API')
           : 'AI 策划 API 未配置，请联系管理员',
       }
-    : !hasListingText
+    : productNameMissing
+      ? {
+          target: 'product-name',
+          message: '下一步：填写产品名称（必填，用于任务筛选与同一产品归套）',
+        }
+      : !hasListingText
       ? {
           target: 'planner-input',
           message: plannerMode === 'aplus' ? '下一步：粘贴标题、五点描述或品牌说明' : '下一步：粘贴标题和五点描述',
@@ -659,7 +678,7 @@ export default function AmazonPlanner() {
                     ? '下一步：提交生成当前图片'
                     : `下一步：填入当前 ${actionSlot ?? '当前'} ${actionKindLabel}提示词`,
               }
-  const plannerGuideActive = guideState.target === 'planner-api' || guideState.target === 'planner-input' || guideState.target === 'planner-action'
+  const plannerGuideActive = guideState.target === 'planner-api' || guideState.target === 'product-name' || guideState.target === 'planner-input' || guideState.target === 'planner-action'
   const styleGuideActive = guideState.target === 'style' || guideState.target === 'style-choice'
   const planListGuideActive = guideState.target === 'plan-list'
   const actionBarGuideActive = guideState.target === 'action-bar'
@@ -697,11 +716,20 @@ export default function AmazonPlanner() {
         )
       })
 
+      // 产品名称代入：优先取产品库 ERP 产品名（product.name），自动写入必填「产品名称」。
       // 标题代入：Listing 文本框与 PRODUCT PROFILE 的「商品标题」都用所选店铺的本地化标题
       // （platform_products.title），该店铺没有标题时才退回产品名。
-      // 两个字段各自只在为空时填，避免覆盖用户已写好的内容。
+      // 各字段只在为空时填，避免覆盖用户已写好的内容。
+      let productNameFilled = false
       let titleFilled = false
       let productTitleFilled = false
+      const productNameValue = (product?.name || '').trim() || (product?.title || '').trim()
+      if (productNameValue && !draft.productName?.trim()) {
+        setDraft((current) =>
+          current.productName?.trim() ? current : { ...current, productName: productNameValue },
+        )
+        productNameFilled = true
+      }
       const listingTitle = (product?.title || '').trim() || (product?.name || '').trim()
       if (listingTitle) {
         if (!listingText.trim()) {
@@ -733,6 +761,7 @@ export default function AmazonPlanner() {
       // 标题 / 站点同步的提示独立给出；添加结果由后台 done 回调提示
       const storeHint = product?.store_name ? `（${product.store_name}）` : ''
       const hints: string[] = []
+      if (productNameFilled) hints.push(`已填入产品名称${storeHint}`)
       if (titleFilled) hints.push(`已代入标题${storeHint}`)
       else if (productTitleFilled) hints.push(`已填入商品标题${storeHint}`)
       if (marketplaceSwitched) hints.push(`目标站点已切到「${marketplaceSwitched}」`)
@@ -760,6 +789,32 @@ export default function AmazonPlanner() {
   useEffect(() => {
     void loadPlannerPage(1)
   }, [loadPlannerPage])
+
+  // 复用历史任务：把原任务产品名称一次性回填到策划面板输入框（不覆盖用户之后的手动输入）
+  useEffect(() => {
+    if (!plannerDraftBackfill) return
+    setDraft((current) => ({ ...current, productName: plannerDraftBackfill.productName }))
+    setPlannerDraftBackfill(null)
+  }, [plannerDraftBackfill, setPlannerDraftBackfill])
+
+  // 填入提示词后若用户修改产品名称/商品标题，同步更新待提交任务分类，避免提交时仍用旧产品名称
+  useEffect(() => {
+    const pending = useStore.getState().pendingTaskCategory
+    if (!pending || pending.mode !== 'prompt-match') return
+    const nextProductName = draft.productName.trim()
+    if (
+      pending.category.productName === nextProductName &&
+      pending.category.productTitle === draft.productTitle.trim()
+    ) return
+    setPendingTaskCategory({
+      ...pending,
+      category: {
+        ...pending.category,
+        productName: nextProductName,
+        productTitle: draft.productTitle.trim(),
+      },
+    })
+  }, [draft.productName, draft.productTitle, setPendingTaskCategory])
 
   useEffect(() => {
     return () => {
@@ -839,6 +894,7 @@ export default function AmazonPlanner() {
       mode: 'prompt-match',
       prompt: activePrompt,
       category: {
+        productName: draft.productName.trim(),
         productTitle: draft.productTitle.trim(),
         workflow: plannerMode === 'aplus' ? 'amazon-aplus' : 'amazon-listing',
         amazonSlot: plannerMode === 'aplus' ? selectedAPlusPlan?.slot : selectedPlan?.slot,
@@ -851,6 +907,7 @@ export default function AmazonPlanner() {
     activePrompt,
     aPlusType,
     currentActionFilled,
+    draft.productName,
     draft.productTitle,
     marketplaceId,
     plannerMode,
@@ -941,12 +998,21 @@ export default function AmazonPlanner() {
     }))
   }
 
+  const requireProductName = () => {
+    if (draft.productName.trim()) return true
+    showToast('请先填写产品名称（必填）', 'error')
+    productNameInputRef.current?.focus()
+    productNameInputRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    return false
+  }
+
   const applyPrompt = (options: { requireStyle?: boolean } = {}) => {
     // 产品库选图可能还在后台导入：此时 dataUrl 为空，发出去会变成空参考图
     if (inputImages.some((image) => image.status === 'pending')) {
       showToast('参考图仍在导入中，请稍候再生成', 'info')
       return false
     }
+    if (!requireProductName()) return false
     if (plannerMode === 'aplus' && !selectedAPlusPlan) {
       showToast('请先 AI 策划并选择一个 A+ 模块', 'error')
       return false
@@ -977,6 +1043,7 @@ export default function AmazonPlanner() {
       mode: 'prompt-match',
       prompt: activePrompt,
       category: {
+        productName: draft.productName.trim(),
         productTitle: draft.productTitle.trim(),
         workflow: plannerMode === 'aplus' ? 'amazon-aplus' : 'amazon-listing',
         amazonSlot: plannerMode === 'aplus' ? selectedAPlusPlan?.slot : selectedPlan?.slot,
@@ -1491,6 +1558,7 @@ export default function AmazonPlanner() {
     const nextDraft = {
       ...baseDraft,
       ...result.parsed.inferred,
+      productName: baseDraft.productName?.trim() || result.parsed.title || '',
       productTitle: result.parsed.title || baseDraft.productTitle,
       sellingPoints: result.parsed.bullets.length ? result.parsed.bullets.join('\n') : baseDraft.sellingPoints,
       ...(firstPlan?.kind ? { kind: firstPlan.kind } : {}),
@@ -1578,6 +1646,7 @@ export default function AmazonPlanner() {
       showToast('AI 策划正在进行中', 'info')
       return undefined
     }
+    if (!requireProductName()) return undefined
     if (!listingText.trim()) {
       showToast('请先粘贴标题和五点描述', 'error')
       return undefined
@@ -1644,266 +1713,40 @@ export default function AmazonPlanner() {
   }
 
   // ==================== 媒体任务中心图片业务线：自动策划 + 生图编排（V1.1 P2/P3） ====================
-  // 媒体任务中心「生成」按钮跳转过来（?media_request_id=，App.tsx 已捕获到 sessionStorage）：
-  // 拉单据上下文（文案/站点/张数/分辨率/风格/参考图）→ AI 策划 → 逐张提交生图 →
-  // 轮询完成后把成片 URL 回写单据「已生成」。复用工作台既有策划与生图链路，
+  // 编排骨架抽到 lib/mediaRequestFlow 共享（工作台跳转编排与媒体中心页内后台生成共用）。
+  // 本组件传入 UI 落地 hooks：自动填入的文案/站点/参数/策划结果同步显示在策划面板；
   // 服务端关联由 upsert_tasks 从 TaskRecord.category.mediaRequestId 核验落库。
-
-  const postMediaRequestCallback = async (
-    requestId: number,
-    event: 'start' | 'complete' | 'fail',
-    mediaUrls?: string[],
-  ) => {
-    const resp = await authorizedFetch(`/api/media-requests/${requestId}/workbench-callback`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event, ...(mediaUrls ? { media_urls: mediaUrls } : {}) }),
-    })
-    if (!resp.ok) {
-      const detail = await resp.json().catch(() => null) as { detail?: string } | null
-      throw new Error(detail?.detail || `媒体单据回调失败（HTTP ${resp.status}）`)
-    }
-  }
-
-  const runMediaRequestAutoFlow = async (requestId: number) => {
-    setPlannerError('')
-    // 1. 拉取单据上下文并校验
-    const detailResp = await authorizedFetch(`/api/media-requests/${requestId}`)
-    if (!detailResp.ok) throw new Error(`拉取媒体单据失败（HTTP ${detailResp.status}）`)
-    const detailPayload = await detailResp.json() as { data?: MediaRequestItem }
-    const row = detailPayload.data
-    if (!row) throw new Error('媒体单据数据为空')
-    const ibt = (row.image_business_type || '').trim()
-    if (!ibt) throw new Error('该单据不是新版图片业务线（Listing/普通A+），无法自动编排')
-    if (row.stage !== '待生成') throw new Error(`单据当前状态为「${row.stage}」，只有「待生成」的单据可以自动生成`)
-    const opts = row.gen_options || {}
-    const isAplus = ibt === 'aplus_standard'
-    const brandName = (opts.brand_name || '').trim()
-    if (isAplus && !brandName) throw new Error('普通 A+ 单据缺少品牌名，请回媒体任务中心补填后再生成')
-    const orderText = (opts.title_bullets || row.prompt || '').trim()
-    if (!orderText) throw new Error('单据缺少「标题/五点描述」文案，请回媒体任务中心补填后再生成')
-    // 品牌说明（A+ 选填）拼进策划输入，让 AI 一并读取
-    const brandNote = isAplus ? (opts.brand_note || '').trim() : ''
-    const listingTextFromOrder = brandNote ? `${orderText}\n\n品牌说明：${brandNote}` : orderText
-    const nextResolution = (opts.resolution || '').trim().toLowerCase() === '4k' ? '4k' : '2k'
-    const nextListingImageCount = normalizeListingImageCount(opts.image_count || DEFAULT_LISTING_IMAGE_COUNT)
-    const firstItem = row.platform_items?.[0]
-    const finalMarketplaceId = resolveMarketplaceIdFromStore(firstItem?.site, firstItem?.store_name)
-      ?? DEFAULT_AMAZON_MARKETPLACE_ID
-    const nextDraft: AmazonPromptDraft = { ...draft, ...(brandName ? { brand: brandName } : {}) }
-
-    // 2. 状态落到工作台 UI（用户可看见自动填入的文案/站点/参数）
-    setListingText(listingTextFromOrder)
-    setMarketplaceId(finalMarketplaceId)
-    setResolution(nextResolution)
-    setListingImageCount(nextListingImageCount)
-    if (isAplus) setPlannerMode('aplus')
-
-    // 3. 通知后端开始生成（gen_status=生成中；媒体中心显示进行中并防止他人抢占）
-    await postMediaRequestCallback(requestId, 'start')
-
-    // 4. 导入单据参考图（运营提报时上传的产品参考图；导入完成前不提交策划）
-    const refImageUrls = (row.ref_images || []).filter(Boolean)
-    if (refImageUrls.length) {
-      showToast(`正在导入单据参考图（${refImageUrls.length} 张）…`, 'info')
-      const importing = startProductImageImport(refImageUrls, {
-        limit: getInputImageLimitForSettings(useStore.getState().settings),
-        addInputImage: useStore.getState().addInputImage,
-        getInputImages: () => useStore.getState().inputImages,
-        replaceInputImage: useStore.getState().replaceInputImage,
-      })
-      if (importing) {
-        const importResult = await importing.done
-        if (importResult.failed.length) {
-          showToast(`${importResult.failed.length} 张参考图导入失败，已跳过`, 'info')
-        }
-      }
-    }
-
-    // 5. AI 策划：显式传参调用策划 API（与手动「AI 策划」同一底层），结果落到策划面板
-    const plannerProfile = getAmazonPlannerProfile(useStore.getState().settings)
-    if (!plannerProfile) {
-      throw new Error('未选择支持 Chat Completions 或 Responses API 的 AI 策划配置，请先在工作台设置 -> API 中配置')
-    }
-    const plannerValidationError = validateApiProfile(plannerProfile)
-    if (plannerValidationError) throw new Error(`AI 策划配置不可用：${plannerValidationError}`)
-
-    const usableImages = useStore.getState().inputImages.filter(
-      (image) => image.dataUrl && image.status !== 'pending' && image.status !== 'error',
-    )
-    const flowController = new AbortController()
-    const referencePayload = await prepareReferencePayloadForRequest(
-      usableImages.map((image) => image.dataUrl),
-      flowController.signal,
-    )
-    const planResult = await callAmazonPlannerApi({
-      listingText: listingTextFromOrder,
-      baseDraft: nextDraft,
-      profile: plannerProfile,
-      referenceImageDataUrls: referencePayload.dataUrls,
-      mode: isAplus ? 'aplus' : 'listing',
-      marketplaceId: finalMarketplaceId,
-      listingImageCount: nextListingImageCount,
+  const runMediaRequestAutoFlow = (requestId: number) =>
+    runMediaRequestAutoFlowShared({
+      requestId,
+      settings: useStore.getState().settings,
+      draft,
       aPlusType,
-      aPlusModuleSpecs: aPlusSpecs,
-      aPlusGenerationTier: nextResolution === '4k' ? '4K' : '2K',
-      signal: flowController.signal,
+      aPlusSpecs,
+      styleDensityMode,
+      hooks: {
+        applyListingText: setListingText,
+        applyMarketplaceId: setMarketplaceId,
+        applyResolution: setResolution,
+        applyListingImageCount: setListingImageCount,
+        applyPlannerMode: (mode) => setPlannerMode(mode),
+        applyProductName: (productName) => setDraft((current) => ({ ...current, productName })),
+        applyPlanResult: (result, label, baseDraft) => applyPlannerResult(result, label, { baseDraft }),
+        toast: showToast,
+      },
     })
-    applyPlannerResult(planResult, isAplus ? 'A+ 自动策划' : '自动策划', { baseDraft: nextDraft })
-
-    // 6. 逐张构造提示词并提交生图（不经过首页输入状态，直接走 submitTaskWithInput）
-    //    风格参考：单据参数带有效风格预设 id 时用它，否则用默认预设；
-    //    MAIN 主图与品牌横幅不挂风格参考（与手动提交流程一致）。
-    const stylePresetId = opts.style && getStylePresetById(opts.style) ? opts.style : DEFAULT_STYLE_PRESET_ID
-    const styleReference = await selectStylePreset(stylePresetId, { silent: true, persist: false })
-    const selectedVisualStyle = styleReference
-      ? { label: styleReference.label, description: styleReference.description, palette: styleReference.palette }
-      : null
-    const imageLimit = getInputImageLimitForSettings(useStore.getState().settings)
-    // 参考图上限：产品图优先，风格参考放不下就降级（宁缺风格不断流程）
-    const allowStyleImage = Boolean(styleReference) && usableImages.length + 1 <= imageLimit
-    if (styleReference && !allowStyleImage) {
-      showToast(`参考图已达上限（${imageLimit} 张），本次生成不带隐藏风格参考`, 'info')
-    }
-    const inputImagesForTask = allowStyleImage && styleReference
-      ? [...usableImages, { id: styleReference.imageId, dataUrl: styleReference.dataUrl }]
-      : usableImages
-    const listingSize = nextResolution === '4k' ? '4096x4096' : '2048x2048'
-    const generationParams = (size: string) => ({
-      size,
-      quality: DEFAULT_PARAMS.quality,
-      output_format: DEFAULT_PARAMS.output_format,
-      output_compression: DEFAULT_PARAMS.output_compression,
-      moderation: DEFAULT_PARAMS.moderation,
-      n: 1,
-    })
-    const submissions: Array<Parameters<typeof submitTaskWithInput>[0]> = []
-    if (!isAplus) {
-      for (const plan of planResult.plans) {
-        const isMain = isAmazonListingMainSlot(plan.slot)
-        const attached = !isMain && allowStyleImage
-        submissions.push({
-          apiProfileId: getHomeApiProfile(useStore.getState().settings).id,
-          prompt: buildAmazonPlanPrompt({
-            ...plan,
-            seriesStyleGuide: isMain ? null : planResult.seriesStyleGuide,
-            styleReferenceAttached: attached,
-            styleDensityMode,
-            marketplaceId: finalMarketplaceId,
-            selectedVisualStyle: attached && selectedVisualStyle ? selectedVisualStyle : null,
-          }),
-          inputImages: inputImagesForTask,
-          params: generationParams(listingSize),
-          category: {
-            productTitle: nextDraft.productTitle || planResult.parsed.title || '',
-            workflow: 'amazon-listing',
-            amazonSlot: plan.slot,
-            marketplaceId: finalMarketplaceId,
-            ...(attached && styleReference ? { styleReferenceImageId: styleReference.imageId } : {}),
-            mediaRequestId: requestId,
-          },
-        })
-      }
-    } else {
-      const aPlusPlansSized = withAPlusGenerationSizes(planResult.aPlusPlans, nextResolution === '4k' ? '4K' : '2K')
-      for (const plan of aPlusPlansSized) {
-        const isBrandBanner = plan.moduleType === 'brand-banner'
-        const attached = !isBrandBanner && allowStyleImage
-        const basePrompt = buildAmazonAPlusPlanPrompt({
-          ...plan,
-          seriesStyleGuide: planResult.seriesStyleGuide,
-          styleReferenceAttached: attached,
-          styleDensityMode,
-          marketplaceId: finalMarketplaceId,
-          selectedVisualStyle: attached && selectedVisualStyle ? selectedVisualStyle : null,
-        })
-        submissions.push({
-          apiProfileId: getHomeApiProfile(useStore.getState().settings).id,
-          prompt: isBrandBanner
-            ? composeBrandBannerPrompt(basePrompt, brandName, plan.brandBannerTheme ?? 'none', plan.brandBannerSkeleton ?? '')
-            : basePrompt,
-          inputImages: inputImagesForTask,
-          params: generationParams(plan.generationSize),
-          category: {
-            productTitle: nextDraft.productTitle || planResult.parsed.title || '',
-            workflow: 'amazon-aplus',
-            amazonSlot: plan.slot,
-            aPlusType,
-            marketplaceId: finalMarketplaceId,
-            ...(attached && styleReference ? { styleReferenceImageId: styleReference.imageId } : {}),
-            mediaRequestId: requestId,
-          },
-        })
-      }
-    }
-    if (!submissions.length) throw new Error('AI 策划没有产出任何可生成的图片方案')
-
-    const taskIds: string[] = []
-    for (const submission of submissions) {
-      const taskId = await submitTaskWithInput(submission)
-      if (!taskId) {
-        if (!taskIds.length) throw new Error('生图任务提交失败，请检查图片生成 API 配置')
-        break
-      }
-      taskIds.push(taskId)
-    }
-
-    // 7. 轮询任务至终态（store 任务列表由 executeTask 更新）
-    const POLL_INTERVAL_MS = 3000
-    const POLL_TIMEOUT_MS = 20 * 60 * 1000
-    const deadline = Date.now() + POLL_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      const tasks = useStore.getState().tasks
-      const stillRunning = taskIds.some((id) => tasks.find((task) => task.id === id)?.status === 'running')
-      if (!stillRunning) break
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
-    }
-
-    // 8. 收集成片：任务 done 时输出图已上传 TOS，但任务记录落服务端是异步的，
-    //    稍等后逐任务拉 /tasks/{id}/assets 取 output 公网地址（无地址时重试一次）。
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-    const mediaUrls: string[] = []
-    let failedTaskCount = 0
-    for (const taskId of taskIds) {
-      const record = useStore.getState().tasks.find((task) => task.id === taskId)
-      if (record?.status !== 'done') {
-        failedTaskCount += 1
-        continue
-      }
-      let collected: string[] = []
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          const assetsResp = await authorizedFetch(`/api/ai-studio/tasks/${encodeURIComponent(taskId)}/assets`)
-          if (assetsResp.ok) {
-            const assetsPayload = await assetsResp.json() as { by_role?: { output?: Array<{ url?: string }> } }
-            collected = (assetsPayload.by_role?.output || [])
-              .map((asset) => asset?.url || '')
-              .filter(Boolean)
-          }
-        } catch {
-          /* 网络抖动：走下面的重试 */
-        }
-        if (collected.length) break
-        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1500))
-      }
-      mediaUrls.push(...collected)
-    }
-
-    if (mediaUrls.length) {
-      await postMediaRequestCallback(requestId, 'complete', mediaUrls)
-      const failedNote = failedTaskCount ? `（另有 ${failedTaskCount} 张任务失败未计入）` : ''
-      showToast(`已生成 ${mediaUrls.length} 张图片并回写媒体单据「已生成」${failedNote}`, 'success')
-    } else {
-      throw new Error(failedTaskCount
-        ? `${failedTaskCount} 张生图任务全部失败，请检查图片生成 API 配置后重试`
-        : '生图任务完成但未收集到成片地址')
-    }
-  }
 
   // 一次性编排入口：sessionStorage 里的 wb_media_request_id 由 App.tsx 模块加载时
   // 从 URL 捕获；读取后立即消费移除，刷新页面（URL 无参数）不会重复触发。
   useEffect(() => {
     if (mediaRequestAutoFlowStartedRef.current) return
+    // 复用配置模式（媒体中心资产卡片 ?reuse_task=）：由 ReuseTaskLoader 填参，
+    // 等用户手动生成，不触发自动编排
+    try {
+      if (window.sessionStorage.getItem('wb_reuse_task_id')) return
+    } catch {
+      /* ignore */
+    }
     let raw: string | null = null
     try {
       raw = window.sessionStorage.getItem('wb_media_request_id')
@@ -2057,6 +1900,7 @@ export default function AmazonPlanner() {
 
   const clearListingPlan = () => {
     setListingText('')
+    setDraft((current) => ({ ...current, productName: '' }))
     setMarketplaceId(DEFAULT_AMAZON_MARKETPLACE_ID)
     setListingImageCount(DEFAULT_LISTING_IMAGE_COUNT)
     setAPlusModuleSpecsByType({})
@@ -2219,6 +2063,7 @@ export default function AmazonPlanner() {
 
     const restoredAPlusModuleSpecsByType = getSessionAPlusModuleSpecsByType(session)
     const restoredMarketplaceId = getSessionMarketplaceId(session)
+    const restoredDraft = fromSessionDraft(session.draft)
     setPlannerMode(session.mode)
     setMarketplaceId(restoredMarketplaceId)
     setAPlusType(session.aPlusType)
@@ -2227,7 +2072,7 @@ export default function AmazonPlanner() {
     setAPlusModuleSpecsByType(restoredAPlusModuleSpecsByType)
     setListingText(session.listingText)
     setInputImages(restoredReferences)
-    setDraft(fromSessionDraft(session.draft))
+    setDraft(restoredDraft)
     setSeriesStyleGuides(session.seriesStyleGuides)
     setSelectedStylePresetId(restoredStyleReference ? restoredStyleReference.presetId : nextStylePresetId)
     setSelectedStyleReference(restoredStyleReference)
@@ -2244,6 +2089,8 @@ export default function AmazonPlanner() {
     setActionProgress({})
     const restoredSession = {
       ...session,
+      title: getPlannerSessionTitle(restoredDraft, session.listingText),
+      draft: toSessionDraft(restoredDraft),
       marketplaceId: restoredMarketplaceId,
       listingImageCount: getSessionListingImageCount(session),
       aPlusModuleSpecs: getAPlusModuleSpecsForSession(restoredAPlusModuleSpecsByType),
@@ -2267,8 +2114,12 @@ export default function AmazonPlanner() {
   const removePlannerSession = async (sessionId: string) => {
     try {
       await deleteAmazonPlannerSession(sessionId)
-      setPlannerSessions((current) => current.filter((session) => session.id !== sessionId))
+      delete plannerDetailCache.current[sessionId]
       if (currentPlannerSessionId === sessionId) setCurrentPlannerSessionId(null)
+      const nextPage = plannerSessions.length <= 1 && plannerPage > 1 ? plannerPage - 1 : plannerPage
+      setPlannerSessions((current) => current.filter((session) => session.id !== sessionId))
+      setPlannerTotal((current) => Math.max(0, current - 1))
+      await loadPlannerPage(nextPage)
       showToast('策划历史已删除', 'success')
     } catch (err) {
       showToast(`策划历史删除失败：${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -2417,9 +2268,9 @@ export default function AmazonPlanner() {
             >
               <HistoryIcon className="h-4 w-4" />
               策划历史
-              {plannerSessions.length > 0 && (
+              {plannerTotal > 0 && (
                 <span className="rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] font-semibold text-gray-500 dark:bg-white/[0.08] dark:text-gray-300">
-                  {plannerSessions.length}
+                  {plannerTotal}
                 </span>
               )}
             </button>
@@ -2449,7 +2300,7 @@ export default function AmazonPlanner() {
                     <div key={session.id} className="ios-card p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">{session.title}</div>
+                          <div className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100" title={session.title}>{session.title}</div>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400">
                             {session._owner && (
                               <span
@@ -2793,12 +2644,31 @@ export default function AmazonPlanner() {
             <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={handleFileUpload} />
           </div>
 
+          <div className={`ios-group mt-5 p-4 ${guideState.target === 'product-name' ? 'ring-1 ring-[hsl(var(--primary)/0.22)]' : ''}`}>
+            <label className="block">
+              <span className={LABEL_CLASS}>
+                产品名称 <span className="text-red-500">*</span>
+              </span>
+              <input
+                ref={productNameInputRef}
+                value={draft.productName}
+                onChange={(event) => setDraft((current) => updateDraft(current, 'productName', event.target.value))}
+                className={`${FIELD_CLASS} ${productNameMissing ? 'ring-1 ring-red-300 dark:ring-red-400/50' : ''}`}
+                placeholder="例：Stainless Steel Insulated Travel Mug（必填）"
+                aria-required="true"
+              />
+            </label>
+            <div className="mt-1.5 text-[11px] leading-relaxed text-gray-400 dark:text-gray-500">
+              必填：用于「我的任务」筛选与同一产品归套展示；商品标题仍可在下方 Product Profile 选填，AI 也会从 Listing 解析。
+            </div>
+          </div>
+
           <div className="mt-5 space-y-5">
             <section>
               <div className="ios-group-title">Product Profile</div>
               <div className="ios-group grid gap-px bg-[hsl(var(--separator))] md:grid-cols-2">
                 {([
-                  ['productTitle', '商品标题', '例：Stainless Steel Insulated Travel Mug'],
+                  ['productTitle', '商品标题（可选）', '选填：例：Stainless Steel Insulated Travel Mug'],
                   ['category', '类目', '例：Kitchen / Sports / Home'],
                   ['brand', '品牌 / 型号', '只填商品真实品牌或型号'],
                   ['color', '颜色', '例：matte black'],

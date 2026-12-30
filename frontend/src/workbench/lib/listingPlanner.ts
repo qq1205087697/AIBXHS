@@ -395,7 +395,9 @@ const STYLE_REFERENCE_GUARD = [
 ].join('\n')
 
 export const DEFAULT_LISTING_IMAGE_COUNT = 7
-export const MIN_LISTING_IMAGE_COUNT = 7
+// 下限放开到 1：媒体任务中心可提报任意张数（如 2 张），选几张策划/生成几张，
+// 不再把小于 7 的数量偷偷钳回 7（旧下限会让「选 2 张」实际仍生成 7 张）
+export const MIN_LISTING_IMAGE_COUNT = 1
 export const MAX_LISTING_IMAGE_COUNT = 12
 export const LISTING_IMAGE_COUNT_OPTIONS = Array.from(
   { length: MAX_LISTING_IMAGE_COUNT - MIN_LISTING_IMAGE_COUNT + 1 },

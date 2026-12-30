@@ -14,6 +14,7 @@ import { buildSettingsFromUrlParams, clearUrlSettingParams, hasUrlSettingParams 
 import { useDockerApiUrlMigrationNotice } from './hooks/useDockerApiUrlMigrationNotice'
 import Header from './components/Header'
 import AmazonPlanner from './components/AmazonPlanner'
+import ReuseTaskLoader from './components/ReuseTaskLoader'
 import ImageEditorPage from './components/ImageEditorPage'
 import SyntheticPerformerTaggerPage from './components/SyntheticPerformerTaggerPage'
 import SearchBar from './components/SearchBar'
@@ -48,12 +49,22 @@ const isEmbedMode =
 // 拉取单据上下文（文案/站点/张数/分辨率/风格）并自动策划——关联落库由后端
 // upsert_tasks 从 TaskRecord.category.mediaRequestId 读取核验。独立使用工作台时
 // 无该参数，行为不变。
+// 复用配置（V1.1 P5）：媒体中心资产卡片跳转 ?reuse_task=<task_client_id>&media_request_id=..，
+// 由 ReuseTaskLoader 载入原任务 prompt/参数/参考图后等用户手动生成（不自动编排）；
+// wb_media_request_id 保留，手动提交经 submitTask 的 sticky 注入归集到该单据。
 try {
-  const mreqParam = new URLSearchParams(window.location.search).get('media_request_id')
+  const bootParams = new URLSearchParams(window.location.search)
+  const mreqParam = bootParams.get('media_request_id')
+  const reuseTaskParam = bootParams.get('reuse_task')
   if (mreqParam && /^\d+$/.test(mreqParam)) {
     window.sessionStorage.setItem('wb_media_request_id', mreqParam)
   } else if (!mreqParam) {
     window.sessionStorage.removeItem('wb_media_request_id')
+  }
+  if (reuseTaskParam) {
+    window.sessionStorage.setItem('wb_reuse_task_id', reuseTaskParam)
+  } else {
+    window.sessionStorage.removeItem('wb_reuse_task_id')
   }
 } catch {
   /* sessionStorage 不可用（隐私模式等）时忽略 */
@@ -394,6 +405,7 @@ export default function App() {
             <SyntheticPerformerTaggerPage />
           ) : (
             <>
+              <ReuseTaskLoader />
               <AmazonPlanner />
               <SearchBar />
               <TaskGrid />

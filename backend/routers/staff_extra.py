@@ -16,7 +16,8 @@ router = APIRouter(prefix="/oa-extra/staff", tags=["oa-extra-staff"])
 
 _STR_COLS = ("title", "phone", "id_number", "birthday", "id_address", "living_address",
              "bank_card", "bank_name", "bank_branch", "hire_date", "fund", "ethnicity",
-             "annual_note", "emergency_contact")
+             "annual_note", "emergency_contact", "ziniao_terminal_code", "ziniao_accounts",
+             "feishu_open_id")
 
 
 def _clean(v) -> str:
@@ -53,7 +54,11 @@ async def import_profiles(file: UploadFile = File(...), db: Session = Depends(ge
              "生日": "birthday", "身份证地址": "id_address", "居住地址": "living_address",
              "银行卡号": "bank_card", "银行名称": "bank_name", "开户行名称": "bank_branch",
              "入职时间": "hire_date", "公积金": "fund", "民族": "ethnicity",
-             "年假": "annual_note", "紧急联系人": "emergency_contact"}
+             "年假": "annual_note", "紧急联系人": "emergency_contact",
+             "紫鸟终端码": "ziniao_terminal_code", "终端码": "ziniao_terminal_code",
+             "经常登录的紫鸟账号": "ziniao_accounts", "紫鸟账号": "ziniao_accounts",
+             "飞书ID": "feishu_open_id", "飞书 Open ID": "feishu_open_id",
+             "飞书OpenID": "feishu_open_id", "飞书 OpenID": "feishu_open_id"}
     for i, row in enumerate(rows[:5]):
         cells = [_clean(c) for c in row or []]
         if "姓名" in cells:
@@ -116,6 +121,14 @@ class ProfileIn(BaseModel):
     ethnicity: Optional[str] = None
     annual_note: Optional[str] = None
     emergency_contact: Optional[str] = None
+    ziniao_terminal_code: Optional[str] = None
+    ziniao_accounts: Optional[str] = None
+    feishu_open_id: Optional[str] = None
+
+
+class FeishuIdSyncIn(BaseModel):
+    user_id_type: str = "open_id"   # open_id（默认，应用隔离）/ union_id（跨应用）
+    dry_run: bool = False           # True=只预检不写库
 
 
 def _serialize(p: OaEmployeeProfile) -> dict:
@@ -127,6 +140,34 @@ def list_profiles(db: Session = Depends(get_db), _: User = Depends(get_current_a
     """管理员：全员档案（前端按姓名/账号关联到人员列表）"""
     rows = db.query(OaEmployeeProfile).filter(OaEmployeeProfile.deleted_at.is_(None)).all()
     return {"success": True, "data": [_serialize(p) for p in rows]}
+
+
+@router.post("/sync-feishu-id")
+def sync_feishu_id(payload: FeishuIdSyncIn = FeishuIdSyncIn(),
+                   db: Session = Depends(get_db),
+                   _: User = Depends(get_current_admin_user)):
+    """从 .env 配置的紫鸟「终端码/账号花名册」多维表同步「填写人」飞书 ID 回填花名册。
+
+    - user_id_type=open_id（默认）：当前飞书应用视角的 open_id（ou_ 开头，应用隔离）
+    - user_id_type=union_id：跨同一开发者下应用通用的 union_id（on_ 开头）
+    - dry_run=true：只返回匹配与变更预览，不写库
+    """
+    from services import ziniao_roster_service as svc
+    id_type = (payload.user_id_type or "open_id").strip()
+    if id_type not in ("open_id", "union_id", "user_id"):
+        raise HTTPException(400, "user_id_type 仅支持 open_id / union_id / user_id")
+    try:
+        report = svc.sync_feishu_open_ids(db, user_id_type=id_type, dry_run=payload.dry_run)
+    except svc.ZiniaoRosterError as e:
+        raise HTTPException(400, str(e))
+    action = "预检" if payload.dry_run else "同步"
+    msg = (f"{action}完成：多维表填写人 {report['total_persons']} 人，"
+           f"匹配花名册 {report['matched_persons']} 人，"
+           f"{'将更新' if payload.dry_run else '更新'}档案 {report['updated_rows']} 条"
+           f"（已一致 {report['unchanged_rows']} 条）")
+    if report["unmatched"]:
+        msg += "；未匹配 " + "、".join(x["name"] for x in report["unmatched"])
+    return {"success": True, "message": msg, "data": report}
 
 
 @router.get("/resume")
@@ -174,7 +215,8 @@ def export_profiles(db: Session = Depends(get_db), user: User = Depends(get_curr
     import urllib.parse as _up
 
     headers = ["职务", "姓名", "电话", "身份号", "生日", "身份证地址", "居住地址",
-               "银行卡号", "银行名称", "开户行名称", "入职时间", "公积金", "民族", "年假", "紧急联系人"]
+               "银行卡号", "银行名称", "开户行名称", "入职时间", "公积金", "民族", "年假", "紧急联系人",
+               "紫鸟终端码", "经常登录的紫鸟账号", "飞书ID"]
     rows = db.query(OaEmployeeProfile).filter(
         OaEmployeeProfile.deleted_at.is_(None),
         OaEmployeeProfile.tenant_id == (getattr(user, "tenant_id", 0) or 0)).all()
@@ -190,8 +232,9 @@ def export_profiles(db: Session = Depends(get_db), user: User = Depends(get_curr
     for p in rows:
         ws.append([p.title, p.nickname, p.phone, p.id_number, p.birthday, p.id_address,
                    p.living_address, p.bank_card, p.bank_name, p.bank_branch,
-                   p.hire_date, p.fund, p.ethnicity, p.annual_note, p.emergency_contact])
-    for col, w in zip("ABCDEFGHIJKLMNO", [12, 10, 14, 20, 12, 30, 30, 20, 12, 18, 12, 8, 8, 8, 22]):
+                   p.hire_date, p.fund, p.ethnicity, p.annual_note, p.emergency_contact,
+                   p.ziniao_terminal_code, p.ziniao_accounts, p.feishu_open_id])
+    for col, w in zip("ABCDEFGHIJKLMNOPQR", [12, 10, 14, 20, 12, 30, 30, 20, 12, 18, 12, 8, 8, 8, 22, 36, 40, 34]):
         ws.column_dimensions[col].width = w
 
     buf = _io.BytesIO()

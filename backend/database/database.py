@@ -160,6 +160,9 @@ def init_db():
         from models.group_message import GroupMessage, GroupsFs, GroupUserPermission
         from models.memo import Memo
         from models.task import Task, TaskAssignee, TaskReply
+        from models.color_translation import ColorTranslation
+        from models.ai_studio import AIStudioProject, AIStudioTask, AIStudioAsset, AIStudioTaskAsset, AIStudioServerConfig
+        from models.product_bound_image import ProductBoundImage
         from models.ad_daily import (
             AdCampaignDaily, AdKeywordDaily, AdSearchTermDaily,
             AdProductDaily, AdOptimizationSuggestion, AdExecutionLog
@@ -169,13 +172,16 @@ def init_db():
         from models.ai_image_layout import AIImageLayout
         from models.aplus_design import AplusDesign
         from models.video_binding_request import VideoBindingRequest
+        from models.finance import FinanceRecord, FinanceCategory, FinanceTemplate, FinancePayeeTag, FinanceRecordAttachment
         from models.admin_robot_item import AdminRobotItem
-        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog
+        from models.notify_bot import NotifyBot, NotifyTemplate, NotifyNode, NotifySendLog, NotifyFeishuApp, NotifyFeishuContact, NotifyDmLog
         from models.performance import PerfScore, PerfMonthReport, PerfReportType, PerfAttendance
         from models.oa import OaAnnouncement, OaLeaveRequest, OaSupplyRecord, OaPhoneBinding, OaSmsCode, OaRecruitPosition, OaInterview, OaRecruitCandidate
-        from models.finance import FinanceRecord
         from models.low_star import LowStarListing, LowStarSnapshot
         from models.platform_sync_log import PlatformSyncLog
+        from models.lingxing_listing_snapshot import (
+            LingxingListingSnapshot, LingxingListingImportBatch,
+        )
         from models.supplier_document import SupplierDocument
 
         # 创建所有表
@@ -196,8 +202,22 @@ def init_db():
         with engine.connect() as conn:
             # OA面试记录表新增候选人关联字段（2026-10-24 面试按人员生成）
             _ensure_columns(conn, [
+                # 财务流水表：一级/二级分类关联列（迁移到 finance_categories 分类表）
+                ("finance_records", "category_id",
+                 "ALTER TABLE finance_records ADD COLUMN category_id INT NULL COMMENT '一级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "sub_category_id",
+                 "ALTER TABLE finance_records ADD COLUMN sub_category_id INT NULL COMMENT '二级分类ID，关联 finance_categories.id'"),
+                ("finance_records", "status",
+                 "ALTER TABLE finance_records ADD COLUMN status VARCHAR(10) NULL COMMENT '状态：支出-待支付/已支付/部分支付/待审批；收入-待收款/已收款/部分收款'"),
                 ("oa_interviews", "candidate_id",
                  "ALTER TABLE oa_interviews ADD COLUMN candidate_id INT NULL COMMENT '关联候选人ID（oa_recruit_candidates.id）'"),
+                # 差评表：ASIN 当前总评分与评论数（RPA 抓取差评时一并写入）
+                ("reviews", "asin_rating",
+                 "ALTER TABLE reviews ADD COLUMN asin_rating FLOAT NULL COMMENT 'ASIN当前总评分（RPA抓取写入）'"),
+                ("reviews", "asin_review_num",
+                 "ALTER TABLE reviews ADD COLUMN asin_review_num INT NULL COMMENT 'ASIN评论数（RPA抓取写入）'"),
+                ("reviews", "vine",
+                 "ALTER TABLE reviews ADD COLUMN vine VARCHAR(20) NULL COMMENT 'Vine评论标识（1=是，空/0=否）'"),
             ])
             # OA入职表新增入职资料字段（2026-10-26）
             onboarding_columns = [
@@ -220,7 +240,33 @@ def init_db():
                     conn.execute(text(f"ALTER TABLE oa_onboardings ADD COLUMN {col_name} {col_def}"))
                 except Exception as e:
                     print(f"添加 oa_onboardings.{col_name} 字段失败（可能已存在）: {e}")
+            # 平台商品「是否已上传平台」列新增前记录状态：仅首次新增时把存量数据全部设为「是」
+            _pp_uploaded_col_existed = _column_exists(conn, "platform_products", "is_uploaded_to_platform")
             _ensure_columns(conn, [
+                # 产品管理：类目字段（与分类 category 独立的业务类目）
+                ("products", "product_category",
+                 "ALTER TABLE products ADD COLUMN product_category VARCHAR(255) NULL "
+                 "COMMENT '产品类目（与分类 category 不同）'"),
+                # 产品管理：父体编码（合并做变体时校验同父体）
+                ("products", "parent_code",
+                 "ALTER TABLE products ADD COLUMN parent_code VARCHAR(100) NULL "
+                 "COMMENT '父体编码'"),
+                # 产品管理：父标题
+                ("products", "parent_title",
+                 "ALTER TABLE products ADD COLUMN parent_title VARCHAR(500) NULL "
+                 "COMMENT '父标题'"),
+                # 产品管理：基本信息颜色字段（开发机器人新品颜色同步写入）
+                ("products", "color",
+                 "ALTER TABLE products ADD COLUMN color VARCHAR(100) NULL "
+                 "COMMENT '颜色（变体颜色）' AFTER parent_title"),
+                # 平台商品：是否已上传平台（新增默认否，存量数据首次建列时统一回填为是）
+                ("platform_products", "is_uploaded_to_platform",
+                 "ALTER TABLE platform_products ADD COLUMN is_uploaded_to_platform TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否已上传平台（1=是 0=否）'"),
+                # 平台商品：亮点（领星 title_differentiation）
+                ("platform_products", "highlight",
+                 "ALTER TABLE platform_products ADD COLUMN highlight TEXT NULL "
+                 "COMMENT '亮点（领星 title_differentiation）'"),
                 # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
                 ("products", "base_table_remark",
                  "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
@@ -297,6 +343,8 @@ def init_db():
                  "ALTER TABLE stores ADD COLUMN ozon_client_id VARCHAR(64) NULL COMMENT 'Ozon Seller API Client-Id'"),
                 ("stores", "ozon_api_key",
                  "ALTER TABLE stores ADD COLUMN ozon_api_key VARCHAR(255) NULL COMMENT 'Ozon Seller API Api-Key（不回传前端）'"),
+                ("stores", "ziniao_start_name",
+                 "ALTER TABLE stores ADD COLUMN ziniao_start_name VARCHAR(100) NULL COMMENT '紫鸟启动名（飞书上传表店铺列优先使用）'"),
                 ("product_selections", "store_group_ids",
                  "ALTER TABLE product_selections ADD COLUMN store_group_ids TEXT NULL COMMENT '申请店铺分组ID列表(JSON数组)'"),
                 # 申请店铺分组改为表格（店铺分组/数量两列），逐行记录各分组申请数量
@@ -321,6 +369,9 @@ def init_db():
                 ("ai_studio_tasks", "product_title",
                  "ALTER TABLE ai_studio_tasks ADD COLUMN product_title VARCHAR(255) NULL "
                  "COMMENT '商品标题（category.productTitle 物化列）'"),
+                ("ai_studio_tasks", "product_name",
+                 "ALTER TABLE ai_studio_tasks ADD COLUMN product_name VARCHAR(255) NULL "
+                 "COMMENT '产品名称（category.productName 物化列，旧数据回退 product_title）'"),
                 ("ai_studio_projects", "summary_json",
                  "ALTER TABLE ai_studio_projects ADD COLUMN summary_json TEXT NULL "
                  "COMMENT '列表摘要 JSON（不含 prompt/base64）'"),
@@ -336,6 +387,8 @@ def init_db():
                  "ALTER TABLE outbound_orders ADD COLUMN shipping_channel VARCHAR(100) NULL COMMENT '发货渠道'"),
                 ("outbound_orders", "weight_kg",
                  "ALTER TABLE outbound_orders ADD COLUMN weight_kg DECIMAL(12,3) NULL COMMENT '重量（公斤）'"),
+                ("outbound_orders", "box_count",
+                 "ALTER TABLE outbound_orders ADD COLUMN box_count INT NULL COMMENT '箱数'"),
                 ("outbound_orders", "goods_location",
                  "ALTER TABLE outbound_orders ADD COLUMN goods_location VARCHAR(200) NULL COMMENT '备货位置（仓库哪个位置）'"),
                 ("outbound_orders", "goods_images",
@@ -354,8 +407,44 @@ def init_db():
                  "ALTER TABLE outbound_orders ADD COLUMN box_label_status VARCHAR(20) NULL COMMENT '箱唛RPA状态：待RPA/已完成/触发失败'"),
                 ("outbound_orders", "rpa_triggered_at",
                  "ALTER TABLE outbound_orders ADD COLUMN rpa_triggered_at DATETIME NULL COMMENT 'RPA任务写入飞书时间'"),
+                # 开发机器人仓库上传：新增尺寸图、平铺图（六面图必传6张）
+                ("ad_product_info", "size_image",
+                 "ALTER TABLE ad_product_info ADD COLUMN size_image TEXT NULL COMMENT '尺寸图（仓库上传，URL文本）'"),
+                ("ad_product_info", "flat_image",
+                 "ALTER TABLE ad_product_info ADD COLUMN flat_image TEXT NULL COMMENT '平铺图（仓库上传，URL文本）'"),
+                # 开发机器人售价（选品价格回传，含价格符号如 $14.99）
+                ("ad_product_info", "selling_price",
+                 "ALTER TABLE ad_product_info ADD COLUMN selling_price VARCHAR(50) NULL COMMENT '售价（含价格符号，如 $14.99）'"),
+                # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
+                ("ad_product_info", "feishu_record_id",
+                 "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),
+                # 开发机器人添加新品：变体颜色（同卡重复颜色自动加序号 红色1/红色2）
+                ("ad_product_info", "color",
+                 "ALTER TABLE ad_product_info ADD COLUMN color VARCHAR(100) NULL "
+                 "COMMENT '颜色（变体颜色；同卡重复自动加序号如红色1）' AFTER urgency"),
+                # 花名册：紫鸟终端码、经常登录的紫鸟账号（来自紫鸟多维表）
+                ("oa_employee_profiles", "ziniao_terminal_code",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_terminal_code VARCHAR(255) NULL COMMENT '紫鸟终端码'"),
+                ("oa_employee_profiles", "ziniao_accounts",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_accounts TEXT NULL COMMENT '经常登录的紫鸟账号'"),
+                # 花名册：飞书 Open ID（来自紫鸟终端/账号花名册多维表「填写人」）
+                ("oa_employee_profiles", "feishu_open_id",
+                 "ALTER TABLE oa_employee_profiles ADD COLUMN feishu_open_id VARCHAR(64) NULL COMMENT '飞书Open ID（紫鸟花名册多维表填写人同步）'"),
+                # 开发新品自动媒体提报资格：仅开发机器人/选品审批自动新建的成品置1，老品默认0
+                ("products", "auto_media_enabled",
+                 "ALTER TABLE products ADD COLUMN auto_media_enabled TINYINT(1) NOT NULL DEFAULT 0 "
+                 "COMMENT '是否参与开发新品自动媒体提报（1=是，仅新品自动创建时置1）'"),
             ])
             conn.commit()
+            # 首次新增「是否已上传平台」列：存量平台数据全部设为「是」
+            if not _pp_uploaded_col_existed:
+                try:
+                    conn.execute(text("UPDATE platform_products SET is_uploaded_to_platform = 1"))
+                    conn.commit()
+                    print("平台商品「是否已上传平台」存量数据已全部设为是")
+                except Exception as e:  # noqa: BLE001
+                    conn.rollback()
+                    print(f"平台商品「是否已上传平台」存量回填失败（不影响启动）: {e}")
 
         # 发票附件单URL → JSON数组迁移（2026-12-10）：invoice_url/invoice_name 数据并入 invoice_urls/invoice_names 后删除旧列
         with engine.connect() as conn:
@@ -615,7 +704,7 @@ def init_db():
                     no INT NOT NULL COMMENT '主单号（审核通过拆单时子单沿用）',
                     seq VARCHAR(20) NOT NULL COMMENT '单据关联号：1 / 1-1 / 1-2',
                     parent_id INT NULL COMMENT '子单的父单ID',
-                    product_id INT NOT NULL COMMENT '产品ID',
+                    product_id INT NULL COMMENT '产品ID（未绑定产品为空）',
                     product_code VARCHAR(100) NULL COMMENT '产品编码',
                     product_name VARCHAR(300) NULL COMMENT '产品名称',
                     product_image VARCHAR(1000) NULL COMMENT '产品主图',
@@ -676,6 +765,24 @@ def init_db():
                     INDEX idx_media_log_request (request_id),
                     INDEX idx_media_log_tenant (tenant_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='媒体创作中心操作日志'
+            """))
+            # 开发机器人新品：全自动媒体提报判定占位表（阶段4/5）
+            # 同一产品 + 媒体类型 + 站点只允许一次自动提报；processing/created 幂等跳过，failed 允许下次扫描重试
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS auto_media_submissions (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id INT NOT NULL COMMENT '租户ID',
+                    product_id INT NOT NULL COMMENT '产品ID products.id',
+                    media_kind VARCHAR(32) NOT NULL COMMENT 'listing / aplus_standard / video_showcase',
+                    site_key VARCHAR(64) NOT NULL DEFAULT '' COMMENT '站点语言键（视频产品展示为空=产品级）',
+                    status VARCHAR(20) NOT NULL DEFAULT 'processing' COMMENT 'processing/created/failed',
+                    media_request_id INT NULL COMMENT '创建的媒体任务ID media_requests.id',
+                    reason VARCHAR(500) NULL COMMENT '失败或跳过原因',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY uk_auto_media_claim (tenant_id, product_id, media_kind, site_key),
+                    INDEX idx_auto_media_request (tenant_id, media_request_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='开发机器人新品自动媒体提报占位'
             """))
             conn.commit()
             # 媒体检测中心：检测批次表
@@ -799,6 +906,39 @@ def init_db():
                     conn.commit()
                 except Exception:
                     pass  # 列已存在则忽略
+            # 媒体检测申请：未绑定产品的 ASIN 也可建单（product_id 允许为空，产品编码/品名置空）
+            try:
+                _nullable = conn.execute(text(
+                    "SELECT IS_NULLABLE FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'media_requests' "
+                    "AND COLUMN_NAME = 'product_id'"
+                )).scalar()
+                if _nullable and str(_nullable).upper() == "NO":
+                    conn.execute(text(
+                        "ALTER TABLE media_requests MODIFY COLUMN product_id INT NULL "
+                        "COMMENT '产品ID（未绑定产品为空）'"
+                    ))
+                    print("列已调整为可空：media_requests.product_id")
+                conn.commit()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"调整 media_requests.product_id 可空失败: {e}")
+            # 媒体任务中心取消「已生成」页签：历史已生成单据直接流转到「待确认」（一次审批）
+            try:
+                conn.execute(text(
+                    "UPDATE media_requests SET stage = '待确认', updated_at = NOW() "
+                    "WHERE stage = '已生成' AND deleted_at IS NULL"
+                ))
+                conn.commit()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"迁移媒体任务已生成阶段失败: {e}")
             # 人名展示统一改为「姓名」：历史数据里的登录账号回填为昵称（无昵称的保持不变）
             _name_backfills = [
                 ("UPDATE ai_video_tasks t JOIN users u ON t.user_id = u.id AND u.tenant_id = t.tenant_id "
@@ -846,6 +986,34 @@ def init_db():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='调度器分布式锁表';
             """
             conn.execute(text(create_lock_table_sql))
+
+            # 创建 startop_gateway_credentials 表（星拓网页版网关凭证，反查流量词）
+            create_startop_cred_table_sql = """
+                CREATE TABLE IF NOT EXISTS startop_gateway_credentials (
+                    id INT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+                    auth_token TEXT NOT NULL COMMENT 'Bearer JWT（不含Bearer前缀，约30天有效期）',
+                    user_code VARCHAR(64) NOT NULL DEFAULT '' COMMENT '账号userCode，参与yignite-sign签名',
+                    expires_at DATETIME NULL COMMENT 'token过期时间（可空，调用方可自查JWT exp）',
+                    tenant_id INT NOT NULL DEFAULT 1 COMMENT '租户ID（凭证按租户隔离）',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+                    INDEX idx_startop_cred_tenant (tenant_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='星拓网页版网关凭证表';
+            """
+            conn.execute(text(create_startop_cred_table_sql))
+            # 为已存在的表补 tenant_id 列与索引
+            try:
+                conn.execute(text(
+                    "ALTER TABLE startop_gateway_credentials "
+                    "ADD COLUMN tenant_id INT NOT NULL DEFAULT 1 COMMENT '租户ID（凭证按租户隔离）'"
+                ))
+                conn.execute(text(
+                    "ALTER TABLE startop_gateway_credentials "
+                    "ADD INDEX idx_startop_cred_tenant (tenant_id)"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 列已存在则忽略
 
             # 创建 product_selections 表（作为备份，以防 ORM 创建失败）
             create_product_selection_table_sql = """
@@ -947,6 +1115,14 @@ def init_db():
                 conn.commit()
         except Exception:
             pass  # 已是 ON UPDATE 或执行失败不影响启动
+
+        # 财务流水表 category 文本列放宽（分类改名后名称可能超 20 字符）
+        try:
+            with engine.connect() as conn:
+                _ensure_column_type(conn, "finance_records", "category", "varchar(50)",
+                                    "ALTER TABLE finance_records MODIFY COLUMN category VARCHAR(50) NOT NULL COMMENT '一级分类名称（冗余文本，兼容旧数据）'")
+        except Exception as e:
+            print(f"finance_records.category 列宽调整失败: {e}")
 
     except Exception as e:
         print(f"数据库初始化失败: {e}")

@@ -7,6 +7,7 @@ from models.user import User
 from pydantic import BaseModel, Field
 from typing import Optional
 import ast
+import asyncio
 import json
 import logging
 import httpx
@@ -390,7 +391,9 @@ async def translate_reply_text(
         system_prompt = "你是一个专业翻译助手，请将以下文本翻译成中文，只输出翻译结果，不要解释。"
 
     try:
-        response = ai_client.chat.completions.create(
+        # OpenAI SDK 同步客户端为阻塞调用，放入线程池执行，避免阻塞事件循环导致全站请求排队
+        response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
             model=settings.OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -491,7 +494,9 @@ async def generate_ai_reply(
 
         logger.info(f"AI生成回复: 邮件ID={email_id}, 需求={requirements[:100] if requirements else '(自动生成)'}")
 
-        response = ai_client.chat.completions.create(
+        # OpenAI SDK 同步客户端为阻塞调用，放入线程池执行，避免阻塞事件循环导致全站请求排队
+        response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
             model=settings.OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -503,7 +508,8 @@ async def generate_ai_reply(
 
         reply_text = response.choices[0].message.content.strip() if response.choices else ""
 
-        translate_response = ai_client.chat.completions.create(
+        translate_response = await asyncio.to_thread(
+            ai_client.chat.completions.create,
             model=settings.OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": "你是一个专业翻译助手，请将以下文本翻译成中文，只输出翻译结果。"},

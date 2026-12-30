@@ -117,7 +117,7 @@ async def get_current_admin_user(current_user: User = Depends(get_current_user),
         role = db.execute(text("""
             SELECT code FROM roles WHERE id = :role_id AND deleted_at IS NULL
         """), {"role_id": current_user.role_id}).fetchone()
-        if role and role[0] in ("admin", "hr"):
+        if role and role[0] in ("admin", "administrator", "hr"):
             is_admin = True
     
     if not is_admin:
@@ -148,7 +148,7 @@ async def get_user_permission_codes(current_user: User = Depends(get_current_use
         role = db.execute(text("""
             SELECT code FROM roles WHERE id = :role_id AND deleted_at IS NULL
         """), {"role_id": current_user.role_id}).fetchone()
-        if role and role[0] == "admin":
+        if role and role[0] in ("admin", "administrator", "hr"):
             is_admin = True
     
     if is_admin:
@@ -179,7 +179,7 @@ class PermissionChecker:
             role = db.execute(text("""
                 SELECT code FROM roles WHERE id = :role_id AND deleted_at IS NULL
             """), {"role_id": current_user.role_id}).fetchone()
-            if role and role[0] == "admin":
+            if role and role[0] in ("admin", "administrator", "hr"):
                 is_admin = True
 
         if is_admin:

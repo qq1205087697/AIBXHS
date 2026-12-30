@@ -131,7 +131,7 @@ def _build_user_prompt(
 参考图数量：{image_count} 张（连接顺序即 <Picture 1> … <Picture {image_count}>）
 人物参考：{person_note}
 口播语言：{voiceover_note}
-产品名称：{product_name or "（未提供，请按方案内容归纳）"}
+产品名称：{product_name or "（未提供，请按方案内容归纳）"}（仅供归纳主题与卖点；名称中的颜色词可能与实物不符，所有颜色、外观细节一律以参考图为准，禁止使用名称中的颜色描述产品）
 
 {plan_label}
 {plan_prompt}

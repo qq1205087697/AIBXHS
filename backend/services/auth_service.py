@@ -244,6 +244,10 @@ def _init_tenant_permissions_and_admin_role(db: Session, tenant_id: int):
         {"name": "查看页面优化", "code": "robot:rating:view", "type": "function", "module": "页面优化机器人", "sort_order": 70},
         {"name": "刷新库存", "code": "robot:rating:import", "type": "function", "module": "页面优化机器人", "sort_order": 71},
         {"name": "开广告", "code": "robot:rating:ad", "type": "function", "module": "页面优化机器人", "sort_order": 72},
+        # Listing生成机器人
+        {"name": "查看Listing生成", "code": "robot:listing:view", "type": "function", "module": "Listing生成机器人", "sort_order": 73},
+        {"name": "AI生成Listing", "code": "robot:listing:generate", "type": "function", "module": "Listing生成机器人", "sort_order": 74},
+        {"name": "删除生成记录", "code": "robot:listing:delete", "type": "function", "module": "Listing生成机器人", "sort_order": 75},
         # AI视频
         {"name": "AI视频", "code": "ai_video:use", "type": "function", "module": "AI视频", "sort_order": 1},
         {"name": "删除视频任务", "code": "media:delete_video", "type": "function", "module": "AI视频", "sort_order": 2},
