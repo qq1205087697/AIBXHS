@@ -4,6 +4,302 @@
 
 ---
 
+## 2026-12-25
+
+### [后端+数据] 平台商品一行多店铺修复：拆分 582 条历史行并同步领星在线商品信息
+- **根因**：「同步产品/信息」按钮（`sync_uncovered_platform_info`）按 `(产品, SKU)` 聚合库存快照的店铺，把同一 SKU 在多个店铺（或父行多店铺）的店铺 ID 写入同一 `platform_products.store_id` 数组，并在已有行上做店铺并集合并，造成一个平台商品挂多个店铺（如 `EU-F-872 / B0HGR7TQTS` 挂 F-DE/F-FR/F-IT/F-ES/F-NL/F-BE）
+- **操作**：
+  1. `backend/services/lingxing_service.py` `sync_uncovered_platform_info`：聚合键改为 `(product_id, sku, 店铺)`，每个店铺独立生成/更新一条平台商品行（`store_id` 单元素数组），已有行匹配键同步改为 `(product_id, sku, store_id)`，不再合并店铺数组；
+  2. 数据拆分：查出 `platform_products` 中 582 条 `store_id` 含多个店铺的行（均为 Amazon），按店铺拆分为 2840 条单店铺行（保留原行 + 新增 2258 条，复制全部字段），拆分后多店铺行 0、无重复冲突；示例 `EU-F-872 / B0HGR7TQTS` 拆成 `[48]`~`[71]` 六条；
+  3. 调用 `sync_lingxing_platform_info` 对拆分后的 2827 行（13 行无 SKU 跳过）同步领星在线商品信息：更新 2246 行（标题 2186、亮点 1870、五点 1806、描述 1804、关键词 1747、价格 2000 等），2 行无数据、12 行已删除 Listing，0 匹配失败；
+- **涉及文件**：`backend/services/lingxing_service.py`（另同步更新注释）
+- **验证**：`py_compile` 通过；`pytest tests/test_lingxing_info_sync.py tests/test_lingxing_asin_sync.py` 42 passed；示例 `EU-F-872` 六条店铺行分别同步为对应国家语言标题/亮点/五点（DE/FR/IT/ES/NL/BE）
+
+## 2026-12-25
+
+### [后端] 产品库收录对标成品：配件不算已收录、不参与同名歧义统计
+- **背景**：产品库覆盖度把 `products` 中配件（`product_type='accessory'`）也计入平台映射与同名统计，导致如「爆款黑色面具」（1 成品 + 1 配件）被判为「品名歧义待确认」；实际收录只应对标成品
+- **操作**：`backend/services/product_lib_coverage_service.py`：
+  1. `_load_keys` 的 SKU/ASIN 映射加载增加 `p.product_type = 'finished'`，只有成品映射才算已收录；
+  2. `_load_name_counts` 同名产品数只统计 `product_type = 'finished'`，配件不再造成同名歧义；
+  3. 更新口径注释
+- **测试**：`backend/tests/test_product_lib_coverage.py` 新增「配件映射不算收录」「一成品一配件不算歧义」用例，`pytest` 14 passed；真实库最新快照未收录总数 475 不变，分类由「疑似缺平台SKU映射 319 / 品名歧义 155 / 未建档 1」变为「**疑似缺平台SKU映射 473 / 品名歧义 1 / 未建档 1**」
+
+### [后端] 海外仓最终口径：显示按 SKU+品名统一（不限国家），只同步当天数据、顶部统计当天总数
+- **用户最终口径**：此前按站点国家拆分父子行/欧洲特殊处理过于复杂，统一简化——
+  显示按「飞书 SKU + SKU名称」匹配快照 SKU/品名，不区分国家/站点/父子行（同一产品所有行都显示该可售数，巴西等同产品行也显示 868）；计数只看当天飞书表（旧日期 12-18/12-19 无当天数据的清零）
+- **操作**：
+  1. `backend/services/overseas_inventory_service.py`：
+     - `dedupe_latest`：只保留全局最新源数据日期（当天）的记录，旧日期无当天数据的产品直接丢弃；当天同一（品名+站点）多 SKU/多记录合并（可售求和、库龄取最大、SKU 合并）；
+     - `apply_overseas_to_snapshot`：清空快照所有行后，仅用当天海外仓记录按 SKU+品名（源表品名=SKU 时按 SKU 弱匹配）回写所有匹配快照行（父行/共享子行/普通行、所有国家统一显示同值），不再按国家过滤或父行合计；
+     - `get_overseas_summary`：只统计当天（最新 record_date）数据，`total_sku`=当天去重产品数、`total_qty`=当天可售之和；
+     - 清理已废弃的站点国家匹配/欧洲特殊逻辑辅助函数
+  2. 前端文案保持「已同步产品」
+- **数据校正**：重整当前 `overseas_inventories`：删除 12-18（191 条/13359）与 12-19（2 条/48）旧日期记录，只保留 12-25 的 489 条、可售合计 23714；重新回写最新快照（命中 1387 行）：示例 `B0H49H541T` 父行、美国子行、墨西哥子行、独立巴西行全部显示 868（库龄 161）；顶部显示 `已同步产品：487 个 / 可售合计：23714`（最后同步时间保留 15:33）
+- **验证**：重写 `backend/tests/test_overseas_apply.py` 并更新 `test_overseas_dedupe.py`（统一显示含巴西 868、仅当天数据旧产品清零、弱匹配/合并 SKU、当天汇总 23714 口径），`pytest tests/test_overseas_dedupe.py tests/test_overseas_apply.py` 17 passed；`py_compile` 通过
+
+### [后端+前端] 海外仓汇总按同一产品只算一次（可售之和），同步去重改为产品+站点级
+- **背景**：顶部「已同步 SKU：917 / 可售合计：56278」仍偏高——`overseas_inventories` 按 `(SKU, 品名)` 去重，同一产品的新旧 SKU（如 `USA-D-661` 与 `USA-C-885` 都是「干花野花蛋糕装饰」868）各存一行，旧日期记录被重复计入可售合计
+- **操作**：
+  1. `backend/services/overseas_inventory_service.py`：
+     - `dedupe_latest` 改为以「同一产品（品名）+ 站点」为唯一键：只取最新日期，当日多条记录（不同 SKU/分仓）合并——可售求和、最大库龄取非空最大、SKU 合并为「A、B」；同产品旧日期的旧 SKU 记录不再重复计入；同产品不同站点（美国/欧洲）分开保留供按站点回写；
+     - `get_overseas_summary`：已同步数量改按 `COUNT(DISTINCT product_name)` 统计（同一产品跨站点只算一次），可售合计为各产品/站点最新可售之和；
+     - `apply_overseas_to_snapshot`：兼容合并后的多 SKU 字段（按顿号拆分后匹配快照明细行），欧洲同步与父行去重口径不变；
+     - 同步进度/完成文案由「SKU」改为「产品」
+  2. `frontend/src/pages/InventoryBot.tsx`：左上角徽标文案「已同步 SKU」改为「已同步产品」
+- **涉及文件**：`backend/services/overseas_inventory_service.py`、`frontend/src/pages/InventoryBot.tsx`、`backend/tests/test_overseas_dedupe.py`、`backend/tests/test_overseas_apply.py`
+- **数据校正**：用新口径重整当前 `overseas_inventories`（917 行 → 682 条产品/站点记录，可售合计 56278 → 37121）并重新回写最新快照（命中 725 行，保留原同步时间 2026-12-25 15:33）；顶部显示 `已同步产品：680 个 / 可售合计：37121`；示例 `B0H49H541T` 美国子行 868/父行 868/墨西哥与巴西 0 不变
+- **验证**：`pytest tests/test_overseas_dedupe.py tests/test_overseas_apply.py` 18 passed（新增同品名多 SKU 合并、旧日期旧 SKU 丢弃、跨站点保留、汇总去重计数用例）；`py_compile` 通过；`tsc --noEmit` 改动文件无新增报错
+
+### [后端+前端] 海外仓按站点国家回写子行，父行按去重源产品合计（独立国家不串算）
+- **背景**：原回写按 `(SKU, 品名)` 直接写库存快照「主行」，不看飞书「站点」也不写共享子行——示例 `USA-C-885 / 干花野花蛋糕装饰 / 868 / 美国`：父行（美国、墨西哥）=868、美国子行=0、墨西哥子行=0，同 SKU 的独立巴西普通行也被误写成 868；全库还有大量美国站海外仓值串写到墨西哥/巴西/加拿大等行
+- **操作**：
+  1. `backend/services/overseas_inventory_service.py` 重写 `apply_overseas_to_snapshot`：
+     - 快照行全量清零（含子行/父行）后，明细行（共享子行 + 普通行）按 SKU+品名（源表品名缺失时按 SKU 弱匹配）+ 飞书「站点」对应国家匹配写入（站点=美国只写国家为美国的行，不串写到墨西哥/巴西）；
+     - 站点=欧洲：按同一产品（品名）合并多行源数据（可售之和、库龄取最大），同步到所有匹配的欧洲国家明细行（共享子行 + 普通行；源 SKU 变更也能按品名匹配，如 EU-A-586 → EU-F-874）；
+     - 父汇总行（`summary_flag='是'`）= 自己名下共享子行命中的**去重源产品**可售之和（同一产品只算一次，不同产品可售相加；最大库龄取非空最大），独立国家（如巴西普通行）不在其子行列表，不参与合计；
+     - 批量 CASE WHEN 回写，保持单语句往返性能；同步状态文案「主行写入」改为「快照回写」
+  2. `backend/services/inventory_service.py`：`get_summary_children` 子行输出新增 `overseas_inventory` / `overseas_max_age`；列表注释更新
+  3. `frontend/src/pages/InventoryBot.tsx`：海外仓列移除「共享库存子行恒显示 -」的限制；子行列包装复用主列渲染（数值 + 最大库龄 Tooltip）
+  4. `backend/services/scheduler.py`：定时同步完成日志文案同步调整
+- **涉及文件**：`backend/services/overseas_inventory_service.py`、`backend/services/inventory_service.py`、`backend/services/scheduler.py`、`frontend/src/pages/InventoryBot.tsx`
+- **数据校正**：用新口径回写当前最新快照（2026-12-24，命中 725 行）；示例 ASIN `B0H49H541T`：父行 `Roaring-US、Roaring-MX` = 868、美国子行 = 868（库龄 160）、墨西哥子行 = 0、独立巴西行 `Roaring-BR` = 0；欧洲 `EU-A-404` 法国/意大利/西班牙/英国子行均 = 16、父行 = 16（同一产品只算一次）；`EU-F-874`（源 SKU EU-A-586 品名匹配）德国/法国/意大利/西班牙/荷兰/比利时子行与父行均 = 38
+- **验证**：新增 `backend/tests/test_overseas_apply.py`（美国示例/巴西隔离、父行仅合计自己子行、欧洲全国家同步且父行不翻倍、Europe SKU 变更按品名匹配与同品名可售之和、弱匹配与旧值清零）；`pytest tests/test_overseas_apply.py tests/test_overseas_dedupe.py` 15 passed；`py_compile` 通过；`get_summary_children` 实测返回 `Roaring-US overseas=868 / Roaring-MX overseas=0`；`tsc --noEmit` 无新增报错（仅存量 `UploadProps`）；`npm run build` 通过（13.58s）
+
+### [后端] 上品成功回传接口：按「紫鸟登录账号 + 站点 + SKU」定位平台商品行，标记已上传并立即同步 ASIN
+- **需求**：请求方在上品成功后只回传 `ziniao_account`（紫鸟登录账号）、`site`（站点）、`sku`；由 API 确定是哪一个产品，将其平台商品行「是否已上传平台」置为「是」，并立即只同步一次 ASIN
+- **接口**：`POST /api/products/list-to-platform-callback`（`backend/routers/products.py` `list_to_platform_callback_by_sku`），请求体 JSON `{"ziniao_account": "...", "site": "...", "sku": "..."}`
+- **鉴权（二选一）**：
+  - 请求头 `X-Callback-Token` = `.env` 的 `RPA_UPLOAD_CALLBACK_TOKEN`（RPA 免登录回传，operator 记为「上品回传」）；服务端未配置令牌返回 503，令牌不匹配返回 401
+  - 请求头 `Authorization: Bearer <登录 token>`（复用 `get_current_user` + `PermissionChecker("platform:edit","product:edit")`，operator 为登录用户）
+  - 均未携带返回 401
+- **定位规则**：
+  1. `TRIM(ziniao_account)` + 归一化站点 在 `stores` 中匹配唯一店铺：限 `platform='amazon'`、`status='active'`、`deleted_at IS NULL`；站点兼容中文国家名（如「英国」）、代码别名（US/UK/GB/DE…）与「站/站点」后缀（`_normalize_site_name`）
+  2. 用店铺 id（`platform_products.store_id` 为 JSON 数组，解析判断包含）+ `TRIM(sku)` 匹配唯一未删除 Amazon 平台商品行（`LEFT JOIN products` 带出产品编码/名称）
+  3. 错误码：参数为空 400；店铺未找到 / 平台商品行未找到 404；店铺不唯一 / 平台商品行不唯一 409；其余异常 500
+- **处理流程**：公共收尾 `_mark_uploaded_and_sync_asin`（与「上品至平台」接口 `POST /{product_id}/platform-products/list-to-platform` 共用）——先 `UPDATE is_uploaded_to_platform=1` 并 `commit`，再调用 `sync_lingxing_asin(platform_product_ids=[行 id], operator_id/operator_name)` 只补全空 ASIN；同步异常不回滚已上传标记，错误写入 `asin_sync.error`（由每小时定时任务重试）；已有 ASIN 的行不调领星（幂等，`rows_total=0`、`lingxing_calls=0`）
+- **返回**：`{success: true, message: "上品成功：产品 ...（平台商品 id=...，店铺 ...，SKU ...）已标记为已上传平台|原本已是已上传平台；ASIN 同步：补全 N 条...", data: {matched, product_id, product_code, product_name, platform_product_id, platform: "amazon", store_id, store_name, ziniao_account, site（归一化后）, sku, is_uploaded_to_platform: true, newly_marked_uploaded, asin, asin_sync: {batch_id, rows_total, rows_changed, rows_updated, rows_no_data, rows_unmatched_store, skipped_no_sku, lingxing_calls, rows, errors}}}`
+- **测试/验证**：`backend/tests/test_lingxing_asin_sync.py` 追加 5 用例（正常标记+同步 ASIN 与日志 operator=上品回传；站点别名 `UK`/`英国站` 命中且已有 ASIN 不调领星；404/400/409 与软删店铺不参与匹配；店铺+SKU 多条行 409；无鉴权/错令牌/未配置令牌 401/503 及 JWT 通道成功且 operator=登录用户），共 13 passed；`test_lingxing_info_sync.py + test_overseas_dedupe.py` 39 passed；`py_compile` 通过；重启本地后端后 HTTP 实测：无鉴权 401、错令牌 401、空参数 400、不存在 SKU 404，`{"ziniao_account":"B账号账户管理","site":"UK","sku":"UK-B-1204"}` 返回 200（命中产品 4093、平台行 63166、店铺 LaVenty-EU-UK、ASIN `B0H8WND8MQ`，`newly_marked_uploaded=false`、`asin_sync.rows_total=0`）
+- **说明**：需部署新代码到服务器并重启后端后，请求方即可调用该回传接口；服务器 `.env` 需含 `RPA_UPLOAD_CALLBACK_TOKEN`
+
+### [数据修正] 合并重复店铺 LaVenty-UK-UK → LaVenty-EU-UK，并补全平台商品 63166 的 ASIN
+- **背景**：「二厂丛林带球宝宝蛋糕」（产品 4093）的 Amazon 平台行 id=63166（店铺 `[11] LaVenty-UK-UK`、SKU `UK-B-1204`、ASIN 空）是 500 条「已上传平台=是且 ASIN 为空」中唯一店铺未匹配领星的行；领星授权店铺只有 `LaVenty-EU-UK`（sid=1348），没有 `LaVenty-UK-UK`
+- **核查**：本地 `stores` 同时存在 id=11 `LaVenty-UK-UK` 与 id=93 `LaVenty-EU-UK`（同为 B英 / B账号账户管理 / 英国 / 分组 59 / 部门 5；id=93 已被 955 条平台行使用，id=11 仅被 63166 一行引用）；全库字面引用仅 `stores.name/inventory_name` 与 `threshold_settings.store`（id=47，与 `LaVenty-EU-UK` 的 id=128 阈值完全一致）
+- **数据修正**（备份 `backend/backups/store11_to_93_fix_20261225.json`）：
+  1. `platform_products.id=63166` 的 store_id `[11]` → `[93]`
+  2. `threshold_settings` 删除重复行 id=47（保留 LaVenty-EU-UK 的 id=128）
+  3. `stores.id=11` 软删除（`deleted_at=NOW()`），店铺管理列表不再出现 `LaVenty-UK-UK`
+- **ASIN 补全**：以 `sync_lingxing_asin(platform_product_ids=[63166])` 立即同步（batch `31643039eb1741c4`，operator=店铺修正同步ASIN，1 次领星调用）：`UK-B-1204` 补全 ASIN **B0H8WND8MQ**，已写 `platform_sync_logs` 可撤回；「已上传平台=是 且 ASIN 为空」由 500 → 499
+- **验证**：`/api/stores/` 返回 141 个店铺，含 id=93 `LaVenty-EU-UK`、不含 id=11；`/api/products/4093/platform-products` 中 63166 显示店铺 `LaVenty-EU-UK`、ASIN `B0H8WND8MQ`，该产品 Amazon 行已无空 ASIN；`build_sid_store_map()[93]=1348`
+
+### [后端+前端] 新品上品成功后只同步 ASIN + 每小时定时任务（统一配置）
+- **需求确认**：上品成功回执接口收到请求后确定本次平台商品行 → 将「是否已上传平台」置为「是」→ 立即只同步一次 ASIN；另每小时轮询「是否已上传平台=是 且 ASIN 为空」的行（默认只处理最近 N 天创建的行，可在定时任务设置配置）
+- **仅同步 ASIN 服务**（`backend/services/lingxing_service.py` 新增 `sync_lingxing_asin`）：
+  - 筛选条件：`platform='amazon'`、未删除、`is_uploaded_to_platform=1`、`asin` 为 NULL/空白；支持 `platform_product_ids` / `product_ids` 圈定范围与 `recent_days`（>0 仅最近 N 天创建的行）
+  - 只写入 `asin` 字段，UPDATE 同时限定 `asin` 为空（不覆盖已有 ASIN、不改其他字段）；`dry_run` 只查询不写库
+  - 领星数据源：按店铺+SKU 先查 ERP Listing（`/erp/sc/data/mws/listing`，10 个/批）取 asin，Listing 未取到 asin 的 SKU 再用 `product/search`（20 个/批）兜底；多店铺数组行按候选店铺逐轮查询
+  - 正式写入按批次记录 `platform_sync_logs`（`action=update_platform`，before/after 仅 asin，operator 默认「同步ASIN」/ 定时「定时同步ASIN」），可在同步记录按批次撤回
+- **上品成功接口**（`backend/routers/products.py` `POST /{product_id}/platform-products/list-to-platform`）：由占位接口改为上品成功回执——校验勾选行属于当前产品后，批量置 `is_uploaded_to_platform=1` 并提交，再立即调用 `sync_lingxing_asin`（限本次勾选行）；返回 `{success, message, data:{count, platform_product_ids, marked_uploaded, newly_marked_uploaded, asin_sync:{batch_id, rows_total, rows_changed, rows_updated, rows_no_data, rows_unmatched_store, skipped_no_sku, lingxing_calls, rows, errors}}}`；ASIN 同步异常不影响已上传标记，返回 `asin_sync.error` 并交由每小时任务重试
+- **定时任务**：`scheduler_config_service` 注册 `lingxing_asin_sync`（分组「产品」，每 1 小时，内容参数 `recent_days` 默认 30、范围 0~365，0=不限）；`scheduler.py` 新增 `lingxing_asin_sync_job`（分布式锁 `lingxing_asin_sync`，读取参数后调用服务，operator=定时同步ASIN）并注册 `_JOB_FUNCS`；`save_job_config` 数值参数改为按 param_defs 的 min/max 通用收敛
+- **前端**（`frontend/src/pages/ProductManagement.tsx`、`frontend/src/api.ts`）：上品至平台确认弹窗说明新行为；成功后展示后端汇总信息（含前 5 条 `SKU → ASIN` 明细）并刷新平台商品列表；接口超时提高到 180s
+- **测试/验证**：新增 `backend/tests/test_lingxing_asin_sync.py` 8 用例（筛选/只写 ASIN/来源优先级与兜底/多店铺轮次/recent_days=0 不限/dry_run/范围限定/上品接口成功与失败返回/校验错误/任务注册）；`pytest tests/test_lingxing_asin_sync.py tests/test_lingxing_info_sync.py tests/test_overseas_dedupe.py` 47 passed；`py_compile`、`npm run build` 通过；本地后端重启后 `/api/scheduler/jobs` 返回 27 个任务，含 #18 `lingxing_asin_sync`（每 1 小时、`recent_days=30`），空参数探测上品接口返回 400；当前库中已上传平台且 ASIN 为空共 500 行（近 30 天新建 5 行），默认参数下每小时只轮询近 30 天约 5 行
+- **说明**：仅服务器实例 `ENABLE_SCHEDULER=true` 时定时任务才会运行；本地不执行
+
+### [后端+前端] 海外仓定时同步未运行排查：定位为服务器环境配置缺失，并补齐缺失配置诊断
+- **现象**：库存总览左上角「海外仓: 917 个 · 12-24 09:05」长时间未更新，服务器每日 21:00 的海外仓定时同步没有写入
+- **证据链**（共享库 + 代码路径）：
+  1. `overseas_inventories` 最近写入 `updated_at=2026-12-24 09:05:42`，对应本地 12-24 09:02:44 手动点击 `POST /api/restock/sync-overseas`（`backend/logs/backend.log.1`）；服务器 12-24 21:00、12-25 02:01 均未写库
+  2. `scheduler_locks`：`overseas_inventory_sync` 于 12-25 02:01:11 加锁（expires 02:31:11），`updated_at` 同为 02:01:11 且 `is_active=0` → 同秒释放；`overseas_inventory_sync_job` 只要 `start_sync_async` 真正启动，等待循环至少 `sleep(2)`（即使后台失败也 ≥2 秒后才释放），同秒释放只可能是 `is_configured()` 为 False / `start_sync_async` 因未配置直接返回
+  3. 后端强制单进程（`backend/main.py` `workers=1`），排除多实例竞争；12-24 21:09 快照行上的海外仓值是库存导入 UPSERT 保留的旧值，并非服务器回写
+- **结论**：定时任务调度逻辑正常，原因为服务器运行环境缺少海外仓同步所需环境变量（`FEISHU_SYNC_APP_ID` / `FEISHU_SYNC_APP_SECRET` / `FEISHU_OVERSEAS_BASE_TOKEN` / `FEISHU_OVERSEAS_TABLE_ID` 任一为空）；需在服务器 `backend/.env` 补齐并重启后端（重启后启动补跑 60 秒内自动补同步一次）
+- **改进**：
+  - `backend/services/overseas_inventory_service.py`：新增 `missing_config_keys()`，`is_configured()` 基于其判断；`start_sync_async` 未配置提示列出实际缺失键名；`get_overseas_summary` 返回 `configured` / `missing_config`
+  - `backend/routers/restock.py`：`GET /sync-overseas-status` 增加 `configured` / `missing_config`
+  - `backend/services/scheduler.py`：`overseas_inventory_sync_job` 缺配置时告警列出缺失变量名；修复未拿到分布式锁时 `finally` 仍释放锁的问题（`acquired` 标记）
+  - `frontend/src/pages/InventoryBot.tsx`：`configured === false` 时海外仓角标变琥珀色并显示「· 未配置同步」，悬停提示列出缺失变量
+- **验证**：`py_compile` 通过；`pytest tests/test_overseas_dedupe.py tests/test_lingxing_info_sync.py` 39 passed（新增缺失配置诊断用例）；`npm run build` 通过；本地重启后 `/api/restock/overseas-summary` 返回 `configured=true, missing_config=[]`
+
+### [后端+前端] 全量同步领星信息接入「定时任务设置」（仅服务器调度，本地不执行）
+- **背景**：全量同步此前只有独立脚本与产品管理页进度条，没有定时任务入口；按要求纳入「系统设置 → 定时任务设置」，沿用现有约定「仅服务器实例 `.env` `ENABLE_SCHEDULER=true` 才启动调度器，本地默认 false 不会执行」
+- **任务注册**（`backend/services/scheduler_config_service.py`）：新增 `lingxing_full_sync`（分组「产品」，默认 cron 每周日 01:00，避开 03:30 的低分产品统计 Listing 采集）；`details` 补充说明（单次约 40~70 分钟、进度在产品管理页查看、按店铺批次可撤回）
+- **调度执行**（`backend/services/scheduler.py`）：新增 `lingxing_full_sync_job` 并注册到 `_JOB_FUNCS`（启动/保存配置时经 `apply_job_schedule` / `apply_all_job_configs` 自动生效，`max_instances=1`、`coalesce=True`）；分布式锁 `lingxing_full_sync`（360 分钟）+ 运行前心跳检测（状态/日志 5 分钟内写入视为手动脚本运行中则跳过）避免并发；每次定时执行 `reset=True` 做完整全量刷新，operator=定时全量同步
+- **脚本重构**（`backend/scripts/run_full_lingxing_sync.py`）：`main()` 主体抽为 `run_full_sync(tenant_id, platform, execute, reset, only_store, retry_errors, operator_id, operator_name, emit_result) -> dict`，CLI 参数与行为保持不变；新增 `is_running_recently()`、`latest_log_path()`；`log()` 按天切换日志文件（适配后端常驻进程跨天）
+- **前端**（`frontend/src/pages/ScheduledTasks.tsx`）：定时任务页默认每页 10 → 20 条（共 26 条，第一页即可看到新增的「全量同步领星信息（亚马逊平台商品）」以及此前位于第 2 页的「海外仓库存每日同步」「海外仓库存快照补写」；也可用搜索框搜索）
+- **海外仓排查**：代码与数据均在——`InventoryBot.tsx` 的「海外仓」列/角标/同步按钮未改动，`overseas_inventories` 492 行、最新快照（12-24）476 行有海外仓值，本地 `.env` 飞书海外仓配置 `is_configured()=True`；定时任务设置页两个海外仓任务未被移除，只是排在第 17/18 条（原每页 10 条时在第 2 页）。另发现 `overseas_inventories.updated_at` 最近一次写入为 12-24 09:05（本地手动同步），服务器 12-25 02:01 的定时补跑锁秒级释放且未写库，需在服务器核对 `.env` 的 `FEISHU_OVERSEAS_BASE_TOKEN` / `FEISHU_OVERSEAS_TABLE_ID` 与服务器日志
+- **验证**：`py_compile` 通过；`pytest tests/test_lingxing_info_sync.py` 29 passed；`run_full_sync` 空租户冒烟与 `is_running_recently` 判断通过；`npm run build` 通过；本地后端重启后 `/api/scheduler/jobs` 返回 26 个任务含 `lingxing_full_sync`（#17，cron 周日 01:00）与两个海外仓任务（#18/#19），`/api/products/sync-lingxing-info/full-progress` 仍为 104/104 已完成
+
+---
+
+## 2026-12-24
+
+### [后端] 亮点回填：ERP Listing 的 title_differentiation 作为亮点兜底（修复部分行亮点为空）
+- **核查背景**：确认 `/erp/sc/data/mws/listing` 实际字段（实测单条记录 72 个字段）：返回标题 `item_name`、亮点 `title_differentiation`、`asin`、价格 `price/list_price/listing_price`、币种 `currency_code`、状态 `status/is_delete`、`local_sku`、`small_image_url` 等；**不返回描述、五点描述、关键词**（这些只在 `product/search` 的 `attributes.product_description / bullet_point / generic_keyword` 中）
+- **发现的缺口**：部分站点/商品的 `product/search` 不返回 `attributes.title_differentiation`，且已删除 Listing 的行不走搜索；而之前 `build_lingxing_incoming_fields` 的亮点只取 `parsed.highlight`，未用 Listing 的 `title_differentiation` 兜底，导致这些行亮点为空（抽查：`store:17` 18 行、`store:93` 72 行、`store:10` 132 行，多为已删除 Listing 行；`store:28/36` 该字段本身为空）
+- **修复**（`backend/services/lingxing_service.py`）：`build_lingxing_incoming_fields` 在 `parsed["highlight"]` 为空时回退取 `listing["title_differentiation"]`；新同步（含流水线脚本）自动生效；新增单测 `test_build_incoming_highlight_listing_fallback`（29 passed）
+- **回填**（新增 `backend/scripts/backfill_highlight_from_listing.py`）：只取 Listing 的 `title_differentiation`，按店铺整店分页/小店铺批量查询，仅补全本地 `highlight` 为空的行，每批写 `platform_sync_logs`（operator=亮点回填，按店铺 batch_id 可撤回）；`store:17` 验证回填 18 行、0 错误、4 次调用；**全量回填完成于 10:44:36**：查 101 个领星店铺（195 次 Listing 调用、0 错误，耗时约 5 分钟），命中并可回填 1,176 行（44 个店铺分组，另含 store:17 的 18 行，共 1,194 行）；回填后本地 `highlight` 非空行 24,090 → 25,284；回填日志按店铺 44 个批次可撤回
+
+### [后端] 全量同步完成（流水线版）：104 组全部成功、0 错误，总耗时约 70 分钟
+- **执行结果**（租户 1 Amazon 未删除 60,979 行；空 SKU 6 行跳过，有效 60,973 行）：
+  - 104/104 个主店铺分组 `done`，**错误分组 0**，状态文件 `backend/backups/full_lingxing_sync_state.json`
+  - 更新 **60,085 行**（补全字段 173,648、覆盖字段 81,824）；未变更 347 行；领星无数据 540 行；未匹配店铺 1 行（`store:11`）
+  - 已删除 Listing 行 23,820 行；接口调用合计 2,623 次；同步日志 60,385 条，分属 103 个批次（`store:11` 无字段变更无日志），可在「同步记录」按店铺批次撤回
+  - 当前库内状态分布：on_sale 22,774、off_sale 13,850、deleted 23,820、active 535（多为领星无数据保留本地旧值）
+- **耗时**：18:07:22 首次启动（旧顺序版跑了 12 组 + 2 个小分组），18:37:05 流水线版续跑剩余 90 组 / 50,909 行，**19:17:46 完成**（流水线阶段 40 分 49 秒，全量总计约 70 分钟；原串行方案估算 4~6 小时）
+- **验证**：`full-progress` 接口返回 `all_finished=true`、104/104 组、60,973/60,973 行（100%）、`error_groups=[]`；小店铺测试 `store:103`、`store:182` 与全量过程 0 错误；`pytest tests/test_lingxing_info_sync.py` 28 passed
+
+### [后端] 全量同步大幅提速：流水线并行 + 已删除 Listing 跳过在线商品查询
+- **目标**：全量剩余约 5 万行，目标压到 1 小时以内
+- **数据依据**：统计已完成分组 7,108 行的 `platform_sync_logs`：已删除 Listing 行 2,473 条（约 35%），其搜索专属字段（亮点/描述/五点/关键词）变更为 **0 条**（这些行仅由 ERP Listing 兜底更新 title/asin/price/currency/status + 成本价），说明 `product/search` 对已删除 Listing 无数据，可安全跳过搜索
+- **限流实证**：对 `product/search` 并发 3 个请求全部返回 `3001008 new requests too frequently`，确认令牌桶容量 1（APP ID + URL）只能串行；不同接口 URL 可并行
+- **改动**（`backend/scripts/run_full_lingxing_sync.py` 重写为流水线）：
+  1. 三条接口链路独立线程并行：Listing 线程（整店分页/小店铺批量，含已删除）→ 过滤已删除 Listing 的 SKU → 搜索线程调 `product/search`；成本线程在 Listing 就绪后查 `productList` 与搜索并行；主线程在搜索完成后计算差异并批量写库（多行 CASE UPDATE + 多值 INSERT 日志），与下一店铺搜索重叠
+  2. 已删除 Listing 的 SKU 跳过 `product/search`（省约 35% 搜索调用），仍保留 Listing 标题/ASIN/价格/币种/状态兜底及成本价
+  3. 多店铺数组行（582 行、13 个主店铺分组）在流水线末尾复用 `sync_lingxing_platform_info` 按候选店铺顺序回退；被中断的分组（`running`/`pending_fallback`）沿用原 `batch_id`，同店铺整批撤回不拆分
+  4. 进度状态新增 `current_key`/`current_stage` 与 `pending_fallback`；`backend/routers/products.py` 的 `full-progress` 接口支持当前分组提示、把 `pending_fallback` 行计入已处理与汇总（避免进度/ETA 偏差）
+- **验证与效果**：小店铺 `store:103`（43 行）8s 更新 43/43、`store:182`（172 行）12s 更新 172/172，均 0 错误；全量 18:37:05 续跑 90 组 / 50,909 行，`store:62`（878 行，874 个活跃 SKU）搜索仅约 19s，`store:9`（824 行）43s 完成 0 错误；18:39 接口显示 16/104 组、12,093/60,973 行（19.8%），预计剩余约 40~45 分钟（约 19:20 前后完成）
+- **说明**：同一接口受领星令牌桶限制无法再靠多线程提速；当前 `.env` 仅 1 个 APP ID（且 Listing 文档注明同账号多 APP ID 共享令牌桶），本轮先以流水线+跳过已删除搜索提速
+
+### [后端] 全量同步 ETA 口径修正（只按本次运行完成的分组估算）
+- **现象**：页面进度条显示「预计剩余约 2 小时 32 分钟」，与 keep-alive 优化后速度不符
+- **原因**：`full-progress` 接口 ETA 取最近 5 个已完成分组（含优化前的慢分组 `store:17` 446s、`store:28` 294s、`store:1` 143s 以及启动开销放大的 5 行小分组 `store:72` 7s），把历史慢速速率套到了剩余 5.5 万行上
+- **修复**（`backend/routers/products.py`）：ETA 仅使用 `finished_at >= state.last_run_at` 的本次运行已完成分组（无则回退最近完成分组），仍取最近 5 个；修正后接口返回 `eta_seconds≈5690`（约 1 小时 35 分钟，8/104 组、6,181/60,973 行 10.1%）
+- **验证**：`py_compile` 通过、直接调用接口核对返回字段；后端重启加载（另：`store:36` 966 行 146s、`store:10` 981 行 56s，不同店铺因活跃 Listing 数量/响应大小不同存在 2~3 倍速度差异）
+
+### [后端] 全量同步提速：HTTP 长连接复用（keep-alive）+ 多线程可行性结论
+- **背景**：全量同步耗时较长，评估多线程/多进程拆分优化
+- **领星限流约束**（官方文档 + 接入指南）：`product/search`、`erp/sc/data/mws/listing`、`local_inventory/productList` 令牌桶容量均为 1，维度为 APP ID + 接口 URL，令牌在请求完成/异常/超时（2min）后才回收；同一接口并发请求会触发 3001008 限流，因此同接口再多线程/多进程拆分也无法提升吞吐；目前仅 `product/search` 与 `mws/listing` 两条独立接口路径并行（已实现），成本价查询与写库在 search 之后串行执行
+- **瓶颈实测**：原来每次 `requests.get/post` 都新建连接，TCP/TLS 握手约 0.75s/次（复用长连接仅 0.015s）；优化前 `product/search`（20 SKU）约 2.07s、`productList` 约 0.96s、Listing 1000 条分页约 8.52s
+- **改动**（`backend/services/lingxing_service.py`）：新增全局共享 `requests.Session`（`_get_http_session`，`HTTPAdapter(pool_connections=8, pool_maxsize=16)` 长连接复用），`call_api` 改用该 Session，`RequestException` 时换连接重试（最多 5 次）
+- **优化后实测**：`product/search` 1.04~1.30s/次、`productList` 0.24s/次、Listing 1000 条分页 2.96s；`store:10`（981 行）用时 56s（同规模 `store:1` 优化前 143s，0 错误，63 次调用）
+- **验证**：`py_compile`、`pytest tests/test_lingxing_info_sync.py` 28 passed；脚本 18:25:48 续跑剩余 98 组（56,767 行），预计剩余约 53~60 分钟（约 19:20 前后完成）；后端已重启加载新代码
+
+### [后端+前端] 全量同步进度可视化（页面进度条）+ 批量写库优化
+- **背景**：全量同步脚本在独立后台运行，产品管理页看不到进度；首组 store:17（2,078 行）实测 446s，其中逐行 UPDATE + INSERT 日志在远程 MySQL 上约 90ms/行（写库阶段约 150s）
+- **进度接口**（`backend/routers/products.py`）：新增 `GET /api/products/sync-lingxing-info/full-progress`，读取 `backend/backups/full_lingxing_sync_state.json` 与最新 `backend/logs/full_lingxing_sync_*.log`，返回运行状态（日志/状态文件 5 分钟心跳判断 running / stalled）、已完成分组数、按计划行数估算的进度百分比、当前分组与阶段（解析 `x-y/n` SKU 进度）、已用时、预计剩余（按最近完成分组秒/行）、累计汇总、最近完成分组、异常分组；分组行数计划（按 `store_ids[0]` 统计、跳过空 SKU）进程内缓存 5 分钟
+- **写库优化**（`backend/services/lingxing_service.py`）：`sync_lingxing_platform_info` 写入改为每 100 行一批——一条多行 `CASE WHEN` UPDATE（仅对发生变更的字段生成 WHEN 子句）+ 一条多值 INSERT 留档日志（新增 `_log_sync_ops_bulk`），替代逐行 UPDATE + INSERT；store:72（5 行）实测更新 5 行、日志 5 条，DB 值与 `after_data` 完全一致；`pytest tests/test_lingxing_info_sync.py` 28 passed
+- **前端**（`frontend/src/pages/ProductManagement.tsx`、`frontend/src/api.ts`）：产品管理表格上方新增全量同步进度条——运行中显示进度条、已完成分组、已处理行数、已用时、预计剩余、当前分组阶段；完成后显示更新/补全/覆盖/无数据/异常分组汇总，可关闭并记忆（localStorage）；切页/刷新后自动恢复；运行中每 4 秒、空闲 15 秒轮询；新增 `productsApi.getFullLingxingInfoSyncProgress`；`npm run build` 通过
+- **执行进展**：store:17（2,078 行）更新 2,051 行（补全 6,559、覆盖 2,760、已删除 Listing 955、129 次调用、0 错误、446s）；store:28（1,033 行）更新 991 行（294s、0 错误）；store:175（19 行）、store:72（5 行）已同步；18:20 起带批量写库优化续跑剩余分组（约 57,838 行），重算预计剩余约 2.5~3 小时（约 21:00 前后完成）
+
+### [后端] 全量同步领星信息：整店分页 + 双路并行 + 按主店铺分批断点续跑脚本
+- **背景**：全量范围租户 1 Amazon 未删除 60,979 行 / 6,872 产品 / 104 个主店铺分组（1 个店铺未匹配领星，6 行空 SKU 跳过，多店铺数组行 582 行按 `store_ids[0]` 归属）；旧逻辑逐批查询 Listing/search 串行约 9,767 次接口调用，估算需 4~6 小时
+- **优化**（`backend/services/lingxing_service.py`）：
+  1. `call_api` 增加 `return_body` 参数（读取 Listing 响应的 `total`）；`sync_lingxing_platform_info` 增加 `store_id_filter`（按 `store_ids[0]` 分批过滤，避免重复调用）
+  2. Listing 查询：店铺 SKU 数 ≥ 100 时改为整店分页（`offset/length=1000`）再按需过滤，小店铺按每批 10 个 `seller_sku` 查询
+  3. 两条接口路径用 `ThreadPoolExecutor(max_workers=2)` 并行（`product/search` 每批 20 个 + `mws/listing`）；领星文档确认两个接口令牌桶容量均为 1 且维度为 APP ID + 接口 URL，因此同路径保持串行、跨路径可并行
+- **脚本**（`backend/scripts/run_full_lingxing_sync.py`）：按主店铺分组逐组调用同步函数，每组独立 `batch_id`（可在同步记录按组撤回）；进度断点写入 `backend/backups/full_lingxing_sync_state.json`，日志写入 `backend/logs/full_lingxing_sync_YYYYMMDD.log`；支持 `--execute`（默认 dry-run）、`--reset`、`--only-store`、`--retry-errors`
+- **耗时估算**（实测：店铺 17 的 100 行 dry-run 37.3s / 10 次调用；单次 `product/search` 0.9~2.1s、Listing 1000 条分页约 8.5s、`productList` 约 1s）：唯一 (sid, sku) 约 63,219 个 → search 约 3,161 次调用 ≈ 80~110 分钟，Listing 整店分页约 35~45 分钟（与 search 并行），成本价查询约 3~5 分钟，全量预计 **1.5~2.5 小时**
+- **执行**：后端已重启加载优化代码；小店铺 store:175（19 行）正式执行 9s / 4 次调用，更新 18 行（补全 35、覆盖 18、0 错误，批次 `4613d08232404a3e`）；全量任务于 18:08 后台启动（103 组 / 60,954 行，续跑跳过 store:175）
+
+### [后端+前端] 平台商品新增「亮点」字段（领星 title_differentiation 同步）+ 标题/亮点合并串拆分
+- **背景**：领星部分 Listing 的 `summaries.itemName` 会把「标题 | 亮点」用 `|` 拼在一起（如 `décorations marines pour premier anniversaire thème jaune bleu guirlande | décorations marines ... banderole un an après animaux océan`），而领星独立字段 `attributes.item_name` / `attributes.title_differentiation` 分别存标题与亮点；之前只取合并标题、本地无亮点字段导致亮点缺失
+- **改动**：
+  1. 数据库：`platform_products` 新增 `highlight TEXT NULL` 列（`backend/database/database.py` 启动迁移补列；已对正式库执行 ALTER）
+  2. 解析（`backend/services/lingxing_service.py`）：
+     - 新增 `split_title_highlight` 拆分 `|`/`｜` 合并串；`parse_published_product_info` 返回 `highlight`
+     - 覆盖领星三种实际情况：
+       1) 标题/亮点本来就正常分开：标题取 `item_name`，亮点取 `title_differentiation`
+       2) 标题与亮点合并进标题且独立亮点字段为空：`item_name`/`summaries.itemName` 含 `|` 时拆分（前标题、后亮点）
+       3) 标题是合并串且独立亮点字段也有值：亮点取 `title_differentiation`，标题取 `|` 前部分（纯标题则原样取 `item_name`）
+     - `LINGXING_INFO_FIELDS` 加入 `highlight`；新旧两个同步流程（`sync_lingxing_platform_info` 与 `sync_uncovered_platform_info`）均写入/补全 highlight；`rollback_sync_batch` 允许字段加入 `highlight`
+  3. 接口（`backend/routers/products.py`）：平台商品查询返回 `highlight`（`get_platform_products` / `get_product`）；新增/编辑平台商品支持 `highlight`；编辑/删除日志 before_data/after_data 包含 highlight
+  4. 前端（`frontend/src/pages/ProductManagement.tsx`、`frontend/src/api.ts`）：平台商品编辑弹窗在「标题」下方新增「亮点」输入框；平台商品列表/列设置新增「亮点」列；同步预览字段标签加入「亮点」并在说明中标注标题/亮点拆分规则
+- **数据同步**：对产品 `BXHS-CP-00002`「E-水母1岁横幅」（13 行）执行同步（批次 `c45db09d2cec4820`）：9 行补全亮点（如 id=37575 E-BE 亮点=`décorations marines ... banderole un an après animaux océan`），2 行标题按领星独立字段更新，其余价格/成本/描述/五点/关键词/状态按规则同步；本地无合并标题残留
+- **测试/验证**：`pytest tests/test_lingxing_info_sync.py tests/test_product_lib_coverage.py` 41 passed（新增标题/亮点三种情况 + 全角分隔符等用例）；真实预览 row id=3581（标题合并串且亮点独立字段为空）正确拆分标题与亮点 `ADULT USE ONLY`；`npm run build` 通过；`get_platform_products` 实测返回 highlight；后端重启并探测路由存活
+- **后续**：历史存量标题中仍含 `|` 的行（约 4098 行）未做无差别本地拆分，重新在产品管理勾选对应产品点「同步领星信息」即可按领星字段自动修正标题与亮点
+
+### [后端] 修复同步领星信息未读取本地已有 ASIN（导致已有 ASIN 被误判为空反复补全/覆盖）
+- **现象**：管理员执行「同步领星信息」后，产品 `BXHS-CP-00001` 的 12 行本地明明已有 ASIN，结果仍显示并写入 ASIN「补全」（同步记录 `before_data.asin` 为 null）
+- **原因**：`sync_lingxing_platform_info` 查询 `platform_products` 的 SELECT 未包含 `asin` 列，`existing` 字典里没有 asin → 每次都被当作“本地为空”，触发 fill/overwrite（同值时写回同值并产生错误日志；若本地不一致还会被覆盖）
+- **修复**：SELECT 增加 `asin` 并映射到 `existing["asin"]`，ASIN 与其他字段统一走差异判断：本地无值→补全；本地有值且一致→不产生变更、不写入、预览不显示；本地有值与领星不一致→领星覆盖；领星无值→保留本地；新增单测 `test_existing_asin_only_overwritten_when_different_not_when_equal`
+- **数据清理**：核对批次 `dfd5c8531ca64867` 的 12 条日志均为 ASIN 同值空写（当前 DB 值与 after_data 一致，before_data 因缺列记录为 null，若撤回会误把 ASIN 置空）→ 已删除这 12 条无效日志；本地 ASIN 实际值未变
+- **验证**：真实预览产品 1 的已有 ASIN 行（177/38552/38557）`rows_changed=0`；`pytest tests/test_lingxing_info_sync.py` 19 passed
+
+### [后端+前端] 两个领星同步任务支持切页返回恢复（异步不中断、返回可接管进度/结果）
+- **背景**：产品管理页切换路由会卸载组件，之前离开页面后前端轮询/弹窗状态丢失，返回后需重新点击才能看到任务结果
+- **后端**（`backend/routers/products.py`）：`sync-platform-info` 与 `sync-lingxing-info` 任务状态新增 `job_id`、`finished_at`（结束时间戳），新同步额外返回 `product_ids`（用于预览完成后继续执行所选产品）；任务仍在后台线程异步执行，结果保留在进程内按租户任务状态中
+- **前端**（`frontend/src/pages/ProductManagement.tsx`）：两个同步任务在页面挂载时自动查询状态——若仍在运行则恢复按钮「预览中/同步中 + 阶段」并接管轮询，完成时自动弹预览/结果弹窗；若刚完成（30 分钟内、本标签页未展示过该 job）则自动恢复结果弹窗；已展示过的任务用 sessionStorage 记录避免重复弹出；任务失败也会恢复报错提示
+- **验证**：`py_compile`、`pytest tests/test_lingxing_info_sync.py` 18 passed、`npm run build` 通过、后端重启并探测存活
+
+### [后端+前端] 同步领星信息补齐 ERP Listing 兜底（已删除状态 + ASIN + 价格币种 + 本地 SKU）
+- **背景**：实测产品 `BXHS-CP-00001`（G-独家定制海洋爆米花）发现：领星 G-SE（瑞典）Listing 已删除但本地仍显示在售；G-MX/G-CA 的 `product/search` 未返回价格币种导致售价对不上；D-USA-CA `product/search` 无资料导致成本价未补全；同步字段缺少 ASIN、状态缺少「已删除」
+- **原因**：`product/search` 不返回已删除/停售 Listing，且部分站点不返回 `purchasable_offer/list_price`；此前仅依赖 `product/search` 判定数据是否存在；平台商品状态原先只有在售/停售
+- **修复**：
+  1. `backend/services/lingxing_service.py` 新增 `build_lingxing_incoming_fields`：同步查询 ERP Listing（`/erp/sc/data/mws/listing`，不传 `is_delete` 同时拿到已删除记录）；状态以 Listing 为准（`is_delete=1` → **`deleted` 已删除**，`status=0` → `off_sale` 停售，`status=1` → `on_sale` 在售）；标题缺失用 Listing `item_name` 兜底；**新增 ASIN 同步字段**（产品详情 `summaries[0].asin` 优先，缺失用 Listing `asin` 兜底）；价格/币种在产品详情缺失时用 Listing `price/currency_code` 兜底；`local_sku` 直接取 Listing 记录；描述/五点/关键词仍来自产品详情，领星无值时保留本地
+  2. 新增平台商品状态 `deleted`（已删除）：`backend/routers/products.py` 状态归一化/导出映射、`frontend/src/pages/ProductManagement.tsx` 状态下拉（在售/停售/已删除）、状态颜色与文案、同步字段标签/展示格式；预览/结果弹窗增加「已删除Listing行」统计；`backend/tests/test_lingxing_info_sync.py` 新增用例（共 18 个）
+- **数据核对（产品 BXHS-CP-00001 共 14 行）**：13 行有 SKU、1 行 SKU 为空（id=78582 G-IE，跳过）；已执行同步修正（批次 `d4db0ebf0d2e4e3b`、`944237cb76484734`）：
+  - G-SE（id=38557，瑞典）：`status` active→**deleted（已删除）**、`asin` 补全 `B0GXZSJJ1R`、`price` 199.55→201.04 SEK、`cost_price` 补全 7.50
+  - G-MX（id=177）：`price` 408.54→314.97 MXN
+  - G-CA（id=178）：`price` 28.72→21.22 CAD
+  - D-USA-CA（id=1）：`cost_price` 补全 7.50
+  - 其余 9 行与领星一致无需变更；本地 G-SE 只有 1 条（id=38557），另一条同 SKU 为 G-ES 西班牙（id=38556），无两条瑞典
+- **验证**：真实预览 27 次领星调用、0 异常、未写库；真实执行更新 4+1 行、日志可撤回；`pytest tests/test_lingxing_info_sync.py tests/test_product_lib_coverage.py` 全通过；`npm run build` 通过；后端已重启并探测路由存活
+
+### [后端+前端] 产品管理新增「同步领星信息」按钮；清理平台商品重复行（店铺+SKU 唯一）
+- **背景**：产品管理已有平台商品字段需从领星在线商品同步（标题/产品描述/五点描述/关键词/货币/售价/成本价/状态）；本地 `platform_products` 存在历史重复行（同产品+店铺+SKU 多行）及多店铺合并行，需按领星唯一口径清理
+- **清理**：
+  1. 新增 `backend/services/platform_product_dedupe.py` + `backend/scripts/cleanup_platform_product_duplicates.py`：按领星唯一键（店铺+SKU，单店铺行、SKU 非空）分组；保留字段最完整行（并列取最早创建/最小 id），其余重复行非空字段合并补全到保留行后软删除；多店铺数组行与空 SKU 行跳过
+  2. 已执行：租户 1 Amazon 行 61,141 → 60,979（132 组重复共软删 162 行，含 1 组跨产品重复 `EU-G-9999` 保留 id=78583）；清理前完整备份 `backend/backups/platform_products_dup_1_20261224_164401.json`；复核剩余（店铺+SKU）重复组为 0
+- **同步功能**：
+  1. `backend/services/lingxing_service.py` 新增 `compute_lingxing_info_changes` / `sync_lingxing_platform_info`：按 产品+店铺+SKU 匹配已有 Amazon 平台商品行（不新增、不动其它平台/产品主表）；字段规则：本地空且领星有值→补全，两边有值且不同→领星覆盖，本地有值而领星空→保留本地，相同→不变；成本价取领星本地产品 `cg_price`（人民币原值，经 `/erp/sc/data/mws/listing`→`local_sku`→`productList` 获取）；多店铺数组行按数组顺序取首个查到数据的店铺；状态 DISCOVERABLE→on_sale 否则 off_sale；预览 `dry_run` 不写库，正式同步逐行写 `platform_sync_logs(update_platform)` 支持按批次撤回（`rollback_sync_batch` 放行字段新增 `cost_price`）
+  2. `backend/routers/products.py` 新增 `POST /api/products/sync-lingxing-info/preview|execute`、`GET /api/products/sync-lingxing-info/status`（后台任务，按租户单任务，权限 product:edit 或 platform:edit）
+  3. `frontend/src/api.ts`、`frontend/src/pages/ProductManagement.tsx`：工具栏新增「同步领星信息」按钮（需先勾选产品）；点击先预览差异弹窗（汇总统计、搜索/筛选、行勾选、展开查看字段「本地原值→领星新值」及补全/覆盖动作），执行后弹出结果弹窗（可进同步记录/撤回本次同步）；与旧「同步产品/信息」按钮互斥禁用
+- **测试/验证**：`py_compile` 通过；新增 `backend/tests/test_lingxing_info_sync.py` 11 passed（字段规则 + 清理计划），`pytest tests/test_lingxing_info_sync.py tests/test_product_lib_coverage.py` 24 passed；`npm run build` 通过；真实预览产品 `BXHS-CP-07650`/`EU-C-836` 行：成本价空→补全 6.10 CNY，其它字段一致无变更且预览不改库；真实执行→撤回→再执行验证通过（批次 `a7ae55e2565345ee` 保留，成本价 6.10 已写入）；旧 8002 进程已重启，新路由探测返回 401（存活），Vite 开发服务已编译新页面
+
+### [后端] 等级池排除小站点（土耳其/新加坡/日本/阿联酋）
+- **背景**：等级池需剔除四个小站点，不展示也不计入统计；此前仅排除巴西/墨西哥/欧洲小国
+- **操作**：
+  1. `backend/services/grade_service.py`：`GRADE_EXCLUDED_COUNTRIES` 新增「土耳其、新加坡、日本、阿联酋」——等级池列表、六档统计、国家/店铺筛选候选统一生效；行级等级仍全量落库（库存机器人等级列不受影响）
+  2. `_pool_cache_stale` 增加排除国家残留检测：物化池表 `grade_pool_rows` 若仍残留排除国家行则视为过期自动重建（无需等手动重算，部署后首次查询即可清掉旧行）
+  3. 更新模块 docstring 口径说明
+- **测试**：`backend/tests/test_grade_service.py` 新增 `test_pool_excludes_small_sites`（四国不进池/不统计/筛选为空、行级等级仍生成、物化表残留排除国家行自动重建）
+- **验证**：`py_compile` 通过；`pytest tests/test_grade_service.py` 36 passed；只读核查正式库 `grade_pool_rows` 现有四个小站点残留 56 行（日本 31 / 阿联酋 21 / 土耳其 2 / 新加坡 2），重启后首次查询会自动重建清除
+
+### [后端] 库存机器人筛选店铺仅展示 Amazon 平台店铺
+- **背景**：库存机器人仅服务 Amazon 平台，但 `/restock/filter-options` 未按平台过滤，店铺筛选混入了 Ozon/Temu/TikTok/Shein 等其它平台店铺
+- **操作**：`backend/routers/restock.py` 的 `get_filter_options`：
+  1. 店铺查询增加平台限定 `LOWER(stores.platform) IN ('amazon', '亚马逊')`（历史平台值大小写混用，统一小写匹配）
+  2. 非管理员用户的国家选项查询（`user_store_sites`）同步限定 Amazon 平台，保持国家-店铺联动口径一致
+- **涉及文件**：`backend/routers/restock.py`
+- **验证**：`py_compile` 通过；直接调用接口函数校验（真实库）：返回 106 个店铺全部为 Amazon 平台（已过滤 31 个非 Amazon 活跃店铺），按国家「美国」联动后 8 个店铺也全部为 Amazon；无需前端改动
+
+## 2026-12-21
+
+### [前端+后端] 等级池手动重算改为后台非阻塞执行（同租户并发/多人同时点击只触发一次）
+- **背景**：原 `POST /grades/recompute` 同步执行约 30 秒，点击后请求阻塞且前端一直弹 loading；多人同时点击可能触发多次全量重算互相覆盖
+- **操作**：
+  1. `backend/services/grade_service.py`：新增后台重算状态机（`_RECOMPUTE_STATUS` + `_RECOMPUTE_GUARD`）与 `start_recompute_async` / `_do_recompute_background` / `get_recompute_status`。同租户同一时刻仅允许一个任务：运行中再次触发直接返回 `started=False, reason="running"` 与当前状态，不重复起线程；后台线程独立 `SessionLocal` 执行 `recompute_grades`，成功/失败/异常均回收 `is_running` 并记录 `result`/`error`/`finished_at`
+  2. `backend/routers/grade.py`：`POST /grades/recompute` 改为调用 `start_recompute_async` 立即返回（仅 admin）；新增 `GET /grades/recompute-status` 供前端轮询当前租户重算状态
+  3. `frontend/src/api.ts`：新增 `GradeRecomputeStatus` / `GradeRecomputeStartResult` 类型与 `gradeApi.getRecomputeStatus()`，`recompute` 移除 180s 长超时并返回启动结果
+  4. `frontend/src/pages/GradePool.tsx`：点击重算不再阻塞等待，提交后台任务后按钮切「重算中…」loading、显示当前步骤文字，按 1.5s 轮询状态直至完成/失败；完成后成功提示并静默刷新列表；进入页面若发现已有任务在跑（其他管理员触发/刷新页面）自动接入轮询；点击时后端返回 `reason="running"` 则提示「已有重算任务在后台运行中，已接入进度」并接入，不重复触发
+  5. `backend/tests/test_grade_service.py`：新增后台重算立即返回、同租户重复/并发调用只起一个线程、完成后可再次触发、结果/异常状态回写等用例
+- **涉及文件**：`backend/services/grade_service.py`、`backend/routers/grade.py`、`frontend/src/api.ts`、`frontend/src/pages/GradePool.tsx`、`backend/tests/test_grade_service.py`
+- **验证**：`pytest tests/test_grade_service.py` 35 passed（新增 2 个后台任务用例）；`pytest tests/test_grade_service.py tests/test_overseas_dedupe.py tests/test_product_lib_coverage.py` 57 passed；`py_compile` 与路由导入/签名检查通过；`tsc --noEmit` 改动文件无新增报错；`npm run build` 通过（11.63s）；Playwright mock 实测：点击重算后确认框立即关闭、仅 1 次 POST、表格无遮罩且仍可点击刷新、后台轮询 3 次完成后自动刷新列表并提示成功；进入页面时自动接入他人正在运行的任务；点击时返回 `reason="running"` 时接入现有任务而不重复触发
+- **说明**：状态机保存在当前后端进程内存（项目约定 `workers=1` 单进程）；重启后端会丢失进行中任务的状态，重新点击即可
+
+### [前端+后端] 等级池移入库存机器人子菜单；等级规则 v4（E 0~10，D 为新品保护等级）
+- **背景**：等级池原挂在「进销存」下；原 v3 规则 D=0 销量、E=1~10，仅保护期内新品 1~10 件升 D，3 个月以上 0 销量老品仍在 D；本次拍板 D 专作新品保护等级、E 承接 0~10
+- **操作**：
+  1. `frontend/src/components/Layout/MainLayout.tsx`：机器人中心 > 库存机器人 改为可展开子菜单（子项「库存总览」`/inventory` + 「等级池」`/grade-pool`），并将等级池从进销存移除；同步调整 `robotPaths`/`inventoryPaths`、二级菜单 `openKeys`（`inventory-robot-group`）自动展开，折叠菜单与菜单搜索兼容嵌套层级
+  2. `backend/services/grade_service.py`（规则版本 v3→**v4**）：销量档改为 S[301,+∞)/A[101,300]/B[31,100]/C[11,30]/E[0,10]，D 移出销量档；`classify_grade` 将 0/NULL/负数/10 均归 E；新增 `resolve_grade`——锚定上架时间（首单优先，缺失回退 Listing 创建日期）3 个自然月内且月销 0~10 → D 新品保护（创建 3 个月内无销量进 D，首单 3 个月内 1~10 不掉落 E；新品 ≥11 按销量定档），三个月以上 0 销量 → E；等级池 `_pool_union` 普通行/欧洲四国合并组同步新口径（合并组 0~10 且新品 → D，否则 0~10 → E）
+  3. `backend/models/product_grade.py`、`grade_pool_row.py`：规则版本默认值与新品/等级注释同步 v4
+  4. 前端描述：`GradeBadge.tsx`、`GradePool.tsx`、`InventoryBot.tsx`、`RatingOptimizationBot.tsx`、`api.ts` —— D 描述为「新品保护（3个月内新品）」并使用紫色徽标与新品保护 Tooltip，E 描述为「微量动销（0~10）」；等级池页头规则说明、统计卡范围、筛选下拉、提示文案同步更新，移除已无意义的 D 档「新品/普通」拆分展示
+  5. `backend/tests/test_grade_service.py`：按 v4 更新全部分档预期，新增 `resolve_grade` 用例与 `test_new_product_rule_force_d` 覆盖（新品 0 销量→D、3 个月内首单 1~10→D、新品 15→C、3 个月以上老品 0 销量→E）
+- **涉及文件**：`frontend/src/components/Layout/MainLayout.tsx`、`frontend/src/components/GradeBadge.tsx`、`frontend/src/pages/GradePool.tsx`、`frontend/src/pages/InventoryBot.tsx`、`frontend/src/pages/RatingOptimizationBot.tsx`、`frontend/src/api.ts`、`backend/services/grade_service.py`、`backend/models/product_grade.py`、`backend/models/grade_pool_row.py`、`backend/tests/test_grade_service.py`
+- **验证**：`pytest tests/test_grade_service.py` 33 passed；`pytest tests/test_grade_service.py tests/test_overseas_dedupe.py tests/test_product_lib_coverage.py` 55 passed；`py_compile` 通过；`tsc --noEmit` 改动文件无新增报错（仅存量 `UploadProps`）；`npm run build` 通过（12.82s）；Playwright mock 实测：进入 `/grade-pool` 时菜单层级为「机器人中心 > 库存机器人 > 等级池」且自动展开/高亮，进销存不再含等级池；点击「库存总览」仍保持库存机器人子菜单展开；等级池页显示 D 新品保护紫色徽标与 Tooltip、E 0~10、统计卡与筛选选项文案正确；无新增运行时报错
+- **后续**：后端重启后，需在「等级池」页点「手动重算」（管理员）或调用 `POST /api/grades/recompute` 使当前期存量数据按 v4 重算；后续每月 3 号定时任务自动按 v4 生成
+
+## 2026-12-19
+
+### [后端] 海外仓同步同日多条同键记录改为合并求和（不再只取其中一条）
+- **背景**：飞书海外仓源表偶发同一 SKU 同一天存在多条记录（实测示例：`USA-C-887` / 蓝色月亮豪华笨笨熊蛋糕 / 2026-12-21 有「可售」770 与 38 两条），原 `dedupe_latest` 同日期 `>=` 直接覆盖，导致只保留最后一条、漏算库存
+- **操作**：`backend/services/overseas_inventory_service.py`
+  1. 新增 `_merge_same_day`：同一 `(SKU, 品名)` 同一日期多条记录合并——**可售数量求和**（770 + 38 = 808）、最大库龄取非空最大值、站点/飞书记录ID取首个非空值
+  2. `dedupe_latest`：仅当新日期 `>` 当前日期时整体替换（跨日期仍取最新日期，不与旧日期累加）；`==` 时改为合并；缺日期/None 可售等原有兼容行为保持不变（不原地修改入参）
+  3. 模块 docstring 去重口径同步说明同日合并规则
+- **涉及文件**：`backend/services/overseas_inventory_service.py`、`backend/tests/test_overseas_dedupe.py`（新增）
+- **验证**：`pytest tests/test_overseas_dedupe.py` 9 passed（770+38=808、同日三条累加、跨日期替换不累加、旧日期迟到忽略、不同品名/不同 SKU 不合并、缺日期兼容、可售 None 处理）；`py_compile` 通过
+- **后续**：重启后端后生效；下次同步（手动或 21:00 定时任务）即按合并求和口径写入 `overseas_inventories` 与最新快照主行
+
 ## 2026-12-15
 
 ### [前端+后端] 海外仓同步改为每天 21:00 定时任务；库存机器人左上角同步信息随同步自动更新
@@ -581,3 +877,59 @@
 - **涉及文件**：
   - `backend/services/inventory_import_service.py`（_do_import 全部重写）
   - `backend/services/inventory_service.py`（import_inventory_data 全部重写）
+## 2026-12-28
+
+### [后端+前端] 修复「同步产品/信息」预览 154 行但列表空白、动作统计全 0
+- **现象**：产品库未收录 155 行，点击「同步产品/信息」预览显示本次处理 154 行，但「将新增平台信息」等统计全为 0、列表暂无数据。
+- **根因**：覆盖度分类已只按成品（`product_type='finished'`）统计同名，但同步预览的品名归属查询 `name_to_pids` 未过滤成品，同品名配件一起命中后被判为「品名歧义」，154 行全部计入未展示的 `skipped_multi_name` 跳过，最终列表为空。
+- **修复**：
+  - `sync_uncovered_platform_info` 品名匹配限定 `product_type='finished'`，与收录口径一致
+  - 预览/结果弹窗新增「同名多产品跳过」展示 `skipped_multi_name`
+  - 预览接口返回统一带 `rows` 字段
+- **验证**：真实库预览返回 238 条平台行（全部为新增平台行），单测 `test_uncovered_platform_preview.py` 2 passed
+- **涉及文件**：`backend/services/lingxing_service.py`、`frontend/src/pages/ProductManagement.tsx`、`backend/tests/test_uncovered_platform_preview.py`
+
+### [后端+前端] 预览行键补齐店铺去重、勾选按店铺过滤
+- 预览行 `row_key` 由「品名+SKU」改为「品名+SKU+店铺」，同一 SKU 多店铺不再出现重复行键（真实库 238 行 / 238 个唯一键，此前 238 行仅 80 个唯一键）。
+- 正式同步的 `selected_keys` 过滤改为按「品名+SKU+店铺」匹配；店铺解析前移，未勾选的组合不会创建产品/平台行。
+- 预览弹窗新增「展开平台行数」，区分快照行数（154）与平台商品行数（238，按 产品+SKU+店铺 去重后）。
+- 数据排查：`platform_products` 现存 2 组完全重复（temu_half 店铺 146：EU-B-520 id 24067/24068、EU-F-468 id 30083/30084），另有 1 条 amazon 遗留多店铺空 SKU 行（id 80844）。未自动删除。
+- **涉及文件**：`backend/services/lingxing_service.py`、`frontend/src/pages/ProductManagement.tsx`、`backend/tests/test_uncovered_platform_preview.py`
+
+- **数据清理（2026-12-28）**：软删除 `platform_products` 重复行 id 24068、30084（对应保留 24067、30083）及 Amazon 异常多店铺空 SKU 行 id 80844；复核剩余多店铺行 0、同产品+平台+店铺+SKU 重复 0。
+
+- **同步新增平台行标记已上传**：`sync_uncovered_platform_info` 新增平台行时按是否有 ASIN 写入 `is_uploaded_to_platform`（有 ASIN=1），并记录到同步日志 after_data；已回填该按钮历史新增的 861 行（今日 3 个批次）为已上传平台，剩余有 ASIN 但未标记 0 条。
+
+## 2026-12-28 店铺分组「亚马逊全账号」改造与数据恢复
+- **背景**：2026-12-25 17:19 通过批量添加店铺接口把 104 个 Amazon 店铺的 `stores.group_id` 全部改为 79（单值字段导致原分组被搬空）；17:20 批量设置人员删除了这些店铺的 user_stores 并写入 3 人 × 104 条。
+- **方案**：`store_groups` 新增 `rule_type` 列，`all_amazon` 表示动态分组（自动包含全部 Amazon 店铺，不占用 stores.group_id）；分组 79「亚马逊全账号」标记为 `all_amazon`，店铺按 `shop_abbr` 恢复原分组。
+- **代码**：
+  - `backend/migrations/add_store_group_rule_type.py` 新增列迁移
+  - `backend/routers/store_groups.py`：列表/树/店铺/人员/驾驶舱选项对动态分组展开全部 Amazon 店铺；禁止对动态分组手动加店/移店/批量覆盖人员
+  - `backend/routers/stores.py`：更新/批量分配分组禁止选动态分组
+  - `frontend/src/pages/StoreManagement.tsx`：动态分组打标「动态·全部Amazon」，隐藏分配人员/添加店铺/移除，归属分组下拉排除动态分组
+  - `frontend/src/pages/OrgManagement.tsx`、`frontend/src/components/StoreGroupPicker.tsx`：跳过多动态分组，避免覆盖店铺真实归属
+  - `backend/tests/test_store_group_virtual_all_amazon.py` 单测 1 passed
+- **数据恢复**：备份 `backend/backups/store_group79_restore_20261228.json`；82 个 Amazon 店铺按 shop_abbr 恢复到原分组，22 个无对应分组的置为空；删除 12-25 批量写入的 312 条 user_stores（原 10 条旧绑定已被删，日志无法还原）。
+
+- **人员绑定恢复（2026-12-28）**：使用 2026-12-25 04:00 备份 `bxhs_ai_assistance_2026-12-25_04-00-01_mysql_data.sql.gz` 对比，恢复被 12-25 批量设置人员删除的 71 条 Amazon 店铺 `user_stores`（原始 id/created_at 写回）；恢复后 user_stores 178 行与备份完全一致，原分组人员全部回来，动态分组「亚马逊全账号」汇总 10 人；店铺 group_id 与备份逐条比对 0 差异。
+
+### 店铺分组支持多对多（附加分组 + 分组独立人员）
+- 新增表 `store_group_stores`（店铺可同时属于多个分组，stores.group_id 仍为原主分组）与 `store_group_users`（分组自身人员名单）。
+- 迁移脚本 `backend/migrations/add_store_group_multi_membership.py`：建表并从 user_stores 回填现有分组人员 45 条，与迁移前派生人员逐组比对 0 差异；user_stores 178 条不变。
+- `store_groups.py`：分组列表/树/店铺/驾驶舱选项按「主分组 OR 附加分组」取店铺；分组人员读写改为 `store_group_users`；`PUT /{id}/members` 只更新本分组名单，不再删除/重写 user_stores；`POST /{id}/stores` 对已属其他分组的店铺写入附加关系、对未分组店铺设为主分组；删除分组只清理自身关联。
+- 删除分组79「亚马逊全账号」后无残留影响。
+- 前端批量添加店铺弹窗提示多分组语义；单测 `test_store_group_virtual_all_amazon.py` 2 passed。
+
+## 2026-12-28 拉取上游最新代码
+- `git fetch upstream` 后快进到 `upstream/master` (aa0c3e2)，保留本地全部未提交修改；仅 `backend/services/scheduler_config_service.py` 的 `interval()` 辅助函数冲突，已合并为同时支持 `params` 与 `default_enabled`。
+- 前端已重新构建并同步到 `backend/static`。
+
+## 2026-12-29 同步上游 master (344ab99) 并解决冲突
+- `git fetch upstream` 后快进合并 `upstream/master`（aa0c3e2 → 344ab99，含 PR #132 feat/admin-robot 等 13 个提交），本地未提交改动全部保留。
+- 冲突解决（3 个文件）：
+  - `backend/routers/products.py`：保留上游 `extra_data`、站点语言与翻译字段及重新翻译接口，同时保留本地 `highlight`；`update_platform_product` 查询合并 `highlight` 与 `extra_data`，并修正 `extra_data` 索引为 `pp_row[12]`。
+  - `frontend/src/api.ts`：同时保留上游 `retranslatePlatformProduct` 与本地 `listPlatformProductsToPlatform`（180s 超时）。
+  - `frontend/src/pages/ProductManagement.tsx`：合并双方图标；平台商品表格同时保留「亮点」「语言/翻译」两列；移除合并产生的重复 `highlight` 属性定义。
+- 验证：`py_compile` 通过；后端相关回归 91 passed（lingxing_asin_sync 13、lingxing_info_sync 29、overseas_dedupe 13、grade_service 36）；前端 `npm run build` 通过；后端重启后关键路由与 28 个定时任务正常。
+

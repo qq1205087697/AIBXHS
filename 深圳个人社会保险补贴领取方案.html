@@ -1,0 +1,1145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>深圳个人社会保险补贴领取方案（2026年延续实施 · 截止12月31日）</title>
+<style>
+:root{
+  --paper:#f3eee3;
+  --paper-2:#fbf8f1;
+  --paper-3:#efe8d9;
+  --ink:#17242b;
+  --ink-2:#2c3d45;
+  --ink-soft:#52636b;
+  --line:#d6cbb7;
+  --line-strong:#b9ab92;
+  --red:#b0392a;
+  --red-deep:#8a271b;
+  --red-soft:#f6e4df;
+  --jade:#1c6a59;
+  --jade-soft:#e2efe9;
+  --gold:#a87b25;
+  --gold-soft:#f6ecd6;
+  --blue:#24506e;
+  --shadow:0 1px 0 rgba(23,36,43,.06), 0 10px 24px -18px rgba(23,36,43,.35);
+  --serif:"Songti SC","STSong","Noto Serif SC","Source Han Serif SC","SimSun",serif;
+  --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;
+}
+*{box-sizing:border-box;}
+html{scroll-behavior:smooth;}
+body{
+  margin:0;
+  color:var(--ink);
+  font-family:var(--sans);
+  font-size:15.5px;
+  line-height:1.78;
+  background-color:var(--paper);
+  background-image:
+    radial-gradient(circle at 12% 8%, rgba(176,57,42,.06), transparent 34%),
+    radial-gradient(circle at 88% 2%, rgba(28,106,89,.07), transparent 30%),
+    repeating-linear-gradient(0deg, rgba(23,36,43,.022) 0 1px, transparent 1px 4px);
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1120px;margin:0 auto;padding:26px 22px 90px;}
+a{color:var(--blue);text-decoration:none;border-bottom:1px solid rgba(36,80,110,.28);}
+a:hover{color:var(--red);border-bottom-color:rgba(176,57,42,.5);}
+.cite{font-size:10.5px;vertical-align:super;line-height:0;border:none;color:var(--red);font-family:var(--sans);padding:0 1px;white-space:nowrap;}
+.cite:hover{color:var(--ink);}
+
+/* ===== Header ===== */
+.hero{
+  position:relative;
+  border-top:5px solid var(--ink);
+  border-bottom:1px solid var(--line-strong);
+  padding:26px 0 22px;
+  display:grid;
+  grid-template-columns:1fr auto;
+  gap:18px;
+  align-items:start;
+}
+.kicker{
+  font-family:var(--sans);
+  font-size:12px;
+  letter-spacing:.28em;
+  color:var(--red);
+  font-weight:700;
+  margin-bottom:12px;
+}
+h1{
+  font-family:var(--serif);
+  font-size:clamp(30px,4.6vw,52px);
+  line-height:1.14;
+  letter-spacing:.02em;
+  margin:0 0 10px;
+  font-weight:900;
+}
+.hero .sub{
+  font-size:15px;
+  color:var(--ink-soft);
+  margin:0;
+  max-width:720px;
+}
+.hero .sub b{color:var(--ink);font-weight:700;}
+.seal{
+  width:128px;height:128px;border:2px solid var(--red);border-radius:50%;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  color:var(--red);transform:rotate(-7deg);opacity:.92;
+  position:relative;flex:none;margin-top:6px;
+  background:radial-gradient(circle, rgba(176,57,42,.05), transparent 70%);
+}
+.seal::before{
+  content:"";position:absolute;inset:6px;border:1px dashed var(--red);border-radius:50%;opacity:.75;
+}
+.seal .s1{font-family:var(--serif);font-size:30px;font-weight:900;line-height:1;letter-spacing:.02em;}
+.seal .s2{font-size:11px;letter-spacing:.16em;margin-top:5px;font-weight:700;}
+.seal .s3{font-size:11px;letter-spacing:.12em;margin-top:2px;}
+.hero-actions{margin-top:14px;display:flex;flex-wrap:wrap;gap:10px;}
+.btn{
+  font-family:var(--sans);font-size:12.5px;letter-spacing:.06em;
+  padding:7px 14px;border:1px solid var(--ink);background:var(--paper-2);color:var(--ink);
+  cursor:pointer;transition:.18s ease;
+}
+.btn:hover{background:var(--ink);color:var(--paper);}
+.btn.red{border-color:var(--red);color:var(--red);}
+.btn.red:hover{background:var(--red);color:#fff;}
+
+/* ===== Stat band ===== */
+.stats{
+  background:var(--ink);color:var(--paper-2);
+  display:grid;grid-template-columns:repeat(4,1fr);
+  margin:0 0 14px;
+  border:1px solid var(--ink);
+}
+.stat{padding:16px 18px;border-right:1px solid rgba(251,248,241,.16);}
+.stat:last-child{border-right:none;}
+.stat .label{font-size:11px;letter-spacing:.18em;color:#b9c6c2;margin-bottom:4px;}
+.stat .val{font-family:var(--serif);font-size:26px;font-weight:900;line-height:1.2;}
+.stat .val small{font-family:var(--sans);font-size:12px;font-weight:500;color:#b9c6c2;margin-left:4px;}
+.stat .desc{font-size:11.5px;color:#9fb0ac;margin-top:3px;}
+
+.countdown{
+  background:var(--red);color:#fff;
+  padding:13px 18px;
+  display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+  margin-bottom:26px;
+  box-shadow:var(--shadow);
+}
+.countdown .big{font-family:var(--serif);font-size:34px;font-weight:900;line-height:1;}
+.countdown .big small{font-family:var(--sans);font-size:13px;font-weight:600;margin-left:2px;}
+.countdown p{margin:0;font-size:13.5px;line-height:1.6;flex:1;min-width:240px;}
+.countdown p b{text-decoration:underline;text-underline-offset:3px;}
+
+/* ===== Nav ===== */
+nav.toc{
+  display:flex;flex-wrap:wrap;gap:6px;margin:0 0 34px;
+  padding:0 0 18px;border-bottom:1px solid var(--line);
+}
+nav.toc a{
+  font-size:12px;color:var(--ink-2);border:1px solid var(--line);
+  padding:4px 10px;background:rgba(251,248,241,.6);transition:.16s;
+  letter-spacing:.02em;
+}
+nav.toc a:hover{background:var(--ink);color:var(--paper-2);border-color:var(--ink);}
+
+/* ===== Section ===== */
+section{margin:0 0 46px;scroll-margin-top:16px;}
+.sec-head{display:flex;align-items:baseline;gap:14px;border-top:3px solid var(--ink);padding-top:14px;margin-bottom:18px;}
+.sec-num{font-family:var(--serif);font-size:44px;font-weight:900;line-height:.9;color:var(--red);letter-spacing:-.02em;flex:none;}
+.sec-title{font-family:var(--serif);font-size:clamp(22px,2.7vw,30px);font-weight:900;line-height:1.2;margin:0;}
+.sec-sub{font-size:12.5px;color:var(--ink-soft);margin:4px 0 0;letter-spacing:.04em;}
+h3{
+  font-family:var(--serif);font-size:19px;font-weight:900;margin:26px 0 10px;
+  padding-left:11px;border-left:4px solid var(--red);line-height:1.35;
+}
+h4{font-size:14.5px;margin:18px 0 6px;font-weight:700;color:var(--ink-2);}
+p{margin:0 0 10px;}
+ul,ol{margin:0 0 12px;padding-left:1.35em;}
+li{margin:4px 0;}
+li::marker{color:var(--red);}
+.lead{font-size:16px;color:var(--ink-2);}
+.muted{color:var(--ink-soft);font-size:13px;}
+.small{font-size:12.5px;}
+strong{font-weight:700;color:var(--ink);}
+
+/* ===== Cards ===== */
+.grid{display:grid;gap:14px;}
+.g3{grid-template-columns:repeat(3,1fr);}
+.g2{grid-template-columns:repeat(2,1fr);}
+.card{
+  background:var(--paper-2);border:1px solid var(--line);
+  padding:18px 18px 16px;position:relative;box-shadow:var(--shadow);
+}
+.card .tag{
+  display:inline-block;font-size:10.5px;letter-spacing:.14em;font-weight:700;
+  color:var(--red);border:1px solid rgba(176,57,42,.4);padding:1px 7px;margin-bottom:8px;
+}
+.card h4{margin:0 0 8px;font-size:16px;font-family:var(--serif);font-weight:900;color:var(--ink);}
+.card p:last-child,.card ul:last-child{margin-bottom:0;}
+.card .big-check{
+  position:absolute;right:14px;top:10px;font-family:var(--serif);font-size:38px;font-weight:900;color:rgba(176,57,42,.16);line-height:1;
+}
+.gate{
+  background:var(--paper-2);border:1px solid var(--line);padding:18px;
+  border-top:4px solid var(--jade);
+}
+.gate .no{font-size:11px;letter-spacing:.2em;color:var(--jade);font-weight:700;}
+.gate h4{font-family:var(--serif);font-size:18px;margin:4px 0 8px;}
+.gate ul{padding-left:1.1em;margin-bottom:0;}
+
+/* ===== Callouts ===== */
+.note,.warn,.tip{
+  padding:12px 16px;margin:14px 0;font-size:13.5px;line-height:1.72;
+  border-left:4px solid var(--jade);background:var(--jade-soft);
+}
+.warn{border-left-color:var(--red);background:var(--red-soft);}
+.tip{border-left-color:var(--gold);background:var(--gold-soft);}
+.note .t,.warn .t,.tip .t{font-weight:800;letter-spacing:.04em;margin-right:6px;}
+.note .t{color:var(--jade);}
+.warn .t{color:var(--red-deep);}
+.tip .t{color:var(--gold);}
+.callout-title{
+  display:inline-block;font-size:11px;letter-spacing:.16em;font-weight:800;
+  padding:2px 8px;margin-right:6px;vertical-align:1px;
+}
+
+/* ===== Tables ===== */
+.table-wrap{overflow-x:auto;margin:12px 0 16px;border:1px solid var(--line);background:var(--paper-2);box-shadow:var(--shadow);}
+table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:660px;}
+th,td{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);}
+thead th{
+  background:var(--ink);color:var(--paper-2);font-weight:700;font-size:12.5px;
+  letter-spacing:.04em;border-bottom:none;
+}
+tbody tr:nth-child(even){background:rgba(23,36,43,.028);}
+tbody tr:last-child td{border-bottom:none;}
+td.k{font-weight:700;color:var(--ink);white-space:nowrap;}
+td .hl{color:var(--red);font-weight:700;}
+table.compact{min-width:520px;font-size:13px;}
+table.compact th,table.compact td{padding:8px 10px;}
+
+/* ===== Formula ===== */
+.formula{
+  background:var(--paper-2);border:1px dashed var(--line-strong);
+  padding:18px 20px;text-align:center;margin:14px 0;
+}
+.formula .f{
+  font-family:var(--serif);font-size:clamp(17px,2.2vw,23px);font-weight:900;line-height:1.6;
+}
+.formula .f em{font-style:normal;color:var(--red);}
+.formula .hint{font-size:12px;color:var(--ink-soft);margin-top:4px;}
+
+/* ===== Timeline ===== */
+.timeline{position:relative;margin:16px 0 8px;padding-left:0;}
+.tl-row{display:grid;grid-template-columns:210px 1fr;gap:14px;align-items:stretch;margin-bottom:12px;}
+.tl-label{
+  background:var(--ink);color:var(--paper-2);padding:12px 14px;
+  font-size:12.5px;font-weight:700;line-height:1.5;letter-spacing:.02em;
+}
+.tl-label small{display:block;font-weight:400;color:#a9bbb6;font-size:11px;margin-top:2px;}
+.tl-bar{
+  background:var(--paper-2);border:1px solid var(--line);padding:12px 14px;position:relative;
+}
+.tl-bar .months{display:flex;gap:4px;margin:6px 0 8px;}
+.m{
+  flex:1;text-align:center;font-size:10.5px;padding:4px 0;border-radius:2px;font-weight:700;
+  background:var(--jade-soft);color:var(--jade);border:1px solid rgba(28,106,89,.25);
+}
+.m.off{background:rgba(23,36,43,.06);color:var(--ink-soft);border-color:var(--line);}
+.m.y26{background:var(--gold-soft);color:var(--gold);border-color:rgba(168,123,37,.3);}
+.tl-bar p{margin:0;font-size:13px;}
+
+/* ===== Steps ===== */
+.steps{counter-reset:step;margin:14px 0;}
+.step{
+  counter-increment:step;position:relative;padding:0 0 16px 46px;margin:0;
+  border-left:1px solid var(--line-strong);margin-left:16px;
+}
+.step:last-child{border-left-color:transparent;padding-bottom:0;}
+.step::before{
+  content:counter(step);position:absolute;left:-17px;top:0;width:32px;height:32px;border-radius:50%;
+  background:var(--red);color:#fff;font-family:var(--serif);font-weight:900;font-size:15px;
+  display:flex;align-items:center;justify-content:center;
+}
+.step h4{margin:3px 0 5px;font-size:15px;color:var(--ink);}
+.step p,.step ul{font-size:13.5px;margin-bottom:5px;}
+
+/* ===== Checklist ===== */
+.checklist{list-style:none;padding:0;margin:10px 0;}
+.checklist li{padding-left:26px;position:relative;margin:7px 0;font-size:13.5px;}
+.checklist li::before{
+  content:"□";position:absolute;left:0;top:-1px;font-size:17px;color:var(--red);line-height:1.5;
+}
+.plan-table td:first-child{white-space:nowrap;font-weight:700;color:var(--red);}
+
+/* ===== FAQ ===== */
+details{
+  background:var(--paper-2);border:1px solid var(--line);margin-bottom:8px;
+  padding:0 16px;
+}
+details[open]{border-color:var(--line-strong);}
+summary{
+  cursor:pointer;list-style:none;padding:12px 0;font-weight:700;font-size:14.5px;
+  display:flex;gap:10px;align-items:flex-start;line-height:1.55;
+}
+summary::-webkit-details-marker{display:none;}
+summary::before{
+  content:"问";flex:none;width:20px;height:20px;border-radius:50%;background:var(--ink);color:var(--paper-2);
+  font-size:11px;display:flex;align-items:center;justify-content:center;margin-top:2px;font-weight:700;
+}
+summary .q{flex:1;}
+summary .arrow{flex:none;color:var(--red);font-weight:400;transition:.2s;margin-top:1px;}
+details[open] summary .arrow{transform:rotate(90deg);}
+.answer{padding:0 0 14px 30px;font-size:13.5px;color:var(--ink-2);}
+.answer p:last-child{margin-bottom:0;}
+
+/* ===== Record box ===== */
+.record{
+  background:var(--paper-2);border:1px solid var(--line);padding:18px;
+  display:grid;grid-template-columns:repeat(2,1fr);gap:12px 24px;
+}
+.record .field{font-size:13px;border-bottom:1px dotted var(--line-strong);padding-bottom:6px;}
+.record .field span{color:var(--ink-soft);font-size:11.5px;letter-spacing:.06em;display:block;margin-bottom:2px;}
+
+/* ===== Sources ===== */
+.sources{font-size:12.5px;color:var(--ink-soft);}
+.sources ol{padding-left:1.5em;}
+.sources li{margin:5px 0;}
+.sources a{word-break:break-all;}
+footer.foot{
+  margin-top:52px;border-top:3px double var(--line-strong);padding-top:16px;
+  font-size:12px;color:var(--ink-soft);line-height:1.7;
+}
+footer.foot b{color:var(--ink);}
+
+/* ===== Motion ===== */
+.reveal{animation:rise .55s cubic-bezier(.2,.7,.2,1) both;}
+.d1{animation-delay:.05s}.d2{animation-delay:.12s}.d3{animation-delay:.19s}.d4{animation-delay:.26s}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.reveal{animation:none;}}
+
+/* ===== Responsive ===== */
+@media (max-width:860px){
+  .hero{grid-template-columns:1fr;}
+  .seal{display:none;}
+  .stats{grid-template-columns:repeat(2,1fr);}
+  .stat:nth-child(2){border-right:none;}
+  .stat:nth-child(1),.stat:nth-child(2){border-bottom:1px solid rgba(251,248,241,.16);}
+  .g3,.g2{grid-template-columns:1fr;}
+  .tl-row{grid-template-columns:1fr;}
+  .record{grid-template-columns:1fr;}
+  .sec-head{gap:10px;}
+  .sec-num{font-size:36px;}
+}
+@media (max-width:520px){
+  body{font-size:14.5px;}
+  .wrap{padding:16px 14px 60px;}
+  .stats{grid-template-columns:1fr;}
+  .stat{border-right:none;border-bottom:1px solid rgba(251,248,241,.16);}
+  .countdown .big{font-size:28px;}
+}
+
+/* ===== Print ===== */
+@media print{
+  @page{size:A4;margin:13mm 12mm;}
+  body{background:#fff;font-size:10.5pt;line-height:1.62;color:#111;}
+  .wrap{max-width:none;padding:0;}
+  .hero-actions,nav.toc,.btn{display:none!important;}
+  .hero{padding-top:8px;}
+  h1{font-size:25pt;}
+  .seal{width:92px;height:92px;}
+  .seal .s1{font-size:22px;}
+  .stats{background:#17242b!important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  .countdown{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  thead th{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  section{break-inside:auto;}
+  .card,.gate,.note,.warn,.tip,details,.table-wrap,tr,.formula,.step{break-inside:avoid;}
+  .sec-head{break-after:avoid;}
+  h3,h4{break-after:avoid;}
+  details{border:none;padding:0;margin-bottom:6px;}
+  details summary{padding:5px 0;}
+  .answer{padding-bottom:6px;}
+  a{color:#111;border-bottom:none;}
+  .cite{color:#b0392a;}
+  .reveal{animation:none;}
+  .sources{font-size:8.5pt;}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<!-- ================= HEADER ================= -->
+<header class="hero reveal">
+  <div>
+    <div class="kicker">政策速办 · 深圳 · 2026年12月</div>
+    <h1>深圳个人社会保险补贴<br>领取方案</h1>
+    <p class="sub">2026年延续实施 · 按<b>个人实际缴费额25%</b>补贴 · 最长<b>12个月</b> · 资金<b>直发个人社保卡</b>。本方案依据截至2026年12月25日的官方文件与问答整理，按“能不能领 → 领多少 → 报哪几个月 → 备什么 → 怎么报 → 怎么跟”六步执行即可。</p>
+    <div class="hero-actions">
+      <button class="btn red" onclick="window.print()">打印 / 另存为 PDF</button>
+      <a class="btn" href="https://ggfw.hrss.gd.gov.cn/employment/internet/portal/#/home" target="_blank" rel="noopener">打开申请平台</a>
+    </div>
+  </div>
+  <div class="seal" aria-hidden="true">
+    <div class="s1">2026</div>
+    <div class="s2">12.31 截止</div>
+    <div class="s3">逾期不再受理</div>
+  </div>
+</header>
+
+<!-- ================= STATS ================= -->
+<div class="stats reveal d1">
+  <div class="stat">
+    <div class="label">申请截止</div>
+    <div class="val">12.31</div>
+    <div class="desc">2026年12月31日后不再受理</div>
+  </div>
+  <div class="stat">
+    <div class="label">补贴标准</div>
+    <div class="val">25<small>%</small></div>
+    <div class="desc">个人实缴养老+医疗+失业之和</div>
+  </div>
+  <div class="stat">
+    <div class="label">最长期限</div>
+    <div class="val">12<small>个月</small></div>
+    <div class="desc">2025、2026年度合并计算</div>
+  </div>
+  <div class="stat">
+    <div class="label">办理方式</div>
+    <div class="val">个人<small>可办</small></div>
+    <div class="desc">无需企业另行确认，离职也可办</div>
+  </div>
+</div>
+
+<div class="countdown reveal d2">
+  <div class="big">6<small>天</small></div>
+  <p><b>截至2026年12月25日（周五）</b>，距申请截止只剩6天，其中工作日4天（12月28日至31日）。最晚可申报2026年12月的补贴，系统单次最多申报12个月。建议本周内完成提交，不要拖到最后一天。</p>
+</div>
+
+<nav class="toc" aria-label="目录">
+  <a href="#s1">01 资格自查</a>
+  <a href="#s2">02 补贴测算</a>
+  <a href="#s3">03 可报月份</a>
+  <a href="#s4">04 材料清单</a>
+  <a href="#s5">05 办理步骤</a>
+  <a href="#s6">06 审核到账</a>
+  <a href="#s7">07 六天行动清单</a>
+  <a href="#s8">08 退回避坑</a>
+  <a href="#s9">09 常见问题</a>
+  <a href="#s10">10 官方渠道</a>
+  <a href="#s11">11 政策来源</a>
+</nav>
+
+<!-- ================= 01 资格自查 ================= -->
+<section id="s1" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">01</div>
+    <div>
+      <h2 class="sec-title">先判断：你能不能领</h2>
+      <p class="sec-sub">必须同时跨过“人、企、险”三道门槛；最终以省标识名单和经办审核为准</p>
+    </div>
+  </div>
+
+  <p class="lead">一句话概括：<strong>三类重点群体</strong>，在<strong>重点行业领域的中小微企业</strong>就业，2025年或2026年企业为其实际缴纳了<strong>养老、医疗、失业</strong>中的任意险种，就能按个人缴费额的25%申领。<a class="cite" href="#src-2">[2]</a><a class="cite" href="#src-5">[5]</a></p>
+
+  <div class="grid g3" style="margin-top:14px;">
+    <div class="gate">
+      <div class="no">门槛一 · 看人</div>
+      <h4>属于三类重点群体之一</h4>
+      <ul>
+        <li>高校毕业生（含技工院校高级工班、预备技师班、技师班及特殊教育院校职业教育类毕业生）</li>
+        <li>登记失业半年以上人员</li>
+        <li>防止返贫致贫监测对象</li>
+      </ul>
+      <p class="small muted" style="margin-top:8px;">分“2025年政策对象”和“2026年政策对象”两套口径，见下表。政策未限户籍。</p>
+    </div>
+    <div class="gate">
+      <div class="no">门槛二 · 看企</div>
+      <h4>企业属于重点行业中小微</h4>
+      <ul>
+        <li>在广东省内登记注册的企业或企业分支机构</li>
+        <li>行业：制造业、生活服务业；2026年新增现代服务业</li>
+        <li>按《统计上大中小微型企业划分办法（2017）》未划为大型企业</li>
+        <li>不含个体工商户等非企业性质单位</li>
+      </ul>
+    </div>
+    <div class="gate">
+      <div class="no">门槛三 · 看险</div>
+      <h4>企业实际缴纳过相关险种</h4>
+      <ul>
+        <li>2025年或2026年按规定新缴或继续缴纳基本养老、基本医疗、失业保险费</li>
+        <li>不要求三险全缴，缴了其中一两个也按实际缴纳金额的25%计算</li>
+        <li>先缴后补，从企业实际缴费当月起算</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>人员身份对照表：2025年对象 vs 2026年对象</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:17%">身份类别</th>
+          <th style="width:41.5%">2025年政策对象<br><span style="font-weight:400;opacity:.8;">补贴时段：2025年1月—2026年12月</span></th>
+          <th style="width:41.5%">2026年政策对象<br><span style="font-weight:400;opacity:.8;">补贴时段：2026年1月—2026年12月</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="k">高校毕业生</td>
+          <td>毕业时间为<strong>2025年</strong>的高校毕业生；技工院校高级工班、预备技师班、技师班和特殊教育院校职业教育类毕业生同口径。<a class="cite" href="#src-7">[7]</a><a class="cite" href="#src-9">[9]</a></td>
+          <td>毕业时间为<strong>2026年</strong>的高校毕业生；技工院校上述班次及特殊教育院校职业教育类毕业生同口径。<a class="cite" href="#src-3">[3]</a></td>
+        </tr>
+        <tr>
+          <td class="k">离校两年内未就业高校毕业生</td>
+          <td>毕业时间为<strong>2023、2024年</strong>的离校两年内未就业高校毕业生。<a class="cite" href="#src-7">[7]</a><a class="cite" href="#src-9">[9]</a></td>
+          <td>毕业时间为<strong>2024、2025年</strong>的离校两年内未就业高校毕业生。<a class="cite" href="#src-3">[3]</a></td>
+        </tr>
+        <tr>
+          <td class="k">登记失业半年以上人员</td>
+          <td>在<strong>2025年</strong>实现就业，且就业前在广东省已办理失业登记、<strong>连续失业180天以上</strong>。<a class="cite" href="#src-1">[1]</a><a class="cite" href="#src-9">[9]</a></td>
+          <td>在<strong>2026年</strong>实现就业，且就业前在广东省已办理失业登记、<strong>连续失业180天以上</strong>。<a class="cite" href="#src-9">[9]</a></td>
+        </tr>
+        <tr>
+          <td class="k">防止返贫致贫监测对象</td>
+          <td>农业农村部门认定的监测对象（脱贫不稳定户、边缘易致贫户，以及因病因灾因意外等刚性支出较大或收入大幅缩减导致基本生活严重困难户）。<a class="cite" href="#src-1">[1]</a></td>
+          <td>同左。<a class="cite" href="#src-9">[9]</a></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <span class="t">高校毕业生范围</span>文件口径为“普通高等学校的<strong>全日制本专科</strong>毕业生，以及<strong>全日制和非全日制硕士、博士</strong>毕业生”；技工院校高级工班、预备技师班、技师班和特殊教育院校职业教育类毕业生参照享受。<a class="cite" href="#src-1">[1]</a> 自考、成人高等教育、网络教育等未在文件列举范围内，以审核结果为准。
+  </div>
+
+  <h3>企业范围再细化：行业与划型</h3>
+  <div class="table-wrap">
+    <table class="compact">
+      <thead>
+        <tr><th style="width:22%">条件</th><th>具体要求</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="k">注册地</td><td>在广东省内登记注册的企业或企业分支机构；<strong>不包括个体工商户等非企业性质单位</strong>。<a class="cite" href="#src-1">[1]</a></td></tr>
+        <tr><td class="k">重点行业</td><td><strong>制造业</strong>；<strong>生活服务业</strong>（批发和零售业，住宿和餐饮业，居民服务、修理和其他服务业，教育，卫生和社会工作，文化、体育和娱乐业）；<strong>现代服务业</strong>（2026年延续政策新增，2025年不含）。<a class="cite" href="#src-1">[1]</a><a class="cite" href="#src-4">[4]</a><a class="cite" href="#src-10">[10]</a></td></tr>
+        <tr><td class="k">企业规模</td><td>按《统计上大中小微型企业划分办法（2017）》<strong>未被划分为大型企业</strong>。<a class="cite" href="#src-1">[1]</a></td></tr>
+        <tr><td class="k">怎么确认</td><td>登录平台申请页点击“查看省标识名单人员”，可查看本人的单位名称、统一社会信用代码、所属地区、行业、行业政策类别、人员类别、身份标识；也可请HR协助或咨询企业注册地街道。<a class="cite" href="#src-11">[11]</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="tip">
+    <span class="t">举例</span>批发和零售业（如电商、贸易类公司）属于“生活服务业”，但企业是否被认定为该行业、是否属于中小微企业，最终以省标识名单中的<strong>行业标识和划型结果</strong>为准，不能仅凭营业执照上的经营范围自行判断。<a class="cite" href="#src-16">[16]</a>
+  </div>
+
+  <h3>这些常见情形要排除</h3>
+  <ul>
+    <li><strong>灵活就业人员</strong>：以个人身份参保、未与符合条件的企业建立劳动关系并由企业缴费的，不属于本政策对象。<a class="cite" href="#src-16">[16]</a></li>
+    <li><strong>企业法人、已申领过相关创业补贴的创业者等</strong>：即便在省标识名单内，也不符合申领条件。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-19">[19]</a></li>
+    <li><strong>个体工商户等非企业单位</strong>的用工：不属于“重点行业领域的中小微企业”范围。<a class="cite" href="#src-1">[1]</a></li>
+    <li><strong>与灵活就业社保补贴不能同一时间重复享受</strong>；已领灵活就业社保补贴的，进入企业就业后应先停止灵活就业阶段补贴。<a class="cite" href="#src-16">[16]</a></li>
+  </ul>
+
+  <div class="warn">
+    <span class="t">重要</span><strong>进入省标识名单 ≠ 一定能领。</strong>名单只代表完成了基础身份、社保信息比对；企业法人、已申领相关创业补贴的创业者等即便在名单内也不符合，最终认定以广东公共就业服务云平台数据和经办审核为准。<a class="cite" href="#src-6">[6]</a>
+  </div>
+</section>
+
+<!-- ================= 02 补贴测算 ================= -->
+<section id="s2" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">02</div>
+    <div>
+      <h2 class="sec-title">算一算：能领多少钱</h2>
+      <p class="sec-sub">按个人实际缴费额的25%，先缴后补；不是按工资补贴25%</p>
+    </div>
+  </div>
+
+  <div class="formula">
+    <div class="f">每月补贴 = （个人实缴基本养老 + 基本医疗 + 失业保险费）× <em>25%</em></div>
+    <div class="hint">不含单位缴纳部分、住房公积金、工伤和生育保险；按每月实际缴费记录逐月核算，累计最长12个月。<a class="cite" href="#src-16">[16]</a></div>
+  </div>
+
+  <h3>深圳2026年现行标准下的估算（按最低缴费基数）</h3>
+  <div class="table-wrap">
+    <table class="compact">
+      <thead>
+        <tr>
+          <th>险种</th>
+          <th>最低缴费基数（元/月）</th>
+          <th>个人缴费比例</th>
+          <th>个人月缴（元）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td class="k">职工基本养老保险</td><td>5,521</td><td>8%</td><td>441.68</td></tr>
+        <tr><td class="k">职工医保一档</td><td>6,727</td><td>2%</td><td>134.54</td></tr>
+        <tr><td class="k">职工医保二档</td><td>6,727</td><td>0.5%</td><td>33.64</td></tr>
+        <tr><td class="k">失业保险</td><td>2,700</td><td>0.2%</td><td>5.40</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="small muted">基数与比例：养老为2026年7月起执行（下限5,521元）；医保为2026年1—12月执行（一档下限6,727元）；失业为2026年9月—2027年6月执行（下限2,700元，即本市月最低工资标准）。<a class="cite" href="#src-15">[15]</a> 实际基数按本人工资核定，以下仅为最低基数示例。</p>
+
+  <div class="grid g2" style="margin-top:14px;">
+    <div class="card">
+      <span class="tag">示例 A · 医保一档</span>
+      <h4>个人月缴 581.62 元</h4>
+      <p>441.68（养老）+ 134.54（医保）+ 5.40（失业）= 581.62 元</p>
+      <p>月补贴 = 581.62 × 25% ≈ <strong>145.41 元</strong></p>
+      <p>满12个月 ≈ <strong style="color:var(--red);">1,745 元</strong></p>
+    </div>
+    <div class="card">
+      <span class="tag">示例 B · 医保二档</span>
+      <h4>个人月缴 480.72 元</h4>
+      <p>441.68（养老）+ 33.64（医保）+ 5.40（失业）= 480.72 元</p>
+      <p>月补贴 = 480.72 × 25% ≈ <strong>120.18 元</strong></p>
+      <p>满12个月 ≈ <strong style="color:var(--red);">1,442 元</strong></p>
+    </div>
+  </div>
+
+  <div class="tip" style="margin-top:14px;">
+    <span class="t">按实际工资算</span>若你个人每月三险合计缴500元，月补贴125元，12个月约1,500元；若合计缴800元，月补贴200元，12个月约2,400元。缴费基数越高，补贴金额越高；最终以系统按实际缴费明细核算为准。
+  </div>
+</section>
+
+<!-- ================= 03 可报月份 ================= -->
+<section id="s3" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">03</div>
+    <div>
+      <h2 class="sec-title">定月份：哪些月份能申报</h2>
+      <p class="sec-sub">2025年对象可跨两年，2026年对象只能报2026年；同一人累计不超过12个月</p>
+    </div>
+  </div>
+
+  <div class="timeline">
+    <div class="tl-row">
+      <div class="tl-label">2025年政策对象<small>2025届、2023/2024届离校未就业、2025年就业的登记失业半年以上人员、防止返贫致贫监测对象</small></div>
+      <div class="tl-bar">
+        <div class="months">
+          <div class="m">25.1</div><div class="m">25.2</div><div class="m">25.3</div><div class="m">25.4</div><div class="m">25.5</div><div class="m">25.6</div>
+          <div class="m">25.7</div><div class="m">25.8</div><div class="m">25.9</div><div class="m">25.10</div><div class="m">25.11</div><div class="m">25.12</div>
+          <div class="m y26">26.1</div><div class="m y26">26.2</div><div class="m y26">26.3</div><div class="m y26">26.4</div><div class="m y26">26.5</div><div class="m y26">26.6</div>
+          <div class="m y26">26.7</div><div class="m y26">26.8</div><div class="m y26">26.9</div><div class="m y26">26.10</div><div class="m y26">26.11</div><div class="m y26">26.12</div>
+        </div>
+        <p><strong>可申报：2025年1月—2026年12月</strong>；2025年未及时申报的，2026年可继续申请；两年月份合并计算，<strong>累计最长12个月</strong>。<a class="cite" href="#src-5">[5]</a><a class="cite" href="#src-9">[9]</a></p>
+      </div>
+    </div>
+    <div class="tl-row">
+      <div class="tl-label">2026年政策对象<small>2026届、2024/2025届离校未就业、2026年就业的登记失业半年以上人员、防止返贫致贫监测对象</small></div>
+      <div class="tl-bar">
+        <div class="months">
+          <div class="m off">25.1</div><div class="m off">25.2</div><div class="m off">25.3</div><div class="m off">25.4</div><div class="m off">25.5</div><div class="m off">25.6</div>
+          <div class="m off">25.7</div><div class="m off">25.8</div><div class="m off">25.9</div><div class="m off">25.10</div><div class="m off">25.11</div><div class="m off">25.12</div>
+          <div class="m y26">26.1</div><div class="m y26">26.2</div><div class="m y26">26.3</div><div class="m y26">26.4</div><div class="m y26">26.5</div><div class="m y26">26.6</div>
+          <div class="m y26">26.7</div><div class="m y26">26.8</div><div class="m y26">26.9</div><div class="m y26">26.10</div><div class="m y26">26.11</div><div class="m y26">26.12</div>
+        </div>
+        <p><strong>可申报：2026年1月—2026年12月</strong>；累计最长12个月。<a class="cite" href="#src-5">[5]</a><a class="cite" href="#src-3">[3]</a></p>
+      </div>
+    </div>
+  </div>
+
+  <ul>
+    <li><strong>最晚可申报2026年12月的补贴</strong>，申请截止时间为2026年12月31日，逾期首次申请、后续申请均不再受理。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-9">[9]</a><a class="cite" href="#src-18">[18]</a></li>
+    <li><strong>系统单次最多申报12个月</strong>的补贴。<a class="cite" href="#src-6">[6]</a></li>
+    <li><strong>2026年新增现代服务业</strong>就业的对象，只能申请2026年的补贴月份。<a class="cite" href="#src-11">[11]</a></li>
+    <li><strong>同一自然月不可拆分险种多次申请</strong>：例如9月只申请了养老保险对应的补贴，后续不能再补申请当月医疗、失业部分的补贴，填报时务必一次把当月实际缴纳金额填全。<a class="cite" href="#src-6">[6]</a></li>
+    <li><strong>离职不影响</strong>：只要在职期间企业按规定缴纳社保，离职后仍可申领在职阶段符合条件月份的补贴；线下可到原企业注册地街道办理。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-9">[9]</a></li>
+    <li><strong>换工作</strong>：新单位仍属于重点行业中小微企业且本人身份、缴费符合的，可就符合条件的月份继续申报；累计仍不超过12个月，具体接续以系统与街道审核为准。<a class="cite" href="#src-16">[16]</a></li>
+  </ul>
+
+  <div class="note">
+    <span class="t">时间提醒</span>申报12月补贴前，先在“粤医保”“深圳社保”确认2026年12月费款已实际到账；如12月尚未到账，不要等到最后一天，先咨询企业注册地街道或平台热线，确认能否先报已到账月份、到账后再补报12月。
+  </div>
+</section>
+
+<!-- ================= 04 材料清单 ================= -->
+<section id="s4" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">04</div>
+    <div>
+      <h2 class="sec-title">备材料：一次备齐，避免退回</h2>
+      <p class="sec-sub">线上、线下、非名单人员的材料略有差异</p>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th style="width:20%">材料</th><th style="width:44%">要求</th><th>适用场景</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="k">本人身份证</td><td>有效身份证件；线上填写身份信息，窗口须带原件。</td><td>全部</td></tr>
+        <tr><td class="k">基本医疗保险费缴费清单</td><td><strong>申请月份有医保缴费记录的必须提交</strong>；线上上传，窗口带纸质件。注意：不是“参保证明”，而是医保缴费明细。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-11">[11]</a></td><td>申请月份有医保缴费</td></tr>
+        <tr><td class="k">社会保障卡账号信息</td><td>补贴原则上直发本人金融社保卡；系统检测到持有广东省内社保卡的，必须选用该卡。无卡或卡不可用的，可用本人其他大型商业银行储蓄卡，上传银行卡照片并附手写账号与本人签名。<a class="cite" href="#src-6">[6]</a></td><td>全部</td></tr>
+        <tr><td class="k">重点群体身份证明</td><td>未在省标识名单的人员须提交：高校毕业生提供毕业证书；防止返贫致贫监测对象提供农业农村部门开具的证明。<a class="cite" href="#src-11">[11]</a></td><td>不在省标识名单</td></tr>
+        <tr><td class="k">补贴申请表</td><td>线下窗口填写；网页端、小程序线上申请无需提交表格。<a class="cite" href="#src-6">[6]</a></td><td>线下窗口</td></tr>
+        <tr><td class="k">劳动合同</td><td>政策原文将“签订1年以上劳动合同”列为补贴条件<a class="cite" href="#src-1">[1]</a>；深圳经办口径明确<strong>劳动合同期限不影响申领</strong><a class="cite" href="#src-6">[6]</a>。个人线上申请的部分操作指引显示合同信息无需填写<a class="cite" href="#src-11">[11]</a>，以系统页面实际要求为准；企业代办时系统要求填写合同信息（期限一年及以上，距退休不足一年的不做要求）<a class="cite" href="#src-13">[13]</a>。</td><td>企业代办 / 窗口核验</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>医保缴费清单怎么下载（粤医保小程序）</h3>
+  <ol>
+    <li>微信搜索进入“<strong>粤医保</strong>”小程序，左上角定位<strong>深圳</strong>并登录。</li>
+    <li>点击【业务办理】旁的【查看更多】，下滑找到【<strong>参保人员缴费明细打印</strong>】。</li>
+    <li>险种选择“<strong>医保</strong>”，日期范围选长一些（建议覆盖2025年1月至2026年12月），提交打印申请。</li>
+    <li>在【单据打印查询】中查看明细，保存到手机相册，申请时上传。<a class="cite" href="#src-14">[14]</a></li>
+  </ol>
+
+  <h3>社保卡与金额核对</h3>
+  <ul>
+    <li>提前联系发卡银行确认社保卡<strong>金融功能已激活、账户状态正常</strong>；卡已注销或丢失的，先到银行网点补办，待制卡完成后再申请。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-11">[11]</a></li>
+    <li>没有社保卡的，可通过“深圳社保”微信服务号→掌上办→社会保障卡管理→社保卡申领，或“深圳市社保卡”支付宝小程序申领（需有效身份证件和社保卡相片回执）；但制卡需要时间，临近截止建议先用其他大型商业银行储蓄卡收款。<a class="cite" href="#src-17">[17]</a></li>
+    <li>填报前先查清本人每月<strong>养老、医疗、失业</strong>三项的个人缴费金额：系统会自动带出养老、失业金额，<strong>医保金额需要手动填写</strong>，按医保缴费清单逐月填写，不要漏填或估填。<a class="cite" href="#src-11">[11]</a><a class="cite" href="#src-13">[13]</a></li>
+  </ul>
+
+  <div class="warn">
+    <span class="t">不要把“参保证明”当“医保缴费清单”</span>参保证明不能替代政策要求的医保缴费明细，这是深圳经办中高频退回原因之一。<a class="cite" href="#src-6">[6]</a>
+  </div>
+</section>
+
+<!-- ================= 05 办理步骤 ================= -->
+<section id="s5" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">05</div>
+    <div>
+      <h2 class="sec-title">去申请：三条通道，任选其一</h2>
+      <p class="sec-sub">个人可直接申请，无需企业另行确认；推荐电脑端网页办理，手机小程序可辅助填报</p>
+    </div>
+  </div>
+
+  <div class="grid g3" style="margin-bottom:8px;">
+    <div class="card">
+      <span class="tag">通道 A · 推荐</span>
+      <h4>个人网页端</h4>
+      <p>广东公共就业服务云平台，功能最全，可查省标识名单、查看/修改进度。</p>
+      <p class="small muted">ggfw.hrss.gd.gov.cn</p>
+    </div>
+    <div class="card">
+      <span class="tag">通道 B · 手机</span>
+      <h4>“深圳人力资源”小程序</h4>
+      <p>首页【个人社会保险补贴信息填报】，实名后按提示填报。<strong>提交后信息不可修改</strong>，提交前务必核对。</p>
+    </div>
+    <div class="card">
+      <span class="tag">通道 C · 线下</span>
+      <h4>企业注册地街道窗口</h4>
+      <p>带身份证、医保缴费清单、社保卡，现场填申请表；离职人员也可到原企业注册地街道办理。</p>
+    </div>
+  </div>
+
+  <h3>电脑端个人申请：8步走</h3>
+  <div class="steps">
+    <div class="step">
+      <h4>登录平台</h4>
+      <p>打开广东公共就业服务云平台（<a href="https://ggfw.hrss.gd.gov.cn/employment/internet/portal/#/home" target="_blank" rel="noopener">ggfw.hrss.gd.gov.cn/employment/internet/portal/#/home</a>），点击右上角【登录】，建议使用省统一身份认证或微信扫码实名登录，选择“办理个人业务”。<a class="cite" href="#src-11">[11]</a></p>
+    </div>
+    <div class="step">
+      <h4>进入事项并选对受理街道</h4>
+      <p>首页搜索“<strong>个人社会保险补贴</strong>”→【立即办理】→ 勾选承诺函 → 选择受理地点。<strong>受理地点必须与就业单位注册地所属街道一致</strong>；不确定时，用深圳信用网或深圳市市场监督管理局“商事登记簿查询”查企业“住所”，据此确定街道。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-11">[11]</a></p>
+    </div>
+    <div class="step">
+      <h4>查看省标识名单</h4>
+      <p>点击【查看省标识名单人员】，核对单位名称、统一社会信用代码、行业、人员类别、身份标识。<strong>属于名单人员的，人员类别/身份标识按名单信息填写，不要自行修改</strong>（例外：身份标记为2025届离校未就业高校毕业生的，可选“2025届离校未就业高校毕业生”或“2025届毕业生”）。<a class="cite" href="#src-11">[11]</a></p>
+    </div>
+    <div class="step">
+      <h4>填写企业信息</h4>
+      <p>单位名称、统一社会信用代码务必与营业执照/名单一致，填完点击【保存】；填错会影响系统核验并导致退回。<a class="cite" href="#src-13">[13]</a></p>
+    </div>
+    <div class="step">
+      <h4>新增人员信息</h4>
+      <p>点击【新增人员】：基本信息中<strong>户籍所在地至少填写到区县及以下</strong>；填写人员身份信息；如页面出现合同信息项，按系统提示如实填写（深圳经办口径：合同期限不影响申领资格；部分个人申请指引显示该栏无需填写，以页面为准）；填写社保卡账号信息（广东省内社保卡会自动带出，省外卡或普通银行卡手动填写）。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-11">[11]</a></p>
+    </div>
+    <div class="step">
+      <h4>逐月录入缴费信息</h4>
+      <p>点击【+缴费月份】，录入申请补贴的月份：系统自动带出养老、失业缴费金额，<strong>医保缴费金额手动填写</strong>；修改金额后<strong>必须点击【保存】</strong>，系统才会重新计算每月补贴金额。单次最多12个月。<a class="cite" href="#src-11">[11]</a><a class="cite" href="#src-13">[13]</a></p>
+    </div>
+    <div class="step">
+      <h4>上传附件</h4>
+      <p>申请月份医保缴费金额不为空的，必须上传医保缴费清单；未在省标识名单的，上传毕业证书等身份证明材料。<a class="cite" href="#src-11">[11]</a></p>
+    </div>
+    <div class="step">
+      <h4>核对并提交</h4>
+      <p>确认信息完整无误后点击【提交】。网页端提交后可在“进度查询/个人中心”查看审核流转；若被退回，按系统反馈意见修改后重新提交。<a class="cite" href="#src-11">[11]</a><a class="cite" href="#src-20">[20]</a></p>
+    </div>
+  </div>
+
+  <h3>手机小程序申请：5步走</h3>
+  <div class="steps">
+    <div class="step">
+      <h4>进入小程序</h4>
+      <p>打开“深圳人力资源”小程序，首页找到【个人社会保险补贴信息填报】入口。<a class="cite" href="#src-12">[12]</a></p>
+    </div>
+    <div class="step">
+      <h4>实名验证</h4>
+      <p>按页面提示登录并完成实名认证。<a class="cite" href="#src-12">[12]</a></p>
+    </div>
+    <div class="step">
+      <h4>填报信息</h4>
+      <p>根据实际情况填写个人、单位、缴费月份、收款账户等信息，逐项核对医保金额和毕业日期。<a class="cite" href="#src-12">[12]</a></p>
+    </div>
+    <div class="step">
+      <h4>提交</h4>
+      <p><strong>提交后信息不可修改</strong>，确认无误后再点击提交。<a class="cite" href="#src-12">[12]</a></p>
+    </div>
+    <div class="step">
+      <h4>异常处理</h4>
+      <p>页面提示“用户暂不在补贴名单内”的，可扫码自查是否在省标识名单；属2025、2026届毕业生但不在名单的，改走电脑端“广东公共就业服务云平台”提交毕业证等材料自主申请。<a class="cite" href="#src-12">[12]</a><a class="cite" href="#src-13">[13]</a></p>
+    </div>
+  </div>
+
+  <h3>不在省标识名单怎么办</h3>
+  <p>2026年10月9日起，深圳个人社保补贴系统已开放<strong>非名单人员自主申请</strong>功能：属于<strong>2025、2026届毕业生</strong>但不在名单内、能提供毕业证书等材料的，可通过电脑端登录广东公共就业服务云平台，搜索“个人社会保险补贴”→【立即办理】，向企业注册地所在街道提交申请。<a class="cite" href="#src-13">[13]</a> 其他身份（离校两年内未就业、登记失业半年以上、防止返贫致贫监测对象）原则上不在名单的不予受理，具体以系统校验和街道口径为准。<a class="cite" href="#src-9">[9]</a><a class="cite" href="#src-7">[7]</a></p>
+
+  <div class="note">
+    <span class="t">企业代办路径</span>企业登录平台企业端办理：搜索“个人社会保险补贴”→选择企业注册地街道→填写企业信息→新增人员（含合同信息，期限一年及以上，距退休不足一年的不做要求）→录入缴费月份→上传附件→提交。个人自行申请时，<strong>无需企业另行确认</strong>，这也减少了“公司不配合”导致的卡点。<a class="cite" href="#src-8">[8]</a><a class="cite" href="#src-13">[13]</a><a class="cite" href="#src-9">[9]</a>
+  </div>
+
+  <div class="tip">
+    <span class="t">HR / 企业侧配合清单</span>若由公司统一组织员工申领，HR可做四件事：①确认公司行业、划型及注册地址所属街道；②导出员工2025—2026年每月养老、医疗、失业个人缴费明细供员工填写；③把“粤医保”下载医保清单、社保卡办理指引发给员工；④提醒员工在12月31日前以<strong>个人身份</strong>提交申请，补贴直发员工本人，企业不得截留或抵扣工资。<a class="cite" href="#src-16">[16]</a>
+  </div>
+</section>
+
+<!-- ================= 06 审核到账 ================= -->
+<section id="s6" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">06</div>
+    <div>
+      <h2 class="sec-title">跟进度：审核时限与到账</h2>
+      <p class="sec-sub">审核通过后直发本人社保卡；被退回按意见修改即可</p>
+    </div>
+  </div>
+
+  <div class="grid g2">
+    <div class="card">
+      <span class="tag">审核时限</span>
+      <h4>20个工作日；名单外延长20个工作日</h4>
+      <p>人力资源社会保障部门应于<strong>20个工作日</strong>内完成补贴审核；相关人员未在省标识名单的，审核期限<strong>延长20个工作日</strong>。<a class="cite" href="#src-1">[1]</a></p>
+    </div>
+    <div class="card">
+      <span class="tag">资金发放</span>
+      <h4>直发本人社会保障卡</h4>
+      <p>经审核通过的补贴资金，直接发放至相关人员社会保障卡（原则上）；没有金融社保卡的，可按要求使用其他金融账户。<a class="cite" href="#src-1">[1]</a><a class="cite" href="#src-9">[9]</a></p>
+    </div>
+    <div class="card">
+      <span class="tag">进度查询</span>
+      <h4>平台个人中心 / 进度查询</h4>
+      <p>提交后登录广东公共就业服务云平台，进入个人中心或“进度查询”，可查看本人办理的补贴审核流转进度。<a class="cite" href="#src-11">[11]</a><a class="cite" href="#src-20">[20]</a></p>
+    </div>
+    <div class="card">
+      <span class="tag">被退回</span>
+      <h4>按系统意见更正后重提</h4>
+      <p>退回多为填报疏漏或材料不合规；对照系统反馈的修改意见更正信息。拿不准问题根源的，联系企业注册地所在街道咨询。<a class="cite" href="#src-6">[6]</a></p>
+    </div>
+  </div>
+
+  <div class="warn" style="margin-top:14px;">
+    <span class="t">不要等到12月31日</span>大量业务集中在末期提交会造成平台业务量激增，拉长整体审核和发放周期。满足条件就尽早提交；审核需要时间，越早提交越早到账。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-8">[8]</a>
+  </div>
+</section>
+
+<!-- ================= 07 六天行动清单 ================= -->
+<section id="s7" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">07</div>
+    <div>
+      <h2 class="sec-title">六天行动清单：从今天到截止日</h2>
+      <p class="sec-sub">2026年12月25日（周五）—12月31日（周四），按天推进</p>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table class="plan-table">
+      <thead>
+        <tr><th style="width:16%">日期</th><th>要做的事</th><th style="width:28%">完成标志</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>12月25日<br><span class="small muted" style="font-weight:400;">周五 · 今天</span></td>
+          <td>
+            <ol style="margin-bottom:0;">
+              <li>登录平台或“深圳人力资源”小程序，查本人是否在省标识名单，记录单位名称、统一社会信用代码、行业、人员类别、身份标识。</li>
+              <li>对照“人、企、险”三道门槛自查；问HR确认公司行业、是否大型企业、注册地址所属街道、2026年12月社保是否已扣缴到账。</li>
+              <li>确认自己属于2025年对象还是2026年对象，列出可申报月份（累计不超过12个月）。</li>
+            </ol>
+          </td>
+          <td>拿到名单信息截图；列出拟申报月份清单</td>
+        </tr>
+        <tr>
+          <td>12月26日<br><span class="small muted" style="font-weight:400;">周六</span></td>
+          <td>
+            <ol style="margin-bottom:0;">
+              <li>“粤医保”小程序下载<strong>医保缴费清单</strong>（2025.1—2026.12），逐月记下个人医保缴费金额。</li>
+              <li>查询养老、失业个人月缴金额（系统会自动带出，自己先留底核对）。</li>
+              <li>检查社保卡是否激活、状态正常；无卡或卡异常，准备本人大型商业银行储蓄卡照片＋手写账号＋签名。</li>
+            </ol>
+          </td>
+          <td>医保清单已保存；每月三项个人缴费金额已列成表格</td>
+        </tr>
+        <tr>
+          <td>12月27日<br><span class="small muted" style="font-weight:400;">周日</span></td>
+          <td>
+            <ol style="margin-bottom:0;">
+              <li>电脑端登录广东公共就业服务云平台，进入“个人社会保险补贴”，选对受理街道。</li>
+              <li>按步骤填写单位信息、人员信息、社保卡账号、缴费月份；医保金额逐月手动填并点保存。</li>
+              <li>上传医保缴费清单；非名单的2025/2026届毕业生上传毕业证书。提交前逐项复核，先不点提交也可先保存。</li>
+            </ol>
+          </td>
+          <td>所有信息录入完成，补贴金额与手工测算一致</td>
+        </tr>
+        <tr>
+          <td>12月28日<br><span class="small muted" style="font-weight:400;">周一</span></td>
+          <td>
+            <ol style="margin-bottom:0;">
+              <li>正式点击【提交】，记录提交时间和受理编号/截图。</li>
+              <li>如更习惯手机办理，也可在“深圳人力资源”小程序提交（提交后不可修改，务必核对后再交）。</li>
+              <li>若线上反复报错，当天带材料到企业注册地街道窗口现场办理。</li>
+            </ol>
+          </td>
+          <td>申请已提交成功，有截图或回执</td>
+        </tr>
+        <tr>
+          <td>12月29日—30日<br><span class="small muted" style="font-weight:400;">周二、周三</span></td>
+          <td>
+            <ol style="margin-bottom:0;">
+              <li>每天登录平台“进度查询/个人中心”看状态。</li>
+              <li>若被退回，当天按反馈意见修改并重新提交，不要过夜。</li>
+            </ol>
+          </td>
+          <td>状态为审核中或已通过；退回问题已修正</td>
+        </tr>
+        <tr>
+          <td style="color:var(--red);">12月31日<br><span class="small muted" style="font-weight:400;color:var(--ink-soft);">周四 · 最后截止日</span></td>
+          <td>仅作为兜底：如遇系统关闭、网络拥堵等特殊情况，立即带齐材料到企业注册地街道公共就业服务机构窗口处理。逾期不再受理。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-9">[9]</a></td>
+          <td>申请已受理；等待审核发放</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>提交前最后核对（逐项打勾）</h3>
+  <ul class="checklist">
+    <li>受理街道 = 企业注册地址“住所”所属街道</li>
+    <li>单位名称、统一社会信用代码与营业执照/省标识名单完全一致</li>
+    <li>户籍所在地填写到区县及以下</li>
+    <li>人员类别、身份标识与省标识名单一致（名单人员不擅自修改）</li>
+    <li>拟申报月份均为企业实际缴费月份，累计不超过12个月，未拆险种重复申报同月</li>
+    <li>医保缴费金额逐月按“粤医保”清单填写，且修改后已点【保存】</li>
+    <li>已上传医保缴费清单（不是参保证明）；非名单人员已上传毕业证等身份证明</li>
+    <li>收款账户为本人金融社保卡；无卡时使用本人大型商业银行储蓄卡并附手写账号与签名</li>
+    <li>毕业日期与毕业证书一致；手机号、银行卡号无错位</li>
+    <li>已截图保存提交成功页面和受理编号</li>
+  </ul>
+</section>
+
+<!-- ================= 08 退回避坑 ================= -->
+<section id="s8" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">08</div>
+    <div>
+      <h2 class="sec-title">退回避坑：高频问题对照表</h2>
+      <p class="sec-sub">深圳经办反馈的高频退回原因，逐条规避</p>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th style="width:28%">常见问题</th><th style="width:26%">后果</th><th>正确做法</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="k">医保缴费金额漏填、估填、填错</td><td>退回或补贴金额计算错误</td><td>用“粤医保—参保人员缴费明细打印”导出医保清单，逐月填写个人实际缴纳的医保金额；修改金额后点【保存】。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-11">[11]</a></td></tr>
+        <tr><td class="k">毕业日期填写错误</td><td>退回</td><td>与毕业证书上的毕业时间逐字核对；不确定先问学校或查学信网。</td></tr>
+        <tr><td class="k">上传参保证明代替医保缴费明细</td><td>退回</td><td>必须是“参保人员缴费明细打印”中选择“医保”生成的缴费清单，不是通用参保证明。<a class="cite" href="#src-6">[6]</a></td></tr>
+        <tr><td class="k">受理街道选错</td><td>退回或转办延误</td><td>按企业注册地址“住所”确定所属街道（深圳信用网/市市场监管局商事登记簿查询）；拿不准打街道电话确认。<a class="cite" href="#src-6">[6]</a></td></tr>
+        <tr><td class="k">单位名称或统一社会信用代码填错</td><td>系统核验失败、退回</td><td>照营业执照或省标识名单逐字填写；填写后点【保存】。<a class="cite" href="#src-13">[13]</a></td></tr>
+        <tr><td class="k">户籍所在地只填到省份</td><td>退回</td><td>至少填写到区县及以下。<a class="cite" href="#src-13">[13]</a></td></tr>
+        <tr><td class="k">同一自然月拆险种多次申请</td><td>该月剩余险种无法再补</td><td>同一月份把当月实际缴纳的养老、医疗、失业金额一次性填全申报。</td></tr>
+        <tr><td class="k">社保卡已注销、丢失或未激活</td><td>系统带不出卡或发放失败</td><td>先到银行网点新办/补办并激活金融功能；急用可改用本人其他大型商业银行储蓄卡。<a class="cite" href="#src-11">[11]</a></td></tr>
+        <tr><td class="k">小程序提交后才发现填错</td><td>无法修改</td><td>小程序提交后信息不可修改；提交前逐项核对，或改用电脑端办理。<a class="cite" href="#src-12">[12]</a></td></tr>
+        <tr><td class="k">等待企业统一办理，结果临近截止无人处理</td><td>错过申请期限</td><td>个人可直接申请，无需企业另行确认；今天就开始自查。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-9">[9]</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ================= 09 FAQ ================= -->
+<section id="s9" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">09</div>
+    <div>
+      <h2 class="sec-title">常见问题（FAQ）</h2>
+      <p class="sec-sub">按深圳现行口径整理，点击问题展开答案</p>
+    </div>
+  </div>
+
+  <details open>
+    <summary><span class="q">现在已经是12月25日，申请还来得及吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>来得及。申请截止时间是<strong>2026年12月31日</strong>，最晚可申报2026年12月的补贴。但只剩6天（含4个工作日），平台末段容易拥堵，审核也需要时间，建议<strong>今天完成自查、12月28日前提交</strong>。12月31日之后，首次申请和后续申请一律不再受理。</p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">公司没有通知，也没有帮我申请，我可以自己申请吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>可以。政策明确<strong>由个人或企业提出申请均可</strong>，深圳口径下个人申请<strong>无需企业另行确认</strong>，全程由本人提交材料并确认收款渠道。个人可登录广东公共就业服务云平台线上办理，或到企业注册地街道公共就业服务机构线下提交。<a class="cite" href="#src-2">[2]</a><a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-9">[9]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">我已经离职了，在职期间的补贴还能领吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>可以。只要在职期间企业按规定缴纳社保、本人符合条件，离职后仍可申领在职阶段符合条件月份的补贴。线上照常申请；线下可到<strong>原企业注册地</strong>街道公共就业服务机构办理。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-8">[8]</a><a class="cite" href="#src-9">[9]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">劳动合同不到1年，或者没签书面合同，会影响申领吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>政策原文将“与重点群体签订1年以上劳动合同”列为补贴条件<a class="cite" href="#src-1">[1]</a>，但深圳经办口径明确<strong>劳动合同期限不影响申领</strong><a class="cite" href="#src-6">[6]</a>；部分个人申请操作指引也显示合同信息无需填写<a class="cite" href="#src-11">[11]</a>。建议以个人身份直接线上申请；若页面出现合同信息项，按实际情况填写；走企业代办或窗口核验被问到时，以经办街道解释为准。</p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">公司只交了养老和医保，没交失业保险，能领吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>可以。不要求三项险种全部缴纳，只要申请补贴的当月企业为职工缴纳了养老、医疗、失业中<strong>任意一项</strong>，就满足险种条件，按实际缴纳金额的25%计算。但要注意：<strong>同一个自然月份不能拆分险种多次申请</strong>，当月实际缴了哪几项，就一次性把哪几项填全。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-8">[8]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">2025年的社保月份当时没申请，现在还能补吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>可以。符合2025年政策（粤人社规〔2025〕28号）条件、但2025年未及时申领的，2026年可继续提出申请；补贴时段覆盖2025年1月至2026年12月，但同一人累计仍不得超过12个月。<a class="cite" href="#src-2">[2]</a><a class="cite" href="#src-5">[5]</a><a class="cite" href="#src-9">[9]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">我换过工作，两家公司都缴过社保，怎么算？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>补贴与实际缴费月份挂钩，离职后原单位停缴的月份不再符合条件；新单位仍属于重点行业中小微企业、本人身份和缴费也符合的，可就符合条件的月份继续申报，但<strong>累计不超过12个月</strong>，不会因换单位重新计算12个月。跨企业接续的具体操作以系统校验和街道审核为准。<a class="cite" href="#src-16">[16]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">没有金融社保卡怎么办？补贴必须打到社保卡吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>补贴资金<strong>原则上</strong>发放至本人社会保障卡；系统检测到申请人持有广东省内社保卡的，<strong>必须选用该卡</strong>。没有社保卡或卡不可用的，可选用本人其他大型商业银行储蓄卡，上传银行卡照片并附手写账号与本人签名。社保卡未激活一般不影响发放，但建议提前激活；卡已注销/丢失的需先补办。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-11">[11]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">查到自己不在省标识名单内，还有机会吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>分情况：①属于<strong>2025、2026届毕业生</strong>但不在名单的，深圳已开放非名单人员自主申请，可凭毕业证书等材料通过电脑端平台向企业注册地街道提交；②属于离校两年内未就业、登记失业半年以上、防止返贫致贫监测对象的，原则上不在名单不予受理，建议联系企业注册地街道核实是否属于企业行业/划型未标识，等待名单动态更新或按街道指引处理。<a class="cite" href="#src-13">[13]</a><a class="cite" href="#src-9">[9]</a><a class="cite" href="#src-7">[7]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">在省标识名单内，是不是就一定能领到？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>不是。进入名单仅代表完成基础身份、社保信息比对；企业法人、已申领过相关创业补贴的创业者等情形，即便在名单内也不符合申领条件；最终以审核结果为准。名单也是分批动态更新的。<a class="cite" href="#src-6">[6]</a><a class="cite" href="#src-19">[19]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">我是灵活就业、自己交社保的，能领这项补贴吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>不能。本项“个人社会保险补贴”要求与重点行业中小微企业建立劳动关系并由企业缴纳社保，以个人身份参保的灵活就业人员不属于覆盖对象。符合条件的人员可关注“灵活就业社保补贴”（一般面向就业困难人员、毕业2年内高校毕业生等，需办理灵活就业登记并以灵活就业身份参保），两类补贴不能同一时间重复享受，具体以深圳现行规定和街道解释为准。<a class="cite" href="#src-16">[16]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">公司是电商/贸易类企业，属于重点行业吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>批发和零售业列入“生活服务业”，属于重点行业范围。但还需同时满足：在广东省内登记注册的企业（非个体工商户）、按《统计上大中小微型企业划分办法（2017）》未划为大型企业。最终以省标识名单中的行业和划型标识为准，可让HR确认或在平台“查看省标识名单人员”核对。<a class="cite" href="#src-1">[1]</a><a class="cite" href="#src-4">[4]</a><a class="cite" href="#src-11">[11]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">领了这笔补贴，会影响我的社保待遇或以后退休金吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>不会。政策是“先缴后补”，不降低社保缴费比例，也不改变你的养老、医疗、失业缴费记录和待遇计算；补贴是对个人实际缴费部分的财政补助。<a class="cite" href="#src-16">[16]</a></p></div>
+  </details>
+
+  <details>
+    <summary><span class="q">2027年还会有这项补贴吗？现在不领明年还能补吗？</span><span class="arrow">›</span></summary>
+    <div class="answer"><p>截至2026年12月25日，未检索到2027年继续实施该政策的官方通知。现行文件明确政策有效期至2026年12月31日，且2026年底之后无论首次申请还是后续申请一律不再受理。请勿按“明年还能补”安排，务必在今年12月31日前提交。<a class="cite" href="#src-1">[1]</a><a class="cite" href="#src-9">[9]</a></p></div>
+  </details>
+</section>
+
+<!-- ================= 10 官方渠道 ================= -->
+<section id="s10" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">10</div>
+    <div>
+      <h2 class="sec-title">官方渠道与咨询方式</h2>
+      <p class="sec-sub">遇事优先打官方热线或找企业注册地街道，不要轻信代办收费</p>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table class="compact">
+      <thead><tr><th style="width:24%">渠道</th><th>信息</th></tr></thead>
+      <tbody>
+        <tr><td class="k">线上申请平台</td><td>广东公共就业服务云平台：<a href="https://ggfw.hrss.gd.gov.cn/employment/internet/portal/#/home" target="_blank" rel="noopener">https://ggfw.hrss.gd.gov.cn/employment/internet/portal/#/home</a></td></tr>
+        <tr><td class="k">手机填报</td><td>“深圳人力资源”小程序 → 首页【个人社会保险补贴信息填报】<a class="cite" href="#src-12">[12]</a></td></tr>
+        <tr><td class="k">平台技术热线</td><td><strong>0755-88122044</strong>（工作日 9:00—18:00）；也可在“深圳人力资源”小程序左侧“在线客服”留言。<a class="cite" href="#src-12">[12]</a></td></tr>
+        <tr><td class="k">人社政策咨询</td><td>12333</td></tr>
+        <tr><td class="k">线下受理窗口</td><td>企业注册地所在街道公共就业服务机构（注册地址可用深圳信用网或深圳市市场监督管理局“商事登记簿查询”核对“住所”）<a class="cite" href="#src-6">[6]</a></td></tr>
+        <tr><td class="k">医保缴费清单</td><td>“粤医保”小程序 → 业务办理 → 查看更多 → 参保人员缴费明细打印<a class="cite" href="#src-14">[14]</a></td></tr>
+        <tr><td class="k">社保卡办理</td><td>“深圳社保”微信服务号 → 掌上办 → 社会保障卡管理 → 社保卡申领；或“深圳市社保卡”支付宝小程序<a class="cite" href="#src-17">[17]</a></td></tr>
+        <tr><td class="k">深圳人社官网</td><td><a href="https://hrss.sz.gov.cn" target="_blank" rel="noopener">https://hrss.sz.gov.cn</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="tip">
+    <span class="t">防骗提醒</span>本补贴由人社部门审核后直发个人社保卡，<strong>不收取任何手续费、代办费</strong>，也不需要向任何个人或陌生链接提供银行卡密码、短信验证码。凡声称“内部渠道包过”“先交钱再领补贴”的，均为诈骗。
+  </div>
+</section>
+
+<!-- ================= 11 政策依据 ================= -->
+<section id="s11" class="reveal">
+  <div class="sec-head">
+    <div class="sec-num">11</div>
+    <div>
+      <h2 class="sec-title">政策依据与信息来源</h2>
+      <p class="sec-sub">官方文件优先；媒体与办事指南仅作操作补充，最终以官方审核为准</p>
+    </div>
+  </div>
+
+  <h3>政策文件</h3>
+  <ul>
+    <li>《国务院办公厅关于进一步加大稳就业政策支持力度的通知》（国办发〔2025〕25号）</li>
+    <li>《人力资源社会保障部办公厅 财政部办公厅关于加快落实扩大社会保险补贴范围政策有关工作的通知》（人社厅函〔2025〕129号）</li>
+    <li>《广东省人力资源和社会保障厅 广东省财政厅 广东省农业农村厅关于实施个人社会保险补贴有关事项的通知》（粤人社规〔2025〕28号，2025年9月2日印发，有效期至2026年12月31日）</li>
+    <li>《关于做好延续实施扩大社会保险补贴范围政策有关工作的通知》（粤人社函〔2026〕206号，2026年延续实施，重点行业增加现代服务业）</li>
+  </ul>
+
+  <h3>官方问答与办事指引</h3>
+  <ol class="sources">
+    <li id="src-1">广东省人民政府公报：《广东省人力资源和社会保障厅 广东省财政厅 广东省农业农村厅关于实施个人社会保险补贴有关事项的通知》（粤人社规〔2025〕28号）。<a href="http://www.gd.gov.cn/zwgk/gongbao/2025/26/content/post_4777440.html" target="_blank" rel="noopener">http://www.gd.gov.cn/zwgk/gongbao/2025/26/content/post_4777440.html</a></li>
+    <li id="src-2">深圳市人力资源和社会保障局：《个人社保补贴2026年还能申领吗？》（2026-08-31）。<a href="https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/jycy/content/post_12943260.html" target="_blank" rel="noopener">https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/jycy/content/post_12943260.html</a></li>
+    <li id="src-3">深圳市人力资源和社会保障局：《2026年个人社保补贴的重点人群范围是？》（2026-08-19）。<a href="https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/jycy/content/post_12943280.html" target="_blank" rel="noopener">https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/jycy/content/post_12943280.html</a></li>
+    <li id="src-4">深圳市人力资源和社会保障局：《2026年个人社保补贴的重点行业领域范围是？与2025年相比有何变化？》（2026-08-19）。<a href="https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/jycy/content/post_12943267.html" target="_blank" rel="noopener">https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/jycy/content/post_12943267.html</a></li>
+    <li id="src-5">深圳市龙岗区人力资源局：《深圳市个人社会保险补贴的条件是什么？补贴标准是多少？》（2026-11-18）。<a href="https://www.lg.gov.cn/hdjl/ywzsk/ldjy/content/post_13069078.html" target="_blank" rel="noopener">https://www.lg.gov.cn/hdjl/ywzsk/ldjy/content/post_13069078.html</a></li>
+    <li id="src-6">深圳市龙岗区布吉街道：《托稳民生、纾解压力——布吉街道解读个人社会保险补贴政策》在线访谈（2026-09-16）。<a href="https://www.lg.gov.cn/gab/zxft/content/post_12983611.html" target="_blank" rel="noopener">https://www.lg.gov.cn/gab/zxft/content/post_12983611.html</a></li>
+    <li id="src-7">深圳市大鹏新区：《咨询个人社会保险补贴省标识名单更新问题》答复及办事指南（2026-09-30）。<a href="https://www.dpxq.gov.cn/hdjlpt/detail?pid=3517238" target="_blank" rel="noopener">https://www.dpxq.gov.cn/hdjlpt/detail?pid=3517238</a></li>
+    <li id="src-8">央广网（转深圳晚报）：《这些深圳人能领25%社保补贴》（2026-08-11）。<a href="http://sz.cnr.cn/gstjsz/20260811/t20260811_527757001.shtml" target="_blank" rel="noopener">http://sz.cnr.cn/gstjsz/20260811/t20260811_527757001.shtml</a></li>
+    <li id="src-9">汕头市濠江区人力资源和社会保障局：《汕头个人社会保险补贴再次上线 直发个人，千万不要错过，速申→》（2026-08-17）。<a href="http://www.haojiang.gov.cn/sthjrsj/gkmlpt/content/2/2560/mpost_2560465.html" target="_blank" rel="noopener">http://www.haojiang.gov.cn/sthjrsj/gkmlpt/content/2/2560/mpost_2560465.html</a></li>
+    <li id="src-10">茂名市人力资源和社会保障局：《每月补贴25%！个人社保补贴福利延续实施至2026年12月底》（2026-07-27）。<a href="http://mmrs.maoming.gov.cn/gkmlpt/content/1/1631/post_1631716.html" target="_blank" rel="noopener">http://mmrs.maoming.gov.cn/gkmlpt/content/1/1631/post_1631716.html</a></li>
+    <li id="src-11">广州市花都区人力资源和社会保障局：《个人社会保险补贴操作手册（个人申请）》（2026-08-07）。<a href="https://www.huadu.gov.cn/zwfw/jyly6/ldqy/content/post_10955987.html" target="_blank" rel="noopener">https://www.huadu.gov.cn/zwfw/jyly6/ldqy/content/post_10955987.html</a></li>
+    <li id="src-12">深圳人社：《别错过！个人社保补贴最长可领12个月，手机就能办！》（今日头条转载）。<a href="http://m.toutiao.com/group/7694599859961102911/" target="_blank" rel="noopener">http://m.toutiao.com/group/7694599859961102911/</a></li>
+    <li id="src-13">深圳本地宝：《2026深圳个人社保补贴系统开放非名单人员自主申请功能》（2026-10-09）。<a href="https://m.bendibao.com/bsy647461.html" target="_blank" rel="noopener">https://m.bendibao.com/bsy647461.html</a></li>
+    <li id="src-14">深圳本地宝：《深圳医保缴费清单下载打印入口+流程图示》（2026-08-04）。<a href="https://m.bendibao.com/bsy647278.html" target="_blank" rel="noopener">https://m.bendibao.com/bsy647278.html</a></li>
+    <li id="src-15">深圳本地宝：《2026深圳社保缴费基数-2026深圳社保缴费比例》（2026-11-25）。<a href="http://m.bendibao.com/bsy3352.html" target="_blank" rel="noopener">http://m.bendibao.com/bsy3352.html</a></li>
+    <li id="src-16">新京报（新浪财经转载）：《社保补贴扩围政策延续，如何领取个人缴费额25%的补贴？》（2026-08-04）。<a href="https://finance.sina.com.cn/jjxw/2026-08-04/doc-inimctri5759180.shtml" target="_blank" rel="noopener">https://finance.sina.com.cn/jjxw/2026-08-04/doc-inimctri5759180.shtml</a></li>
+    <li id="src-17">深圳市人力资源和社会保障局：《本人如何申请深圳市社保卡？》（2025-06-16）。<a href="https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/shbz/content/post_12228874.html" target="_blank" rel="noopener">https://hrss.sz.gov.cn/zmhd/cjwt/cjwt/shbz/content/post_12228874.html</a></li>
+    <li id="src-18">深圳本地宝：《2026年深圳个人社会保险补贴申请截止时间》（2026-09-18）。<a href="https://sz.bendibao.com/news/2026918/1013459.htm" target="_blank" rel="noopener">https://sz.bendibao.com/news/2026918/1013459.htm</a></li>
+    <li id="src-19">深圳本地宝：《2026年深圳个人社会保险补贴省标识名单查询方式》（2026-09-18）。<a href="https://sz.bendibao.com/news/2026918/1013460.htm" target="_blank" rel="noopener">https://sz.bendibao.com/news/2026918/1013460.htm</a></li>
+    <li id="src-20">深圳本地宝：《2026年深圳个人社会保险补贴申请入口及操作指引》（2026-09-18）。<a href="https://sz.bendibao.com/news/2026918/1013461.htm" target="_blank" rel="noopener">https://sz.bendibao.com/news/2026918/1013461.htm</a></li>
+  </ol>
+
+  <h3>我的办理记录（打印后手填）</h3>
+  <div class="record">
+    <div class="field"><span>姓名 / 身份证号</span>&nbsp;</div>
+    <div class="field"><span>毕业时间 / 身份类别</span>&nbsp;</div>
+    <div class="field"><span>就业单位名称</span>&nbsp;</div>
+    <div class="field"><span>统一社会信用代码</span>&nbsp;</div>
+    <div class="field"><span>企业注册地址所属街道</span>&nbsp;</div>
+    <div class="field"><span>是否在省标识名单（是/否）</span>&nbsp;</div>
+    <div class="field"><span>拟申报月份（起—止，共&nbsp;&nbsp;&nbsp;&nbsp;个月）</span>&nbsp;</div>
+    <div class="field"><span>首月 / 末月个人三险合计（元）</span>&nbsp;</div>
+    <div class="field"><span>收款社保卡 / 银行卡开户行及账号</span>&nbsp;</div>
+    <div class="field"><span>提交日期 / 受理编号</span>&nbsp;</div>
+    <div class="field"><span>退回原因及修改日期</span>&nbsp;</div>
+    <div class="field"><span>审核通过 / 到账日期</span>&nbsp;</div>
+  </div>
+</section>
+
+<footer class="foot">
+  <p><b>说明：</b>本方案依据截至2026年12月25日公开发布的广东省、深圳市人社部门文件、问答及办事指引整理，用于帮助快速理解与办理，不构成行政决定。人员身份、企业行业划型、缴费月份及最终补贴金额均以广东公共就业服务云平台校验、企业注册地街道受理和人社部门审核结果为准；如遇口径调整或系统变化，以官方最新答复为准。</p>
+  <p>整理日期：2026年12月25日 · 建议打印或另存为 PDF 随身携带对照。</p>
+</footer>
+
+</div>
+</body>
+</html>

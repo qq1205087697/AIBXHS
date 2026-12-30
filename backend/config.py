@@ -149,6 +149,16 @@ class Settings(BaseSettings):
     UPSCALE_WORKFLOW_PATH: str = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "workflows", "upscale_workflow_template.json"
     )
+
+    # 下午茶美团菜单同步（meituan-cli，Node CLI）
+    # 会话目录（内含 session.json，敏感，不入库；backend/.env 可覆盖）
+    MEITUAN_CLI_HOME: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "meituan-cli"
+    )
+    # Windows 下 meituan-cli 不会自动探测浏览器，需显式指定 Chrome/Edge 可执行文件路径
+    MEITUAN_CLI_BROWSER: str = ""
+    # 可选：meituan-cli 的 dist/cli.js 绝对路径，留空自动从 npm 全局目录推导
+    MEITUAN_CLI_JS: str = ""
     # 超分后台 worker 开关：只有开启的进程才会轮询 ComfyUI / 下载成片 / 上传 TOS / 写完成状态
     # 生产环境只在云服务器 .env 设 ENABLE_UPSCALE_WORKER=true；
     # 开发机等其他共库实例保持默认 false（仅提供 API，任务由启用 worker 的实例扫描接管）
@@ -257,12 +267,11 @@ class Settings(BaseSettings):
     LINGXING_APP_ID: str = ""
     LINGXING_APP_SECRET: str = ""
 
-    # 领星网页版内部网关（gw.lingxingerp.com，反查流量词等）；auth-token 过期需重新抓包
-    LINGXING_WEB_AUTH_TOKEN: str = ""
-    LINGXING_WEB_COMPANY_ID: str = ""
-    LINGXING_WEB_UID: str = ""
-    LINGXING_WEB_ZID: str = ""
-    LINGXING_WEB_ENV_KEY: str = "SAAS-77"
+
+    # 星拓网页版网关（api-prod.startop.com，反查流量词）；Bearer token 过期需重新抓包
+    STARTOP_AUTH_TOKEN: str = ""      # JWT（不含 Bearer 前缀），约 30 天有效期
+    STARTOP_USER_CODE: str = ""       # 账号 userCode，参与 yignite-sign 签名
+    STARTOP_TENANT_ID: int = 1        # 星拓凭证归属租户（读库按此隔离，禁止跨租户取用）
 
     # JWT配置
     SECRET_KEY: str = "your-secret-key-change-this-in-production"

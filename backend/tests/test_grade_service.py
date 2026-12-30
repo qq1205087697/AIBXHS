@@ -2,13 +2,14 @@
 """月销量等级 service 单元测试（内存 SQLite，不连正式库）
 
 覆盖：
-- classify_grade 全边界（10→E、300→A、0/NULL/负数→D、301→S）
+- classify_grade 全边界（v4：E=0~10，0/NULL/负数/10→E、300→A、301→S；销量档不再产生 D）
+- resolve_grade 新品保护：锚定 3 个月内且月销 ≤10 → D，其余按销量档
 - recompute_grades 行级三级归属：
     ① msku 唯一认领（product_sales 精确值）
     ② 同 msku 跨店 → store 大区→站点认领（唯一命中才认领，用户实例 B0COWBOY）
     ③ 认领失败 → 行级 sales_30d 折算（fallback_30d / no_data）
 - 评级全量：父汇总行（合并口径）与全国家子行都评级（2026-12-07 二次拍板）
-- 等级池展示层过滤：父汇总行不进池；排除国家（巴西/墨西哥/欧洲小国）不进池
+- 等级池展示层过滤：父汇总行不进池；排除国家（巴西/墨西哥/欧洲小国/小站点）不进池
 - 「欧」合并多国歧义 → 不认领、全组 fallback
 - 未映射 sku 清单、幂等重跑、租户隔离
 - list_grade_pool：admin 全量 / 等级过滤 / 关键词 / rank 排序 / operator 店铺隔离
@@ -16,6 +17,8 @@
 """
 import os
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -121,8 +124,8 @@ def db_session():
 # ===== classify_grade =====
 
 @pytest.mark.parametrize("sales,expected", [
-    (None, "D"), (-5, "D"), (0, "D"),
-    (1, "E"), (9, "E"), (10, "E"),
+    (None, "E"), (-5, "E"), (0, "E"), (1, "E"),
+    (9, "E"), (10, "E"),
     (11, "C"), (30, "C"),
     (31, "B"), (100, "B"),
     (101, "A"), (300, "A"),
@@ -130,6 +133,19 @@ def db_session():
 ])
 def test_classify_grade_boundaries(sales, expected):
     assert svc.classify_grade(sales) == expected
+
+
+def test_resolve_grade_new_product_protection():
+    """v4：新品保护仅当锚定 3 个月内且月销 ≤10（含 0）→ D；其余按销量档（0~10→E）。"""
+    assert svc.resolve_grade(0, True) == "D"
+    assert svc.resolve_grade(5, True) == "D"
+    assert svc.resolve_grade(10, True) == "D"
+    assert svc.resolve_grade(11, True) == "C"
+    assert svc.resolve_grade(250, True) == "A"
+    assert svc.resolve_grade(0, False) == "E"
+    assert svc.resolve_grade(1, False) == "E"
+    assert svc.resolve_grade(10, False) == "E"
+    assert svc.resolve_grade(11, False) == "C"
 
 
 # ===== recompute_grades =====
@@ -159,12 +175,13 @@ def test_recompute_user_example(db_session):
     assert us.grade == "A" and us.monthly_sales == 101
     assert us.sales_source == "product_sales"
 
+    # v4：CA/MX 均为 3 个月以上老品、月销 0 → 按销量归 E，不再进 D
     ca = by_account["JeVenis-CA"]
-    assert ca.grade == "D" and ca.monthly_sales == 0
+    assert ca.grade == "E" and ca.monthly_sales == 0
     assert ca.sales_source == "no_data"
 
     mx = by_account["JeVenis-MX"]
-    assert mx.grade == "D" and mx.monthly_sales == 0
+    assert mx.grade == "E" and mx.monthly_sales == 0
     assert mx.sales_source == "no_data"
 
     br = by_account["JeVenis-BR"]
@@ -204,7 +221,8 @@ def test_recompute_unique_claim_and_eu_ambiguity(db_session):
 
 def test_recompute_distribution_and_prev_grade(db_session):
     result = svc.recompute_grades(db_session, TENANT, period=PERIOD)
-    assert result["distribution"] == {"S": 0, "A": 2, "B": 1, "C": 1, "D": 2, "E": 3}
+    # v4：测试行全部为老品（首单 2025-01-01），0 销量 CA/MX 归 E → D 档为 0
+    assert result["distribution"] == {"S": 0, "A": 2, "B": 1, "C": 1, "D": 0, "E": 5}
     rows = db_session.query(ProductSalesGrade).filter_by(
         tenant_id=TENANT, period=PERIOD).all()
     assert all(r.prev_grade is None for r in rows)
@@ -243,34 +261,28 @@ def test_recompute_prev_grade_after_two_periods(db_session):
 
 
 def test_new_product_rule_force_d(db_session):
-    """v3 新品规则（2026-12-08 修正）：仍按销量评级，**仅当新品销量落在 E（1~10）时升 D**；
-    首单为空 → D（视为未动销）；monthly_sales 始终保留真实销量。"""
+    """v4 新品保护规则（2026-12-21）：锚定 3 个月内且月销 0~10 → D；
+    三个月以上 0 销量归 E 不进 D；新品月销 ≥11 按销量定档；monthly_sales 保留真实销量。"""
     from datetime import date
     # 快照日 2026-11-30 → cutoff = 2026-08-30
-    db_session.execute(text(
-        "INSERT INTO inventory_snapshots (id, tenant_id, snapshot_date, deleted_at, "
-        "summary_flag, asin, msku, account, sales_30d, country, listing_first_order_at) "
-        "VALUES (31, :t, '2026-11-30', NULL, '0', 'B0NEW1', 'USA-N-1', 'G-USA', 250, '美国', "
-        "'2026-10-01')"), {"t": TENANT})
-    db_session.execute(text(
-        "INSERT INTO inventory_snapshots (id, tenant_id, snapshot_date, deleted_at, "
-        "summary_flag, asin, msku, account, sales_30d, country, listing_first_order_at) "
-        "VALUES (32, :t, '2026-11-30', NULL, '0', 'B0NEW2', 'USA-N-2', 'G-USA', 95, '美国', "
-        "NULL)"), {"t": TENANT})
-    # 保护期内新品 + 微量动销（5 件）→ 升 D
-    db_session.execute(text(
-        "INSERT INTO inventory_snapshots (id, tenant_id, snapshot_date, deleted_at, "
-        "summary_flag, asin, msku, account, sales_30d, country, listing_first_order_at) "
-        "VALUES (33, :t, '2026-11-30', NULL, '0', 'B0NEW3', 'USA-N-3', 'G-USA', 5, '美国', "
-        "'2026-10-02')"), {"t": TENANT})
-    # 首单缺失，回退 Listing 创建日期（2026-10-03 在保护期内）→ 新品
-    db_session.execute(text(
-        "INSERT INTO inventory_snapshots (id, tenant_id, snapshot_date, deleted_at, "
-        "summary_flag, asin, msku, account, sales_30d, country, listing_first_order_at, "
-        "listing_created_at) VALUES (34, :t, '2026-11-30', NULL, '0', 'B0NEW4', 'USA-N-4', "
-        "'G-USA', 5, '美国', NULL, '2026-10-03 08:00:00')"), {"t": TENANT})
+    def _snap(rid, asin, msku, s30, first_order, created_at=None, flag="0"):
+        db_session.execute(text(
+            "INSERT INTO inventory_snapshots (id, tenant_id, snapshot_date, deleted_at, "
+            "summary_flag, asin, msku, account, sales_30d, country, listing_first_order_at, "
+            "listing_created_at) VALUES (:id, :t, '2026-11-30', NULL, :flag, :asin, :msku, "
+            "'G-USA', :s30, '美国', :fo, :crt)"),
+            {"id": rid, "t": TENANT, "flag": flag, "asin": asin, "msku": msku,
+             "s30": s30, "fo": first_order, "crt": created_at})
+    _snap(31, "B0NEW1", "USA-N-1", 250, "2026-10-01")               # 新品 250 → 按销量 A
+    _snap(32, "B0NEW2", "USA-N-2", 95, None)                        # 锚点全缺 → 非新品 95 → B
+    _snap(33, "B0NEW3", "USA-N-3", 5, "2026-10-02")                 # 新品 5 → D 保护
+    _snap(34, "B0NEW4", "USA-N-4", 5, None, "2026-10-03 08:00:00")  # 创建 3 个月内 5 → D 保护
+    _snap(35, "B0NEW5", "USA-N-5", 15, "2026-10-04")                # 新品 15 → 按销量 C（保护只到 10）
+    _snap(36, "B0OLD0", "USA-O-1", 0, "2025-01-01")                 # 3 个月以上老品 0 销量 → E
+    _snap(37, "B0NEW0", "USA-N-6", 0, None, "2026-10-05 08:00:00")  # 创建 3 个月内无销量 → D 保护
     for sku, qty, day in (("USA-N-1", 250, "2026-11-05"), ("USA-N-2", 95, "2026-11-06"),
-                          ("USA-N-3", 5, "2026-11-07"), ("USA-N-4", 5, "2026-11-08")):
+                          ("USA-N-3", 5, "2026-11-07"), ("USA-N-4", 5, "2026-11-08"),
+                          ("USA-N-5", 15, "2026-11-09")):
         db_session.execute(text(
             "INSERT INTO product_sales (tenant_id, date, store, sku, sales_count, deleted_at) "
             "VALUES (:t, :d, 'G美', :sku, :q, NULL)"), {"t": TENANT, "d": day, "sku": sku, "q": qty})
@@ -281,20 +293,22 @@ def test_new_product_rule_force_d(db_session):
     assert result["new_product_rows"] >= 1
     assert result["no_first_order_rows"] >= 1
 
-    # 新品 250 件 → 照销量判 A（v3 核心变化：不再一律 D）
-    new = db_session.query(ProductSalesGrade).filter_by(
-        tenant_id=TENANT, period="2026-11", asin="B0NEW1").first()
+    def _grade(asin):
+        return db_session.query(ProductSalesGrade).filter_by(
+            tenant_id=TENANT, period="2026-11", asin=asin).first()
+
+    # 新品 250 件 → 照销量判 A（保护只作用于 ≤10 件）
+    new = _grade("B0NEW1")
     assert new.grade == "A" and new.monthly_sales == 250 and new.is_new_product is True
+    assert new.grade_rule_version == "v4"
 
     # 首单、创建时间都缺失 → 无法判新品，照销量判 B（95 件）
-    unknown = db_session.query(ProductSalesGrade).filter_by(
-        tenant_id=TENANT, period="2026-11", asin="B0NEW2").first()
+    unknown = _grade("B0NEW2")
     assert unknown.grade == "B" and unknown.monthly_sales == 95
     assert unknown.is_new_product is False
 
-    # 首单缺失但创建日期在保护期内 + 5 件 → 新品升 D
-    fb = db_session.query(ProductSalesGrade).filter_by(
-        tenant_id=TENANT, period="2026-11", asin="B0NEW4").first()
+    # 首单缺失但创建日期在保护期内 + 5 件 → 新品保护 D
+    fb = _grade("B0NEW4")
     assert fb.grade == "D" and fb.monthly_sales == 5 and fb.is_new_product is True
 
     # listing_anchor 单元行为：首单优先 > 创建日期兜底
@@ -305,11 +319,22 @@ def test_new_product_rule_force_d(db_session):
     assert svc.listing_anchor(None, _d(2026, 1, 5), cut) == (_d(2026, 1, 5), False)
     assert svc.listing_anchor(None, None, cut) == (None, False)
 
-    # 新品 5 件（落在 E 档）→ 升 D，且打新品标
-    small = db_session.query(ProductSalesGrade).filter_by(
-        tenant_id=TENANT, period="2026-11", asin="B0NEW3").first()
+    # 首单 3 个月内 + 5 件 → D 保护
+    small = _grade("B0NEW3")
     assert small.grade == "D" and small.monthly_sales == 5
     assert small.is_new_product is True
+
+    # 新品 15 件（超出保护上限 10）→ 按销量判 C
+    mid = _grade("B0NEW5")
+    assert mid.grade == "C" and mid.monthly_sales == 15 and mid.is_new_product is True
+
+    # 3 个月以上老品 + 0 销量 → E（不进 D）
+    old0 = _grade("B0OLD0")
+    assert old0.grade == "E" and old0.monthly_sales == 0 and old0.is_new_product is False
+
+    # 创建 3 个月内无销量 → D 新品保护（首单缺失回退创建日期）
+    new0 = _grade("B0NEW0")
+    assert new0.grade == "D" and new0.monthly_sales == 0 and new0.is_new_product is True
 
     # 边界：cutoff 前一天算老品，按销量评级
     assert svc.new_product_cutoff(date(2026, 11, 30)) == date(2026, 8, 30)
@@ -370,11 +395,12 @@ def test_eu_group_merge_and_single_row(db_session):
 
 
 def test_eu_group_new_product_forced_d(db_session):
-    """欧洲合并组：四国**最早**首单在 3 个月内 → 整组强制 D（合计销量不参与定档）。
+    """欧洲合并组（v4）：四国最早锚点在 3 个月内 且 合计销量 ≤10 → D（新品保护）；
+    其余按合计销量定档（0~10→E、≥11 按销量档）。
 
-    构造：DE 首单 2026-09-10（新品）、FR 首单 2025-01-01（老品），各 20 件
-    → 合计 40 本应 B，但按最早首单不是新品？不 —— 最早是 2025-01-01（老品）→ B。
-    再构造一组：两国都是 2026-09-10 → 合计 40 应 B，但新品 → D。
+    构造：DE 首单 2026-09-10（新品）、FR 首单 2026-09-20（新品），各 3 件
+    → 合计 6（≤10）且新品 → D。
+    对照：新品但四国合计 40 件 → 按销量判 B（保护上限只到 10 件）。
     """
     svc.recompute_grades(db_session, TENANT, period=PERIOD)
     db_session.execute(text(
@@ -412,7 +438,7 @@ def test_eu_group_new_product_forced_d(db_session):
         "WHERE tenant_id=:t AND period=:p AND asin='B0EUNEW' AND deleted_at IS NULL"),
         {"t": TENANT, "p": PERIOD}).fetchall()
     assert len(rows) == 2
-    for g, ms, src in rows:  # 行级：新品各 3 件（E 档）→ 升 D，销量保留真实值
+    for g, ms, src in rows:  # 行级：新品各 3 件（0~10 档）→ D 新品保护，销量保留真实值
         assert g == "D", (g, ms, src)
 
     # 池里合并成 1 行，等级同样 D（按四国最早首单 2026-09-10），销量=合计
@@ -424,10 +450,10 @@ def test_eu_group_new_product_forced_d(db_session):
     it = result["items"][0]
     assert it["is_group"] is True and it["grade"] == "D"
     assert it["is_new"] is True and it["monthly_sales"] == 6
-    # D 档新品计数同步（统计卡紫色用）
+    # D 档新品保护计数同步
     assert result["distribution_new"]["D"] == 1
 
-    # 对照：新品但合计 40 件 → B（保护期只影响 E 档）
+    # 对照：新品但合计 40 件 → B（保护上限只到 10 件）
     high = svc.list_grade_pool(
         db_session, TENANT, user_id=1, user_role="admin", holiday_filter="all",
         keyword="B0EUHIGH")
@@ -502,6 +528,90 @@ def test_pool_facets_are_pool_scoped(db_session):
     assert only_us["countries"] == r["countries"]
 
 
+def test_pool_excludes_small_sites(db_session):
+    """2026-12-24：小站点（土耳其/新加坡/日本/阿联酋）不进等级池、不统计；
+    行级等级仍全量落库；旧口径物化表残留排除国家行时自动过期重建。"""
+    from datetime import date as _date
+    from sqlalchemy import func as _func
+
+    svc.recompute_grades(db_session, TENANT, period=PERIOD)
+    small = [
+        (51, "B0TR1", "TR-1", "T-TR", "土耳其"),
+        (52, "B0SG1", "SG-1", "T-SG", "新加坡"),
+        (53, "B0JP1", "JP-1", "T-JP", "日本"),
+        (54, "B0AE1", "AE-1", "T-AE", "阿联酋"),
+    ]
+    for rid, asin, msku, account, country in small:
+        db_session.execute(text(
+            "INSERT INTO inventory_snapshots (id, tenant_id, snapshot_date, deleted_at, "
+            "summary_flag, asin, msku, account, sales_30d, country, listing_first_order_at) "
+            "VALUES (:id, :t, :d, NULL, '0', :asin, :msku, :acc, 5, :country, '2025-01-01')"),
+            {"id": rid, "t": TENANT, "d": SNAP_DATE, "asin": asin, "msku": msku,
+             "acc": account, "country": country})
+    db_session.commit()
+    svc.recompute_grades(db_session, TENANT, period=PERIOD)
+
+    # 行级等级仍全量生成（库存机器人照常显示等级，仅等级池展示/统计排除）
+    graded = db_session.query(ProductSalesGrade).filter(
+        ProductSalesGrade.tenant_id == TENANT,
+        ProductSalesGrade.period == PERIOD,
+        ProductSalesGrade.account.in_([s[3] for s in small]),
+    ).count()
+    assert graded == 4
+
+    # 首次查询生成物化池表（新口径已排除四国）
+    first = svc.list_grade_pool(
+        db_session, TENANT, user_id=1, user_role="admin", holiday_filter="all")
+    assert first["total"] == 5
+    for c in ("土耳其", "新加坡", "日本", "阿联酋"):
+        assert c not in first["countries"]
+
+    # 模拟旧口径物化表残留一行「日本」（computed_at 与等级计算时间一致，
+    # 只能靠「残留排除国家行」检测触发重建）
+    grade_at = db_session.query(_func.max(ProductSalesGrade.computed_at)).filter(
+        ProductSalesGrade.tenant_id == TENANT,
+        ProductSalesGrade.period == PERIOD,
+        ProductSalesGrade.deleted_at.is_(None),
+    ).scalar()
+    db_session.add(GradePoolRow(
+        tenant_id=TENANT, snapshot_date=_date(2026, 10, 31), period=PERIOD,
+        asin="B0JP1", sku="JP-1", msku="JP-1", product_name="旧日本行",
+        account="T-JP", country="日本", summary_flag="0", grade="E",
+        monthly_sales=5, sales_source=svc.SOURCE_FALLBACK, computed_at=grade_at,
+        is_new=0, is_group=0, group_n=1,
+    ))
+    db_session.commit()
+    residual = db_session.query(GradePoolRow).filter(
+        GradePoolRow.tenant_id == TENANT,
+        GradePoolRow.country.in_(sorted(svc.GRADE_EXCLUDED_COUNTRIES)),
+    ).count()
+    assert residual == 1
+
+    second = svc.list_grade_pool(
+        db_session, TENANT, user_id=1, user_role="admin", holiday_filter="all")
+    assert second["total"] == 5  # 四国不进池，总数不变
+    for c in ("土耳其", "新加坡", "日本", "阿联酋"):
+        assert c not in second["countries"]
+    assert "美国" in second["countries"] and "德国" in second["countries"]
+    # 物化表已自动重建：残留的排除国家行被清掉
+    still = db_session.query(GradePoolRow).filter(
+        GradePoolRow.tenant_id == TENANT,
+        GradePoolRow.country.in_(sorted(svc.GRADE_EXCLUDED_COUNTRIES)),
+    ).count()
+    assert still == 0
+
+    # 统计口径同步：分布/总数不含四国
+    summary = svc.grade_pool_summary(
+        db_session, TENANT, user_id=1, user_role="admin", holiday_filter="all")
+    assert summary["total"] == 5
+    assert summary["distribution"] == {"S": 0, "A": 1, "B": 1, "C": 1, "D": 0, "E": 2}
+    # 按四国筛选结果为空
+    for c in ("土耳其", "新加坡", "日本", "阿联酋"):
+        assert svc.list_grade_pool(
+            db_session, TENANT, user_id=1, user_role="admin",
+            country=[c], holiday_filter="all")["total"] == 0
+
+
 def test_pool_summary(db_session):
     svc.recompute_grades(db_session, TENANT, period=PERIOD)
     summary = svc.grade_pool_summary(
@@ -551,7 +661,120 @@ def test_attach_grades_merges_into_items(db_session):
     ]
     svc.attach_grades(db_session, TENANT, items)
     assert items[0]["grade"] == "A" and items[0]["monthly_sales"] == 101
-    assert items[1]["grade"] == "D"
-    assert items[2]["grade"] == "D"  # 排除国家子行也评级（仅池展示层过滤）
+    # v4：CA/MX 为老品 0 销量 → E（不进 D）
+    assert items[1]["grade"] == "E"
+    assert items[2]["grade"] == "E"  # 排除国家子行也评级（仅池展示层过滤）
     assert items[3]["grade"] == "A" and items[3]["monthly_sales"] == 101
     assert "grade" not in items[4]
+
+
+# ===== 后台重算（非阻塞 + 同租户单飞）=====
+
+def test_start_recompute_async_nonblocking_and_single_flight(monkeypatch):
+    """后台重算：立即返回不阻塞；同租户并发/重复点击只启动一个后台线程。"""
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def fake_worker(tenant_id, period, computed_by):
+        calls.append((tenant_id, period, computed_by))
+        started.set()
+        release.wait(3)
+        svc._update_recompute_status(
+            tenant_id, is_running=False, progress=100,
+            finished_at="2026-12-21T12:00:00",
+            result={"ok": True, "rows": 12, "elapsed_ms": 1234},
+            error=None, step="重算完成：12 行",
+        )
+
+    monkeypatch.setattr(svc, "_do_recompute_background", fake_worker)
+    with svc._RECOMPUTE_GUARD:
+        svc._RECOMPUTE_STATUS.clear()
+    try:
+        t0 = time.time()
+        r1 = svc.start_recompute_async(TENANT, period=PERIOD, computed_by="manual:a")
+        assert r1["started"] is True and r1["reason"] is None
+        assert time.time() - t0 < 0.5, "启动接口应立即返回，不等待重算完成"
+        assert started.wait(1), "后台线程应已启动"
+        st = svc.get_recompute_status(TENANT)
+        assert st["is_running"] is True and st["started_by"] == "manual:a"
+
+        # 模拟多人同时点击：第二个请求不重复起线程，返回 running 并带当前状态
+        r2 = svc.start_recompute_async(TENANT, period=PERIOD, computed_by="manual:b")
+        assert r2["started"] is False and r2["reason"] == "running"
+        assert r2["status"]["is_running"] is True
+        assert r2["status"]["started_by"] == "manual:a"
+        assert len(calls) == 1, calls
+
+        # 完成后可再次触发（上一任务已结束）
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline and svc.get_recompute_status(TENANT).get("is_running"):
+            time.sleep(0.02)
+        st2 = svc.get_recompute_status(TENANT)
+        assert st2["is_running"] is False
+        assert st2["result"]["ok"] is True and st2["result"]["rows"] == 12
+        assert st2["error"] is None
+        assert len(calls) == 1
+
+        r3 = svc.start_recompute_async(TENANT, period=PERIOD, computed_by="manual:c")
+        assert r3["started"] is True
+        assert len(calls) == 2
+    finally:
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with svc._RECOMPUTE_GUARD:
+                cur = svc._RECOMPUTE_STATUS.get(TENANT)
+            if len(calls) >= 2 and (cur is None or not cur.get("is_running")):
+                break
+            time.sleep(0.01)
+        with svc._RECOMPUTE_GUARD:
+            svc._RECOMPUTE_STATUS.clear()
+
+
+def test_background_recompute_writes_status(monkeypatch):
+    """后台线程执行结果/异常回写状态机，前端轮询能拿到完成或失败信息。"""
+    class _FakeDB:
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    import database.database as dbmod
+    monkeypatch.setattr(dbmod, "SessionLocal", lambda: _FakeDB())
+
+    with svc._RECOMPUTE_GUARD:
+        svc._RECOMPUTE_STATUS[TENANT] = {
+            **svc._idle_recompute_status(),
+            "is_running": True, "period": PERIOD, "started_by": "manual:a",
+        }
+    try:
+        monkeypatch.setattr(
+            svc, "recompute_grades",
+            lambda db, tenant_id, period=None, computed_by="scheduler": {
+                "ok": True, "rows": 7, "period": period},
+        )
+        svc._do_recompute_background(TENANT, PERIOD, "manual:a")
+        st = svc.get_recompute_status(TENANT)
+        assert st["is_running"] is False and st["error"] is None
+        assert st["result"]["ok"] is True and st["result"]["rows"] == 7
+        assert "elapsed_ms" in st["result"]
+        assert st["finished_at"]
+
+        # 失败路径：状态必须回收 is_running，并保留错误信息
+        def _raise(*args, **kwargs):
+            raise RuntimeError("db down")
+        monkeypatch.setattr(svc, "recompute_grades", _raise)
+        svc._update_recompute_status(
+            TENANT, is_running=True, error=None, finished_at=None, result=None)
+        svc._do_recompute_background(TENANT, PERIOD, "manual:a")
+        st_err = svc.get_recompute_status(TENANT)
+        assert st_err["is_running"] is False
+        assert st_err["error"] == "db down"
+        assert "失败" in st_err["step"]
+        assert st_err["finished_at"]
+    finally:
+        with svc._RECOMPUTE_GUARD:
+            svc._RECOMPUTE_STATUS.clear()

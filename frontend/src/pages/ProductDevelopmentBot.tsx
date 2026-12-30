@@ -51,6 +51,7 @@ import dayjs from "dayjs";
 import {
   departmentsApi,
   developmentBotApi,
+  listingGenerationApi,
   type DevelopmentProject,
   type DevMyRoles,
   type LingxingImportJob,
@@ -514,11 +515,52 @@ const ProductDevelopmentBot: React.FC = () => {
   const canViewPurchase = !!(roles?.can_purchase || roles?.is_admin);
   const [reviewSaving, setReviewSaving] = useState(false);
 
-  const [editing, setEditing] = useState<DevelopmentProject | null>(null);
-  const [savingEdit, setSavingEdit] = useState(false);
-  const [editForm] = Form.useForm();
   const [copyingId, setCopyingId] = useState<string | null>(null);
+  const [listingGenerating, setListingGenerating] = useState(false);
   const { user } = useAuth();
+
+  // 详情弹窗：重新调用 Listing 生成接口并保存到当前新品记录
+  const regenerateDetailListing = async () => {
+    if (!detailRecord || listingGenerating) return;
+    const rec: any = detailRecord;
+    const title = String(rec.title || "").trim();
+    const keywords = String(rec.keywords || "").trim();
+    const category = String(rec.category || "").trim();
+    const seasonality = String(rec.seasonality || "").trim();
+    if (!title || !keywords || !category || !seasonality) {
+      message.warning("该新品缺少英文标题 / 关键词 / 类目 / 产品季节性，无法生成 Listing");
+      return;
+    }
+    setListingGenerating(true);
+    try {
+      const resp = await listingGenerationApi.generateFromInfo({
+        title,
+        keywords,
+        category,
+        seasonality,
+        competitors: String(rec.competitors || "").trim(),
+        site: "US",
+      });
+      if (!resp.data?.success) throw new Error(resp.data?.message || "Listing 生成失败");
+      const d: any = resp.data.data || {};
+      const bullets = Array.isArray(d.bullet_points) ? d.bullet_points.join("\n") : String(d.bullet_points || "");
+      const patch = {
+        listing_title: title,
+        listing_highlights: d.item_highlights || "",
+        listing_bullets: bullets,
+        listing_description: d.product_description || "",
+        listing_search_terms: d.search_terms || keywords,
+        listing_updated_at: dayjs().format("YYYY-MM-DD HH:mm:ss"),
+      };
+      await developmentBotApi.update(rec.record_id, patch as any);
+      setDetailRecord({ ...(detailRecord as any), ...patch });
+      message.success("Listing 已重新生成并保存");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.response?.data?.message || e?.message || "Listing 生成失败");
+    } finally {
+      setListingGenerating(false);
+    }
+  };
 
   // 店铺选择统一使用 StoreGroupPicker（内部自行拉取店铺/分组数据）。
   // 注意：历史 store_quantities 中可能存的是店铺分组名（组级数量），编辑回填时保持原值，
@@ -806,92 +848,6 @@ const ProductDevelopmentBot: React.FC = () => {
       message.error(e?.response?.data?.detail || "审核失败，请稍后重试");
     } finally {
       setReviewSaving(false);
-    }
-  };
-
-  // 打开编辑弹窗并回填表单（关键词列在库中是合并值，回填到"英文标题关键词"，"关键词"留空避免重复）
-  React.useEffect(() => {
-    if (!editing) return;
-    editForm.setFieldsValue({
-      title: editing.title || "",
-      product_title: editing.keywords || "",
-      product_name_zh: editing.product_name_zh || "",
-      category: editing.category || undefined,
-      developer: editing.developer || undefined,
-      urgency: editing.urgency || "一般",
-      has_variant: editing.has_variant || "无变体",
-      seasonality: editing.seasonality || undefined,
-      competitors: editing.competitors || "",
-      purchase_price: editing.purchase_price ?? undefined,
-      de_keywords: editing.de_keywords || "",
-      en_keywords: editing.en_keywords || "",
-      au_keywords: editing.au_keywords || "",
-      development_date: editing.development_date ? dayjs(editing.development_date) : undefined,
-      reference_images: editing.purchase_images || [],
-      store_rows: (editing.store_quantities && editing.store_quantities.length > 0
-        ? editing.store_quantities.map((s) => ({
-            // 每行单选一个店铺：具体店铺名直接选中；历史分组名/已删除店铺归入「已选历史项」
-            path: s.store,
-            quantity: s.quantity,
-          }))
-        : [{ path: undefined, quantity: undefined }]),
-      purchase_items: editing.purchase_items && editing.purchase_items.length > 0
-        ? editing.purchase_items.map((it) => ({ link: it.link || "", images: it.images || [], info: it.info || "" }))
-        : [{ link: "", images: [], info: "" }],
-      purchase_info: editing.purchase_info || "",
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editing, editForm]);
-
-  const handleEditSave = async (values: any) => {
-    if (!editing) return;
-    const payload: ProductDevelopmentPayload = {
-      title: values.title?.trim() || "",
-      product_title: values.product_title?.trim() || "",
-      product_name_zh: values.product_name_zh?.trim() || "",
-      category: values.category || "",
-      developer: values.developer || "",
-      urgency: values.urgency || "一般",
-      has_variant: values.has_variant === "有变体" ? "有变体" : "无变体",
-      seasonality: values.seasonality || "",
-      competitors: values.competitors?.trim() || "",
-      purchase_price: values.purchase_price,
-      de_keywords: values.de_keywords?.trim() || "",
-      en_keywords: values.en_keywords?.trim() || "",
-      au_keywords: values.au_keywords?.trim() || "",
-      development_date: values.development_date ? dayjs(values.development_date).format("YYYY-MM-DD") : "",
-      reference_images: values.reference_images || [],
-      // 每行单选一个店铺（兼容旧版数组值取第一个）；多行提交多条 {store, quantity}
-      related_store: Array.from(new Set(
-        (values.store_rows || []).map((r: any) => {
-          const p = r?.path;
-          const name = typeof p === "string" ? p : Array.isArray(p) ? p[0] : "";
-          return (name || "").trim();
-        }).filter(Boolean),
-      )).join("，") || undefined,
-      store_quantities: (values.store_rows || [])
-        .map((r: any) => {
-          const p = r?.path;
-          const name = typeof p === "string" ? p : Array.isArray(p) ? p[0] : "";
-          return { store: (name || "").trim(), quantity: r?.quantity ?? 0 };
-        })
-        .filter((s: any) => s.store),
-      purchase_items: (values.purchase_items || [])
-        .map((it: any) => ({ link: (it?.link || "").trim() || undefined, images: it?.images || [], info: (it?.info || "").trim() || undefined }))
-        .filter((it: any) => it.link || (it.images && it.images.length) || it.info),
-      purchase_info: values.purchase_info?.trim() || undefined,
-      warehouse_note: values.warehouse_note?.trim() || undefined,
-    };
-    setSavingEdit(true);
-    try {
-      await developmentBotApi.update(editing.record_id, payload);
-      message.success("已保存修改");
-      setEditing(null);
-      fetchData();
-    } catch (e: any) {
-      message.error(e?.response?.data?.detail || "保存失败，请稍后重试");
-    } finally {
-      setSavingEdit(false);
     }
   };
 
@@ -1326,8 +1282,8 @@ const ProductDevelopmentBot: React.FC = () => {
                     hoverable
                     actions={[
                       <div key="ops" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 2, width: "100%" }}>
-                        <Tooltip title="编辑商品信息">
-                          <Button className="card-op-btn" type="text" icon={<Pencil size={16} />} onClick={() => setEditing(product)} />
+                        <Tooltip title="编辑商品信息（打开与添加新品一致的整页表单）">
+                          <Button className="card-op-btn" type="text" icon={<Pencil size={16} />} onClick={() => navigate(`/development/new?edit=${encodeURIComponent(product.record_id)}`)} />
                         </Tooltip>
                         <Tooltip title="复制为一条新品，可再编辑">
                           <Button className="card-op-btn" type="text" icon={<Copy size={16} />} loading={copyingId === product.record_id} onClick={() => handleCopyProduct(product)} />
@@ -1485,7 +1441,49 @@ const ProductDevelopmentBot: React.FC = () => {
                     <Descriptions.Item label="开发人员">{detailRecord.developer || "-"}</Descriptions.Item>
                     <Descriptions.Item label="关联店铺">{detailRecord.related_store || "-"}</Descriptions.Item>
                     <Descriptions.Item label="产品编码">{detailRecord.product_code || "暂无"}</Descriptions.Item>
+                    <Descriptions.Item label="售价">{detailRecord.selling_price || "-"}</Descriptions.Item>
                   </Descriptions>
+                </DetailSection>
+
+                <DetailSection title="Listing 内容（新品创作）">
+                  <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+                    <Button
+                      size="small"
+                      icon={<RefreshCw size={13} />}
+                      loading={listingGenerating}
+                      onClick={regenerateDetailListing}
+                    >
+                      刷新生成
+                    </Button>
+                  </div>
+                  {((detailRecord as any).listing_title || (detailRecord as any).listing_highlights
+                    || (detailRecord as any).listing_bullets || (detailRecord as any).listing_description
+                    || (detailRecord as any).listing_search_terms) ? (
+                    <Descriptions column={1} size="small" bordered labelStyle={{ width: 120, color: "#64748b" }}>
+                      <Descriptions.Item label="标题 Title">{(detailRecord as any).listing_title || "-"}</Descriptions.Item>
+                      {(detailRecord as any).listing_highlights && (
+                        <Descriptions.Item label="产品亮点 Highlights">
+                          <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_highlights}</div>
+                        </Descriptions.Item>
+                      )}
+                      <Descriptions.Item label="五点描述 Bullet Points">
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_bullets || "-"}</div>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="产品描述 Description">
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_description || "-"}</div>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="后台搜索词 Search Terms">
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>{(detailRecord as any).listing_search_terms || "-"}</div>
+                      </Descriptions.Item>
+                      {(detailRecord as any).listing_updated_at && (
+                        <Descriptions.Item label="Listing 更新时间">{(detailRecord as any).listing_updated_at}</Descriptions.Item>
+                      )}
+                    </Descriptions>
+                  ) : (
+                    <Text type="secondary" style={{ fontSize: 13 }}>
+                      暂无 Listing 内容。确认已填写英文标题、关键词、类目、产品季节性后，点击「刷新生成」自动生成并保存。
+                    </Text>
+                  )}
                 </DetailSection>
 
                 {(detailRecord.platform_items || []).length > 0 && (
@@ -1644,159 +1642,7 @@ const ProductDevelopmentBot: React.FC = () => {
         </Spin>
       </div>
 
-      <Modal
-        open={!!editing}
-        title="编辑新品记录"
-        width={920}
-        okText="保存"
-        cancelText="取消"
-        confirmLoading={savingEdit}
-        onOk={() => editForm.submit()}
-        onCancel={() => setEditing(null)}
-        forceRender
-      >
-        <Form form={editForm} layout="vertical" onFinish={handleEditSave}>
-          <Row gutter={[16, 0]}>
-            <Col xs={24} md={8}>
-              <Form.Item name="title" label="英文标题" rules={[{ required: true, message: "请输入英文标题" }, { max: 75, message: "英文标题不能超过 75 个字符" }]}>
-                <Input placeholder="只填英文" showCount maxLength={75} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="product_title" label="英文标题关键词" rules={[{ required: true, message: "请输入英文标题关键词" }]}>
-                <Input.TextArea rows={1} placeholder="只填英文，多个关键词用逗号分隔" />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="product_name_zh" label="产品中文名称" rules={[{ required: true, message: "请输入产品中文名称" }]}>
-                <Input placeholder="产品中文名称" />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="category" label="类目" rules={[{ required: true, message: "请选择类目" }]}>
-                <Select showSearch optionFilterProp="label" placeholder="选择商品类目" options={[...CATEGORY_OPTIONS, ...categorySelectOptions.filter((o) => o.value !== "__add_category__")]} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="seasonality" label="产品季节性">
-                <Select showSearch optionFilterProp="label" placeholder="选择季节性" options={SEASONALITY_OPTIONS} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="developer" label="开发人员" rules={[{ required: true, message: "请选择开发人员" }]}>
-                <Select showSearch optionFilterProp="label" placeholder="选择开发人员" options={employeeOptions} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="urgency" label="产品紧急度" rules={[{ required: true, message: "请选择紧急度" }]}>
-                <Select options={URGENCY_OPTIONS} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="development_date" label="日期" rules={[{ required: true, message: "请选择日期" }]}>
-                <DatePicker style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="has_variant" label="是否有变体" rules={[{ required: true, message: "请选择是否有变体" }]}>
-                <Select placeholder="请选择" options={HAS_VARIANT_OPTIONS} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="purchase_price" label="进货价">
-                <InputNumber min={0} precision={2} addonBefore="$" style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="competitors" label="竞品ASIN">
-                <Input placeholder="多个 ASIN 用逗号分隔" />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="de_keywords" label="德语关键词">
-                <Input.TextArea rows={1} placeholder="德语关键词，用逗号分隔" />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="en_keywords" label="英语关键词">
-                <Input.TextArea rows={1} placeholder="英语关键词，用逗号分隔" />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={8}>
-              <Form.Item name="au_keywords" label="澳洲关键词">
-                <Input.TextArea rows={1} placeholder="澳洲关键词，用逗号分隔" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 14, marginTop: 4 }}>
-            <Text strong style={{ display: "block", marginBottom: 6 }}>关联店铺与采购数量</Text>
-            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 10 }}>
-              每行按地区 / 沃尔玛 / 海外仓 / TSA 分类单选一个店铺管理中的具体店铺；需要多个店铺时点「添加店铺行」分别选择并填写数量，保存后按店铺所属分组生成补货单。
-            </Text>
-            <Form.List name="store_rows">
-              {(storeFields, { add: addStore, remove: removeStore }) => (
-                <>
-                  {storeFields.map((sf) => (
-                    <div key={sf.key} style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "flex-start" }}>
-                      <Form.Item name={[sf.name, "path"]} style={{ flex: 1, minWidth: 0, marginBottom: 0 }}>
-                        <StoreGroupPicker />
-                      </Form.Item>
-                      <Form.Item name={[sf.name, "quantity"]} style={{ width: 120, marginBottom: 0 }}>
-                        <InputNumber min={0} precision={0} placeholder="采购数量" style={{ width: "100%" }} />
-                      </Form.Item>
-                      {storeFields.length > 1 && (
-                        <Button type="text" danger icon={<MinusCircle size={15} />} onClick={() => removeStore(sf.name)} />
-                      )}
-                    </div>
-                  ))}
-                  <Button type="dashed" size="small" icon={<PlusCircle size={15} />} onClick={() => addStore({ path: undefined, quantity: undefined })}>
-                    添加店铺行
-                  </Button>
-                </>
-              )}
-            </Form.List>
-          </div>
-          <div style={{ borderTop: "1px solid #f1f5f9", paddingTop: 14, marginTop: 14 }}>
-            <Text strong style={{ display: "block", marginBottom: 10 }}>采购链接 / 图片 / 信息（一一对应）</Text>
-            <Form.List name="purchase_items">
-              {(itemFields, { add: addItem, remove: removeItem }) => (
-                <>
-                  {itemFields.map((pf) => (
-                    <div key={pf.key} style={{ border: "1px solid #f1f5f9", borderRadius: 8, padding: "12px 14px 4px", marginBottom: 10, background: "#fafbfc" }}>
-                      <Form.Item name={[pf.name, "link"]} label={<Text type="secondary" style={{ fontSize: 12 }}>采购链接 {pf.name + 1}</Text>} style={{ marginBottom: 10 }}>
-                        <Input placeholder="粘贴采购链接（1688/淘宝等）" allowClear />
-                      </Form.Item>
-                      <Form.Item name={[pf.name, "images"]} label={<Text type="secondary" style={{ fontSize: 12 }}>对应采购图片（支持拖拽上传）</Text>} style={{ marginBottom: 10 }}>
-                        <ImagesUpload maxCount={9} placeholder="上传/拖入该链接的采购图片" />
-                      </Form.Item>
-                      <Form.Item name={[pf.name, "info"]} label={<Text type="secondary" style={{ fontSize: 12 }}>对应采购信息</Text>} style={{ marginBottom: 10 }}>
-                        <Input.TextArea rows={2} maxLength={2000} placeholder="该链接对应的供应商、交期、质量要求等信息" />
-                      </Form.Item>
-                      {itemFields.length > 1 && (
-                        <div style={{ textAlign: "right", paddingBottom: 6 }}>
-                          <Button type="text" danger size="small" icon={<MinusCircle size={15} />} onClick={() => removeItem(pf.name)}>删除该组</Button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                  <Button type="dashed" size="small" icon={<PlusCircle size={15} />} onClick={() => addItem({ link: "", images: [], info: "" })}>
-                    添加链接和图片
-                  </Button>
-                </>
-              )}
-            </Form.List>
-            <Form.Item name="purchase_info" label="采购信息" style={{ marginTop: 14 }}>
-              <Input.TextArea rows={3} maxLength={2000} showCount placeholder="供应商、交期、质量要求等采购信息" />
-            </Form.Item>
-            <Form.Item name="warehouse_note" label="仓库备注">
-              <Input.TextArea rows={2} placeholder="填写仓库备注" />
-            </Form.Item>
-          </div>
-          <Form.Item name="reference_images" label="采购图片">
-            <ImagesUpload maxCount={9} placeholder="上传图片" />
-          </Form.Item>
-        </Form>
-      </Modal>
+
 
       {/* 勾选生成补货单：按新品的店铺采购数量生成 */}
       <Modal

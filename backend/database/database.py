@@ -254,10 +254,18 @@ def init_db():
                 ("products", "parent_title",
                  "ALTER TABLE products ADD COLUMN parent_title VARCHAR(500) NULL "
                  "COMMENT '父标题'"),
+                # 产品管理：基本信息颜色字段（开发机器人新品颜色同步写入）
+                ("products", "color",
+                 "ALTER TABLE products ADD COLUMN color VARCHAR(100) NULL "
+                 "COMMENT '颜色（变体颜色）' AFTER parent_title"),
                 # 平台商品：是否已上传平台（新增默认否，存量数据首次建列时统一回填为是）
                 ("platform_products", "is_uploaded_to_platform",
                  "ALTER TABLE platform_products ADD COLUMN is_uploaded_to_platform TINYINT(1) NOT NULL DEFAULT 0 "
                  "COMMENT '是否已上传平台（1=是 0=否）'"),
+                # 平台商品：亮点（领星 title_differentiation）
+                ("platform_products", "highlight",
+                 "ALTER TABLE platform_products ADD COLUMN highlight TEXT NULL "
+                 "COMMENT '亮点（领星 title_differentiation）'"),
                 # 底表管理：产品级备注（2026-12-10 底表页可编辑备注栏）
                 ("products", "base_table_remark",
                  "ALTER TABLE products ADD COLUMN base_table_remark VARCHAR(500) NULL COMMENT '底表备注（底表管理页维护）'"),
@@ -403,9 +411,16 @@ def init_db():
                  "ALTER TABLE ad_product_info ADD COLUMN size_image TEXT NULL COMMENT '尺寸图（仓库上传，URL文本）'"),
                 ("ad_product_info", "flat_image",
                  "ALTER TABLE ad_product_info ADD COLUMN flat_image TEXT NULL COMMENT '平铺图（仓库上传，URL文本）'"),
+                # 开发机器人售价（选品价格回传，含价格符号如 $14.99）
+                ("ad_product_info", "selling_price",
+                 "ALTER TABLE ad_product_info ADD COLUMN selling_price VARCHAR(50) NULL COMMENT '售价（含价格符号，如 $14.99）'"),
                 # 飞书双向同步：飞书真实 record_id 关联列（不改业务 record_id）
                 ("ad_product_info", "feishu_record_id",
                  "ALTER TABLE ad_product_info ADD COLUMN feishu_record_id VARCHAR(255) NULL COMMENT '飞书多维表记录ID（双向同步关联键）'"),
+                # 开发机器人添加新品：变体颜色（同卡重复颜色自动加序号 红色1/红色2）
+                ("ad_product_info", "color",
+                 "ALTER TABLE ad_product_info ADD COLUMN color VARCHAR(100) NULL "
+                 "COMMENT '颜色（变体颜色；同卡重复自动加序号如红色1）' AFTER urgency"),
                 # 花名册：紫鸟终端码、经常登录的紫鸟账号（来自紫鸟多维表）
                 ("oa_employee_profiles", "ziniao_terminal_code",
                  "ALTER TABLE oa_employee_profiles ADD COLUMN ziniao_terminal_code VARCHAR(255) NULL COMMENT '紫鸟终端码'"),
@@ -970,6 +985,34 @@ def init_db():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='调度器分布式锁表';
             """
             conn.execute(text(create_lock_table_sql))
+
+            # 创建 startop_gateway_credentials 表（星拓网页版网关凭证，反查流量词）
+            create_startop_cred_table_sql = """
+                CREATE TABLE IF NOT EXISTS startop_gateway_credentials (
+                    id INT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+                    auth_token TEXT NOT NULL COMMENT 'Bearer JWT（不含Bearer前缀，约30天有效期）',
+                    user_code VARCHAR(64) NOT NULL DEFAULT '' COMMENT '账号userCode，参与yignite-sign签名',
+                    expires_at DATETIME NULL COMMENT 'token过期时间（可空，调用方可自查JWT exp）',
+                    tenant_id INT NOT NULL DEFAULT 1 COMMENT '租户ID（凭证按租户隔离）',
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+                    INDEX idx_startop_cred_tenant (tenant_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='星拓网页版网关凭证表';
+            """
+            conn.execute(text(create_startop_cred_table_sql))
+            # 为已存在的表补 tenant_id 列与索引
+            try:
+                conn.execute(text(
+                    "ALTER TABLE startop_gateway_credentials "
+                    "ADD COLUMN tenant_id INT NOT NULL DEFAULT 1 COMMENT '租户ID（凭证按租户隔离）'"
+                ))
+                conn.execute(text(
+                    "ALTER TABLE startop_gateway_credentials "
+                    "ADD INDEX idx_startop_cred_tenant (tenant_id)"
+                ))
+                conn.commit()
+            except Exception:
+                pass  # 列已存在则忽略
 
             # 创建 product_selections 表（作为备份，以防 ORM 创建失败）
             create_product_selection_table_sql = """

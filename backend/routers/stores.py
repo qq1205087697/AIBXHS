@@ -407,6 +407,12 @@ async def update_store(
             params["shop_abbr"] = (store_data.shop_abbr or "").strip() or None
         # 仅在显式传入分组时更新（清空分组请使用 /batch-update-group 接口传 null）
         if store_data.group_id is not None:
+            gr = db.execute(
+                text("SELECT rule_type FROM store_groups WHERE id = :gid AND tenant_id = :tid AND deleted_at IS NULL"),
+                {"gid": store_data.group_id, "tid": current_user.tenant_id},
+            ).fetchone()
+            if gr and str(gr[0] or "").strip() == "all_amazon":
+                raise HTTPException(status_code=400, detail="「全 Amazon 店铺」为动态分组，不能作为店铺归属分组")
             updates.append("group_id = :group_id")
             params["group_id"] = store_data.group_id
         if store_data.status is not None:
@@ -487,11 +493,13 @@ async def batch_update_group(
         # 验证分组存在且属于当前租户
         if request.group_id is not None:
             group_check = db.execute(
-                text("SELECT id FROM store_groups WHERE id = :gid AND tenant_id = :tid AND deleted_at IS NULL"),
+                text("SELECT id, rule_type FROM store_groups WHERE id = :gid AND tenant_id = :tid AND deleted_at IS NULL"),
                 {"gid": request.group_id, "tid": current_user.tenant_id}
             ).fetchone()
             if not group_check:
                 raise HTTPException(status_code=400, detail="店铺分组不存在")
+            if str(group_check[1] or "").strip() == "all_amazon":
+                raise HTTPException(status_code=400, detail="「全 Amazon 店铺」为动态分组，不能作为店铺归属分组")
 
         # 批量更新
         update_params = params.copy()

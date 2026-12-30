@@ -94,6 +94,8 @@ const OrgManagement: React.FC = () => {
         const map: Record<number, string> = {}
         const groups = groupTreeRes.data.data?.groups || []
         groups.forEach((g: any) => {
+          // 动态分组（如全部 Amazon 店铺）不是店铺的固定归属分组，跳过
+          if (g.rule_type === 'all_amazon') return
           (g.stores || []).forEach((s: any) => { map[s.id] = g.name })
         })
         setStoreGroupMap(map)

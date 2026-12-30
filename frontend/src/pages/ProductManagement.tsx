@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, Switch, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, Switch, message, Popconfirm, Space, Tag, InputNumber, Drawer, Checkbox, Image, Tooltip, Divider, Transfer, Dropdown, MenuProps, Progress, Descriptions, Pagination, DatePicker, Popover, Spin, AutoComplete, Empty, Alert } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, HolderOutlined, AppstoreOutlined, ShopOutlined, DownOutlined, EyeOutlined, InboxOutlined, DownloadOutlined, UploadOutlined, ExportOutlined, LoadingOutlined, FilterOutlined, VideoCameraOutlined, SyncOutlined, GlobalOutlined, CheckCircleOutlined, ExclamationCircleOutlined, CloseOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { Resizable, ResizeCallbackData } from 'react-resizable'
 import { productsApi, storesApi, storeGroupsApi, inventoryBatchesApi, productBindingsApi, shipmentsApi, suppliersApi, operationLogsApi, videoBindingApi, PlatformSkuEntry } from '../api'
@@ -12,10 +12,14 @@ import { confirmLanguageMismatch, confirmLanguageUnknown, getLanguageMismatch, g
 import { useTheme } from '../contexts/ThemeContext'
 import { useAuth } from '../contexts/AuthContext'
 import { VideosUpload } from '../components/TosUpload'
+import { COLOR_OPTIONS } from './ProductDevelopmentCreate'
 import ImagesUpload from '../components/ImagesUpload'
 import ImageGallery from '../components/ImageGallery'
 import VideoGallery from '../components/VideoGallery'
 import { useResponsive } from '../hooks/useResponsive'
+
+// 产品基本信息-颜色下拉建议（与开发机器人添加新品页同一份色板，允许自由输入自定义颜色）
+const PRODUCT_COLOR_OPTIONS = COLOR_OPTIONS.map((c) => ({ label: c, value: c }))
 
 interface Product {
   id: number
@@ -28,6 +32,10 @@ interface Product {
   product_category?: string
   parent_code?: string
   parent_title?: string
+  /** 颜色（基本信息字段；开发机器人新品颜色会同步写入） */
+  color?: string
+  /** 详情接口返回的平台信息行（含站点语言/翻译状态） */
+  platform_products?: PlatformProduct[]
   brand: string
   supplier: string
   purchase_price: number | null
@@ -67,6 +75,7 @@ interface PlatformProduct {
   asin: string
   sku: string
   title: string
+  highlight: string
   title_en: string
   image_url: string
   images?: string[]
@@ -80,6 +89,13 @@ interface PlatformProduct {
   sync_status: string
   created_at: string
   is_uploaded_to_platform: boolean
+  lang?: string
+  lang_label?: string
+  site?: string
+  translate_status?: '' | 'pending' | 'success' | 'failed' | string
+  manual_locked?: boolean
+  translated_at?: string
+  extra_data?: Record<string, any>
 }
 
 interface MergeVariantRow {
@@ -126,6 +142,7 @@ const defaultPpColumns: ColumnState[] = [
   { key: 'asin', title: 'ASIN', visible: true, width: 130 },
   { key: 'sku', title: 'SKU', visible: true, width: 140 },
   { key: 'title', title: '标题', visible: true, width: 300 },
+  { key: 'highlight', title: '亮点', visible: true, width: 260 },
   { key: 'price', title: '售价', visible: true, width: 110 },
   { key: 'status', title: '状态', visible: true, width: 90 },
   { key: 'is_uploaded_to_platform', title: '是否已上传平台', visible: true, width: 130, minWidth: 110 },
@@ -475,6 +492,7 @@ const ProductManagement: React.FC = () => {
   const [ppLoading, setPpLoading] = useState(false)
   const [ppSelectedRowKeys, setPpSelectedRowKeys] = useState<React.Key[]>([])
   const [ppListToPlatformLoading, setPpListToPlatformLoading] = useState(false)
+  const [ppRetranslatingId, setPpRetranslatingId] = useState<number | null>(null)
   const [ppDrawerOpen, setPpDrawerOpen] = useState(false)
   const [ppForm] = Form.useForm()
   const watchPpPlatform = Form.useWatch('platform', ppForm)
@@ -598,23 +616,96 @@ const ProductManagement: React.FC = () => {
   { label: '归档', value: 'archived' },
 ]
 
-// 平台商品专用状态（在售/停售）
+// 平台商品专用状态（在售/停售/已删除）
 const platformStatusOptions = [
   { label: '在售', value: 'on_sale' },
   { label: '停售', value: 'off_sale' },
+  { label: '已删除', value: 'deleted' },
 ]
 
 const platformStatusColorMap: Record<string, string> = {
   on_sale: 'success',
   off_sale: 'default',
+  deleted: 'error',
   active: 'success',
   inactive: 'default',
   archived: 'default',
 }
 
+// 同步领星信息：字段中文名 & 展示格式
+const lingxingInfoFieldLabels: Record<string, string> = {
+  title: '标题',
+  highlight: '亮点',
+  asin: 'ASIN',
+  description: '产品描述',
+  bullet_points: '五点描述',
+  keywords: '关键词',
+  currency: '货币',
+  price: '售价',
+  cost_price: '成本价',
+  status: '状态',
+}
+
+const formatLingxingInfoValue = (field: string, v: any): string => {
+  if (v === null || v === undefined || v === '') return '（空）'
+  if (field === 'status') {
+    const map: Record<string, string> = {
+      on_sale: '在售 (on_sale)',
+      off_sale: '停售 (off_sale)',
+      deleted: '已删除 (deleted)',
+      active: '在售 (旧值 active)',
+      inactive: '停售 (inactive)',
+      archived: '停售 (archived)',
+    }
+    return map[String(v)] || String(v)
+  }
+  return String(v)
+}
+
+// 同步任务结果恢复：切换页面后再回来，若任务仍在跑会接管轮询；
+// 若刚完成（30 分钟内且本浏览器标签页尚未展示过）会自动弹出结果弹窗
+const SYNC_JOB_SEEN_PREFIX = 'bxhs_sync_job_seen:'
+const SYNC_JOB_RESULT_TTL_SECONDS = 30 * 60
+const isRecentSyncFinished = (finishedAt: any): boolean => {
+  const ts = Number(finishedAt)
+  if (!Number.isFinite(ts) || ts <= 0) return false
+  const diff = Date.now() / 1000 - ts
+  return diff >= -60 && diff <= SYNC_JOB_RESULT_TTL_SECONDS
+}
+const isSyncJobSeen = (scope: string, jobId: any): boolean => {
+  if (!jobId) return true
+  try {
+    return sessionStorage.getItem(`${SYNC_JOB_SEEN_PREFIX}${scope}:${jobId}`) === '1'
+  } catch {
+    return false
+  }
+}
+const markSyncJobSeen = (scope: string, jobId: any): void => {
+  if (!jobId) return
+  try {
+    sessionStorage.setItem(`${SYNC_JOB_SEEN_PREFIX}${scope}:${jobId}`, '1')
+  } catch {
+    // 忽略隐私模式/存储禁用导致的异常
+  }
+}
+
+// 全量同步领星信息（后台脚本）进度条：完成后展示汇总，可手动关闭
+const FULL_SYNC_DISMISS_KEY = 'bxhs_full_lingxing_sync_dismissed'
+const formatFullSyncDuration = (seconds: any): string => {
+  const s = Number(seconds)
+  if (!Number.isFinite(s) || s <= 0) return '-'
+  if (s < 60) return `${Math.round(s)} 秒`
+  const mins = Math.round(s / 60)
+  if (mins < 60) return `${mins} 分钟`
+  const h = Math.floor(mins / 60)
+  const m = mins % 60
+  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`
+}
+
 const platformStatusLabelMap: Record<string, string> = {
   on_sale: '在售',
   off_sale: '停售',
+  deleted: '已删除',
   active: '在售',
   inactive: '停售',
   archived: '停售',
@@ -818,6 +909,7 @@ const productAttributeLabelMap: Record<string, string> = {
       product_category: product.product_category,
       parent_code: product.parent_code,
       parent_title: product.parent_title,
+      color: product.color,
       brand: product.brand,
       supplier: product.supplier,
       purchase_price: product.purchase_price,
@@ -1020,6 +1112,37 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }, [])
 
+  const applyPlatformSyncFinished = (d: any) => {
+    if (d.error) {
+      message.error(`同步产品/信息失败：${d.error}`)
+      return
+    }
+    const r = d.result
+    if (!r) return
+    // 预览任务：打开同一个弹窗，勾选后再执行同步
+    if (d.dry_run) {
+      setPlatformPreviewResult(r)
+      setPlatformPreviewSelectedKeys((r.rows || []).map((x: any) => x.row_key))
+      setPlatformPreviewSearch('')
+      setPlatformPreviewAction('all')
+      setPlatformPreviewOpen(true)
+      return
+    }
+    setPlatformPreviewOpen(false)
+    setPlatformSyncResult(r)
+    setPlatformSyncResultOpen(true)
+    const parts: string[] = []
+    if (r.products_created) parts.push(`新建产品 ${r.products_created} 个`)
+    if (r.platform_created) parts.push(`新增平台信息 ${r.platform_created} 条`)
+    if (r.platform_updated) parts.push(`补全平台信息 ${r.platform_updated} 条`)
+    if (parts.length) message.success(`同步完成：${parts.join('，')}`)
+    else message.info('没有需要同步的产品/平台信息')
+    if (r.skipped_ambiguous) message.warning(`${r.skipped_ambiguous} 行品名对应多个产品，已跳过`)
+    if (r.skipped_no_name) message.warning(`${r.skipped_no_name} 行没有品名或无法匹配，已跳过`)
+    if (r.errors?.length) message.warning(`部分数据同步失败（${r.errors.length} 条），详见后端日志`)
+    fetchData()
+  }
+
   const startPlatformSyncPolling = () => {
     const tick = async () => {
       try {
@@ -1033,34 +1156,8 @@ const productAttributeLabelMap: Record<string, string> = {
         }
         setPlatformSyncRunning(false)
         setPlatformSyncStage('')
-        if (d.error) {
-          message.error(`同步产品/信息失败：${d.error}`)
-          return
-        }
-        const r = d.result
-        if (!r) return
-        // 预览任务：打开同一个弹窗，勾选后再执行同步
-        if (d.dry_run) {
-          setPlatformPreviewResult(r)
-          setPlatformPreviewSelectedKeys((r.rows || []).map((x: any) => x.row_key))
-          setPlatformPreviewSearch('')
-          setPlatformPreviewAction('all')
-          setPlatformPreviewOpen(true)
-          return
-        }
-        setPlatformPreviewOpen(false)
-        setPlatformSyncResult(r)
-        setPlatformSyncResultOpen(true)
-        const parts: string[] = []
-        if (r.products_created) parts.push(`新建产品 ${r.products_created} 个`)
-        if (r.platform_created) parts.push(`新增平台信息 ${r.platform_created} 条`)
-        if (r.platform_updated) parts.push(`补全平台信息 ${r.platform_updated} 条`)
-        if (parts.length) message.success(`同步完成：${parts.join('，')}`)
-        else message.info('没有需要同步的产品/平台信息')
-        if (r.skipped_ambiguous) message.warning(`${r.skipped_ambiguous} 行品名对应多个产品，已跳过`)
-        if (r.skipped_no_name) message.warning(`${r.skipped_no_name} 行没有品名或无法匹配，已跳过`)
-        if (r.errors?.length) message.warning(`部分数据同步失败（${r.errors.length} 条），详见后端日志`)
-        fetchData()
+        markSyncJobSeen('platformSync', d.job_id)
+        applyPlatformSyncFinished(d)
       } catch {
         setPlatformSyncRunning(false)
         setPlatformSyncStage('')
@@ -1069,6 +1166,34 @@ const productAttributeLabelMap: Record<string, string> = {
     }
     platformSyncTimerRef.current = setTimeout(tick, 1200)
   }
+
+  // 页面重新进入时接管进行中的后台任务 / 恢复刚完成的结果弹窗
+  useEffect(() => {
+    let cancelled = false
+    const restore = async () => {
+      try {
+        const res = await productsApi.syncLingxingPlatformInfoStatus()
+        if (cancelled) return
+        const d = res.data?.data || {}
+        if (d.running) {
+          setPlatformSyncMode(d.dry_run ? 'preview' : 'sync')
+          setPlatformSyncRunning(true)
+          setPlatformSyncStage(d.stage || '同步中')
+          startPlatformSyncPolling()
+          return
+        }
+        if (d.job_id && !isSyncJobSeen('platformSync', d.job_id)
+            && isRecentSyncFinished(d.finished_at) && (d.result || d.error)) {
+          markSyncJobSeen('platformSync', d.job_id)
+          applyPlatformSyncFinished(d)
+        }
+      } catch {
+        // 忽略恢复失败，不影响页面正常使用
+      }
+    }
+    restore()
+    return () => { cancelled = true }
+  }, [])
 
   // 点击「同步产品/信息」：先跑预览（dry_run），预览结果在弹窗里勾选后再执行
   const handlePlatformSyncClick = async () => {
@@ -1128,6 +1253,233 @@ const productAttributeLabelMap: Record<string, string> = {
       message.error(e?.response?.data?.detail || '启动同步失败（请确认后端服务已重启）')
     }
   }
+
+  // ===== 同步领星信息（已选产品的 Amazon 平台商品行，按 产品+店铺+SKU 对齐领星） =====
+  const [lingxingInfoRunning, setLingxingInfoRunning] = useState(false)
+  const [lingxingInfoStage, setLingxingInfoStage] = useState('')
+  const [lingxingInfoMode, setLingxingInfoMode] = useState<'preview' | 'sync'>('preview')
+  const [lingxingInfoPreviewResult, setLingxingInfoPreviewResult] = useState<any | null>(null)
+  const [lingxingInfoPreviewOpen, setLingxingInfoPreviewOpen] = useState(false)
+  const [lingxingInfoPreviewProductIds, setLingxingInfoPreviewProductIds] = useState<number[]>([])
+  const [lingxingInfoSelectedKeys, setLingxingInfoSelectedKeys] = useState<string[]>([])
+  const [lingxingInfoPreviewSearch, setLingxingInfoPreviewSearch] = useState('')
+  const [lingxingInfoPreviewFilter, setLingxingInfoPreviewFilter] = useState('all')
+  const [lingxingInfoResult, setLingxingInfoResult] = useState<any | null>(null)
+  const [lingxingInfoResultOpen, setLingxingInfoResultOpen] = useState(false)
+  const lingxingInfoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (lingxingInfoTimerRef.current) clearTimeout(lingxingInfoTimerRef.current)
+    }
+  }, [])
+
+  const applyLingxingInfoFinished = (d: any) => {
+    if (d.error) {
+      message.error(`同步领星信息失败：${d.error}`)
+      return
+    }
+    const r = d.result
+    if (!r) return
+    if (d.dry_run) {
+      setLingxingInfoPreviewResult(r)
+      setLingxingInfoSelectedKeys((r.rows || []).map((x: any) => x.row_key))
+      setLingxingInfoPreviewSearch('')
+      setLingxingInfoPreviewFilter('all')
+      if (Array.isArray(d.product_ids) && d.product_ids.length) {
+        setLingxingInfoPreviewProductIds(
+          d.product_ids.map((x: any) => Number(x)).filter((n: number) => !Number.isNaN(n))
+        )
+      }
+      setLingxingInfoPreviewOpen(true)
+      if (!(r.rows || []).length) message.info('所选产品没有需要补全/覆盖的 Amazon 平台商品字段')
+      return
+    }
+    setLingxingInfoPreviewOpen(false)
+    setLingxingInfoResult(r)
+    setLingxingInfoResultOpen(true)
+    const parts: string[] = []
+    if (r.rows_updated) parts.push(`更新平台商品 ${r.rows_updated} 行`)
+    if (r.fields_overwritten) parts.push(`覆盖字段 ${r.fields_overwritten} 项`)
+    if (r.fields_filled) parts.push(`补全字段 ${r.fields_filled} 项`)
+    if (parts.length) message.success(`同步完成：${parts.join('，')}`)
+    else message.info('没有需要同步的字段变更')
+    if (r.rows_no_data) message.warning(`${r.rows_no_data} 行在领星未查到在线商品，已跳过`)
+    if (r.rows_unmatched_store) message.warning(`${r.rows_unmatched_store} 行店铺未匹配到领星店铺，已跳过`)
+    if (r.errors?.length) message.warning(`部分数据同步异常（${r.errors.length} 条），详见结果弹窗`)
+    fetchData()
+  }
+
+  const startLingxingInfoPolling = () => {
+    const tick = async () => {
+      try {
+        const res = await productsApi.getLingxingInfoSyncStatus()
+        const d = res.data?.data || {}
+        if (d.running) {
+          setLingxingInfoRunning(true)
+          setLingxingInfoStage(d.stage || '同步中')
+          lingxingInfoTimerRef.current = setTimeout(tick, 2000)
+          return
+        }
+        setLingxingInfoRunning(false)
+        setLingxingInfoStage('')
+        markSyncJobSeen('lingxingInfo', d.job_id)
+        applyLingxingInfoFinished(d)
+      } catch {
+        setLingxingInfoRunning(false)
+        setLingxingInfoStage('')
+        message.error('查询同步进度失败，请刷新页面确认结果')
+      }
+    }
+    lingxingInfoTimerRef.current = setTimeout(tick, 1200)
+  }
+
+  // 页面重新进入时接管进行中的后台任务 / 恢复刚完成的结果弹窗
+  useEffect(() => {
+    let cancelled = false
+    const restore = async () => {
+      try {
+        const res = await productsApi.getLingxingInfoSyncStatus()
+        if (cancelled) return
+        const d = res.data?.data || {}
+        if (d.running) {
+          setLingxingInfoMode(d.dry_run ? 'preview' : 'sync')
+          setLingxingInfoRunning(true)
+          setLingxingInfoStage(d.stage || '同步中')
+          startLingxingInfoPolling()
+          return
+        }
+        if (d.job_id && !isSyncJobSeen('lingxingInfo', d.job_id)
+            && isRecentSyncFinished(d.finished_at) && (d.result || d.error)) {
+          markSyncJobSeen('lingxingInfo', d.job_id)
+          applyLingxingInfoFinished(d)
+        }
+      } catch {
+        // 忽略恢复失败，不影响页面正常使用
+      }
+    }
+    restore()
+    return () => { cancelled = true }
+  }, [])
+
+  // ===== 全量同步领星信息（后台脚本 scripts/run_full_lingxing_sync.py）进度 =====
+  // 后端读取断点状态文件 + 日志，切页/刷新后仍可看到；运行中每 4 秒刷新
+  const [fullSyncProgress, setFullSyncProgress] = useState<any | null>(null)
+  const [fullSyncDismissedKey, setFullSyncDismissedKey] = useState<string>(() => {
+    try { return window.localStorage.getItem(FULL_SYNC_DISMISS_KEY) || '' } catch { return '' }
+  })
+  const fullSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const tick = async () => {
+      if (cancelled) return
+      let nextDelay = 15000
+      try {
+        const res = await productsApi.getFullLingxingInfoSyncProgress()
+        if (cancelled) return
+        const d = res.data?.data || null
+        setFullSyncProgress(d)
+        if (d?.running) nextDelay = 4000
+      } catch {
+        // 忽略轮询失败，下个周期重试
+      }
+      if (cancelled) return
+      timer = setTimeout(tick, nextDelay)
+      fullSyncTimerRef.current = timer
+    }
+    tick()
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+      if (fullSyncTimerRef.current) clearTimeout(fullSyncTimerRef.current)
+    }
+  }, [])
+
+  // 点击「同步领星信息」：先预览差异（dry_run），勾选后再正式同步
+  const handleLingxingInfoClick = async () => {
+    if (lingxingInfoRunning || lingxingInfoPreviewOpen) return
+    if (selectedRowKeys.length === 0) {
+      message.warning('请先勾选需要同步领星信息的产品')
+      return
+    }
+    const productIds = selectedRowKeys.map((k) => Number(k)).filter((n) => !Number.isNaN(n))
+    if (!productIds.length) {
+      message.warning('请先勾选需要同步领星信息的产品')
+      return
+    }
+    setLingxingInfoPreviewProductIds(productIds)
+    setLingxingInfoMode('preview')
+    setLingxingInfoRunning(true)
+    setLingxingInfoStage('预览中')
+    try {
+      const res = await productsApi.previewLingxingInfoSync({ product_ids: productIds })
+      if (!res.data?.success) {
+        setLingxingInfoRunning(false)
+        setLingxingInfoStage('')
+        message.error(res.data?.message || '启动预览失败')
+        return
+      }
+      if (res.data?.data?.started === false) {
+        message.info('当前已有同步领星信息任务在执行，请稍候')
+      }
+      startLingxingInfoPolling()
+    } catch (e: any) {
+      setLingxingInfoRunning(false)
+      setLingxingInfoStage('')
+      message.error(e?.response?.data?.detail || '启动预览失败（请确认后端服务已重启）')
+    }
+  }
+
+  // 预览弹窗内点「执行同步」：只更新勾选行
+  const handleExecuteLingxingInfoSync = async () => {
+    if (lingxingInfoRunning) return
+    const rowIds = lingxingInfoSelectedKeys.map((k) => Number(k)).filter((n) => !Number.isNaN(n))
+    if (rowIds.length === 0) {
+      message.warning('请至少勾选一行需要同步的数据')
+      return
+    }
+    setLingxingInfoPreviewOpen(false)
+    setLingxingInfoMode('sync')
+    setLingxingInfoRunning(true)
+    setLingxingInfoStage('启动中')
+    try {
+      const res = await productsApi.executeLingxingInfoSync({
+        product_ids: lingxingInfoPreviewProductIds,
+        selected_row_ids: rowIds,
+      })
+      if (!res.data?.success) {
+        setLingxingInfoRunning(false)
+        setLingxingInfoStage('')
+        message.error(res.data?.message || '启动同步失败')
+        return
+      }
+      if (res.data?.data?.started === false) {
+        message.info('同步任务正在执行中，请稍候')
+      }
+      startLingxingInfoPolling()
+    } catch (e: any) {
+      setLingxingInfoRunning(false)
+      setLingxingInfoStage('')
+      message.error(e?.response?.data?.detail || '启动同步失败（请确认后端服务已重启）')
+    }
+  }
+
+  const lingxingInfoPreviewRows = ((lingxingInfoPreviewResult?.rows || []) as any[]).filter((r) => {
+    const kw = lingxingInfoPreviewSearch.trim().toLowerCase()
+    const matchKw = !kw || [r.product_code, r.product_name, r.sku, r.source_store_name, ...(r.store_names || [])]
+      .some((v: string) => String(v || '').toLowerCase().includes(kw))
+    const hasOverwrite = (r.overwrite_count || 0) > 0
+    const hasFill = (r.fill_count || 0) > 0
+    const matchFilter = lingxingInfoPreviewFilter === 'all'
+      || (lingxingInfoPreviewFilter === 'overwrite' && hasOverwrite)
+      || (lingxingInfoPreviewFilter === 'fill_only' && hasFill && !hasOverwrite)
+    return matchKw && matchFilter
+  })
+  const lingxingInfoAllSelected = lingxingInfoPreviewRows.length > 0
+    && lingxingInfoPreviewRows.every((r) => lingxingInfoSelectedKeys.includes(r.row_key))
+  const lingxingInfoSomeSelected = lingxingInfoPreviewRows.some((r) => lingxingInfoSelectedKeys.includes(r.row_key))
 
   // ===== 批量同步领星图片（所选产品 → 平台 SKU 查领星刊登图 → 回填主图/图集） =====
   const imgSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1257,6 +1609,7 @@ const productAttributeLabelMap: Record<string, string> = {
               )
             }
             setPlatformSyncResultOpen(false)
+            setLingxingInfoResultOpen(false)
             fetchData()
             fetchPlatformHistory()
           } else {
@@ -1598,7 +1951,7 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
-  // 上品至平台（占位接口）：勾选平台商品行后提交，真实上品 RPA 后续对接
+  // 上品至平台（上品成功回执）：提交后后端将勾选行标记「是否已上传平台=是」，并立即只同步一次 ASIN
   const handlePpListToPlatform = () => {
     const productId = ppCurrentProductId || detailModalProduct?.id
     if (!productId) return
@@ -1610,7 +1963,7 @@ const productAttributeLabelMap: Record<string, string> = {
     if (ppListToPlatformLoading) return
     Modal.confirm({
       title: '上品至平台',
-      content: `确定对勾选的 ${ids.length} 条平台商品行提交「上品至平台」？`,
+      content: `确定对勾选的 ${ids.length} 条平台商品行提交「上品至平台」？成功后将标记「是否已上传平台=是」，并立即按领星只同步 ASIN（仅补全 ASIN 为空的行）。`,
       okText: '确定',
       cancelText: '取消',
       onOk: async () => {
@@ -1618,8 +1971,19 @@ const productAttributeLabelMap: Record<string, string> = {
         try {
           const res = await productsApi.listPlatformProductsToPlatform(productId, ids)
           if (res.data?.success) {
-            message.success(res.data.message || '已提交上品至平台请求')
+            const d = res.data.data || {}
+            const asinSync = d.asin_sync || {}
+            const syncedRows = Array.isArray(asinSync.rows) ? asinSync.rows : []
+            const detail = syncedRows.length
+              ? `：${syncedRows.slice(0, 5).map((r: any) => `${r.sku} → ${r.asin}`).join('；')}${syncedRows.length > 5 ? ` 等 ${syncedRows.length} 条` : ''}`
+              : ''
+            if (asinSync.error) {
+              message.warning(res.data.message || '已标记为已上传平台，但 ASIN 同步失败')
+            } else {
+              message.success({ content: `${res.data.message || '上品成功'}${detail}`, duration: 6 })
+            }
             setPpSelectedRowKeys([])
+            await fetchDetailPlatformProducts(productId)
           } else {
             message.error(res.data?.message || '提交上品至平台请求失败')
           }
@@ -1712,6 +2076,7 @@ const productAttributeLabelMap: Record<string, string> = {
       asin: item.asin,
       sku: item.sku,
       title: item.title,
+      highlight: item.highlight,
       title_en: item.title_en,
       image_url: item.image_url,
       images: item.images?.length ? item.images : (item.image_url ? [item.image_url] : []),
@@ -1720,7 +2085,6 @@ const productAttributeLabelMap: Record<string, string> = {
       keywords: item.keywords,
       currency: item.currency,
       price: item.price,
-      cost_price: item.cost_price,
       status: item.status,
       is_uploaded_to_platform: !!item.is_uploaded_to_platform,
     })
@@ -1873,9 +2237,97 @@ const productAttributeLabelMap: Record<string, string> = {
     }
   }
 
-  // 平台商品操作列下拉菜单：编辑 / 删除
+  // 平台信息行的站点语言 + AI 翻译状态单元格
+  const renderPpLangCell = (_: any, record: PlatformProduct) => {
+    if (!record.lang) return <span style={{ color: '#bbb' }}>-</span>
+    const statusMap: Record<string, { color: string; text: string }> = {
+      pending: { color: 'processing', text: '翻译中' },
+      success: { color: 'success', text: '已翻译' },
+      failed: { color: 'error', text: '翻译失败' },
+    }
+    const st = record.translate_status ? statusMap[record.translate_status] : undefined
+    return (
+      <Space size={4} direction="vertical" style={{ lineHeight: 1.4 }}>
+        <Space size={4}>
+          <GlobalOutlined style={{ color: '#1677ff' }} />
+          <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+            {record.lang_label || record.lang}
+          </Tag>
+          {record.manual_locked && (
+            <Tooltip title="该译文已被人工编辑锁定，保存新品时不会自动覆盖；可用「重新翻译」强制刷新">
+              <Tag color="orange" style={{ marginInlineEnd: 0 }}>已锁定</Tag>
+            </Tooltip>
+          )}
+        </Space>
+        {st && <Tag color={st.color} style={{ marginInlineEnd: 0 }}>{st.text}</Tag>}
+      </Space>
+    )
+  }
+
+  const refreshPpList = async (productId: number) => {
+    const res = await productsApi.getPlatformProducts(productId)
+    if (res.data.success) {
+      setPpList(res.data.data)
+      // 同步详情抽屉内产品对象的平台信息，避免抽屉标签页数据陈旧
+      setDetailModalProduct((prev: Product | null) =>
+        prev && prev.id === productId ? { ...prev, platform_products: res.data.data } : prev
+      )
+    }
+  }
+
+  const handlePpRetranslate = async (record: PlatformProduct) => {
+    const productId = ppCurrentProductId || detailModalProduct?.id
+    if (!productId) {
+      message.error('未找到所属产品，请重新打开产品详情')
+      return
+    }
+    if (!record.lang) {
+      message.warning('该行没有站点语言标记，仅新品按站点生成的语言行支持翻译')
+      return
+    }
+    const run = async () => {
+      setPpRetranslatingId(record.id)
+      try {
+        const res = await productsApi.retranslatePlatformProduct(productId, record.id)
+        if (res.data?.success) {
+          message.success(`已重新翻译为${record.lang_label || record.lang}`)
+          await refreshPpList(productId)
+        } else {
+          message.error(res.data?.detail || '重新翻译失败')
+        }
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || e?.message || '重新翻译失败')
+        await refreshPpList(productId)
+      } finally {
+        setPpRetranslatingId(null)
+      }
+    }
+    if (record.manual_locked) {
+      Modal.confirm({
+        title: '该行译文已被人工编辑锁定',
+        content: `重新翻译将用 AI 结果覆盖当前「${record.lang_label || record.lang}」文案并解除锁定，是否继续？`,
+        okText: '覆盖并重新翻译',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        zIndex: 1060,
+        onOk: run,
+      })
+    } else {
+      await run()
+    }
+  }
+
   const getPpActionMenuItems = (record: PlatformProduct): MenuProps['items'] => {
     const items: NonNullable<MenuProps['items']> = []
+    if (hasPermission('platform:edit') && record.lang) {
+      items.push({
+        key: 'retranslate',
+        label: ppRetranslatingId === record.id ? '翻译中…' : '重新翻译',
+        icon: ppRetranslatingId === record.id ? <LoadingOutlined /> : <GlobalOutlined />,
+        disabled: ppRetranslatingId !== null,
+        onClick: () => handlePpRetranslate(record),
+      })
+    }
     if (hasPermission('platform:edit')) {
       items.push({
         key: 'edit',
@@ -2947,6 +3399,23 @@ const productAttributeLabelMap: Record<string, string> = {
     return () => ro.disconnect()
   }, [detailModalOpen, detailActiveTab, ppList.length, detailPpPageSize])
 
+  const fullSyncBanner = useMemo(() => {
+    const d = fullSyncProgress
+    if (!d || !d.available) return null
+    if (d.running) return { kind: 'running' as const, d, doneKey: '' }
+    if (d.stalled) {
+      const stalledKey = `stalled:${d.last_activity_at || ''}`
+      if (fullSyncDismissedKey === stalledKey) return null
+      return { kind: 'stalled' as const, d, doneKey: stalledKey }
+    }
+    if (d.all_finished) {
+      const doneKey = `done:${d.finished_at || ''}:${d.groups_total || 0}:${d.summary?.rows_updated || 0}`
+      if (fullSyncDismissedKey === doneKey) return null
+      return { kind: 'finished' as const, d, doneKey }
+    }
+    return null
+  }, [fullSyncProgress, fullSyncDismissedKey])
+
   return (
     <div style={{ padding: 24, height: '100%', display: 'flex', flexDirection: 'column' }}>
       <style>{`
@@ -3059,7 +3528,7 @@ const productAttributeLabelMap: Record<string, string> = {
                     <Button
                       icon={<SyncOutlined spin={platformSyncRunning} />}
                       loading={platformSyncRunning}
-                      disabled={platformSyncRunning || platformPreviewOpen}
+                      disabled={platformSyncRunning || platformPreviewOpen || lingxingInfoRunning || lingxingInfoPreviewOpen}
                       onClick={handlePlatformSyncClick}
                       title={platformSyncRunning
                         ? `${platformSyncMode === 'preview' ? '预览' : '同步'}中：${platformSyncStage || '处理中'}`
@@ -3073,6 +3542,21 @@ const productAttributeLabelMap: Record<string, string> = {
                       同步记录
                     </Button>
                   </>
+                )}
+                {(hasPermission('product:edit') || hasPermission('platform:edit')) && (
+                  <Button
+                    icon={<SyncOutlined spin={lingxingInfoRunning} />}
+                    loading={lingxingInfoRunning}
+                    disabled={lingxingInfoRunning || lingxingInfoPreviewOpen || platformSyncRunning || platformPreviewOpen}
+                    onClick={handleLingxingInfoClick}
+                    title={lingxingInfoRunning
+                      ? `${lingxingInfoMode === 'preview' ? '预览' : '同步'}中：${lingxingInfoStage || '处理中'}`
+                      : '对已勾选产品的 Amazon 平台商品：先预览与领星的字段差异，再勾选执行（补全空字段/覆盖不一致字段，不新增行）'}
+                  >
+                    {lingxingInfoRunning
+                      ? (lingxingInfoMode === 'preview' ? '预览中…' : '同步中…')
+                      : '同步领星信息'}
+                  </Button>
                 )}
               </div>
               <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
@@ -3235,6 +3719,84 @@ const productAttributeLabelMap: Record<string, string> = {
         style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}
         styles={{ body: { padding: 16, flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' } }}
       >
+        {fullSyncBanner && (() => {
+          const d = fullSyncBanner.d
+          const isRunning = fullSyncBanner.kind === 'running'
+          const hasErr = (d.groups_with_errors || 0) > 0 || fullSyncBanner.kind === 'stalled'
+          const bg = isRunning ? '#e6f4ff' : hasErr ? '#fffbe6' : '#f6ffed'
+          const border = isRunning ? '#91caff' : hasErr ? '#ffe58f' : '#b7eb8f'
+          const cur = d.current || {}
+          return (
+            <div style={{
+              marginBottom: 12, padding: '8px 12px', borderRadius: 8, flexShrink: 0,
+              border: `1px solid ${border}`, background: bg, fontSize: 13,
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {isRunning
+                  ? <SyncOutlined spin style={{ color: '#1677ff' }} />
+                  : hasErr
+                    ? <ExclamationCircleOutlined style={{ color: '#faad14' }} />
+                    : <CheckCircleOutlined style={{ color: '#52c41a' }} />}
+                <span style={{ fontWeight: 600 }}>
+                  {isRunning
+                    ? '全量同步领星信息进行中'
+                    : fullSyncBanner.kind === 'stalled'
+                      ? '全量同步已中断（进度已保存，可续跑）'
+                      : hasErr ? '全量同步领星信息已完成（有异常）' : '全量同步领星信息已完成'}
+                </span>
+                {isRunning && (
+                  <Progress
+                    percent={Math.floor(Number(d.progress_percent) || 0)}
+                    size="small"
+                    status="active"
+                    style={{ width: 160, margin: 0 }}
+                  />
+                )}
+                <span style={{ color: '#595959' }}>
+                  {isRunning || fullSyncBanner.kind === 'stalled'
+                    ? `已完成 ${d.groups_done || 0}/${d.groups_total || 0} 个店铺分组 · 已处理约 ${Number(d.rows_processed || 0).toLocaleString()}/${Number(d.rows_total || 0).toLocaleString()} 行（${Number(d.progress_percent || 0)}%）`
+                      + (isRunning && d.elapsed_seconds ? ` · 已用时 ${formatFullSyncDuration(d.elapsed_seconds)}` : '')
+                      + (isRunning && d.eta_seconds ? ` · 预计剩余约 ${formatFullSyncDuration(d.eta_seconds)}` : '')
+                    : `更新 ${Number(d.summary?.rows_updated || 0).toLocaleString()} 行 · 补全 ${Number(d.summary?.fields_filled || 0).toLocaleString()} 字段 · 覆盖 ${Number(d.summary?.fields_overwritten || 0).toLocaleString()} 字段`
+                      + ` · 无数据 ${Number(d.summary?.rows_no_data || 0).toLocaleString()} 行 · 未匹配店铺 ${Number(d.summary?.rows_unmatched_store || 0).toLocaleString()} 行`
+                      + ` · 异常分组 ${d.groups_with_errors || 0} 个`
+                      + (d.finished_at ? ` · 完成时间 ${d.finished_at}` : '')}
+                </span>
+                <Button type="link" size="small" style={{ padding: 0 }} onClick={openPlatformHistory}>同步记录</Button>
+                {!isRunning && (
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<CloseOutlined />}
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() => {
+                      setFullSyncDismissedKey(fullSyncBanner.doneKey)
+                      try { window.localStorage.setItem(FULL_SYNC_DISMISS_KEY, fullSyncBanner.doneKey) } catch { /* ignore */ }
+                    }}
+                  />
+                )}
+              </div>
+              {isRunning && cur.key && (
+                <div style={{ marginTop: 4, color: '#595959' }}>
+                  当前：{cur.key}（{Number(cur.rows || 0).toLocaleString()} 行）
+                  {cur.stage ? ` · ${cur.stage}` : ''}
+                  {cur.stage_total ? `（${Number(cur.progress || 0)}%）` : ''}
+                </div>
+              )}
+              {fullSyncBanner.kind === 'stalled' && (
+                <div style={{ marginTop: 4, color: '#ad6800' }}>
+                  最后活动时间 {d.last_activity_at || '-'}；可在 backend 目录重新执行 <code>python scripts/run_full_lingxing_sync.py --execute</code> 续跑剩余分组
+                </div>
+              )}
+              {fullSyncBanner.kind === 'finished' && hasErr && (
+                <div style={{ marginTop: 4, color: '#ad6800' }}>
+                  异常分组：{(d.error_groups || []).map((x: any) => x.key).slice(0, 8).join('、')}
+                  {(d.error_groups || []).length > 8 ? ' 等' : ''}；可用 <code>python scripts/run_full_lingxing_sync.py --execute --retry-errors</code> 重跑异常分组
+                </div>
+              )}
+            </div>
+          )
+        })()}
         <div ref={tableWrapperRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
           <Table
             dataSource={products}
@@ -3731,6 +4293,16 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="parent_title" label="父标题">
             <Input placeholder="请输入父标题" maxLength={500} allowClear />
           </Form.Item>
+          <Form.Item name="color" label="颜色" tooltip="产品基本信息颜色；开发机器人新品填写的颜色会自动同步到这里">
+            <AutoComplete
+              options={PRODUCT_COLOR_OPTIONS}
+              placeholder="请选择或输入颜色"
+              allowClear
+              filterOption={(inputValue, option) =>
+                String(option?.value ?? '').toLowerCase().includes(inputValue.toLowerCase())
+              }
+            />
+          </Form.Item>
           <Form.Item name="brand" label="品牌">
             <Input placeholder="请输入品牌" />
           </Form.Item>
@@ -3875,6 +4447,13 @@ const productAttributeLabelMap: Record<string, string> = {
                 return column
               }).concat([
                 {
+                  title: '语言/翻译',
+                  key: 'lang',
+                  width: 130,
+                  fixed: 'right' as const,
+                  render: renderPpLangCell,
+                },
+                {
                   title: '操作',
                   key: 'actions',
                   width: 100,
@@ -3994,10 +4573,35 @@ const productAttributeLabelMap: Record<string, string> = {
           paddingRight: 8
         } }}
       >
-        <Form 
-          form={ppForm} 
+        <Form
+          form={ppForm}
           layout="vertical"
         >
+          {ppEditingItem?.lang && (
+            <Alert
+              type={ppEditingItem.manual_locked ? 'warning' : 'info'}
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={
+                <Space size={6} wrap>
+                  <GlobalOutlined />
+                  <span>
+                    站点语言：<b>{ppEditingItem.lang_label || ppEditingItem.lang}</b>
+                    {ppEditingItem.site ? `（${ppEditingItem.site}）` : ''}
+                  </span>
+                  <Tag color={ppEditingItem.translate_status === 'success' ? 'success' : ppEditingItem.translate_status === 'failed' ? 'error' : 'processing'} style={{ marginInlineEnd: 0 }}>
+                    {ppEditingItem.translate_status === 'success' ? 'AI 已翻译' : ppEditingItem.translate_status === 'failed' ? '翻译失败' : ppEditingItem.translate_status === 'pending' ? '翻译中' : '语言行'}
+                  </Tag>
+                  {ppEditingItem.manual_locked && <Tag color="orange" style={{ marginInlineEnd: 0 }}>人工已锁定</Tag>}
+                </Space>
+              }
+              description={
+                ppEditingItem.manual_locked
+                  ? '该平台信息已被人工编辑，新品保存时的自动翻译会跳过本行；本次保存文案将继续保持锁定。如需 AI 覆盖，请关闭弹窗后在操作菜单点「重新翻译」。'
+                  : '修改并保存任意文案字段后，该行将被标记为人工锁定，后续自动翻译不再覆盖；可在操作菜单点「重新翻译」强制刷新。'
+              }
+            />
+          )}
           <Form.Item
             name="platform"
             label="平台"
@@ -4067,6 +4671,9 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="title" label="标题">
             <Input.TextArea rows={3} placeholder="平台商品标题" />
           </Form.Item>
+          <Form.Item name="highlight" label="亮点">
+            <Input.TextArea rows={2} placeholder="产品亮点（领星 title_differentiation）" />
+          </Form.Item>
           <Form.Item name="title_en" label="英文标题">
             <Input.TextArea rows={3} placeholder="英文标题" />
           </Form.Item>
@@ -4092,7 +4699,7 @@ const productAttributeLabelMap: Record<string, string> = {
           <Form.Item name="keywords" label="关键词" tooltip="多个关键词用逗号分隔">
             <Input placeholder="多个关键词用逗号分隔" />
           </Form.Item>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <Form.Item name="currency" label="货币">
               <Select
                 placeholder="请选择货币"
@@ -4103,9 +4710,6 @@ const productAttributeLabelMap: Record<string, string> = {
               />
             </Form.Item>
             <Form.Item name="price" label="售价">
-              <InputNumber style={{ width: '100%' }} min={0} precision={2} />
-            </Form.Item>
-            <Form.Item name="cost_price" label="成本价">
               <InputNumber style={{ width: '100%' }} min={0} precision={2} />
             </Form.Item>
           </div>
@@ -4578,6 +5182,16 @@ const productAttributeLabelMap: Record<string, string> = {
                     <Form.Item name="parent_title" label="父标题">
                       <Input placeholder="请输入父标题" maxLength={500} allowClear />
                     </Form.Item>
+                    <Form.Item name="color" label="颜色">
+                      <AutoComplete
+                        options={PRODUCT_COLOR_OPTIONS}
+                        placeholder="请选择或输入颜色"
+                        allowClear
+                        filterOption={(inputValue, option) =>
+                          String(option?.value ?? '').toLowerCase().includes(inputValue.toLowerCase())
+                        }
+                      />
+                    </Form.Item>
                     <Form.Item name="brand" label="品牌">
                       <Input placeholder="请输入品牌" />
                     </Form.Item>
@@ -4654,6 +5268,7 @@ const productAttributeLabelMap: Record<string, string> = {
                         <div><strong>类目:</strong> {detailModalProduct.product_category || '-'}</div>
                         <div><strong>父体编码:</strong> {detailModalProduct.parent_code || '-'}</div>
                         <div><strong>父标题:</strong> {detailModalProduct.parent_title || '-'}</div>
+                        <div><strong>颜色:</strong> {detailModalProduct.color || '-'}</div>
                         <div><strong>品牌:</strong> {detailModalProduct.brand || '-'}</div>
                         <div><strong>供应商:</strong> {detailModalProduct.supplier || '-'}</div>
                         <div><strong>采购价:</strong> {detailModalProduct.purchase_price != null ? `¥${detailModalProduct.purchase_price.toFixed(2)}` : '-'}</div>
@@ -4847,6 +5462,8 @@ const productAttributeLabelMap: Record<string, string> = {
                       { title: 'SKU', dataIndex: 'sku', key: 'sku', width: 120, ellipsis: true },
                       { title: 'ASIN', dataIndex: 'asin', key: 'asin', width: 120, ellipsis: true },
                       { title: '标题', dataIndex: 'title', key: 'title', width: 220, render: (text: string) => text || '-' },
+                      { title: '亮点', dataIndex: 'highlight', key: 'highlight', width: 220, render: (text: string) => text || '-' },
+                      { title: '语言/翻译', key: 'lang', width: 130, render: renderPpLangCell },
                       { title: '价格', dataIndex: 'price', key: 'price', width: 100, render: (price: number | null, row: PlatformProduct) => formatCurrencyPrice(price, row.currency) },
                       { title: '状态', dataIndex: 'status', key: 'status', width: 80, render: (s: string) => <Tag color={platformStatusColorMap[s] || 'default'}>{platformStatusLabelMap[s] || s}</Tag> },
                       { title: '是否已上传平台', dataIndex: 'is_uploaded_to_platform', key: 'is_uploaded_to_platform', width: 130, render: (v: boolean) => <Tag color={v ? 'success' : 'default'}>{v ? '是' : '否'}</Tag> },
@@ -5449,6 +6066,238 @@ const productAttributeLabelMap: Record<string, string> = {
         </Form>
       </Modal>
 
+      {/* 同步领星信息（预览差异） */}
+      <Modal
+        title="同步领星信息（预览确认）"
+        open={lingxingInfoPreviewOpen}
+        onCancel={() => setLingxingInfoPreviewOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setLingxingInfoPreviewOpen(false)}>取消</Button>
+            <Button
+              type="primary"
+              onClick={handleExecuteLingxingInfoSync}
+              disabled={lingxingInfoSelectedKeys.length === 0}
+            >
+              执行同步（{lingxingInfoSelectedKeys.length} 行）
+            </Button>
+          </Space>
+        }
+        width={1200}
+        centered
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto' } }}
+      >
+        {lingxingInfoPreviewResult && (
+          <>
+            <Descriptions column={4} size="small" bordered style={{ marginBottom: 12 }}>
+              <Descriptions.Item label="勾选产品">{lingxingInfoPreviewProductIds.length}</Descriptions.Item>
+              <Descriptions.Item label="Amazon 平台行">{lingxingInfoPreviewResult.rows_total ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="有变更行">{lingxingInfoPreviewResult.rows_changed ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="无变更行">{lingxingInfoPreviewResult.rows_unchanged ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="待覆盖字段">{lingxingInfoPreviewResult.fields_overwritten ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="待补全字段">{lingxingInfoPreviewResult.fields_filled ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="领星未匹配行">{lingxingInfoPreviewResult.rows_no_data ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="店铺未匹配行">{lingxingInfoPreviewResult.rows_unmatched_store ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="已删除Listing行">{lingxingInfoPreviewResult.rows_deleted_listing ?? 0}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 12 }}>
+              规则：本地为空且领星有值 → 补全；两边都有值且不一致 → 领星覆盖本地；本地有值而领星为空 → 保留本地。仅更新已有 Amazon 平台行，不新增。展开行可查看各字段的本地原值与领星新值。标题/亮点：领星标题若为「标题 | 亮点」合并串会自动拆分（前标题、后亮点），亮点优先取领星独立字段 title_differentiation。
+            </div>
+            <Space style={{ marginBottom: 8 }} wrap>
+              <Input
+                allowClear
+                placeholder="搜索产品编码/品名/SKU/店铺"
+                value={lingxingInfoPreviewSearch}
+                onChange={(e) => setLingxingInfoPreviewSearch(e.target.value)}
+                style={{ width: 260 }}
+              />
+              <Select
+                value={lingxingInfoPreviewFilter}
+                onChange={setLingxingInfoPreviewFilter}
+                style={{ width: 170 }}
+                options={[
+                  { label: '全部变更', value: 'all' },
+                  { label: '含覆盖字段', value: 'overwrite' },
+                  { label: '仅补全（无覆盖）', value: 'fill_only' },
+                ]}
+              />
+              <span style={{ color: '#666' }}>
+                已选 {lingxingInfoSelectedKeys.length} 行，当前筛选 {lingxingInfoPreviewRows.length} 行
+              </span>
+            </Space>
+            <Table
+              size="small"
+              rowKey="row_key"
+              dataSource={lingxingInfoPreviewRows}
+              rowSelection={{
+                selectedRowKeys: lingxingInfoSelectedKeys,
+                onChange: (keys) => setLingxingInfoSelectedKeys(keys as string[]),
+                preserveSelectedRowKeys: true,
+                columnTitle: (
+                  <Checkbox
+                    checked={lingxingInfoAllSelected}
+                    indeterminate={!lingxingInfoAllSelected && lingxingInfoSomeSelected}
+                    onChange={(e) => {
+                      const filteredKeys = lingxingInfoPreviewRows.map((r: any) => r.row_key)
+                      if (e.target.checked) {
+                        setLingxingInfoSelectedKeys(Array.from(new Set([...lingxingInfoSelectedKeys, ...filteredKeys])))
+                      } else {
+                        const removeSet = new Set(filteredKeys)
+                        setLingxingInfoSelectedKeys(lingxingInfoSelectedKeys.filter((k) => !removeSet.has(k)))
+                      }
+                    }}
+                  />
+                ),
+              }}
+              pagination={{
+                defaultPageSize: 10,
+                showSizeChanger: true,
+                pageSizeOptions: ['10', '20', '50'],
+                showTotal: (total) => `共 ${total} 行`,
+              }}
+              scroll={{ x: 1100 }}
+              expandable={{
+                expandedRowRender: (record: any) => (
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey="field"
+                    dataSource={Object.entries(record.changes || {}).map(([field, c]: any) => ({ field, ...c }))}
+                    columns={[
+                      { title: '字段', dataIndex: 'field', width: 110, render: (f: string) => lingxingInfoFieldLabels[f] || f },
+                      {
+                        title: '动作',
+                        dataIndex: 'action',
+                        width: 80,
+                        render: (v: string) => (v === 'overwrite' ? <Tag color="orange">覆盖</Tag> : <Tag color="blue">补全</Tag>),
+                      },
+                      {
+                        title: '本地原值',
+                        dataIndex: 'old',
+                        width: 360,
+                        render: (v: any, rec: any) => (
+                          <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 100, overflow: 'auto' }}>
+                            {formatLingxingInfoValue(rec.field, v)}
+                          </div>
+                        ),
+                      },
+                      {
+                        title: '领星新值',
+                        dataIndex: 'new',
+                        width: 360,
+                        render: (v: any, rec: any) => (
+                          <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 100, overflow: 'auto' }}>
+                            {formatLingxingInfoValue(rec.field, v)}
+                          </div>
+                        ),
+                      },
+                    ]}
+                  />
+                ),
+              }}
+              columns={[
+                {
+                  title: '产品',
+                  dataIndex: 'product_code',
+                  width: 220,
+                  render: (v: string, r: any) => (
+                    <div>
+                      <div style={{ fontWeight: 500 }}>{v || '-'}</div>
+                      <div style={{ color: '#666', fontSize: 12 }}>{r.product_name || '-'}</div>
+                    </div>
+                  ),
+                },
+                {
+                  title: '店铺（数据来源）',
+                  dataIndex: 'source_store_name',
+                  width: 180,
+                  render: (v: string, r: any) => (
+                    <Tooltip title={(r.store_names || []).join('、')}>
+                      <span>{v || '-'}</span>
+                      {(r.store_names || []).length > 1 && <Tag style={{ marginLeft: 4 }}>共{(r.store_names || []).length}店</Tag>}
+                    </Tooltip>
+                  ),
+                },
+                { title: 'SKU', dataIndex: 'sku', width: 140 },
+                {
+                  title: '变更摘要',
+                  dataIndex: 'changes',
+                  render: (_: any, r: any) => {
+                    const entries = Object.entries(r.changes || {}) as [string, any][]
+                    return (
+                      <Space size={[4, 4]} wrap>
+                        {entries.map(([field, c]) => (
+                          <Tag key={field} color={c.action === 'overwrite' ? 'orange' : 'blue'}>
+                            {c.action === 'overwrite' ? '覆盖' : '补全'}·{lingxingInfoFieldLabels[field] || field}
+                          </Tag>
+                        ))}
+                      </Space>
+                    )
+                  },
+                },
+              ]}
+            />
+            {lingxingInfoPreviewResult.errors?.length > 0 && (
+              <div style={{ marginTop: 10, color: '#d4380d' }}>
+                查询异常 {lingxingInfoPreviewResult.errors.length} 条：
+                {lingxingInfoPreviewResult.errors.slice(0, 3).join('；')}
+              </div>
+            )}
+            <div style={{ marginTop: 10, color: '#888', fontSize: 12 }}>
+              成本价取自领星本地产品「采购成本 cg_price」（人民币原值）；预览会调用领星接口查询，不写库。
+            </div>
+          </>
+        )}
+      </Modal>
+
+      {/* 同步领星信息结果（含撤回入口） */}
+      <Modal
+        title="同步领星信息结果"
+        open={lingxingInfoResultOpen}
+        onCancel={() => setLingxingInfoResultOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => { setLingxingInfoResultOpen(false); openPlatformHistory() }}>
+              同步记录
+            </Button>
+            <Button
+              danger
+              loading={!!platformRollbackLoading}
+              disabled={!lingxingInfoResult?.batch_id || !lingxingInfoResult?.rows_updated}
+              onClick={() => lingxingInfoResult?.batch_id && handleRollbackBatch(lingxingInfoResult.batch_id)}
+            >
+              撤回本次同步
+            </Button>
+            <Button type="primary" onClick={() => setLingxingInfoResultOpen(false)}>关闭</Button>
+          </Space>
+        }
+      >
+        {lingxingInfoResult && (
+          <>
+            <Descriptions column={2} size="small" bordered>
+              <Descriptions.Item label="批次">{lingxingInfoResult.batch_id || '-'}</Descriptions.Item>
+              <Descriptions.Item label="更新平台商品行">{lingxingInfoResult.rows_updated ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="领星覆盖字段">{lingxingInfoResult.fields_overwritten ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="领星补全字段">{lingxingInfoResult.fields_filled ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="无变更行">{lingxingInfoResult.rows_unchanged ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="领星未匹配行">{lingxingInfoResult.rows_no_data ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="店铺未匹配行">{lingxingInfoResult.rows_unmatched_store ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="已删除Listing行">{lingxingInfoResult.rows_deleted_listing ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="领星接口调用">{lingxingInfoResult.lingxing_calls ?? 0}</Descriptions.Item>
+            </Descriptions>
+            {lingxingInfoResult.errors?.length > 0 && (
+              <div style={{ marginTop: 10, color: '#d4380d' }}>
+                查询异常 {lingxingInfoResult.errors.length} 条：
+                {lingxingInfoResult.errors.slice(0, 3).join('；')}
+              </div>
+            )}
+            <div style={{ marginTop: 12, color: '#888', fontSize: 12 }}>
+              本次操作已留档，可在「同步记录」里按批次撤回（会恢复被覆盖字段的旧值）。
+            </div>
+          </>
+        )}
+      </Modal>
+
       {/* 同步预览结果（dry-run，不写库） */}
       <Modal
         title="同步产品/信息（预览确认）"
@@ -5481,10 +6330,12 @@ const productAttributeLabelMap: Record<string, string> = {
               <Descriptions.Item label="快照日期">{platformPreviewResult.snapshot_date || '-'}</Descriptions.Item>
               <Descriptions.Item label="未收录行数">{platformPreviewResult.uncovered_total ?? 0}</Descriptions.Item>
               <Descriptions.Item label="本次处理行数">{platformPreviewResult.candidate_rows ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="展开平台行数">{(platformPreviewResult.rows || []).length}</Descriptions.Item>
               <Descriptions.Item label="将新建产品">{platformPreviewResult.products_created ?? 0}</Descriptions.Item>
               <Descriptions.Item label="将新增平台信息">{platformPreviewResult.platform_created ?? 0}</Descriptions.Item>
               <Descriptions.Item label="将补全平台信息">{platformPreviewResult.platform_updated ?? 0}</Descriptions.Item>
               <Descriptions.Item label="品名歧义跳过">{platformPreviewResult.skipped_ambiguous ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="同名多产品跳过">{platformPreviewResult.skipped_multi_name ?? 0}</Descriptions.Item>
               <Descriptions.Item label="无品名/无SKU/无店铺跳过">
                 {(platformPreviewResult.skipped_no_name || 0)
                   + (platformPreviewResult.skipped_no_sku || 0)
@@ -5640,6 +6491,7 @@ const productAttributeLabelMap: Record<string, string> = {
               <Descriptions.Item label="新增平台信息">{platformSyncResult.platform_created ?? 0}</Descriptions.Item>
               <Descriptions.Item label="补全平台信息">{platformSyncResult.platform_updated ?? 0}</Descriptions.Item>
               <Descriptions.Item label="品名歧义跳过">{platformSyncResult.skipped_ambiguous ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="同名多产品跳过">{platformSyncResult.skipped_multi_name ?? 0}</Descriptions.Item>
               <Descriptions.Item label="领星命中">{platformSyncResult.lingxing_hits ?? 0}</Descriptions.Item>
             </Descriptions>
             <div style={{ marginTop: 12, color: '#888', fontSize: 12 }}>
