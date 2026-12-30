@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     FEISHU_INVENTORY_TABLE_ID: str = ""
     FEISHU_REVIEW_BASE_TOKEN: str = ""
     FEISHU_REVIEW_TABLE_ID: str = ""
+    # 开发机器人专用飞书应用（新品多维表/文档预览/图片代理/双向同步）。
+    # 留空时回退使用 FEISHU_APP_ID/FEISHU_APP_SECRET。
+    FEISHU_DEV_APP_ID: str = ""
+    FEISHU_DEV_APP_SECRET: str = ""
     # 开发机器人：新品多维表（回传/美工图片附件）
     FEISHU_DESIGN_BASE_TOKEN: str = ""
     FEISHU_DESIGN_TABLE_ID: str = ""

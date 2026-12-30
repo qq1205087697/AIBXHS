@@ -3165,7 +3165,7 @@ from urllib.parse import unquote
 
 import httpx
 
-from services.feishu_service import get_access_token
+from services.feishu_service import get_dev_access_token
 
 FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
 
@@ -3301,7 +3301,7 @@ async def get_project_doc(
         if not token:
             return {"success": True, "data": {"doc_name": item.doc_name, "doc_link": item.doc_link, "elements": [], "content": "", "message": "无法识别的文档链接格式"}}
 
-        headers = {"Authorization": f"Bearer {await get_access_token()}"}
+        headers = {"Authorization": f"Bearer {await get_dev_access_token()}"}
         async with httpx.AsyncClient(timeout=20) as client:
             # wiki 链接需要先解析为真实文档 token
             if doc_type == "wiki":
@@ -3353,7 +3353,7 @@ async def get_project_doc(
 async def get_doc_image(file_token: str):
     """飞书文档图片代理：后端持 token 下载图片并转发（file_token 不可枚举，故不做用户鉴权，供 <img> 标签直接引用）"""
     try:
-        headers = {"Authorization": f"Bearer {await get_access_token()}"}
+        headers = {"Authorization": f"Bearer {await get_dev_access_token()}"}
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.get(
                 f"{FEISHU_API_BASE}/drive/v1/medias/{file_token}/download",
@@ -3399,7 +3399,7 @@ async def get_attachment_image(table_id: str, file_token: str):
                 media_type="image/jpeg",
                 headers={"Cache-Control": "public, max-age=86400"},
             )
-        headers = {"Authorization": f"Bearer {await get_access_token()}"}
+        headers = {"Authorization": f"Bearer {await get_dev_access_token()}"}
         extra = _json.dumps({"bitablePerm": {"tableId": table_id}})
         async with httpx.AsyncClient(timeout=60) as client:
             resp = await client.get(
@@ -3459,7 +3459,7 @@ def _require_sync_permission(db: Session, user: User) -> None:
 
 async def _sync_access_token() -> str:
     try:
-        return await get_access_token()
+        return await get_dev_access_token()
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"获取飞书凭证失败: {e}")
 

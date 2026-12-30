@@ -12,6 +12,32 @@ FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
 _access_token: str = ""
 _token_expire_time: float = 0
 
+# 开发机器人专用应用 token 缓存（与全局应用隔离）
+_dev_access_token: str = ""
+_dev_token_expire_time: float = 0
+
+
+async def _request_access_token(app_id: str, app_secret: str) -> tuple[str, float]:
+    """调用飞书接口获取 tenant_access_token，返回 (token, 过期时间戳)"""
+    if not app_id or not app_secret:
+        raise ValueError("飞书App ID或App Secret未配置")
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"{FEISHU_API_BASE}/auth/v3/tenant_access_token/internal",
+            json={
+                "app_id": app_id,
+                "app_secret": app_secret,
+            }
+        )
+
+        data = response.json()
+        if data.get("code") == 0:
+            # token有效期提前5分钟过期
+            return data["tenant_access_token"], time.time() + (data["expire"] - 300)
+        else:
+            raise Exception(f"获取token失败: {data.get('msg')}")
+
 
 async def get_access_token() -> str:
     """获取飞书访问令牌"""
@@ -21,26 +47,23 @@ async def get_access_token() -> str:
     if _access_token and time.time() < _token_expire_time:
         return _access_token
     
-    if not settings.FEISHU_APP_ID or not settings.FEISHU_APP_SECRET:
-        raise ValueError("飞书App ID或App Secret未配置")
-    
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            f"{FEISHU_API_BASE}/auth/v3/tenant_access_token/internal",
-            json={
-                "app_id": settings.FEISHU_APP_ID,
-                "app_secret": settings.FEISHU_APP_SECRET,
-            }
-        )
-        
-        data = response.json()
-        if data.get("code") == 0:
-            _access_token = data["tenant_access_token"]
-            # token有效期提前5分钟过期
-            _token_expire_time = time.time() + (data["expire"] - 300)
-            return _access_token
-        else:
-            raise Exception(f"获取token失败: {data.get('msg')}")
+    _access_token, _token_expire_time = await _request_access_token(
+        settings.FEISHU_APP_ID, settings.FEISHU_APP_SECRET
+    )
+    return _access_token
+
+
+async def get_dev_access_token() -> str:
+    """获取开发机器人专用应用的访问令牌（优先 FEISHU_DEV_APP_ID/SECRET，留空回退全局应用）"""
+    global _dev_access_token, _dev_token_expire_time
+
+    if _dev_access_token and time.time() < _dev_token_expire_time:
+        return _dev_access_token
+
+    app_id = (settings.FEISHU_DEV_APP_ID or "").strip() or (settings.FEISHU_APP_ID or "").strip()
+    app_secret = (settings.FEISHU_DEV_APP_SECRET or "").strip() or (settings.FEISHU_APP_SECRET or "").strip()
+    _dev_access_token, _dev_token_expire_time = await _request_access_token(app_id, app_secret)
+    return _dev_access_token
 
 
 async def fetch_inventory_from_feishu() -> List[Dict[str, Any]]:

@@ -44,9 +44,12 @@ def _http_json(method: str, url: str, body=None, token: str = ""):
 
 
 def get_token() -> str:
+    # 开发机器人专用应用，留空回退全局 FEISHU_APP_ID/SECRET
+    app_id = (os.getenv("FEISHU_DEV_APP_ID") or "").strip() or (os.getenv("FEISHU_APP_ID") or "").strip()
+    app_secret = (os.getenv("FEISHU_DEV_APP_SECRET") or "").strip() or (os.getenv("FEISHU_APP_SECRET") or "").strip()
     data = _http_json("POST", f"{API}/auth/v3/tenant_access_token/internal", {
-        "app_id": os.getenv("FEISHU_APP_ID"),
-        "app_secret": os.getenv("FEISHU_APP_SECRET"),
+        "app_id": app_id,
+        "app_secret": app_secret,
     })
     if data.get("code") != 0:
         raise RuntimeError(f"获取飞书 token 失败: {data.get('msg')}")
