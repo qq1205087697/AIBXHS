@@ -7,7 +7,8 @@
     "pages/leave-detail/leave-detail",
     "pages/approval-list/approval-list",
     "pages/approval-apply/approval-apply",
-    "pages/approval-detail/approval-detail"
+    "pages/approval-detail/approval-detail",
+    "pages/attendance/attendance"
   ],
   "window": {
     "backgroundTextStyle": "dark",
@@ -33,9 +34,14 @@
       {
         "pagePath": "pages/approval-list/approval-list",
         "text": "审批"
+      },
+      {
+        "pagePath": "pages/attendance/attendance",
+        "text": "考勤"
       }
     ]
   },
   "style": "v2",
+  "lazyCodeLoading": "requiredComponents",
   "sitemapLocation": "sitemap.json"
 }

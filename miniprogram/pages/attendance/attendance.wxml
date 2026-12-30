@@ -1,0 +1,182 @@
+<view class="page att-page">
+  <!-- 管理员：当前查看员工 -->
+  <view class="emp-bar" wx:if="{{isAdmin}}">
+    <view class="emp-info">
+      <view class="emp-label">当前查看员工</view>
+      <view class="emp-name">{{viewName}}{{viewIsSelf ? '（我）' : ''}}</view>
+    </view>
+    <view class="emp-switch" bindtap="openEmpPicker">切换员工</view>
+  </view>
+
+  <!-- 月份切换 -->
+  <view class="month-bar">
+    <view class="month-arrow" bindtap="prevMonth">‹</view>
+    <view class="month-text">{{monthLabel}}</view>
+    <view class="month-arrow" bindtap="nextMonth">›</view>
+  </view>
+
+  <!-- 本月概览 -->
+  <view class="card">
+    <view class="card-head">
+      <view class="card-title">本月概览</view>
+      <view class="link" bindtap="goToday">回到本月</view>
+    </view>
+    <view class="stat-grid">
+      <view class="stat-item">
+        <view class="stat-inner blue">
+          <view class="stat-label">出勤</view>
+          <view class="stat-value" style="color:#3370ff;">{{summary.attendance}}<text class="stat-unit">天</text></view>
+        </view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-inner red">
+          <view class="stat-label">异常</view>
+          <view class="stat-value" style="color:#e5484d;">{{summary.abnormal}}<text class="stat-unit">次</text></view>
+        </view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-inner gold">
+          <view class="stat-label">迟到</view>
+          <view class="stat-value" style="color:#d4820a;">{{summary.late}}<text class="stat-unit">次</text></view>
+        </view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-inner purple">
+          <view class="stat-label">请假</view>
+          <view class="stat-value" style="color:#6e5ae0;">{{summary.leaveDays}}<text class="stat-unit">天</text></view>
+        </view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-inner green">
+          <view class="stat-label">年假剩余</view>
+          <view class="stat-value" style="color:#16a34a;">{{summary.annualText}}<text class="stat-unit" wx:if="{{summary.annualText !== '—'}}">天</text></view>
+        </view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-inner gray">
+          <view class="stat-label">调休余额</view>
+          <view class="stat-value" style="color:#4e5969;">{{summary.compText}}<text class="stat-unit" wx:if="{{summary.compText !== '—'}}">天</text></view>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <!-- 月历 -->
+  <view class="card">
+    <view class="card-head">
+      <view class="card-title">考勤日历</view>
+      <view class="link" wx:if="{{isAdmin}}">点日期录入</view>
+    </view>
+    <view class="cal-week">
+      <view class="cal-week-item" wx:for="{{weekdays}}" wx:key="*this">{{item}}</view>
+    </view>
+    <view class="cal-grid">
+      <view class="cal-slot" wx:for="{{cells}}" wx:key="key" data-index="{{index}}" bindtap="openDay">
+        <view class="cal-cell {{item.empty ? 'empty' : item.cls}} {{item.today ? 'today' : ''}}">
+          <block wx:if="{{!item.empty}}">
+            <view class="cal-day">{{item.day}}</view>
+            <view class="cal-label" wx:if="{{item.label}}">{{item.label}}</view>
+          </block>
+        </view>
+      </view>
+    </view>
+    <view class="legend">
+      <view class="legend-item"><text class="dot normal"></text>正常</view>
+      <view class="legend-item"><text class="dot abnormal"></text>异常</view>
+      <view class="legend-item"><text class="dot leave"></text>请假</view>
+      <view class="legend-item"><text class="dot late"></text>迟到</view>
+      <view class="legend-item"><text class="dot empty"></text>未记录</view>
+    </view>
+    <view class="cal-tip" wx:if="{{!loading && !hasData}}">当月暂无考勤数据，请联系行政导入考勤表</view>
+  </view>
+
+  <!-- 异常明细 -->
+  <view class="card" wx:if="{{abnormalList.length}}">
+    <view class="card-head">
+      <view class="card-title">异常明细<text class="badge">{{abnormalList.length}}</text></view>
+    </view>
+    <view class="abn-row" wx:for="{{abnormalList}}" wx:key="key">
+      <view class="abn-date">{{item.shortDate}}</view>
+      <view class="abn-desc">{{item.remark}}</view>
+    </view>
+  </view>
+
+  <!-- 遮罩：日详情 / 录入 -->
+  <view class="mask" wx:if="{{sheetOpen}}" bindtap="closeSheet" catchtouchmove="noop"></view>
+  <view class="sheet" wx:if="{{sheetOpen}}">
+    <view class="sheet-handle"></view>
+    <view class="sheet-head">
+      <view class="sheet-head-main">
+        <view class="sheet-title">{{sheetTitle}}</view>
+        <view class="sheet-sub">{{isAdmin ? '考勤详情 / 录入' : '考勤详情'}}</view>
+      </view>
+      <view class="tag tag-{{sheetStatusClass}}">{{sheetStatusLabel}}</view>
+    </view>
+
+    <view class="kv"><text class="k">签到时间</text><text class="v">{{sheetCheckIn}}</text></view>
+    <view class="kv"><text class="k">签退时间</text><text class="v">{{sheetCheckOut}}</text></view>
+    <view class="kv"><text class="k">迟到次数</text><text class="v">{{sheetLateCount}} 次</text></view>
+    <view class="kv"><text class="k">缺卡次数</text><text class="v {{sheetMissingCount > 0 ? 'danger' : ''}}">{{sheetMissingCount}} 次</text></view>
+    <view class="kv"><text class="k">备注</text><text class="v block">{{sheetRemark}}</text></view>
+
+    <!-- 管理员录入 -->
+    <block wx:if="{{isAdmin}}">
+      <view class="opt-row">
+        <view class="opt {{editStatus === '正常' ? 'active-ok' : ''}}" bindtap="selectEditStatus" data-status="正常">正常</view>
+        <view class="opt {{editStatus === '异常' ? 'active-err' : ''}}" bindtap="selectEditStatus" data-status="异常">异常</view>
+        <view class="opt {{editStatus === '清除' ? 'active-clear' : ''}}" bindtap="selectEditStatus" data-status="清除">清除</view>
+      </view>
+      <view wx:if="{{editStatus !== '清除'}}" class="remark-box">
+        <textarea
+          class="sheet-textarea"
+          value="{{editRemark}}"
+          maxlength="200"
+          placeholder="备注（选填），如：迟到 15 分钟 / 外出办公"
+          placeholder-class="placeholder"
+          bindinput="onEditRemark"
+        />
+      </view>
+      <view class="sheet-actions">
+        <button class="btn" catchtap="closeSheet">取消</button>
+        <button class="btn btn-primary" loading="{{saving}}" disabled="{{saving}}" catchtap="saveAttendance">保存</button>
+      </view>
+    </block>
+    <view class="sheet-actions" wx:else>
+      <button class="btn" catchtap="closeSheet">关闭</button>
+    </view>
+  </view>
+
+  <!-- 遮罩：管理员切换员工 -->
+  <view class="mask" wx:if="{{empPickerOpen}}" bindtap="closeEmpPicker" catchtouchmove="noop"></view>
+  <view class="sheet emp-sheet" wx:if="{{empPickerOpen}}">
+    <view class="sheet-handle"></view>
+    <view class="sheet-head">
+      <view class="sheet-title">选择员工</view>
+      <view class="link" bindtap="closeEmpPicker">关闭</view>
+    </view>
+    <input
+      class="emp-search"
+      value="{{empKeyword}}"
+      placeholder="搜索姓名 / 用户名"
+      placeholder-class="placeholder"
+      bindinput="onEmpSearch"
+    />
+    <scroll-view class="emp-list" scroll-y>
+      <view class="emp-item {{viewIsSelf ? 'active' : ''}}" bindtap="pickSelf">
+        <text class="emp-item-name">{{viewSelfName}}（我）</text>
+        <text class="emp-sub" wx:if="{{viewIsSelf}}">当前</text>
+      </view>
+      <view
+        class="emp-item {{selectedEmpId === item.id ? 'active' : ''}}"
+        wx:for="{{filteredEmployees}}"
+        wx:key="id"
+        bindtap="pickEmployee"
+        data-index="{{index}}"
+      >
+        <text class="emp-item-name">{{item.nickname || item.username}}</text>
+        <text class="emp-sub">{{item.username}}</text>
+      </view>
+      <view class="emp-empty" wx:if="{{empKeyword && !filteredEmployees.length}}">未找到匹配员工</view>
+    </scroll-view>
+  </view>
+</view>

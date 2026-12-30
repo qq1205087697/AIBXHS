@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>行政 OA 小程序 · 考勤板块样式预览</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #e9ecf2;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+    color: #1d2129;
+    padding: 32px 24px 64px;
+  }
+  .page-head { text-align: center; margin-bottom: 30px; }
+  .page-head h1 { font-size: 24px; font-weight: 700; letter-spacing: 0.5px; }
+  .page-head p { margin-top: 8px; font-size: 13px; color: #86909c; }
+  .gallery { display: flex; flex-wrap: wrap; justify-content: center; gap: 40px 30px; }
+  .phone-wrap { width: 340px; }
+  .phone-caption { text-align: center; margin-top: 14px; font-size: 13px; color: #4e5969; font-weight: 600; }
+  .phone-caption small { display: block; margin-top: 3px; font-weight: 400; color: #86909c; font-size: 12px; }
+
+  .phone {
+    width: 340px; height: 740px;
+    background: #f5f6f8;
+    border-radius: 38px;
+    border: 9px solid #1d2129;
+    box-shadow: 0 24px 60px rgba(31, 35, 41, 0.18);
+    overflow: hidden;
+    display: flex; flex-direction: column;
+    position: relative;
+  }
+  .statusbar { height: 28px; background: #fff; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
+  .navbar { height: 40px; background: #fff; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 600; flex-shrink: 0; border-bottom: 1px solid #f0f1f5; position: relative; }
+  .navbar .back { position: absolute; left: 14px; top: 4px; font-size: 24px; font-weight: 400; color: #1d2129; }
+  .screen { flex: 1; overflow: hidden; position: relative; display: flex; flex-direction: column; background: #f5f6f8; }
+  .scroll { flex: 1; overflow-y: auto; padding: 12px 12px 16px; }
+  .scroll::-webkit-scrollbar { display: none; }
+
+  .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 12px; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .card-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; }
+  .link { color: #3370ff; font-size: 13px; padding: 4px 0 4px 8px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; line-height: 1.5; white-space: nowrap; flex-shrink: 0; }
+  .tag-warning { background: #fff7e6; color: #d4820a; }
+  .tag-success { background: #e8f8ee; color: #16a34a; }
+  .tag-danger { background: #ffecec; color: #e5484d; }
+  .tag-info { background: #eef3ff; color: #3370ff; }
+  .tag-purple { background: #f4f1ff; color: #6e5ae0; }
+  .btn { height: 46px; line-height: 46px; border-radius: 10px; font-size: 16px; font-weight: 600; text-align: center; background: #fff; }
+  .btn-primary { background: linear-gradient(135deg, #4a85ff 0%, #2962e0 100%); color: #fff; }
+  .btn-danger { background: #fff; color: #e5484d; border: 1px solid #ffd4d4; }
+  .btn-mini { height: 32px; line-height: 32px; padding: 0 14px; border-radius: 7px; font-size: 13px; font-weight: 500; background: #f2f3f5; color: #4e5969; }
+  .btn-mini.primary { background: #3370ff; color: #fff; }
+  .btn-mini.danger { background: #ffecec; color: #e5484d; }
+
+  /* 月份切换 */
+  .month-bar { display: flex; align-items: center; justify-content: center; gap: 26px; padding: 4px 0 12px; }
+  .month-arrow { width: 30px; height: 30px; border-radius: 50%; background: #fff; display: flex; align-items: center; justify-content: center; color: #4e5969; font-size: 18px; box-shadow: 0 2px 8px rgba(31,35,41,0.05); }
+  .month-text { font-size: 17px; font-weight: 700; color: #1d2129; min-width: 108px; text-align: center; }
+
+  /* 考勤概览 */
+  .stat-grid { display: flex; flex-wrap: wrap; margin: 0 -4px; }
+  .stat-card { width: 33.33%; padding: 4px; }
+  .stat-inner { background: linear-gradient(180deg, #ffffff 0%, #fbfcfe 100%); border: 1px solid #eef0f4; border-radius: 10px; padding: 8px 8px 7px 9px; }
+  .stat-label { font-size: 11px; color: #8f959e; white-space: nowrap; }
+  .stat-value { margin-top: 3px; font-size: 20px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .stat-value small { font-size: 10px; font-weight: 400; color: #a8adb5; margin-left: 2px; }
+  .stat-inner.blue { border-left: 3px solid #3370ff; }
+  .stat-inner.red { border-left: 3px solid #e5484d; }
+  .stat-inner.gold { border-left: 3px solid #f59e0b; }
+  .stat-inner.green { border-left: 3px solid #16a34a; }
+  .stat-inner.purple { border-left: 3px solid #7c3aed; }
+  .stat-inner.gray { border-left: 3px solid #86909c; }
+
+  /* 日历 */
+  .cal-week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-bottom: 6px; }
+  .cal-week div { text-align: center; font-size: 11px; color: #8f959e; padding: 2px 0; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+  .cal-cell { border: 1px solid #e5e6eb; background: #fff; border-radius: 8px; padding: 5px 4px 4px; min-height: 44px; overflow: hidden; }
+  .cal-day { font-size: 12px; font-weight: 600; color: #1f2329; line-height: 1.2; }
+  .cal-label { margin-top: 2px; font-size: 9px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cal-cell.normal { background: #e8f7ec; border-color: #6fbf85; }
+  .cal-cell.normal .cal-label { color: #3a9a5c; }
+  .cal-cell.abnormal { background: #fdeaea; border-color: #e5545b; }
+  .cal-cell.abnormal .cal-label { color: #d03a3f; }
+  .cal-cell.late { background: #fff8e6; border-color: #f0c14b; }
+  .cal-cell.late .cal-label { color: #d48806; }
+  .cal-cell.leave { background: #f4f1ff; border-color: #a18cf5; }
+  .cal-cell.leave .cal-label { color: #6e5ae0; }
+  .cal-cell.holiday { background: #e8f7ec; border-color: #b7dfc2; }
+  .cal-cell.holiday .cal-label { color: #3a9a5c; }
+  .cal-cell.future { background: #fff; border-color: #f2f3f5; }
+  .cal-cell.future .cal-day { color: #bbbfc4; }
+  .cal-cell.today { box-shadow: 0 0 0 2px #3370ff inset; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 10px; font-size: 11px; color: #86909c; }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .lg-normal { background: #6fbf85; }
+  .lg-abnormal { background: #e5545b; }
+  .lg-leave { background: #a18cf5; }
+  .lg-late { background: #f0c14b; }
+  .lg-empty { background: #e5e6eb; }
+
+  /* 异常明细 */
+  .abn-row { display: flex; align-items: flex-start; gap: 8px; padding: 9px 0; border-top: 1px solid #f0f1f5; }
+  .card-head + .abn-row { margin-top: 4px; }
+  .abn-date { flex: 0 0 46px; font-size: 12px; font-weight: 600; color: #d03a3f; }
+  .abn-desc { flex: 1; font-size: 12px; color: #646a73; line-height: 1.5; }
+  .empty { padding: 14px 0 8px; text-align: center; color: #a8adb5; font-size: 12px; }
+
+  /* 管理员员工选择 */
+  .emp-bar { display: flex; align-items: center; justify-content: space-between; background: #fff; border-radius: 12px; padding: 11px 13px; margin-bottom: 10px; box-shadow: 0 2px 10px rgba(31,35,41,0.04); }
+  .emp-label { font-size: 11px; color: #86909c; }
+  .emp-name { margin-top: 2px; font-size: 14px; font-weight: 600; color: #1d2129; }
+  .emp-switch { font-size: 12px; color: #3370ff; background: #eef3ff; padding: 5px 11px; border-radius: 14px; font-weight: 600; }
+
+  /* 底部弹层 */
+  .mask { position: absolute; inset: 0; background: rgba(15, 20, 30, 0.45); z-index: 5; }
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; background: #fff; border-radius: 18px 18px 0 0; padding: 10px 16px 18px; z-index: 6; box-shadow: 0 -8px 30px rgba(0,0,0,0.12); }
+  .sheet-handle { width: 36px; height: 4px; border-radius: 2px; background: #d5d8de; margin: 0 auto 12px; }
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .sheet-title { font-size: 16px; font-weight: 700; }
+  .sheet-sub { margin-top: 2px; font-size: 11px; color: #86909c; }
+  .kv { display: flex; padding: 8px 0; border-top: 1px solid #f0f1f5; font-size: 13px; }
+  .k { flex: 0 0 74px; color: #86909c; }
+  .v { flex: 1; color: #1d2129; }
+  .v.strong { font-weight: 700; }
+  .v.block { line-height: 1.5; color: #4e5969; }
+  .sheet-actions { display: flex; gap: 8px; margin-top: 14px; }
+  .sheet-actions .btn { flex: 1; height: 42px; line-height: 42px; font-size: 15px; }
+
+  /* 管理员录入 */
+  .opt-row { display: flex; gap: 8px; margin: 10px 0; }
+  .opt { flex: 1; height: 38px; line-height: 38px; text-align: center; border-radius: 8px; font-size: 13px; font-weight: 600; border: 1px solid #e5e6eb; color: #4e5969; background: #fff; }
+  .opt.active-ok { background: #e8f7ec; color: #16a34a; border-color: #6fbf85; }
+  .opt.active-err { background: #fdeaea; color: #d03a3f; border-color: #e5545b; }
+  .opt.active-clear { background: #f2f3f5; color: #4e5969; border-color: #c9cdd4; }
+  .sheet-textarea { height: 58px; padding: 9px 10px; border-radius: 8px; background: #f7f8fa; font-size: 13px; color: #a8adb5; line-height: 1.5; }
+
+  /* 底部 tabBar（4 项） */
+  .tabbar { height: 54px; background: #fff; border-top: 1px solid #eef0f4; display: flex; flex-shrink: 0; position: relative; }
+  .tab { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 14px; color: #86909c; }
+  .tab.active { color: #3370ff; font-weight: 600; }
+</style>
+</head>
+<body>
+  <div class="page-head">
+    <h1>行政 OA 小程序 · 考勤板块样式预览</h1>
+    <p>与现有小程序同一套视觉规范（白卡 / #3370ff 主色 / 24rpx 圆角 / 同款状态色）；实际工程落地见方案</p>
+  </div>
+
+  <div class="gallery">
+
+    <!-- ① 员工考勤首页 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar">考勤</div>
+        <div class="screen">
+          <div class="scroll">
+            <div class="month-bar">
+              <div class="month-arrow">‹</div>
+              <div class="month-text">2026年12月</div>
+              <div class="month-arrow">›</div>
+            </div>
+
+            <!-- 概览 -->
+            <div class="card">
+              <div class="card-title" style="margin-bottom:8px;">本月概览</div>
+              <div class="stat-grid">
+                <div class="stat-card"><div class="stat-inner blue"><div class="stat-label">出勤</div><div class="stat-value" style="color:#3370ff;">18<small>天</small></div></div></div>
+                <div class="stat-card"><div class="stat-inner red"><div class="stat-label">异常</div><div class="stat-value" style="color:#e5484d;">2<small>次</small></div></div></div>
+                <div class="stat-card"><div class="stat-inner gold"><div class="stat-label">迟到</div><div class="stat-value" style="color:#d4820a;">1<small>次</small></div></div></div>
+                <div class="stat-card"><div class="stat-inner purple"><div class="stat-label">请假</div><div class="stat-value" style="color:#6e5ae0;">2<small>天</small></div></div></div>
+                <div class="stat-card"><div class="stat-inner green"><div class="stat-label">年假剩余</div><div class="stat-value" style="color:#16a34a;">5<small>天</small></div></div></div>
+                <div class="stat-card"><div class="stat-inner gray"><div class="stat-label">调休余额</div><div class="stat-value" style="color:#4e5969;">3<small>天</small></div></div></div>
+              </div>
+            </div>
+
+            <!-- 月历 -->
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">考勤日历</div>
+                <div class="link">今天</div>
+              </div>
+              <div class="cal-week"><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div><div>日</div></div>
+              <div class="cal-grid">
+                <div class="cal-cell future"></div>
+                <div class="cal-cell normal"><div class="cal-day">1</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">2</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">3</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">4</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell abnormal"><div class="cal-day">5</div><div class="cal-label">异常</div></div>
+                <div class="cal-cell holiday"><div class="cal-day">6</div><div class="cal-label">休·放假</div></div>
+
+                <div class="cal-cell normal"><div class="cal-day">7</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell late"><div class="cal-day">8</div><div class="cal-label">迟到</div></div>
+                <div class="cal-cell leave"><div class="cal-day">9</div><div class="cal-label">事假</div></div>
+                <div class="cal-cell leave"><div class="cal-day">10</div><div class="cal-label">事假</div></div>
+                <div class="cal-cell normal"><div class="cal-day">11</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">12</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell holiday"><div class="cal-day">13</div><div class="cal-label">休·放假</div></div>
+
+                <div class="cal-cell normal"><div class="cal-day">14</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">15</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell abnormal"><div class="cal-day">16</div><div class="cal-label">异常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">17</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">18</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">19</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell holiday"><div class="cal-day">20</div><div class="cal-label">休·放假</div></div>
+
+                <div class="cal-cell normal"><div class="cal-day">21</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">22</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">23</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">24</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">25</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">26</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell holiday"><div class="cal-day">27</div><div class="cal-label">休·放假</div></div>
+
+                <div class="cal-cell normal"><div class="cal-day">28</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">29</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal today"><div class="cal-day">30</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell future"><div class="cal-day">31</div></div>
+              </div>
+              <div class="legend">
+                <span><i class="lg-normal"></i>正常</span>
+                <span><i class="lg-abnormal"></i>异常</span>
+                <span><i class="lg-leave"></i>请假</span>
+                <span><i class="lg-late"></i>迟到</span>
+                <span><i class="lg-empty"></i>未记录</span>
+              </div>
+            </div>
+
+            <!-- 异常明细 -->
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">异常明细<span class="tag tag-danger" style="margin-left:6px;">2</span></div>
+              </div>
+              <div class="abn-row">
+                <div class="abn-date">12/05</div>
+                <div class="abn-desc">无签到/签退记录</div>
+              </div>
+              <div class="abn-row">
+                <div class="abn-date">12/16</div>
+                <div class="abn-desc">迟到超过 30 分钟，未提交说明</div>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar"><div class="tab">工作台</div><div class="tab">请假</div><div class="tab">审批</div><div class="tab active">考勤</div></div>
+        </div>
+      </div>
+      <div class="phone-caption">① 考勤首页（员工）<small>pages/attendance · 月份切换 / 概览 / 月历 / 异常明细</small></div>
+    </div>
+
+    <!-- ② 日详情弹层 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar">考勤</div>
+        <div class="screen">
+          <div class="scroll">
+            <div class="month-bar">
+              <div class="month-arrow">‹</div>
+              <div class="month-text">2026年12月</div>
+              <div class="month-arrow">›</div>
+            </div>
+            <div class="card">
+              <div class="card-head"><div class="card-title">考勤日历</div></div>
+              <div class="cal-week"><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div><div>日</div></div>
+              <div class="cal-grid">
+                <div class="cal-cell future"></div>
+                <div class="cal-cell normal"><div class="cal-day">1</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">2</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">3</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">4</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell abnormal"><div class="cal-day">5</div><div class="cal-label">异常</div></div>
+                <div class="cal-cell holiday"><div class="cal-day">6</div><div class="cal-label">休</div></div>
+                <div class="cal-cell normal"><div class="cal-day">7</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell late"><div class="cal-day">8</div><div class="cal-label">迟到</div></div>
+                <div class="cal-cell leave"><div class="cal-day">9</div><div class="cal-label">事假</div></div>
+              </div>
+            </div>
+          </div>
+          <div class="mask"></div>
+          <div class="sheet">
+            <div class="sheet-handle"></div>
+            <div class="sheet-head">
+              <div>
+                <div class="sheet-title">2026年12月5日 周六</div>
+                <div class="sheet-sub">考勤详情</div>
+              </div>
+              <span class="tag tag-danger">异常</span>
+            </div>
+            <div class="kv"><span class="k">签到时间</span><span class="v">--:--</span></div>
+            <div class="kv"><span class="k">签退时间</span><span class="v">--:--</span></div>
+            <div class="kv"><span class="k">迟到次数</span><span class="v">0 次</span></div>
+            <div class="kv"><span class="k">缺卡次数</span><span class="v strong" style="color:#e5484d;">2 次</span></div>
+            <div class="kv"><span class="k">备注</span><span class="v block">无签到/签退记录</span></div>
+            <div class="sheet-actions">
+              <div class="btn">关闭</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="phone-caption">② 日详情弹层（员工只读）<small>点月历任意日期 · 打卡 / 迟到 / 缺卡 / 备注</small></div>
+    </div>
+
+    <!-- ③ 管理员查看 + 录入 -->
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="statusbar"><span>9:41</span><span>100%</span></div>
+        <div class="navbar">考勤</div>
+        <div class="screen">
+          <div class="scroll">
+            <div class="emp-bar">
+              <div>
+                <div class="emp-label">当前查看员工</div>
+                <div class="emp-name">林晓雅 · 行政部</div>
+              </div>
+              <div class="emp-switch">切换员工</div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">2026年12月 · 考勤日历</div>
+                <div class="link">录入说明</div>
+              </div>
+              <div class="cal-week"><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div><div>日</div></div>
+              <div class="cal-grid">
+                <div class="cal-cell future"></div>
+                <div class="cal-cell normal"><div class="cal-day">1</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">2</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">3</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell normal"><div class="cal-day">4</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell abnormal"><div class="cal-day">5</div><div class="cal-label">异常</div></div>
+                <div class="cal-cell holiday"><div class="cal-day">6</div><div class="cal-label">休</div></div>
+                <div class="cal-cell normal"><div class="cal-day">7</div><div class="cal-label">正常</div></div>
+                <div class="cal-cell late"><div class="cal-day">8</div><div class="cal-label">迟到</div></div>
+                <div class="cal-cell leave"><div class="cal-day">9</div><div class="cal-label">事假</div></div>
+              </div>
+            </div>
+          </div>
+          <div class="mask"></div>
+          <div class="sheet">
+            <div class="sheet-handle"></div>
+            <div class="sheet-head">
+              <div>
+                <div class="sheet-title">考勤录入</div>
+                <div class="sheet-sub">2026-12-05 · 林晓雅</div>
+              </div>
+              <span class="tag tag-warning">管理员</span>
+            </div>
+            <div class="opt-row">
+              <div class="opt">正常</div>
+              <div class="opt active-err">异常</div>
+              <div class="opt">清除</div>
+            </div>
+            <div class="kv"><span class="k">备注</span><span class="v block"><span class="sheet-textarea" style="display:block;">无签到/签退记录</span></span></div>
+            <div class="sheet-actions">
+              <div class="btn">取消</div>
+              <div class="btn btn-primary">保存</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="phone-caption">③ 管理员视图与录入<small>切换员工 / 点击日期录入 正常·异常·清除（联动调休）</small></div>
+    </div>
+
+  </div>
+</body>
+</html>
