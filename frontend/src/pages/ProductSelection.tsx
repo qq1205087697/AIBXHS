@@ -4071,9 +4071,8 @@ const ProductSelection: React.FC = () => {
                             <div style={{ maxWidth: 240 }}>
                               <div><strong>根据月销量查表得分，满分20</strong></div>
                               <div style={{ marginTop: 6 }}>
-                                <div>0件 → 0分 | 1-5件 → 3分 | 6-10件 → 6分</div>
-                                <div>11-15件 → 9分 | 16-20件 → 12分</div>
-                                <div>21-25件 → 15分 | 26-30件 → 18分 | &gt;30件 → 20分</div>
+                                <div>&lt;30件 → 0分 | 30-50件 → 10分</div>
+                                <div>51-70件 → 15分 | 71-100件 → 18分 | &gt;100件 → 20分</div>
                               </div>
                             </div>
                           }><QuestionCircleOutlined style={{ marginLeft: 4, color: '#999', fontSize: 12 }} /></Tooltip>

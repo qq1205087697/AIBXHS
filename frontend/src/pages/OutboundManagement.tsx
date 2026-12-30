@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Popconfirm, Space, Tag, Divider, Alert, Dropdown, Menu, Pagination, Tooltip, Upload, Image, Popover } from 'antd'
+import { Card, Table, Button, Modal, Form, Input, Select, InputNumber, DatePicker, message, Popconfirm, Space, Tag, Divider, Alert, Dropdown, Menu, Pagination, Tooltip, Upload, Image, Popover, Descriptions } from 'antd'
 import { PlusOutlined, DeleteOutlined, EditOutlined, CheckOutlined, SearchOutlined, DownloadOutlined, UploadOutlined, InfoCircleOutlined, MoreOutlined, DownOutlined, AppstoreOutlined, LinkOutlined, CloseCircleFilled, PaperClipOutlined, FileDoneOutlined, PictureOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { outboundOrdersApi, productsApi, inventoryBatchesApi, warehousesApi, storeGroupsApi, uploadApi } from '../api'
@@ -236,6 +236,7 @@ const OutboundManagement: React.FC = () => {
   const [confirmingId, setConfirmingId] = useState<number | null>(null)
   const [previewModalOpen, setPreviewModalOpen] = useState(false)
   const [previewItems, setPreviewItems] = useState<any[]>([])
+  const [previewOrderInfo, setPreviewOrderInfo] = useState<Record<string, any>>({})
   const [uploading, setUploading] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
@@ -1094,6 +1095,7 @@ const OutboundManagement: React.FC = () => {
         const res = await outboundOrdersApi.uploadPreview(file)
         if (res.data.success) {
           setPreviewItems(res.data.data || [])
+          setPreviewOrderInfo(res.data.order_info || {})
           setPreviewModalOpen(true)
         } else {
           message.error(res.data.message || '预览失败')
@@ -1127,7 +1129,7 @@ const OutboundManagement: React.FC = () => {
         key: generateItemKey(),
         product_id: product?.id || null,
         quantity: item.quantity || 1,
-        unit_price: item.unit_price || (product?.purchase_price || 0),
+        unit_price: item.unit_price != null ? item.unit_price : (product?.purchase_price || 0),
         notes: item.notes || '',
       }
     }).filter((item) => item.product_id != null)
@@ -1146,17 +1148,34 @@ const OutboundManagement: React.FC = () => {
     setViewingOrder(null)
     const orderNumber = `OUT${dayjs().format('YYYYMMDDHHmmss')}`
     const handler = user?.nickname || user?.username || ''
-    form.setFieldsValue({
+    const info = previewOrderInfo || {}
+    const formValues: Record<string, any> = {
       order_number: orderNumber,
       handler: handler,
       outbound_date: dayjs(),
-    })
+    }
+    if (info.outbound_type) formValues.outbound_type = info.outbound_type
+    if (info.warehouse) formValues.warehouse = info.warehouse
+    if (info.logistics_company) formValues.logistics_company = info.logistics_company
+    if (info.shipping_channel) formValues.shipping_channel = info.shipping_channel
+    if (info.weight_kg !== undefined && info.weight_kg !== null && info.weight_kg !== '') {
+      formValues.weight_kg = Number(info.weight_kg)
+    }
+    if (info.box_count !== undefined && info.box_count !== null && info.box_count !== '') {
+      formValues.box_count = Number(info.box_count)
+    }
+    if (info.store_group_id) formValues.store_group_id = info.store_group_id
+    if (info.goods_location) formValues.goods_location = info.goods_location
+    if (info.notes) formValues.notes = info.notes
+    form.resetFields()
+    form.setFieldsValue(formValues)
+    setGoodsImageUrls([])
 
     setFormItems(newItems)
     setPreviewModalOpen(false)
     setModalOpen(true)
-    message.success('导入成功，请填写出库订单信息')
-  }, [previewItems, productList, user, form, fetchProductBatches])
+    message.success('导入成功，请核对并补充出库订单信息')
+  }, [previewItems, previewOrderInfo, productList, user, form, fetchProductBatches])
 
   const handleAddFormItem = () => {
     setFormItems((prev) => [...prev, createEmptyFormItem()])
@@ -2304,6 +2323,39 @@ const OutboundManagement: React.FC = () => {
         onCancel={() => setPreviewModalOpen(false)}
         width={res.isMobile ? '95vw' : 800}
       >
+        {Object.keys(previewOrderInfo || {}).length > 0 && (
+          <Descriptions bordered size="small" column={2} style={{ marginBottom: 12 }}>
+            {previewOrderInfo.outbound_type && (
+              <Descriptions.Item label="出库类型">
+                {outboundTypeLabels[previewOrderInfo.outbound_type] || previewOrderInfo.outbound_type}
+              </Descriptions.Item>
+            )}
+            {previewOrderInfo.warehouse && (
+              <Descriptions.Item label="仓库">{previewOrderInfo.warehouse}</Descriptions.Item>
+            )}
+            {previewOrderInfo.logistics_company && (
+              <Descriptions.Item label="物流公司">{previewOrderInfo.logistics_company}</Descriptions.Item>
+            )}
+            {previewOrderInfo.shipping_channel && (
+              <Descriptions.Item label="发货渠道">{previewOrderInfo.shipping_channel}</Descriptions.Item>
+            )}
+            {previewOrderInfo.weight_kg !== undefined && previewOrderInfo.weight_kg !== null && (
+              <Descriptions.Item label="重量（公斤）">{previewOrderInfo.weight_kg}</Descriptions.Item>
+            )}
+            {previewOrderInfo.box_count !== undefined && previewOrderInfo.box_count !== null && (
+              <Descriptions.Item label="箱数">{previewOrderInfo.box_count}</Descriptions.Item>
+            )}
+            {previewOrderInfo.store_group_name && (
+              <Descriptions.Item label="店铺分组">{previewOrderInfo.store_group_name}</Descriptions.Item>
+            )}
+            {previewOrderInfo.goods_location && (
+              <Descriptions.Item label="备货位置">{previewOrderInfo.goods_location}</Descriptions.Item>
+            )}
+            {previewOrderInfo.notes && (
+              <Descriptions.Item label="备注" span={2}>{previewOrderInfo.notes}</Descriptions.Item>
+            )}
+          </Descriptions>
+        )}
         <Table
           dataSource={previewItems}
           pagination={false}
@@ -2326,10 +2378,16 @@ const OutboundManagement: React.FC = () => {
               key: 'quantity',
             },
             {
+              title: '单价',
+              dataIndex: 'unit_price',
+              key: 'unit_price',
+              render: (v: number) => (v != null ? `¥${Number(v).toFixed(2)}` : '-'),
+            },
+            {
               title: '备注',
               dataIndex: 'notes',
               key: 'notes',
-      responsive: ['md'],
+              responsive: ['md'],
             },
           ]}
         />
