@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Card, Row, Col, Statistic, Table, Tag, Pagination, Modal, DatePicker, message, Spin, Image as AntImage } from 'antd'
+import { Card, Row, Col, Statistic, Table, Tag, Pagination, Modal, DatePicker, message, Spin, Image as AntImage, Dropdown } from 'antd'
 import dayjs, { Dayjs } from 'dayjs'
 import {
   
@@ -12,6 +12,7 @@ import {
   Ship,
   Mail,
   ChevronRight,
+  ChevronDown,
   ShoppingCart,
   PackageX,
   Search,
@@ -19,6 +20,7 @@ import {
   User,
   Users,
   Bot,
+  ShieldCheck,
 } from 'lucide-react'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts'
 import { useTheme } from '../contexts/ThemeContext'
@@ -1506,10 +1508,10 @@ const Dashboard: React.FC = () => {
         )
       })()}
 
-      {/* 今日待处理 & 消息通知（依赖数据驾驶舱等模块权限，无权限时整块隐藏） */}
+      {/* 今日待处理 & 消息通知 & 账户检查（三列等宽；依赖数据驾驶舱等模块权限，无权限时整块隐藏） */}
       {canDataAlert && (
       <Row gutter={16}>
-        <Col span={10}>
+        <Col span={8}>
           <div style={{
             background: '#ffffff',
             borderRadius: 12,
@@ -1591,7 +1593,7 @@ const Dashboard: React.FC = () => {
             </div>
           </div>
         </Col>
-        <Col span={14}>
+        <Col span={8}>
           <div style={{
             background: '#ffffff',
             borderRadius: 12,
@@ -1781,33 +1783,43 @@ const Dashboard: React.FC = () => {
                 >
                   全部群
                 </span>
-                {noticeGroups.map(g => (
+                {/* 群名较多时用下拉选择，选中后显示所选群名 */}
+                <Dropdown
+                  trigger={['click']}
+                  menu={{
+                    items: noticeGroups.map(g => ({ key: g, label: <span title={g}>{g}</span> })),
+                    selectable: true,
+                    selectedKeys: noticeGroupFilter ? [noticeGroupFilter] : [],
+                    onClick: ({ key }) => { setNoticeGroupFilter(key); setNoticePage(1) },
+                  }}
+                >
                   <span
-                    key={g}
-                    onClick={() => { setNoticeGroupFilter(g); setNoticePage(1) }}
-                    title={`只看「${g}」的消息`}
+                    title={noticeGroupFilter ? `只看「${noticeGroupFilter}」的消息，点击更换` : '选择要查看的群'}
                     style={{
                       fontSize: 12,
                       padding: '3px 10px',
                       borderRadius: 12,
                       cursor: 'pointer',
                       whiteSpace: 'nowrap',
-                      maxWidth: 160,
+                      maxWidth: 220,
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       flexShrink: 0,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 3,
                       transition: 'all 0.2s',
-                      background: noticeGroupFilter === g ? currentTheme.primary : '#f5f5f5',
-                      color: noticeGroupFilter === g ? '#ffffff' : '#666'
+                      background: noticeGroupFilter ? currentTheme.primary : '#f5f5f5',
+                      color: noticeGroupFilter ? '#ffffff' : '#666'
                     }}
                   >
-                    {g}
+                    {noticeGroupFilter || '选择群名'}
+                    <ChevronDown size={12} style={{ flexShrink: 0 }} />
                   </span>
-                ))}
+                </Dropdown>
               </div>
             )}
-            <div style={{ padding: '8px 12px', flex: 1, display: 'flex', gap: 12, minHeight: 0 }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ padding: '8px 12px', flex: 1, overflowY: 'auto' }}>
               {[...filteredNotices]
                 .sort((a, b) => b.time.localeCompare(a.time))
                 .slice((noticePage - 1) * 10, noticePage * 10)
@@ -1848,18 +1860,103 @@ const Dashboard: React.FC = () => {
                   {notices.length === 0 ? '暂无消息通知' : '无匹配消息'}
                 </div>
               )}
-              </div>
-              {/* 账户检查快照：开启「账户检查」过滤且有匹配消息时，右侧与消息列表对半分栏，翻页查看各消息快照 */}
-              {acctCheckOnly && snapNotices.length > 0 && (
-                <div style={{
-                  flex: 1,
-                  minWidth: 0,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                  borderLeft: '1px solid #f0f0f0',
-                  paddingLeft: 12
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '4px 16px 14px', marginTop: 'auto' }}>
+              <Pagination
+                size="small"
+                current={noticePage}
+                pageSize={10}
+                total={filteredNotices.length}
+                onChange={p => setNoticePage(p)}
+                showSizeChanger={false}
+              />
+            </div>
+          </div>
+        </Col>
+        <Col span={8}>
+          <div style={{
+            background: '#ffffff',
+            borderRadius: 12,
+            border: '1px solid #f0f0f0',
+            boxShadow: '0 1px 4px rgba(0, 0, 0, 0.06)',
+            height: '100%',
+            minHeight: 480,
+            marginBottom: 24,
+            display: 'flex',
+            flexDirection: 'column'
+          }}>
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '14px 20px',
+              borderBottom: '1px solid #f0f0f0',
+              fontWeight: 600,
+              fontSize: 15,
+              color: '#333'
+            }}>
+              <span style={{ width: 4, height: 16, borderRadius: 2, background: currentTheme.primary, display: 'inline-block' }} />
+              账户检查
+              {snapNotices.length > 0 && (
+                <span style={{
+                  marginLeft: 'auto',
+                  fontSize: 12,
+                  color: currentTheme.primaryDark,
+                  background: '#f5f5f5',
+                  borderRadius: 10,
+                  padding: '2px 10px'
                 }}>
+                  {snapNotices.length} 条
+                </span>
+              )}
+            </div>
+            {snapNotices.length === 0 ? (
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#bbb', fontSize: 13, gap: 6, padding: 16 }}>
+                <ShieldCheck size={28} color="#d9d9d9" />
+                暂无账户检查消息
+              </div>
+            ) : (
+              <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '8px 12px' }}>
+                {/* 检查消息列表：点击切换右侧快照 */}
+                <div style={{ maxHeight: 128, overflowY: 'auto', flexShrink: 0 }}>
+                  {snapNotices.map((n, i) => {
+                    const activeIdx = snapPage % snapNotices.length
+                    const selected = i === activeIdx
+                    return (
+                      <div
+                        key={n.id}
+                        onClick={() => setSnapPage(i)}
+                        title={n.text}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '7px 8px',
+                          borderRadius: 8,
+                          cursor: 'pointer',
+                          transition: 'background 0.2s',
+                          background: selected ? `${currentTheme.primary}12` : 'transparent'
+                        }}
+                      >
+                        <span style={{
+                          fontSize: 13,
+                          color: selected ? currentTheme.primaryDark : '#333',
+                          fontWeight: selected ? 600 : 400,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          flex: 1,
+                          minWidth: 0
+                        }}>
+                          {n.text.split('\n')[0]}
+                        </span>
+                        <span style={{ fontSize: 12, color: '#bbb', flexShrink: 0 }}>{n.time}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+                {/* 快照查看区：翻页 + 点击放大 */}
+                <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <span style={{ fontSize: 12, fontWeight: 600, color: '#333' }}>账户状况快照</span>
                     {snapNotices.length > 1 && (
@@ -1877,12 +1974,6 @@ const Dashboard: React.FC = () => {
                         >›</span>
                       </>
                     )}
-                    <span
-                      style={{ marginLeft: 'auto', fontSize: 11, color: '#888', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}
-                      title={`${snapNotices[snapPage % snapNotices.length].time} · ${snapNotices[snapPage % snapNotices.length].text.split('\n')[0]}`}
-                    >
-                      {snapNotices[snapPage % snapNotices.length].time} · {snapNotices[snapPage % snapNotices.length].text.split('\n')[0]}
-                    </span>
                   </div>
                   <div style={{
                     flex: 1,
@@ -1904,18 +1995,8 @@ const Dashboard: React.FC = () => {
                     />
                   </div>
                 </div>
-              )}
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '4px 16px 14px', marginTop: 'auto' }}>
-              <Pagination
-                size="small"
-                current={noticePage}
-                pageSize={10}
-                total={filteredNotices.length}
-                onChange={p => setNoticePage(p)}
-                showSizeChanger={false}
-              />
-            </div>
+              </div>
+            )}
           </div>
         </Col>
       </Row>

@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Card, Button, List, Typography, Space, Divider, Tag, message, Select, Table, DatePicker, Input, Modal, Tooltip, Form, InputNumber, Image, Spin } from 'antd';
+import { Card, Button, List, Typography, Space, Divider, Tag, message, Select, Table, DatePicker, Input, Modal, Tooltip, Form, InputNumber, Image, Spin, Radio, Empty } from 'antd';
 import { SearchOutlined, UpOutlined, DownOutlined, PictureOutlined } from '@ant-design/icons';
-import { AlertTriangle, RefreshCw, CheckCircle, XCircle, Store, Filter } from 'lucide-react';
-import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, ReferenceLine, ComposedChart, PieChart, Pie, Cell, Sector } from 'recharts';
+import { AlertTriangle, AlertOctagon, RefreshCw, CheckCircle, Store, Filter } from 'lucide-react';
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, ReferenceLine, ComposedChart, PieChart, Pie, Cell, Sector, AreaChart, Area } from 'recharts';
 import * as XLSX from 'xlsx';
 import dayjs, { Dayjs } from 'dayjs';
 import apiClient from '../api';
@@ -148,6 +148,57 @@ const TEST_IMG_URLS = [
 ];
 const testImage = (_label: string, idx: number): string => {
   return `https://images.unsplash.com/${TEST_IMG_URLS[idx % TEST_IMG_URLS.length]}?w=128&h=128&fit=crop&q=70`;
+};
+
+// --- demo 测试模式：SKU×店铺×日期 的演示销量并聚合（截至昨天，支持自定义日期范围） ---
+const TEST_SKU_NAMES = [
+  'SKU-001', 'SKU-002', 'SKU-003', 'SKU-004', 'SKU-005',
+  'SKU-006', 'SKU-007', 'SKU-008', 'SKU-009', 'SKU-010',
+];
+const TEST_SKU_STORES = ['A加', 'B美', 'A欧', 'B日'];
+
+// 确定性伪随机：同日期同SKU生成结果稳定
+const demoSkuRand = (seed: number): number => {
+  const x = Math.sin(seed * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+};
+
+// 生成演示销量明细并按 SKU 聚合（覆盖 Top排行/按筛选日期/近七天top10/添加SKU 等调用方）
+const buildTestSkuSalesRows = (customStart?: string, customEnd?: string): SkuSalesRecord[] => {
+  const end = customEnd ? dayjs(customEnd) : dayjs().subtract(1, 'day');
+  const start = customStart ? dayjs(customStart) : end.clone().subtract(6, 'day');
+  const days = Math.max(1, Math.min(end.diff(start, 'day') + 1, 366));
+  const aggregated: Record<string, SkuSalesRecord> = {};
+  for (let d = 0; d < days; d++) {
+    const date = start.clone().add(d, 'day').format('YYYY-MM-DD');
+    TEST_SKU_NAMES.forEach((sku, ti) => {
+      if (!aggregated[sku]) {
+        aggregated[sku] = {
+          sku,
+          totalSales: 0,
+          stores: [],
+          imageUrl: testImage(sku.replace('SKU-', ''), ti),
+          productName: `测试商品${ti + 1}`,
+        };
+      }
+      TEST_SKU_STORES.forEach((storeName, si) => {
+        // 每个SKU有独立的基础量级/周期相位/涨跌趋势，店铺间量级有差异，
+        // 让趋势图呈现明显的周周期、上升/下降走势和偶发爆单/断货形态
+        const base = 8 + 40 * demoSkuRand(ti * 17 + 3);
+        const storeBase = base * (0.6 + 0.8 * demoSkuRand(ti * 41 + si * 91));
+        const weekly = 18 * Math.sin(((d + Math.round(demoSkuRand(ti * 29) * 7)) / 7) * Math.PI * 2);
+        const trend = (demoSkuRand(ti * 23 + 7) - 0.45) * 1.4 * d;
+        let sales = storeBase + weekly + trend + (demoSkuRand(ti * 911 + si * 53 + d * 13) - 0.5) * 8;
+        const roll = demoSkuRand(ti * 77 + d * 31);
+        if (roll > 0.94) sales *= 2.5;
+        else if (roll < 0.04) sales = 0;
+        sales = Math.max(0, Math.round(sales));
+        aggregated[sku].totalSales += sales;
+        aggregated[sku].stores.push({ storeId: '', storeName, date, sales });
+      });
+    });
+  }
+  return Object.values(aggregated).sort((a, b) => b.totalSales - a.totalSales);
 };
 
 // --- 购物车预警记录（product_buybox）
@@ -626,6 +677,122 @@ const getSalesCompareExtraVal = (record: any, map: Record<string, number>, byNam
   return (record.skuList as string[]).reduce((sum, s) => sum + (map[s] ?? 0), 0);
 };
 
+// 销量对比展开明细：按店铺分色的图表/表格切换（堆叠柱状图为主，店铺数自适应图型）
+const SalesCompareExpandDetail: React.FC<{ stores: { date: string; storeName: string; sales: number }[] }> = ({ stores }) => {
+  const [view, setView] = useState<'chart' | 'table'>('chart');
+  const daily = [...stores].sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    return a.storeName.localeCompare(b.storeName);
+  });
+  const storeNames = [...new Set(stores.map(s => s.storeName))];
+  const dateMap = new Map<string, any>();
+  stores.forEach(s => {
+    if (!dateMap.has(s.date)) dateMap.set(s.date, { date: s.date });
+    dateMap.get(s.date)[s.storeName] = (dateMap.get(s.date)[s.storeName] || 0) + s.sales;
+  });
+  const chartData = Array.from(dateMap.values()).sort((a, b) => (a.date < b.date ? -1 : 1));
+  const chartTip = ({ active, payload, label }: any) => {
+    if (!active || !payload || payload.length === 0) return null;
+    const total = payload.reduce((sum: number, p: any) => sum + (p.value || 0), 0);
+    return (
+      <div style={{ background: '#fff', border: '1px solid #eee', borderRadius: 6, padding: '8px 10px', fontSize: 12, boxShadow: '0 2px 8px rgba(0,0,0,0.1)' }}>
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
+        {payload.map((p: any) => (
+          <div key={p.name} style={{ display: 'flex', alignItems: 'center', gap: 6, lineHeight: '18px' }}>
+            <span style={{ width: 8, height: 8, borderRadius: 2, background: p.color || p.fill }} />
+            <span style={{ color: '#666' }}>{p.name}</span>
+            <span style={{ marginLeft: 'auto', fontWeight: 600 }}>{p.value}</span>
+          </div>
+        ))}
+        {payload.length > 1 && <div style={{ borderTop: '1px dashed #e8e8e8', marginTop: 4, paddingTop: 4, fontWeight: 600 }}>合计 {total}</div>}
+      </div>
+    );
+  };
+  const renderChart = () => {
+    const axisStyle = { fontSize: 11 };
+    const common = (
+      <>
+        <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
+        <XAxis dataKey="date" tick={axisStyle} tickMargin={4} />
+        <YAxis tick={axisStyle} allowDecimals={false} width={36} />
+        <RechartsTooltip content={chartTip} />
+      </>
+    );
+    // 单店铺：面积图；2~5家：堆叠柱状图；>5家：多折线
+    if (storeNames.length === 1) {
+      const name = storeNames[0];
+      return (
+        <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+          <defs>
+            <linearGradient id="salesCompareArea" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={CHART_COLORS[0]} stopOpacity={0.35} />
+              <stop offset="100%" stopColor={CHART_COLORS[0]} stopOpacity={0.05} />
+            </linearGradient>
+          </defs>
+          {common}
+          <Area type="monotone" dataKey={name} name={name} stroke={CHART_COLORS[0]} strokeWidth={2} fill="url(#salesCompareArea)" />
+        </AreaChart>
+      );
+    }
+    if (storeNames.length > 5) {
+      return (
+        <LineChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+          {common}
+          <Legend wrapperStyle={{ fontSize: 11 }} />
+          {storeNames.map((name, i) => (
+            <Line key={name} type="monotone" dataKey={name} name={name} stroke={CHART_COLORS[i % CHART_COLORS.length]} strokeWidth={2} dot={false} />
+          ))}
+        </LineChart>
+      );
+    }
+    return (
+      <BarChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+        {common}
+        <Legend wrapperStyle={{ fontSize: 11 }} />
+        {storeNames.map((name, i) => (
+          <Bar key={name} dataKey={name} name={name} stackId="sales" fill={CHART_COLORS[i % CHART_COLORS.length]} maxBarSize={28} />
+        ))}
+      </BarChart>
+    );
+  };
+  return (
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+        <Radio.Group
+          size="small"
+          value={view}
+          onChange={(e) => setView(e.target.value)}
+          optionType="button"
+          buttonStyle="solid"
+          options={[
+            { label: '图表', value: 'chart' },
+            { label: '明细', value: 'table' },
+          ]}
+        />
+      </div>
+      {view === 'chart' ? (
+        stores.length === 0 ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无明细数据" /> : (
+          <div style={{ width: '100%', height: 170 }}>
+            <ResponsiveContainer>{renderChart()}</ResponsiveContainer>
+          </div>
+        )
+      ) : (
+        <Table
+          columns={[
+            { title: '日期', dataIndex: 'date', key: 'date', width: 130 },
+            { title: '店铺', dataIndex: 'storeName', key: 'storeName', width: 180 },
+            { title: '销量', dataIndex: 'sales', key: 'sales', width: 110 },
+          ]}
+          dataSource={daily}
+          rowKey={(r) => `${r.date}-${r.storeName}`}
+          pagination={false}
+          size="small"
+        />
+      )}
+    </div>
+  );
+};
+
 const fetchThresholdSettings = async (): Promise<Record<string, { adRatio: number; storageRatio: number; acos: number; overallTrend: number; latestTrend: number }>> => {
   try {
     const response = await apiClient.get('/threshold-settings/stores');
@@ -691,7 +858,7 @@ const DataAlertBot: React.FC = () => {
   const [shipmentLoading, setShipmentLoading] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string>(dayjs().format('YYYY-MM-DD HH:mm:ss'));
   const [myStores, setMyStores] = useState<MyStore[]>([]);
-  const [nonAmazonStores, setNonAmazonStores] = useState<MyStore[]>([]);  // 非Amazon平台的店铺（Amazon读分组，其他平台读店铺）
+  const [nonAmazonStores, setNonAmazonStores] = useState<MyStore[]>([]);  // 非Amazon平台的店铺（Amazon读店铺简称去重，其他平台读店铺）
   const [regions, setRegions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   
@@ -855,7 +1022,7 @@ const DataAlertBot: React.FC = () => {
   }, [skuAnomalyRealData]);
 
   // --- 店铺列表（前置到此处，供后续 adRatioKpis / adRatioDailyChartData 等 useMemo 引用）
-  // Amazon 平台读分组（分组名即数据中的店铺名），非 Amazon 平台读店铺；id 加前缀防止分组序号与店铺ID冲突
+  // Amazon 平台读店铺简称去重（简称即数据中的店铺名），非 Amazon 平台读店铺；id 加前缀防止简称序号与店铺ID冲突
   const STORES = useMemo(() => {
     const groupItems = myStores.map(s => ({
       id: `g_${s.id}`,
@@ -1545,6 +1712,9 @@ const DataAlertBot: React.FC = () => {
       return [];
     }
 
+    // 测试模式：返回演示数据，不请求真实接口
+    if (isTestMode) return buildTestSkuSalesRows(customStart, customEnd);
+
     try {
       const selectedStores = STORES.filter(s => displayStoreIds.includes(s.id));
       const storeNames = selectedStores.map(s => s.name);
@@ -1803,46 +1973,52 @@ const DataAlertBot: React.FC = () => {
   useEffect(() => {
     if (compareMode !== 'sales' || displayStoreIds.length === 0) return;
 
-    // demo/测试账号：销量对比使用本地测试数据（与其他板块口径一致）
+    // demo/测试账号：销量对比使用本地测试数据（与其他板块口径一致，展开明细带日期曲线）
     if (isTestMode) {
-      const testSkus = ['SKU-001', 'SKU-002', 'SKU-003', 'SKU-004', 'SKU-005', 'SKU-006', 'SKU-007', 'SKU-008', 'SKU-009', 'SKU-010'];
-      const testStores = ['A加', 'B美', 'A欧', 'B日'];
-      const mk = (factor: number): SkuSalesRecord[] => testSkus.map((sku, i) => {
-        const store = testStores[i % testStores.length];
-        const totalSales = Math.max(5, Math.round((100 - i * 8) * factor + Math.random() * 30));
-        return { sku, totalSales, stores: [{ storeId: '', storeName: store, date: '', sales: totalSales }], imageUrl: testImage(sku.replace('SKU-', ''), i), productName: `测试商品${i + 1}` };
-      });
       const drStart = dateRange?.[0] || null;
       const drEnd = dateRange?.[1] || null;
       const isDateRange = !!(drStart && drEnd);
       const single = isDateRange ? drStart!.isSame(drEnd, 'day') : false;
       const baseEnd = drEnd || dayjs().subtract(1, 'day');
       let label1 = '', label2 = '';
+      let s1a = '', s1b = '', s2a = '', s2b = '';
       if (single) {
-        label1 = `上周销量(${baseEnd.subtract(7, 'day').format('MM-DD')})`;
+        const d = baseEnd;
+        const lw = d.subtract(7, 'day');
+        const ly = d.subtract(1, 'year');
+        label1 = `上周销量(${lw.format('MM-DD')})`;
         label2 = '去年销量';
+        s1a = lw.format('YYYY-MM-DD'); s1b = s1a;
+        s2a = ly.format('YYYY-MM-DD'); s2b = s2a;
       } else {
+        const lme = baseEnd.startOf('month').subtract(1, 'day');
         label1 = `当月销量(${baseEnd.format('M')}月)`;
-        label2 = `上月销量(${baseEnd.startOf('month').subtract(1, 'day').format('M')}月)`;
+        label2 = `上月销量(${lme.format('M')}月)`;
+        s1a = baseEnd.startOf('month').format('YYYY-MM-DD'); s1b = baseEnd.format('YYYY-MM-DD');
+        s2a = lme.startOf('month').format('YYYY-MM-DD'); s2b = lme.format('YYYY-MM-DD');
       }
       const toMap = (rows: SkuSalesRecord[]) => {
         const m: Record<string, number> = {};
         rows.forEach((r) => { m[r.sku] = r.totalSales; });
         return m;
       };
-      setSalesCompareData(mk(1));
-      setSalesCompareExtra({ label1, label2, map1: toMap(mk(1.25)), map2: toMap(mk(1.4)) });
+      // 三期范围各生成一份带日期明细的演示数据：展开图有曲线、对比列有涨跌
+      const curA = isDateRange ? drStart!.format('YYYY-MM-DD') : baseEnd.format('YYYY-MM-DD');
+      setSalesCompareData(buildTestSkuSalesRows(curA, baseEnd.format('YYYY-MM-DD')));
+      setSalesCompareExtra({ label1, label2, map1: toMap(buildTestSkuSalesRows(s1a, s1b)), map2: toMap(buildTestSkuSalesRows(s2a, s2b)) });
       setSalesCompareLoading(false);
       return;
     }
 
-    const isDateRange = dateRange && dateRange[0] && dateRange[1];
-    const startDate = isDateRange ? dateRange![0].format('YYYY-MM-DD') : undefined;
-    const endDate = isDateRange ? dateRange![1].format('YYYY-MM-DD') : undefined;
+    const drStart = dateRange?.[0] || null;
+    const drEnd = dateRange?.[1] || null;
+    const isDateRange = !!(drStart && drEnd);
+    const startDate = isDateRange ? drStart!.format('YYYY-MM-DD') : undefined;
+    const endDate = isDateRange ? drEnd!.format('YYYY-MM-DD') : undefined;
 
     // 对比列定义：单日→上周同日+去年同日销量；跨度→当月累计(月初~范围末日)+上月整月
-    const single = isDateRange ? dateRange![0].isSame(dateRange![1], 'day') : false;
-    const baseEnd = isDateRange ? dateRange![1] : dayjs().subtract(1, 'day');
+    const single = isDateRange ? drStart!.isSame(drEnd, 'day') : false;
+    const baseEnd = drEnd || dayjs().subtract(1, 'day');
     let label1 = '', label2 = '', s1a = '', s1b = '', s2a = '', s2b = '';
     if (single) {
       const d = baseEnd;
@@ -1902,6 +2078,10 @@ const DataAlertBot: React.FC = () => {
       const selectedStores = STORES.filter(s => displayStoreIds.includes(s.id));
       const storeNames = selectedStores.map(s => s.name);
       if (storeNames.length > 0) {
+        // 测试模式：使用演示数据，不请求真实接口
+        if (isTestMode) {
+          setTop10DateData(buildTestSkuSalesRows(startDate, endDate).slice(0, 10));
+        } else {
         const topSkus = await fetchTopSkus(storeNames, startDate, endDate, 10);
         const skuMap = new Map<string, SkuSalesRecord>();
         topSkus.forEach(record => {
@@ -1914,10 +2094,11 @@ const DataAlertBot: React.FC = () => {
           if (existingStore) {
             existingStore.sales += record.total_sales;
           } else {
-            skuRecord.stores.push({ storeId: '', storeName: record.store, date: record.date || endDate, sales: record.total_sales });
+            skuRecord.stores.push({ storeId: '', storeName: record.store, date: endDate, sales: record.total_sales });
           }
         });
         setTop10DateData(Array.from(skuMap.values()).sort((a, b) => b.totalSales - a.totalSales));
+        }
       }
     } catch (error) {
       console.error('按筛选日期加载TOP10失败:', error);
@@ -3449,28 +3630,37 @@ const DataAlertBot: React.FC = () => {
           setRegions(['amazon']);
           console.log('tenant_id=6，使用测试分组数据:', testStores);
         } else {
-          // 平台筛选读取店铺管理的所有平台；店铺筛选：Amazon 平台读分组，非 Amazon 平台读店铺
+          // 平台筛选读取店铺管理的所有平台；店铺筛选：Amazon 平台读 active 店铺的店铺简称（去重），非 Amazon 平台读店铺
           const res = await apiClient.get('/store-groups/dashboard-options');
           if (res.data.success) {
             const platforms: string[] = res.data.data.platforms || [];
-            const groups: Array<{ name: string; platforms: string; store_count: number }> = res.data.data.groups || [];
             const stores: Array<{ id: number; shop_abbr: string; name: string; platform: string }> = res.data.data.stores || [];
-            const groupStores: MyStore[] = groups.map((g, i) => ({
+            // Amazon：取店铺简称去重作为筛选选项（数据表 data_warnings.store 即为简称）
+            const amazonAbbrs: string[] = [];
+            stores.forEach(s => {
+              const abbr = (s.shop_abbr || '').trim();
+              const isAmazon = (s.platform || '').toLowerCase() === 'amazon';
+              if (isAmazon && abbr && !amazonAbbrs.includes(abbr)) amazonAbbrs.push(abbr);
+            });
+            amazonAbbrs.sort((a, b) => a.localeCompare(b));
+            const amazonOptions: MyStore[] = amazonAbbrs.map((abbr, i) => ({
               id: i + 1,
-              shop_abbr: g.name,
-              name: g.name,
-              site: g.platforms,
+              shop_abbr: abbr,
+              name: abbr,
+              site: 'amazon',
             }));
-            const plainStores: MyStore[] = stores.map(s => ({
-              id: s.id,
-              shop_abbr: s.shop_abbr,
-              name: s.name || s.shop_abbr,
-              site: s.platform,
-            }));
-            setMyStores(groupStores);
+            const plainStores: MyStore[] = stores
+              .filter(s => (s.platform || '').toLowerCase() !== 'amazon')
+              .map(s => ({
+                id: s.id,
+                shop_abbr: s.shop_abbr,
+                name: s.name || s.shop_abbr,
+                site: s.platform,
+              }));
+            setMyStores(amazonOptions);
             setNonAmazonStores(plainStores);
             setRegions(platforms);
-            console.log(`加载分组筛选选项: 平台=${platforms.length}个, 分组=${groupStores.length}个, 非Amazon店铺=${plainStores.length}个`);
+            console.log(`加载店铺筛选选项: 平台=${platforms.length}个, Amazon简称=${amazonOptions.length}个, 非Amazon店铺=${plainStores.length}个`);
           }
         }
       } catch (error) {
@@ -3486,7 +3676,8 @@ const DataAlertBot: React.FC = () => {
   useEffect(() => {
     if (STORES.length > 0 && selectedStoreIds.length === 0 && !isTestMode) {
       apiClient.get('/data-warnings/stores').then(res => {
-        const dbStores: string[] = res.data.data || [];
+        // 后端 response_model=List[str]，返回裸数组
+        const dbStores: string[] = Array.isArray(res.data) ? res.data : (res.data.data || []);
         const matched = STORES.filter(s => dbStores.includes(s.name));
         const ids = matched.length > 0 ? matched.map(s => s.id) : STORES.map(s => s.id);
         console.log(`[AUTO-SELECT] STORES=${STORES.length}, DB有数据=${dbStores.length}, 交集选中=${ids.length}`);
@@ -3590,9 +3781,18 @@ const DataAlertBot: React.FC = () => {
 
   // --- 获取状态图标
   const getStatusIcon = (status: 'normal' | 'warning' | 'danger') => {
-    if (status === 'danger') return <XCircle size={16} color="#ff4d4f" />;
-    if (status === 'warning') return <AlertTriangle size={16} color="#faad14" />;
-    return <CheckCircle size={16} color="#52c41a" />;
+    // 图标+文字胶囊，避免纯图标被误读为"关闭"按钮
+    const pill = (icon: React.ReactNode, text: string, color: string, bg: string, border: string) => (
+      <span style={{
+        display: 'inline-flex', alignItems: 'center', gap: 2,
+        fontSize: 10, lineHeight: '16px', padding: '0 6px',
+        color, background: bg, border: `1px solid ${border}`, borderRadius: 10,
+        whiteSpace: 'nowrap',
+      }}>{icon}{text}</span>
+    );
+    if (status === 'danger') return pill(<AlertOctagon size={10} />, '超标', '#ff4d4f', '#fff1f0', '#ffccc7');
+    if (status === 'warning') return pill(<AlertTriangle size={10} />, '预警', '#d48806', '#fffbe6', '#ffe58f');
+    return pill(<CheckCircle size={10} />, '正常', '#389e0d', '#f6ffed', '#b7eb8f');
   };
 
 
@@ -3774,7 +3974,7 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>订单量</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: '#333', lineHeight: 1.2 }}>
                   {currentMetrics.orders}
@@ -3792,7 +3992,7 @@ const DataAlertBot: React.FC = () => {
                           <span style={{ color: '#8c8c8c' }}>{dateLabel}：{prev.toLocaleString()}单</span>
                         ) : (
                           <>
-                            <span style={{ color: p > 0 ? '#52c41a' : p < 0 ? '#ff4d4f' : '#8c8c8c', fontWeight: 600 }}>
+                            <span style={{ color: p > 0 ? '#ff4d4f' : p < 0 ? '#52c41a' : '#8c8c8c', fontWeight: 600 }}>
                               {p > 0 ? '↑' : p < 0 ? '↓' : '－'}{Math.abs(p)}%
                             </span>
                             <span style={{ color: '#8c8c8c' }}>({dateLabel}：{prev.toLocaleString()}单)</span>
@@ -3836,7 +4036,7 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>GMV</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: '#333', lineHeight: 1.2 }}>
                   {currencySymbol}{Math.round(convMoney(currentMetrics.gmv)).toLocaleString()}
@@ -3870,7 +4070,7 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>平均客单价</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: '#333', lineHeight: 1.2 }}>
                   {currencySymbol}{(currentMetrics.orders > 0 ? Math.round(convMoney(currentMetrics.gmv) / currentMetrics.orders) : 0).toLocaleString()}
@@ -3904,7 +4104,7 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>毛利润</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: '#333', lineHeight: 1.2 }}>
                   {currencySymbol}{Math.round(convMoney(currentMetrics.grossProfit)).toLocaleString()}
@@ -3938,7 +4138,7 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>毛利率</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: currentMetrics.grossProfit < 0 ? '#ff4d4f' : '#333', lineHeight: 1.2 }}>
                   {fmtPct(currentMetrics.salesAmount > 0 ? (currentMetrics.grossProfit / currentMetrics.salesAmount) * 100 : 0)}%
@@ -3972,16 +4172,16 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>广告占比</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: getMetricStatus('adRatio', currentMetrics.adRatio) === 'danger' ? '#ff4d4f' : '#333', lineHeight: 1.2 }}>
                   {currentMetrics.adRatio}%
                 </div>
                 <Text type="secondary" style={{ fontSize: '12px', lineHeight: 1.2 }}>花费/销售额</Text>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px', flexShrink: 0 }}>
                 {getStatusIcon(getMetricStatus('adRatio', currentMetrics.adRatio))}
-                <Tag color={getMetricStatus('adRatio', currentMetrics.adRatio) === 'normal' ? 'success' : getMetricStatus('adRatio', currentMetrics.adRatio) === 'warning' ? 'warning' : 'error'} style={{ fontSize: '11px', padding: '0 6px', lineHeight: 1.6, height: 'auto' }}>
+                <Tag color={getMetricStatus('adRatio', currentMetrics.adRatio) === 'normal' ? 'success' : getMetricStatus('adRatio', currentMetrics.adRatio) === 'warning' ? 'warning' : 'error'} style={{ fontSize: '11px', padding: '0 6px', lineHeight: 1.6, height: 'auto', marginRight: 0 }}>
                   阈值: &gt;{getAggregateThresholds.adRatio}%
                 </Tag>
               </div>
@@ -4012,16 +4212,16 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>仓储占比</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: getMetricStatus('storageRatio', currentMetrics.storageRatio) === 'danger' ? '#ff4d4f' : '#333', lineHeight: 1.2 }}>
                   {currentMetrics.storageRatio}%
                 </div>
                 <Text type="secondary" style={{ fontSize: '12px', lineHeight: 1.2 }}>仓储费用占比</Text>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px', flexShrink: 0 }}>
                 {getStatusIcon(getMetricStatus('storageRatio', currentMetrics.storageRatio))}
-                <Tag color={getMetricStatus('storageRatio', currentMetrics.storageRatio) === 'normal' ? 'success' : getMetricStatus('storageRatio', currentMetrics.storageRatio) === 'warning' ? 'warning' : 'error'} style={{ fontSize: '11px', padding: '0 6px', lineHeight: 1.6, height: 'auto' }}>
+                <Tag color={getMetricStatus('storageRatio', currentMetrics.storageRatio) === 'normal' ? 'success' : getMetricStatus('storageRatio', currentMetrics.storageRatio) === 'warning' ? 'warning' : 'error'} style={{ fontSize: '11px', padding: '0 6px', lineHeight: 1.6, height: 'auto', marginRight: 0 }}>
                   阈值: &gt;{getAggregateThresholds.storageRatio}%
                 </Tag>
               </div>
@@ -4052,16 +4252,16 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>ACOS</Text>
                 <div style={{ fontSize: '24px', fontWeight: 600, color: getMetricStatus('acos', acosCard.value) === 'danger' ? '#ff4d4f' : '#333', lineHeight: 1.2 }}>
                   {acosCard.value}%
                 </div>
                 <Text type="secondary" style={{ fontSize: '12px', lineHeight: 1.2 }}>{acosCard.storeName ? `${acosCard.storeName} · 广告效率` : '广告效率'}</Text>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px', flexShrink: 0 }}>
                 {getStatusIcon(getMetricStatus('acos', acosCard.value))}
-                <Tag color={getMetricStatus('acos', acosCard.value) === 'normal' ? 'success' : getMetricStatus('acos', acosCard.value) === 'warning' ? 'warning' : 'error'} style={{ fontSize: '11px', padding: '0 6px', lineHeight: 1.6, height: 'auto' }}>
+                <Tag color={getMetricStatus('acos', acosCard.value) === 'normal' ? 'success' : getMetricStatus('acos', acosCard.value) === 'warning' ? 'warning' : 'error'} style={{ fontSize: '11px', padding: '0 6px', lineHeight: 1.6, height: 'auto', marginRight: 0 }}>
                   阈值: &gt;{getAggregateThresholds.acos}%
                 </Tag>
               </div>
@@ -4092,7 +4292,7 @@ const DataAlertBot: React.FC = () => {
             hoverable
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', minHeight: '60px' }}>
-              <div>
+              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: '4px', fontSize: '13px' }}>
                   FBA总库存/货值
                   {kpiDateLabel.includes('~') && currentMetrics.fbaStockDate && (
@@ -4520,25 +4720,9 @@ const DataAlertBot: React.FC = () => {
               dataSource={buildSalesCompareDisplay(salesCompareData, salesCompareByName, salesSearchValue)}
               rowKey="sku"
               expandable={{
-                expandedRowRender: (record: any) => {
-                  const daily = [...record.stores].sort((a: any, b: any) => {
-                    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-                    return a.storeName.localeCompare(b.storeName);
-                  });
-                  return (
-                    <Table
-                      columns={[
-                        { title: '日期', dataIndex: 'date', key: 'date', width: 130 },
-                        { title: '店铺', dataIndex: 'storeName', key: 'storeName', width: 180 },
-                        { title: '销量', dataIndex: 'sales', key: 'sales', width: 110 },
-                      ]}
-                      dataSource={daily}
-                      rowKey={(r: any) => `${r.date}-${r.storeName}`}
-                      pagination={false}
-                      size="small"
-                    />
-                  );
-                },
+                expandedRowRender: (record: any) => (
+                  <SalesCompareExpandDetail stores={record.stores} />
+                ),
               }}
               pagination={{ pageSize: 10, showSizeChanger: false }}
               size="small"
@@ -4566,10 +4750,10 @@ const DataAlertBot: React.FC = () => {
                   let color = 'inherit';
                   if (val > parsedGmvBase!) {
                     trend = '↑';
-                    color = '#52c41a';
+                    color = '#ff4d4f';
                   } else if (val < parsedGmvBase!) {
                     trend = '↓';
-                    color = '#ff4d4f';
+                    color = '#52c41a';
                   }
                   return <span style={{ color }}>¥{val.toLocaleString()} {trend}</span>;
                 }
@@ -4633,10 +4817,10 @@ const DataAlertBot: React.FC = () => {
                   let color = 'inherit';
                   if (val > parsedGmvBase!) {
                     trend = '↑';
-                    color = '#52c41a';
+                    color = '#ff4d4f';
                   } else if (val < parsedGmvBase!) {
                     trend = '↓';
-                    color = '#ff4d4f';
+                    color = '#52c41a';
                   }
                   return <span style={{ color }}>¥{val.toLocaleString()} {trend}</span>;
                 }
@@ -5124,7 +5308,7 @@ const DataAlertBot: React.FC = () => {
             borderColor: string;
           }> = [
             { dir: 'up', label: '上升趋势', arrow: '↑', color: '#cf1322', bgColor: '#fff1f0', borderColor: '#ff4d4f' },
-            { dir: 'down', label: '下降趋势', arrow: '↓', color: '#096dd9', bgColor: '#e6f7ff', borderColor: '#1890ff' },
+            { dir: 'down', label: '下降趋势', arrow: '↓', color: '#389e0d', bgColor: '#f6ffed', borderColor: '#52c41a' },
             { dir: 'flat', label: '持平', arrow: '→', color: '#595959', bgColor: '#f5f5f5', borderColor: '#d9d9d9' },
           ];
 
@@ -5200,7 +5384,7 @@ const DataAlertBot: React.FC = () => {
               width: 80,
               render: (_: any, record: any) => {
                 const d = record.latestDirection;
-                const color = d === 'up' ? '#ff4d4f' : d === 'down' ? '#1890ff' : '#999';
+                const color = d === 'up' ? '#ff4d4f' : d === 'down' ? '#52c41a' : '#999';
                 const arrow = d === 'up' ? '↑' : d === 'down' ? '↓' : '→';
                 return (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
@@ -5242,7 +5426,7 @@ const DataAlertBot: React.FC = () => {
                       <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
                         <Tag color={ev.severity === 'P0' ? 'red' : ev.severity === 'P1' ? 'orange' : 'blue'} style={{ marginRight: 0 }}>{ev.severity}</Tag>
                         <span style={{ color: '#333' }}>{range}</span>
-                        <span style={{ color: ev.direction === 'up' ? '#ff4d4f' : '#1890ff' }}>{arrow}</span>
+                        <span style={{ color: ev.direction === 'up' ? '#ff4d4f' : '#52c41a' }}>{arrow}</span>
                         <span>最大变化 <Text strong>{ev.maxAbsChange}件</Text>（{ev.maxRelChange}%）</span>
                         <Text type="secondary">持续{ev.days}天</Text>
                       </div>
@@ -5338,7 +5522,7 @@ const DataAlertBot: React.FC = () => {
                         const isUp = row.direction === 'up';
                         const isDown = row.direction === 'down';
                         return (
-                          <Text style={{ color: isUp ? '#ff4d4f' : isDown ? '#1890ff' : '#666', fontWeight: row.isAnomaly ? 'bold' : 'normal' }}>
+                          <Text style={{ color: isUp ? '#ff4d4f' : isDown ? '#52c41a' : '#666', fontWeight: row.isAnomaly ? 'bold' : 'normal' }}>
                             {isUp ? '↑' : isDown ? '↓' : '→'} {Math.abs(val)}%
                           </Text>
                         );
@@ -6762,7 +6946,7 @@ const DataAlertBot: React.FC = () => {
             rowSelection={{
               type: 'checkbox',
               selectedRowKeys: selectedSkusForTrend,
-              onChange: (keys: string[]) => setSelectedSkusForTrend(keys),
+              onChange: (keys) => setSelectedSkusForTrend(keys as string[]),
             }}
             columns={[
               {

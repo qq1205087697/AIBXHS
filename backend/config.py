@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     FEISHU_INVENTORY_TABLE_ID: str = ""
     FEISHU_REVIEW_BASE_TOKEN: str = ""
     FEISHU_REVIEW_TABLE_ID: str = ""
+    # 开发机器人专用飞书应用（新品多维表/文档预览/图片代理/双向同步）。
+    # 留空时回退使用 FEISHU_APP_ID/FEISHU_APP_SECRET。
+    FEISHU_DEV_APP_ID: str = ""
+    FEISHU_DEV_APP_SECRET: str = ""
     # 开发机器人：新品多维表（回传/美工图片附件）
     FEISHU_DESIGN_BASE_TOKEN: str = ""
     FEISHU_DESIGN_TABLE_ID: str = ""
@@ -267,12 +271,11 @@ class Settings(BaseSettings):
     LINGXING_APP_ID: str = ""
     LINGXING_APP_SECRET: str = ""
 
-    # 领星网页版内部网关（gw.lingxingerp.com，反查流量词等）；auth-token 过期需重新抓包
-    LINGXING_WEB_AUTH_TOKEN: str = ""
-    LINGXING_WEB_COMPANY_ID: str = ""
-    LINGXING_WEB_UID: str = ""
-    LINGXING_WEB_ZID: str = ""
-    LINGXING_WEB_ENV_KEY: str = "SAAS-77"
+
+    # 星拓网页版网关（api-prod.startop.com，反查流量词）；Bearer token 过期需重新抓包
+    STARTOP_AUTH_TOKEN: str = ""      # JWT（不含 Bearer 前缀），约 30 天有效期
+    STARTOP_USER_CODE: str = ""       # 账号 userCode，参与 yignite-sign 签名
+    STARTOP_TENANT_ID: int = 1        # 星拓凭证归属租户（读库按此隔离，禁止跨租户取用）
 
     # JWT配置
     SECRET_KEY: str = "your-secret-key-change-this-in-production"

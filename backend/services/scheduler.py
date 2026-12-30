@@ -2256,6 +2256,7 @@ def grade_refresh_fallback_job():
     """每月 3 号 18:00：等级池兜底重算（当期已生成则直接跳过，避免重复计算）"""
     from database.database import SessionLocal
     from services.grade_service import get_current_period, get_current_grade_period
+    from sqlalchemy import text
 
     db = SessionLocal()
     missing = []
@@ -2602,6 +2603,8 @@ def push_e_grade_page_info_job():
                    AND (g.account = ppi.store OR g.total_cnt = 1)
                 WHERE ppi.tenant_id = :tid
                   AND (ppi.pending_rating IS NULL OR ppi.pending_rating = 0)
+                  AND (ppi.eliminated IS NULL OR ppi.eliminated = 0)
+                  AND (ppi.full_rating_count IS NULL OR ppi.full_rating_count <= 2)
             """), {"tid": tenant_id, "period": period_row}).fetchall()
 
             if not rows:

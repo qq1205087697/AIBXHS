@@ -85,10 +85,10 @@ const SEASONALITY_OPTIONS = [
   "独立日",
 ].map((value) => ({ label: value, value }));
 
-// 颜色下拉选项（业务给定清单与顺序）；同时供产品管理基本信息颜色字段复用
+// 颜色下拉选项（业务给定清单与顺序，统一英文标准色名）；同时供产品管理基本信息颜色字段复用
 export const COLOR_OPTIONS = [
-  "橘色", "粉黄", "裸色", "玫瑰金色", "多色", "黑色", "棕色", "白色",
-  "粉色", "红色", "绿色", "蓝色", "酒红色", "金色",
+  "Beige", "Black", "Blue", "Bronze", "Brown", "Clear", "Gold", "Green", "Grey", "Metallic",
+  "Multicolor", "Off White", "Orange", "Pink", "Purple", "Red", "Silver", "Turquoise", "White", "Yellow",
 ];
 
 // 采购链接 + 采购信息按组对应（一组 = 链接框 + 信息框）

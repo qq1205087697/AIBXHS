@@ -133,6 +133,35 @@ def recalc_total_scores(ids: list) -> None:
         print(f"  [total_score] 重算总分落库 {len(params)} 条")
     finally:
         db.close()
+    reevaluate_eliminated(list(set(ids)))
+
+
+def reevaluate_eliminated(ids: list) -> None:
+    """重算淘汰标记：全量评分次数>=2 且 总分<80 → 已淘汰(1)，否则正常(0)"""
+    if not ids:
+        return
+    from database.database import SessionLocal
+    from sqlalchemy import bindparam, text
+    db = SessionLocal()
+    try:
+        stmt = text(
+            "SELECT id, full_rating_count, total_score, eliminated "
+            "FROM product_page_info WHERE id IN :ids"
+        ).bindparams(bindparam("ids", expanding=True))
+        rows = db.execute(stmt, {"ids": list(set(ids))}).mappings().fetchall()
+        updates = []
+        for r in rows:
+            meets = int(r["full_rating_count"] or 0) >= 2 and int(r["total_score"] or 0) < 80
+            new_val = 1 if meets else 0
+            if new_val != int(r["eliminated"] or 0):
+                updates.append({"e": new_val, "rid": r["id"]})
+        for p in updates:
+            db.execute(text("UPDATE product_page_info SET eliminated = :e WHERE id = :rid"), p)
+        db.commit()
+        if updates:
+            print(f"  [eliminated] 重算淘汰标记 {len(updates)} 条变更")
+    finally:
+        db.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -217,8 +246,8 @@ def stage_front_check(ctx):
 @register_stage("listing_data", group="lingxing", depends=[])
 def stage_listing_data(ctx):
     from lingxing_api import get_amazon_sellers
-    from lingxing_listing_image_stats import (count_listing_images, parse_star,
-                                              pull_store_listings, search_products)
+    from lingxing_listing_image_stats import (count_listing_images, extract_listing_fields,
+                                              parse_star, pull_store_listings, search_products)
 
     # 店铺 → sid
     sellers = get_amazon_sellers()
@@ -238,7 +267,7 @@ def stage_listing_data(ctx):
             by_sid.setdefault(sid, []).append(r)
 
     today = date.today().isoformat()
-    star_updates, img_updates = [], []
+    star_updates, img_updates, listing_updates = [], [], []
     msku_rows = []   # 供 product/search 批量查询：(sid, msku, record_id)
 
     for sid, recs in by_sid.items():
@@ -295,13 +324,36 @@ def stage_listing_data(ctx):
                 if it and it.get("info"):
                     cnt = count_listing_images(it["info"])
                     img_updates.append({"image_count": cnt["total"], "id": rid})
+                    # Listing 内容回填（title/五点/描述/关键词/价格，仅填空字段）
+                    fields = extract_listing_fields(it["info"])
+                    if any(fields.values()):
+                        listing_updates.append({
+                            "title": fields["title"],
+                            "bp": fields["bullet_points"],
+                            "pd": fields["product_description"],
+                            "kw": fields["keywords"],
+                            "price": fields["price"],
+                            "id": rid,
+                        })
 
     if star_updates:
         _db_update("UPDATE product_page_info SET star = :star WHERE id = :id", star_updates)
     if img_updates:
         _db_update("UPDATE product_page_info SET image_count = :image_count WHERE id = :id", img_updates)
-    ctx["results"]["listing_data"] = {"star": len(star_updates), "image": len(img_updates)}
-    print(f"  [listing_data] 完成：星级 {len(star_updates)} 条，图片数 {len(img_updates)} 条")
+    if listing_updates:
+        # 只补空字段（IF 判断），不覆盖人工/已有内容
+        _db_update(
+            "UPDATE product_page_info SET "
+            "title = IF(title IS NULL OR title = '', :title, title), "
+            "bullet_points = IF(bullet_points IS NULL OR bullet_points = '', :bp, bullet_points), "
+            "product_description = IF(product_description IS NULL OR product_description = '', :pd, product_description), "
+            "keywords = IF(keywords IS NULL OR keywords = '', :kw, keywords), "
+            "price = IF(price IS NULL OR price = '', :price, price) "
+            "WHERE id = :id", listing_updates)
+    ctx["results"]["listing_data"] = {"star": len(star_updates), "image": len(img_updates),
+                                      "listing": len(listing_updates)}
+    print(f"  [listing_data] 完成：星级 {len(star_updates)} 条，图片数 {len(img_updates)} 条，"
+          f"Listing 内容 {len(listing_updates)} 条")
 
 
 # --------------------------------------------------------------------------- #
@@ -358,14 +410,13 @@ def stage_ad_count(ctx):
 
 
 # --------------------------------------------------------------------------- #
-# 阶段 4：反查流量词 + 评分（gw 网关 4 线程并发）
+# 阶段 4：反查流量词 + 评分（星拓网关，店铺名尾段解析站点，按站点全选授权店铺）
 # --------------------------------------------------------------------------- #
 @register_stage("traffic_score", group="lingxing", depends=["front_check", "ad_count"])
 def stage_traffic_score(ctx):
-    from lingxing_traffic_word_stats import WORD_LIMIT  # noqa: F401
+    from startop_traffic_word_stats import WORD_LIMIT, resolve_record  # noqa: F401
     from services.listing_scoring_service import score_record
-    from services.lingxing_web_service import get_account_profile_map, pick_traffic_words, query_traffic_words
-    from lingxing_api import get_amazon_sellers
+    from services.startop_web_service import pick_traffic_words, query_traffic_words
 
     # 重取最新字段（前三个阶段刚回填的 has_video/has_aplus/image_count/has_ad）
     from database.database import SessionLocal
@@ -382,29 +433,21 @@ def stage_traffic_score(ctx):
         db.close()
     fresh_map = {r["id"]: dict(r) for r in fresh}
 
-    sellers = get_amazon_sellers()
-    name_to_sid, nname_to_sid = {}, {}
-    for s in sellers:
-        sid, nm = s.get("sid"), (s.get("name") or s.get("seller_name") or "").strip()
-        if nm and sid:
-            name_to_sid.setdefault(nm, str(sid))
-            nname_to_sid.setdefault(normalize(nm), str(sid))
-    profile_map = get_account_profile_map()
-
-    tasks = []   # (record, country, profile_id)
+    tasks = []   # (record, country)
     for r in ctx["records"]:
-        store = (r["store"] or "").strip()
-        sid = name_to_sid.get(store) or nname_to_sid.get(normalize(store))
-        profile_id = profile_map.get(str(sid)) if sid else None
-        if profile_id and r.get("asin"):
-            tasks.append((r, store_tail_country(store), profile_id))
+        country, _, err = resolve_record(r)
+        if err:
+            print(f"  [traffic_score] id={r['id']} {r['asin']} 店铺未匹配: {err}")
+        elif r.get("asin"):
+            tasks.append((r, country))
 
     def work(task):
-        r, country, profile_id = task
-        rows = query_traffic_words(r["asin"], country, profile_id)
+        r, country = task
+        rows = query_traffic_words(r["asin"], country)   # 全店模式：站点全部授权店铺
         return r, rows
 
     updates = []
+    failed_ids = set(r["id"] for r in ctx["records"])  # 默认全部视为未评分成功，随处理逐步移出
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {pool.submit(work, t): t for t in tasks}
         for fut in as_completed(futures):
@@ -427,6 +470,7 @@ def stage_traffic_score(ctx):
                 "apr": scores["aplus_rating"], "vr": scores["video_rating"],
                 "id": r["id"],
             })
+            failed_ids.discard(r["id"])
             print(f"  [traffic_score] id={r['id']} {r['asin']} 埋词 {scores['keywords_rating']} "
                   f"| {'、'.join(words)[:40]}")
 
@@ -439,22 +483,34 @@ def stage_traffic_score(ctx):
         # 评分字段已变更，重算总分落库
         recalc_total_scores([u["id"] for u in updates])
     ctx["results"]["traffic_score"] = len(updates)
+    ctx["traffic_failed_ids"] = sorted(failed_ids)
+    if failed_ids:
+        print(f"  [traffic_score] 评分失败 {len(failed_ids)} 条（本次跳过收官，下次流水线重试）: {sorted(failed_ids)}")
     print(f"  [traffic_score] 完成：回填 {len(updates)} 条")
 
 
 # --------------------------------------------------------------------------- #
-# 阶段 5：评分收官（竞品价格已填的记录 → rating_status=1、pending_rating=0、
-#          全量评分次数 +1；未填竞品价格的记录保留在待评分队列）
+# 阶段 5：竞品自动回填（星拓"自然排名前10商品"→ 标题相似度匹配 → 竞品区域）
 # --------------------------------------------------------------------------- #
-@register_stage("finalize_rating", group="lingxing", depends=["traffic_score"])
-def stage_finalize_rating(ctx):
+@register_stage("competitor_fill", group="lingxing", depends=["traffic_score"])
+def stage_competitor_fill(ctx):
+    """对已回填流量词的记录：按挑选的流量词查星拓"自然排名前10商品"作为竞品候选，
+    自己标题与候选标题算相似度（token Jaccard ≥0.30），每词取最相似的 1 个，
+    跨词去重后最多 5 个竞品，写 competitor_price（"ASIN:价格:图片URL" 行，
+    人工已填的竞品保留）。回填后重算竞品价格分与总分。
+    无匹配（相似度不足）的记录保留空竞品区域，由后续飞书推送人工处理；
+    title 为空的记录不做竞品回填，由 finalize_rating 直接收官（次数不增）。"""
+    from startop_traffic_word_stats import resolve_record
+    from services.startop_web_service import query_natural_top_asins
+    from services.competitor_match_service import (
+        format_competitor_lines, merge_competitor_lines, pick_competitors)
+
     from database.database import SessionLocal
     from sqlalchemy import bindparam, text
-
     db = SessionLocal()
     try:
         stmt = text(
-            "SELECT id, competitor_price, rating_status, pending_rating, full_rating_count "
+            "SELECT id, asin, store, title, competitor_price, traffic_keywords "
             "FROM product_page_info WHERE id IN :ids"
         ).bindparams(bindparam("ids", expanding=True))
         rows = db.execute(stmt, {"ids": [r["id"] for r in ctx["records"]]}).mappings().fetchall()
@@ -463,11 +519,84 @@ def stage_finalize_rating(ctx):
 
     updates = []
     for r in rows:
+        words = [w.strip() for w in (r["traffic_keywords"] or "").split("、") if w.strip()]
+        if not words or not r["title"]:
+            continue   # 未反查到流量词或缺标题的记录跳过（竞品区域留空走人工）
+        country, _, err = resolve_record(r)
+        if err:
+            print(f"  [competitor_fill] id={r['id']} {r['asin']} 站点解析失败: {err}")
+            continue
+        try:
+            top_map = query_natural_top_asins(country, words)
+        except Exception as e:  # noqa: BLE001
+            print(f"  [competitor_fill] id={r['id']} {r['asin']} 查询TOP商品失败: "
+                  f"{type(e).__name__}: {str(e)[:60]}")
+            continue
+        competitors = pick_competitors(r["title"], top_map)
+        if not competitors:
+            print(f"  [competitor_fill] id={r['id']} {r['asin']} 无相似竞品"
+                  f"（{len(words)} 词 × TOP10 相似度均<0.30）")
+            continue
+        merged = merge_competitor_lines(r["competitor_price"],
+                                        format_competitor_lines(competitors))
+        top0 = competitors[0]
+        updates.append({"cp": "\n".join(merged), "rid": r["id"]})
+        print(f"  [competitor_fill] id={r['id']} {r['asin']} 竞品 {top0['asin']}"
+              f"（相似度 {top0['similarity']:.2f}，词 {top0['keyword'][:24]}）"
+              f" 共 {len(competitors)} 个")
+
+    if updates:
+        _db_update("UPDATE product_page_info SET competitor_price = :cp WHERE id = :rid", updates)
+        # 竞品价格分是总分第 10 项，回填后重算总分落库
+        recalc_total_scores([u["rid"] for u in updates])
+    ctx["results"]["competitor_fill"] = len(updates)
+    print(f"  [competitor_fill] 完成：回填 {len(updates)} 条竞品区域")
+
+
+# --------------------------------------------------------------------------- #
+# 阶段 6：评分收官（竞品价格已填的记录 → rating_status=1、pending_rating=0、
+#          全量评分次数 +1；title 为空的记录直接收官但次数不增；
+#          未填竞品价格的记录保留在待评分队列）
+# --------------------------------------------------------------------------- #
+@register_stage("finalize_rating", group="lingxing", depends=["competitor_fill"])
+def stage_finalize_rating(ctx):
+    from database.database import SessionLocal
+    from sqlalchemy import bindparam, text
+
+    db = SessionLocal()
+    try:
+        stmt = text(
+            "SELECT id, title, competitor_price, rating_status, pending_rating, full_rating_count "
+            "FROM product_page_info WHERE id IN :ids"
+        ).bindparams(bindparam("ids", expanding=True))
+        rows = db.execute(stmt, {"ids": [r["id"] for r in ctx["records"]]}).mappings().fetchall()
+    finally:
+        db.close()
+
+    updates = []
+    # 保护逻辑：traffic_score 评分失败的记录本次跳过收官（避免评分字段缺失就被标记已评分），
+    # 保留在待评分队列，下次流水线评分成功后再收官；
+    # title 为空的记录例外——本就无法评分，无论 traffic_score 是否成功都直接收官（次数不增）
+    skipped_failed = []
+    failed_ids = set(ctx.get("traffic_failed_ids") or [])
+    for r in rows:
         has_price = bool((r["competitor_price"] or "").strip() if isinstance(r["competitor_price"], str)
                          else r["competitor_price"])
+        title_empty = not str(r["title"] or "").strip()
         old_status = int(r["rating_status"] or 0)
         pending = int(r["pending_rating"] or 0)
-        if not has_price or old_status == 1 or pending != 1:
+        if old_status == 1 or pending != 1:
+            continue
+        if title_empty:
+            # title 为空：直接收官（rating_status=1、pending_rating=0），
+            # 全量评分次数不增加，也不走飞书人工流程（收官即出队）
+            updates.append({"rid": r["id"],
+                            "count": int(r["full_rating_count"] or 0)})
+            continue
+        if r["id"] in failed_ids:
+            skipped_failed.append(r["id"])
+            continue
+        if not has_price:
             continue
         updates.append({
             "rid": r["id"],
@@ -478,10 +607,13 @@ def stage_finalize_rating(ctx):
         _db_update(
             "UPDATE product_page_info SET rating_status = 1, pending_rating = 0, "
             "full_rating_count = :count WHERE id = :rid", updates)
+        # 全量评分次数变化影响淘汰条件，重算标记
+        reevaluate_eliminated([u["rid"] for u in updates])
     ctx["results"]["finalize_rating"] = len(updates)
-    print(f"  [finalize_rating] 完成：{len(updates)} 条已填竞品价格的记录自动评分收官"
-          f"（rating_status=1、pending_rating=0、全量评分次数+1），"
-          f"其余保留在待评分队列等待人工评分")
+    if skipped_failed:
+        print(f"  [finalize_rating] 评分失败跳过收官 {len(skipped_failed)} 条: {sorted(skipped_failed)}")
+    print(f"  [finalize_rating] 完成：{len(updates)} 条收官（rating_status=1、pending_rating=0；"
+          f"已填竞品的全量评分次数+1，title 为空的次数不增），其余保留在待评分队列等待人工评分")
 
 
 # --------------------------------------------------------------------------- #
@@ -501,14 +633,15 @@ def stage_notify_feishu(ctx):
     try:
         stmt = text(
             "SELECT id, sku, asin, store, title, bullet_points, keywords, image_count, "
-            "product_description, price, feishu_pushed FROM product_page_info WHERE id IN :ids"
+            "product_description, price, pending_rating, feishu_pushed FROM product_page_info WHERE id IN :ids"
         ).bindparams(bindparam("ids", expanding=True))
         rows = db.execute(stmt, {"ids": [r["id"] for r in ctx["records"]]}).mappings().fetchall()
     finally:
         db.close()
 
     targets = [r for r in rows
-               if int(r["feishu_pushed"] or 0) == 0]   # finalize 后 pending=1 且未推送过的
+               if int(r["pending_rating"] or 0) == 1
+               and int(r["feishu_pushed"] or 0) == 0]   # finalize 后仍在待评分队列且未推送过的
 
     webhook = get_settings().FEISHU_PAGE_INFO_WEBHOOK_URL
     if not webhook:

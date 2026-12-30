@@ -1,25 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-页面优化机器人 · 反查流量词回填脚本（领星网页版网关 gw.lingxingerp.com）
+页面优化机器人 · 反查流量词回填脚本（星拓网页版网关 api-prod.startop.com，替代领星版）
 
 功能：
-  1. test 模式：单 ASIN 测试——打印反查流量词全部结果（与网页版「词频分析」对照），
+  1. creds 模式：写入/更新星拓凭证到 startop_gateway_credentials 表
+  2. test 模式：单 ASIN 测试——打印反查流量词全部结果（与星拓网页版「反查流量词」对照），
      并显示按规则挑选的不超过 5 组流量词
-  2. run 模式：正式功能——运行待评分队列（pending_rating=1），逐条反查流量词，
+  3. run 模式：正式功能——运行待评分队列（pending_rating=1），逐条反查流量词，
      挑选不超过 5 组回填 product_page_info.traffic_keywords；只读队列状态，
      不修改 pending_rating，无数据的记录跳过不写
 
-流量词挑选规则：优先 is_traffic=1 的词，按月搜索量降序取前 5 组
+流量词挑选规则：优先 is_traffic=1 的词，按流量占比降序取前 5 组
+（星拓字段映射：主要/精准流量词 → is_traffic=1，精准长尾词 → is_long_tail=1，
+  流量占比≥5% 也视为流量词；月搜索量缺失时权重退化为等权）
 
-匹配链路：店铺名 → 领星 sid → 广告账号 profile_id（官方 /basicOpen/baseData/account/list）
-         店铺名尾段 → country（ASIN 所在站点）
+匹配链路：店铺名尾段 → country（ASIN 所在站点）→ 该站点全部授权店铺
+         （GET /yy-amazon-auth/amz/amazonStore/siteStore，全选站点店铺后反查，
+          与网页端人工操作一致，不再依赖店铺名→店铺的精确匹配）
 
 用法：
-  python lingxing_traffic_word_stats.py test B0CFL3KJ5S          # 单 ASIN 测试
-  python lingxing_traffic_word_stats.py test B0CFL3KJ5S US 70291109322335   # 指定站点与账号
-  python lingxing_traffic_word_stats.py run                      # 运行待评分队列
+  python startop_traffic_word_stats.py creds <token> <user_code>   # 更新凭证
+  python startop_traffic_word_stats.py test B07VG12TVQ             # 单 ASIN 测试（全店模式）
+  python startop_traffic_word_stats.py test B07VG12TVQ US 35599611072204  # 指定站点与单店
+  python startop_traffic_word_stats.py run                         # 运行待评分队列
 """
 
+import json
 import os
 import re
 import sys
@@ -53,44 +59,52 @@ def store_tail_country(store: str) -> str:
     return {"USA": "US"}.get(tail, tail)
 
 
-def build_store_sid_map():
-    from lingxing_api import get_amazon_sellers
-    sellers = get_amazon_sellers()
-    name_to_sid, nname_to_sid = {}, {}
-    for s in sellers:
-        sid = s.get("sid")
-        nm = (s.get("name") or s.get("seller_name") or "").strip()
-        if nm and sid:
-            name_to_sid.setdefault(nm, str(sid))
-            nname_to_sid.setdefault(normalize(nm), str(sid))
-    return name_to_sid, nname_to_sid
+def resolve_record(r, store_map=None):
+    """记录 → (country, profile_id, err)；对齐网页端"按站点全选店铺"逻辑。
 
-
-def resolve_record(r, name_to_sid, nname_to_sid, profile_map):
-    """记录 → (country, profile_id)；无法解析返回 (None, None, 原因)。"""
-    from services.lingxing_web_service import LingxingWebError  # noqa: F401
+    只需从店铺名尾段解析站点（F-USA → US），反查时传该站点全部授权店铺，
+    profile_id 恒为空（全店模式）；站点不在星拓授权列表时返回 err。
+    """
+    from services.startop_web_service import site_exists
     store = (r["store"] or "").strip()
-    sid = name_to_sid.get(store) or nname_to_sid.get(normalize(store))
-    if sid is None:
-        return None, None, "店铺未匹配领星sid"
-    profile_id = profile_map.get(sid)
-    if profile_id is None:
-        return None, None, f"sid={sid} 无广告账号profile_id"
-    return store_tail_country(store), profile_id, ""
+    country = store_tail_country(store)
+    if not country or not site_exists(country):
+        return None, None, f"店铺尾段站点 {country or '空'} 不在星拓授权站点列表"
+    return country, None, ""
+
+
+def creds_mode(token: str, user_code: str):
+    """写入/更新凭证（expires_at 自动从 JWT exp 解析）。"""
+    import base64
+    from datetime import datetime
+    _load_backend()
+    from services.startop_web_service import save_credentials
+
+    expires_at = None
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (4 - len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+        if exp:
+            expires_at = datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        pass
+    save_credentials(token, user_code, expires_at)
+    print(f"凭证已入库：user_code={user_code} expires_at={expires_at or '未知'}")
 
 
 def test_mode(asin: str, country_arg: str = "", profile_arg: str = ""):
-    """单 ASIN 测试：打印全部反查结果与挑选的流量词，与网页版对照。"""
+    """单 ASIN 测试：打印全部反查结果与挑选的流量词，与星拓网页版对照。"""
     _load_backend()
-    from services.lingxing_web_service import LingxingWebError, query_traffic_words, pick_traffic_words
+    from services.startop_web_service import StartopWebError, query_traffic_words, pick_traffic_words
 
     asin = asin.strip().upper()
     country, profile_id = country_arg.strip().upper(), profile_arg.strip()
 
-    # 未显式指定时，从数据库解析（店铺→sid→profile_id），并带出记录用于评分
+    # 未显式指定站点时，从数据库解析（店铺名尾段 → 站点），并带出记录用于评分
     record = None
     db_hint = ""
-    if not country or not profile_id:
+    if not country:
         from database.database import SessionLocal
         from sqlalchemy import text
         db = SessionLocal()
@@ -103,26 +117,28 @@ def test_mode(asin: str, country_arg: str = "", profile_arg: str = ""):
         finally:
             db.close()
         if record is None:
-            print(f"数据库中未找到 ASIN {asin} 的记录，请显式传入国家与profile_id")
+            print(f"数据库中未找到 ASIN {asin} 的记录，请显式传入国家码")
             sys.exit(1)
-        name_to_sid, nname_to_sid = build_store_sid_map()
-        profile_map = _profile_map()
-        country, profile_id, err = resolve_record(record, name_to_sid, nname_to_sid, profile_map)
+        country, _, err = resolve_record(record)
         db_hint = f"（记录 id={record['id']} sku={record['sku']} 店铺={record['store']}）"
         if err:
             print(f"解析失败: {err}")
             sys.exit(1)
 
-    print(f"ASIN={asin}  国家={country}  profile_id={profile_id}  {db_hint}\n")
+    mode = f"单店 profile_id={profile_id}" if profile_id else "全店模式（该站点全部授权店铺）"
+    print(f"ASIN={asin}  国家={country}  {mode}  {db_hint}\n")
     rows = query_traffic_words(asin, country, profile_id)
     print(f"反查返回 {len(rows)} 条关键词：")
-    print(f"{'关键词':<40} {'月搜索量':>8} {'流量词':>5} {'长尾':>4} {'自然页/位':>10}")
-    print("-" * 80)
-    for it in sorted(rows, key=lambda x: int(x.get("month_searchs") or 0), reverse=True):
+    print(f"{'关键词':<42} {'月搜索量':>8} {'流量占比%':>9} {'流量词':>5} {'长尾':>4} {'类型':<20} {'自然页/位':>10}")
+    print("-" * 110)
+    for it in sorted(rows, key=lambda x: (x.get("traffic_proportion") or 0), reverse=True):
         np_ = it.get("nature_page") or "-"
         nr_ = it.get("nature_rank") or "-"
-        print(f"{str(it.get('keyword'))[:40]:<40} {it.get('month_searchs') or 0:>8} "
-              f"{it.get('is_traffic')!s:>5} {it.get('is_long_tail')!s:>4} {np_ + '/' + nr_:>10}")
+        ms = it.get("month_searchs") or 0
+        prop = it.get("traffic_proportion") or 0
+        print(f"{str(it.get('keyword'))[:42]:<42} {ms:>8} {prop:>9} "
+              f"{it.get('is_traffic')!s:>5} {it.get('is_long_tail')!s:>4} "
+              f"{str(it.get('keyword_type') or '')[:20]:<20} {str(np_) + '/' + str(nr_):>10}")
 
     picked = pick_traffic_words(rows, limit=WORD_LIMIT)
     print(f"\n挑选的流量词（≤{WORD_LIMIT} 组）: {'、'.join(picked) if picked else '（无）'}")
@@ -146,17 +162,13 @@ def test_mode(asin: str, country_arg: str = "", profile_arg: str = ""):
               f"A+ {scores['aplus_rating']} | 视频 {scores['video_rating']}")
 
 
-def _profile_map():
-    from services.lingxing_web_service import get_account_profile_map
-    return get_account_profile_map()
-
-
 def run_mode():
     """正式功能：运行待评分队列，回填 traffic_keywords（≤5 组），不改 pending_rating。"""
     _load_backend()
     from database.database import SessionLocal
     from sqlalchemy import text
-    from services.lingxing_web_service import LingxingWebError, fetch_traffic_keywords
+    from services.startop_web_service import (
+        StartopWebError, pick_traffic_words, query_traffic_words)
 
     db = SessionLocal()
     try:
@@ -175,29 +187,26 @@ def run_mode():
         return
 
     from services.listing_scoring_service import score_record
-    from services.lingxing_web_service import pick_traffic_words, query_traffic_words
 
-    name_to_sid, nname_to_sid = build_store_sid_map()
-    profile_map = _profile_map()
     ok = empty = failed = 0
     t_start = time.time()
     updates = []   # (id, traffic_keywords, scores dict)
     for r in rows:
-        country, profile_id, err = resolve_record(r, name_to_sid, nname_to_sid, profile_map)
+        country, _, err = resolve_record(r)
         label = f"id={r['id']} sku={r['sku']} asin={r['asin']} 店铺={r['store']}"
         if err:
             failed += 1
             print(f"[失败] {label}: {err}")
             continue
         try:
-            raw_rows = query_traffic_words(r["asin"], country, profile_id)
+            raw_rows = query_traffic_words(r["asin"], country)
         except Exception as e:  # noqa: BLE001
             failed += 1
             print(f"[失败] {label}: {type(e).__name__}: {str(e)[:90]}")
             continue
         if not raw_rows:
             empty += 1
-            print(f"[无数据] {label}（{country}/{profile_id}）")
+            print(f"[无数据] {label}（{country} 全店）")
             continue
         words = pick_traffic_words(raw_rows, limit=WORD_LIMIT)
         scores = score_record(raw_rows, dict(r))
@@ -239,8 +248,15 @@ if __name__ == "__main__":
         run_mode()
     elif args[0] == "test":
         if len(args) < 2:
-            print("用法: python lingxing_traffic_word_stats.py test <ASIN> [国家码] [profile_id]")
+            print("用法: python startop_traffic_word_stats.py test <ASIN> [国家码] [profile_id]")
             sys.exit(1)
-        test_mode(args[1], args[2] if len(args) > 2 else "", args[3] if len(args) > 3 else "")
+        test_mode(args[1], args[2] if len(args) > 2 else "",
+                  args[3] if len(args) > 3 else "")
+    elif args[0] == "creds":
+        if len(args) < 3:
+            print("用法: python startop_traffic_word_stats.py creds <token> <user_code>")
+            sys.exit(1)
+        creds_mode(args[1], args[2])
     else:
-        print("用法: python lingxing_traffic_word_stats.py [run | test <ASIN> [国家码] [profile_id]]")
+        print("用法: python startop_traffic_word_stats.py [run | creds <token> <user_code> "
+              "| test <ASIN> [国家码] [profile_id]]")
