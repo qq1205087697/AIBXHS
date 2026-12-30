@@ -1,0 +1,7 @@
+﻿node.exe : Meituan is blocking openh5/search/globalpage (HTTP 403); meituan-cli will leave it alone for 30 minutes.
+所在位置 C:\Users\Administrator\AppData\Roaming\npm\meituan-cli.ps1:24 字符: 5
++     & "node$exe"  "$basedir/node_modules/meituan-cli/dist/cli.js" $ar ...
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Meituan is bloc...for 30 minutes.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 

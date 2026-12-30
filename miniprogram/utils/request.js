@@ -50,7 +50,13 @@ function request(options) {
         }
         reject(new Error(msg || '请求失败（' + status + '）'))
       },
-      fail() {
+      fail(err) {
+        const errMsg = (err && err.errMsg) || ''
+        console.error('[request] fail', url, errMsg)
+        if (errMsg.indexOf('domain list') >= 0) {
+          reject(new Error('请求域名未在小程序后台配置合法域名'))
+          return
+        }
         reject(new Error('网络异常，请检查网络或后端地址配置'))
       },
     })

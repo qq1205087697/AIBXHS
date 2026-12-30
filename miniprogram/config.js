@@ -3,5 +3,5 @@
 //           可直接用本机后端或内网地址，例如 http://localhost:8002、http://192.168.1.10:8002
 // 正式发布：改为已备案的 HTTPS 域名，并在小程序后台「开发管理 → 开发设置 → 服务器域名」配置 request / uploadFile 合法域名
 module.exports = {
-  API_BASE_URL: 'http://localhost:8002',
+  API_BASE_URL: 'https://erp.bxhsrpa.com',
 }
